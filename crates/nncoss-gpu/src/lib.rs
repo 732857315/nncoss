@@ -420,8 +420,10 @@ impl Gpu {
             let device = &self.device.device;
             let words: Vec<u32> = kernel
                 .spirv
-                .chunks_exact(4)
-                .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| u32::from_le_bytes(*chunk))
                 .collect();
             let module = device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
@@ -626,8 +628,10 @@ impl<'a> Q8Matvec<'a> {
         self.time(1)?;
         let bytes = self.gpu.download(&self.output)?;
         Ok(bytes
-            .chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
             .collect())
     }
 
@@ -728,8 +732,8 @@ mod tests {
         )
         .unwrap();
         let out = gpu.download(&buffers[2]).unwrap();
-        for (index, chunk) in out.chunks_exact(4).enumerate() {
-            let value = f32::from_le_bytes(chunk.try_into().unwrap());
+        for (index, chunk) in out.as_chunks::<4>().0.iter().enumerate() {
+            let value = f32::from_le_bytes(*chunk);
             assert_eq!(
                 value.to_bits(),
                 (a[index] + b[index]).to_bits(),

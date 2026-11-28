@@ -1,5 +1,6 @@
 use std::sync::OnceLock;
 
+use crate::math::Bf16;
 use crate::q4::{Weight, matrix_bytes as q4_matrix_bytes};
 use crate::q8::matrix_bytes as q8_matrix_bytes;
 use crate::sparse::ColumnWeights;
@@ -17,15 +18,20 @@ const FLAG_INT8_WEIGHTS: u32 = 32;
 const FLAG_INT8_BLOCK32: u32 = 64;
 /// 与 FLAG_INT8_WEIGHTS 一起使用：嵌入与 LM Head 也用同样的 INT8 分块（GGUF Q8_0 模型的做法）。
 const FLAG_INT8_EMBEDDINGS: u32 = 128;
+/// 嵌入与 LM Head 以 bf16 存储，每个值 2 字节。ncnn 模型的嵌入本来就是 bf16，原样保留即可，
+/// 计算时精确扩展成 f32：结果与存成 f32 的同一模型逐位相同，LM Head 每个 token 少读一半字节。
+const FLAG_BF16_EMBEDDINGS: u32 = 256;
 const KNOWN_FLAGS: u32 = FLAG_TIED_EMBEDDINGS
     | FLAG_QKV_BIAS
     | FLAG_QK_NORM
     | FLAG_Q4_WEIGHTS
     | FLAG_INT8_WEIGHTS
     | FLAG_INT8_BLOCK32
-    | FLAG_INT8_EMBEDDINGS;
+    | FLAG_INT8_EMBEDDINGS
+    | FLAG_BF16_EMBEDDINGS;
 const HEADER_LENGTH: usize = 64;
 const VALUE_LENGTH: usize = 4;
+const BF16_LENGTH: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -69,6 +75,8 @@ pub struct Config {
     pub int8_block: usize,
     /// 嵌入与 LM Head 也为 INT8。
     pub int8_embeddings: bool,
+    /// 嵌入与 LM Head 为 bf16；与 Q4、INT8 嵌入互斥。
+    pub bf16_embeddings: bool,
 }
 
 impl Config {
@@ -211,6 +219,11 @@ fn parse_header(bytes: &[u8]) -> Result<Config> {
     if flags & FLAG_INT8_WEIGHTS == 0 && flags & (FLAG_INT8_BLOCK32 | FLAG_INT8_EMBEDDINGS) != 0 {
         return Err(Error::InvalidModel("INT8 块长与嵌入标志需要 INT8 权重"));
     }
+    if flags & FLAG_BF16_EMBEDDINGS != 0 && flags & (FLAG_Q4_WEIGHTS | FLAG_INT8_EMBEDDINGS) != 0 {
+        return Err(Error::InvalidModel(
+            "bf16 嵌入不能与 Q4 权重或 INT8 嵌入同时使用",
+        ));
+    }
     let int8 = flags & FLAG_INT8_WEIGHTS != 0;
     let rope_mode = RopeMode::try_from(reader.read_u32()?)?;
     let norm_eps = reader.read_f32()?;
@@ -238,6 +251,7 @@ fn parse_header(bytes: &[u8]) -> Result<Config> {
             (true, false) => 64,
         },
         int8_embeddings: flags & FLAG_INT8_EMBEDDINGS != 0,
+        bf16_embeddings: flags & FLAG_BF16_EMBEDDINGS != 0,
     };
     config.validate()?;
     Ok(config)
@@ -314,6 +328,10 @@ impl Slot {
         config.int8 && (self.is_projection() || (config.int8_embeddings && self.is_matrix()))
     }
 
+    fn is_bf16(self, config: &Config) -> bool {
+        config.bf16_embeddings && matches!(self, Self::TokenEmbedding | Self::LmHead)
+    }
+
     fn byte_count(self, config: &Config) -> Result<usize> {
         let (rows, columns) = self.shape(config);
         if config.quantized && self.is_matrix() {
@@ -321,6 +339,10 @@ impl Slot {
         } else if self.is_int8(config) {
             q8_matrix_bytes(rows, columns, config.int8_block)
                 .ok_or(Error::InvalidModel("INT8 张量尺寸溢出"))
+        } else if self.is_bf16(config) {
+            self.value_count(config)?
+                .checked_mul(BF16_LENGTH)
+                .ok_or(Error::InvalidModel("张量尺寸溢出"))
         } else {
             self.value_count(config)?
                 .checked_mul(VALUE_LENGTH)
@@ -395,6 +417,8 @@ pub struct TensorLayout {
     pub quantized: bool,
     /// INT8 张量。
     pub int8: bool,
+    /// bf16 张量（嵌入与 LM Head）。
+    pub bf16: bool,
 }
 
 pub fn tensor_layout(bytes: &[u8]) -> Result<(Config, Vec<TensorLayout>)> {
@@ -422,6 +446,7 @@ pub fn tensor_layout(bytes: &[u8]) -> Result<(Config, Vec<TensorLayout>)> {
             columns,
             quantized: config.quantized && current.is_matrix(),
             int8: current.is_int8(&config),
+            bf16: current.is_bf16(&config),
         });
         offset = offset
             .checked_add(byte_count)
@@ -443,6 +468,7 @@ struct Tensor {
     quantized: bool,
     int8: bool,
     int8_block: usize,
+    bf16: bool,
     values: Vec<u8>,
 }
 
@@ -468,6 +494,7 @@ impl Tensor {
             quantized: config.quantized && slot.is_matrix(),
             int8: slot.is_int8(config),
             int8_block: config.int8_block,
+            bf16: slot.is_bf16(config),
             values,
         })
     }
@@ -489,6 +516,17 @@ impl Tensor {
             let matrix =
                 crate::q8::Q8Matrix::new(self.rows, self.columns, self.int8_block, self.values)?;
             return Ok(Weight::Q8(matrix));
+        }
+        if self.bf16 {
+            let mut values = Vec::with_capacity(self.byte_count / BF16_LENGTH);
+            for chunk in self.values.chunks_exact(BF16_LENGTH) {
+                let value = Bf16(u16::from_le_bytes([chunk[0], chunk[1]]));
+                if !value.to_f32().is_finite() {
+                    return Err(Error::InvalidModel("权重包含非有限值"));
+                }
+                values.push(value);
+            }
+            return Ok(Weight::BF16(values));
         }
         let mut values = Vec::with_capacity(self.byte_count / VALUE_LENGTH);
         for chunk in self.values.chunks_exact(VALUE_LENGTH) {
@@ -1267,5 +1305,97 @@ mod tests {
         let mut loader = ModelLoader::new(usize::MAX);
         assert_eq!(loader.write(&bytes[..64]).unwrap_err(), Error::Allocation);
         assert_eq!(loader.finish().unwrap_err(), Error::Allocation);
+    }
+
+    /// 把 f32 夹具的嵌入与 LM Head 改写成 bf16（就近舍入），其余张量原样保留。
+    fn bf16_bytes(spec: &crate::test_utils::TinySpec) -> Vec<u8> {
+        let bytes = spec.bytes();
+        let (_, tensors) = tensor_layout(&bytes).unwrap();
+        let mut output = bytes[..HEADER_LENGTH].to_vec();
+        let flags = u32::from_le_bytes(output[48..52].try_into().unwrap()) | FLAG_BF16_EMBEDDINGS;
+        output[48..52].copy_from_slice(&flags.to_le_bytes());
+        for tensor in &tensors {
+            let data = &bytes[tensor.offset..tensor.offset + tensor.byte_count];
+            if matches!(tensor.kind, "embed_tokens" | "lm_head") {
+                for chunk in data.chunks_exact(4) {
+                    let value = f32::from_le_bytes(chunk.try_into().unwrap());
+                    output.extend_from_slice(&Bf16::from_f32(value).0.to_le_bytes());
+                }
+            } else {
+                output.extend_from_slice(data);
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn bf16_embeddings_load_in_any_chunking() {
+        use crate::test_utils::TinySpec;
+        let bits = |weight: &Weight| {
+            weight
+                .clone()
+                .into_f32()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>()
+        };
+        let rounded = |weight: &Weight| {
+            weight
+                .clone()
+                .into_f32()
+                .into_iter()
+                .map(|value| Bf16::from_f32(value).to_f32().to_bits())
+                .collect::<Vec<_>>()
+        };
+        for spec in TinySpec::wide_variants() {
+            let bytes = bf16_bytes(&spec);
+            let (config, tensors) = tensor_layout(&bytes).unwrap();
+            assert!(config.bf16_embeddings && !config.int8 && !config.quantized);
+            for tensor in &tensors {
+                let embedding = matches!(tensor.kind, "embed_tokens" | "lm_head");
+                assert_eq!(tensor.bf16, embedding, "{}", tensor.kind);
+            }
+            let last = tensors.last().unwrap();
+            assert_eq!(last.offset + last.byte_count, bytes.len());
+            let reference = spec.model();
+            for chunk in [1, 3, 64, bytes.len()] {
+                let model = load_chunked(&bytes, bytes.len(), chunk).unwrap();
+                assert!(matches!(model.token_embedding, Weight::BF16(_)));
+                assert_eq!(
+                    bits(&model.token_embedding),
+                    rounded(&reference.token_embedding)
+                );
+                assert_eq!(
+                    model.lm_head.as_ref().map(bits),
+                    reference.lm_head.as_ref().map(rounded)
+                );
+                assert_eq!(
+                    bits(&model.layers[0].q_proj),
+                    bits(&reference.layers[0].q_proj)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_embeddings_reject_q4_int8_embeddings_and_non_finite_values() {
+        use crate::test_utils::TinySpec;
+        let bytes = bf16_bytes(&TinySpec::WIDE);
+        for extra in [FLAG_Q4_WEIGHTS, FLAG_INT8_WEIGHTS | FLAG_INT8_EMBEDDINGS] {
+            let mut invalid = bytes.clone();
+            let flags = u32::from_le_bytes(invalid[48..52].try_into().unwrap()) | extra;
+            invalid[48..52].copy_from_slice(&flags.to_le_bytes());
+            assert!(matches!(
+                Model::from_bytes(&invalid),
+                Err(Error::InvalidModel(_))
+            ));
+        }
+        // 嵌入的第一个值改成 bf16 的 +inf（0x7f80）。
+        let mut infinite = bytes;
+        infinite[HEADER_LENGTH..HEADER_LENGTH + 2].copy_from_slice(&0x7f80_u16.to_le_bytes());
+        assert!(matches!(
+            Model::from_bytes(&infinite),
+            Err(Error::InvalidModel(_))
+        ));
     }
 }

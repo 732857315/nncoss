@@ -66,6 +66,10 @@ impl ModelFile {
             // 编辑操作按 f32 或 Q4 的字节布局改写权重，INT8 布局尚未实现。
             return Err("INT8 模型暂不支持编辑".to_string());
         }
+        if config.bf16_embeddings {
+            // 同理，bf16 的嵌入与 LM Head 布局尚未实现。
+            return Err("bf16 嵌入的模型暂不支持编辑".to_string());
+        }
         let end = tensors
             .last()
             .map(|tensor| tensor.offset + tensor.byte_count)

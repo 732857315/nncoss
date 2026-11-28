@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use crate::RopeMode;
 use crate::cache::{F16, I8, KvValue, KvView, RowScales};
+use crate::math::Bf16;
 use crate::pool::{SharedPtr, parallel_for};
 
 macro_rules! simd_fn {
@@ -54,18 +55,49 @@ pub(crate) unsafe fn linear_rows(
     };
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn linear_rows_with(
-    weights: &[f32],
+/// 权重为 bf16 的 [`linear_rows`]：每个权重精确扩展成 f32，乘加的顺序与 f32 内核相同，
+/// 所以结果与先把矩阵扩展成 f32 再调用 `linear_rows` 逐位相同，而读取的权重字节减半。
+pub(crate) unsafe fn linear_rows_bf16(
+    weights: &[Bf16],
     columns: usize,
     inputs: &[f32],
     rows: Range<usize>,
     bias: Option<&[f32]>,
     output: *mut f32,
     stride: usize,
-    dot: impl Fn(&[f32], &[f32]) -> f32,
-    prefetch: impl Fn(&[f32]),
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        unsafe { linear_rows_bf16_avx2(weights, columns, inputs, rows, bias, output, stride) };
+        return;
+    }
+    unsafe {
+        linear_rows_with(
+            weights,
+            columns,
+            inputs,
+            rows,
+            bias,
+            output,
+            stride,
+            dot::<Bf16>,
+            |_| {},
+        )
+    };
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn linear_rows_with<W>(
+    weights: &[W],
+    columns: usize,
+    inputs: &[f32],
+    rows: Range<usize>,
+    bias: Option<&[f32]>,
+    output: *mut f32,
+    stride: usize,
+    dot: impl Fn(&[f32], &[W]) -> f32,
+    prefetch: impl Fn(&[W]),
 ) {
     for (offset, row) in rows.clone().enumerate() {
         if row + 1 < rows.end {
@@ -107,6 +139,38 @@ unsafe fn linear_rows_avx2(
             |row| {
                 use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
                 for line in (0..row.len()).step_by(16) {
+                    _mm_prefetch::<_MM_HINT_T0>(row[line..].as_ptr().cast());
+                }
+            },
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn linear_rows_bf16_avx2(
+    weights: &[Bf16],
+    columns: usize,
+    inputs: &[f32],
+    rows: Range<usize>,
+    bias: Option<&[f32]>,
+    output: *mut f32,
+    stride: usize,
+) {
+    unsafe {
+        linear_rows_with(
+            weights,
+            columns,
+            inputs,
+            rows,
+            bias,
+            output,
+            stride,
+            |left, right| dot_bf16_avx2(left, right),
+            |row| {
+                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                // 32 个 bf16 是一条 64 字节的缓存行。
+                for line in (0..row.len()).step_by(32) {
                     _mm_prefetch::<_MM_HINT_T0>(row[line..].as_ptr().cast());
                 }
             },
@@ -611,6 +675,43 @@ unsafe fn dot_avx2(left: &[f32], right: &[f32]) -> f32 {
     let mut total = sum_lanes(folded);
     for index in blocks * LANES * 2..length {
         total += left[index] * right[index];
+    }
+    total
+}
+
+/// 与 [`dot_avx2`] 逐条对应：bf16 左移 16 位就是它的 f32 值，之后的乘、加与折叠顺序完全相同。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn dot_bf16_avx2(left: &[f32], right: &[Bf16]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let length = left.len().min(right.len());
+    let blocks = length / (LANES * 2);
+    let mut low = _mm256_setzero_ps();
+    let mut high = _mm256_setzero_ps();
+    for block in 0..blocks {
+        unsafe {
+            let left = left.as_ptr().add(block * LANES * 2);
+            let bits = _mm256_loadu_si256(right.as_ptr().add(block * LANES * 2).cast());
+            let low_weights = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(
+                _mm256_castsi256_si128(bits),
+            )));
+            let high_weights = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(
+                _mm256_extracti128_si256::<1>(bits),
+            )));
+            low = _mm256_add_ps(low, _mm256_mul_ps(_mm256_loadu_ps(left), low_weights));
+            high = _mm256_add_ps(
+                high,
+                _mm256_mul_ps(_mm256_loadu_ps(left.add(LANES)), high_weights),
+            );
+        }
+    }
+    let mut folded = [0.0_f32; LANES];
+    unsafe { _mm256_storeu_ps(folded.as_mut_ptr(), _mm256_add_ps(low, high)) };
+    let mut total = sum_lanes(folded);
+    for index in blocks * LANES * 2..length {
+        total += left[index] * right[index].to_f32();
     }
     total
 }
@@ -1519,5 +1620,76 @@ mod tests {
         let output = softmax(&[1.0, 2.0, 3.0]);
         assert!((output.iter().sum::<f32>() - 1.0).abs() < 1e-6);
         assert!(output[2] > output[1] && output[1] > output[0]);
+    }
+
+    #[test]
+    fn bf16_rows_match_f32_rows_bit_for_bit() {
+        let bits = |values: &[f32]| {
+            values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let (rows, tokens) = (5, 3);
+        for columns in [1, 7, 15, 16, 17, 33, 64, 100] {
+            let weights: Vec<Bf16> = (0..rows * columns)
+                .map(|index| Bf16::from_f32(((index * 37 % 101) as f32 - 50.0) * 0.013))
+                .collect();
+            let expanded: Vec<f32> = weights.iter().map(|weight| weight.to_f32()).collect();
+            let inputs: Vec<f32> = (0..tokens * columns)
+                .map(|index| ((index * 53 % 97) as f32 - 48.0) * 0.021)
+                .collect();
+            let bias: Vec<f32> = (0..rows).map(|row| row as f32 * 0.5 - 1.0).collect();
+            for bias in [None, Some(&bias[..])] {
+                let mut expected = vec![0.0; tokens * rows];
+                let mut actual = vec![0.0; tokens * rows];
+                let mut portable = vec![0.0; tokens * rows];
+                let mut portable_f32 = vec![0.0; tokens * rows];
+                unsafe {
+                    linear_rows(
+                        &expanded,
+                        columns,
+                        &inputs,
+                        0..rows,
+                        bias,
+                        expected.as_mut_ptr(),
+                        rows,
+                    );
+                    linear_rows_bf16(
+                        &weights,
+                        columns,
+                        &inputs,
+                        0..rows,
+                        bias,
+                        actual.as_mut_ptr(),
+                        rows,
+                    );
+                    linear_rows_with(
+                        &weights,
+                        columns,
+                        &inputs,
+                        0..rows,
+                        bias,
+                        portable.as_mut_ptr(),
+                        rows,
+                        dot::<Bf16>,
+                        |_| {},
+                    );
+                    linear_rows_with(
+                        &expanded,
+                        columns,
+                        &inputs,
+                        0..rows,
+                        bias,
+                        portable_f32.as_mut_ptr(),
+                        rows,
+                        dot::<f32>,
+                        |_| {},
+                    );
+                }
+                assert_eq!(bits(&actual), bits(&expected), "columns = {columns}");
+                assert_eq!(bits(&portable), bits(&portable_f32), "columns = {columns}");
+            }
+        }
     }
 }

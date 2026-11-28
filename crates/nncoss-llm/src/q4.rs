@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use crate::math::Bf16;
 use crate::pool::{SharedPtr, parallel_for};
 use crate::q8::{Activation8, Q8Matrix};
 use crate::{Error, Result};
@@ -20,6 +21,8 @@ pub(crate) enum Weight {
     F32(Vec<f32>),
     Q4(Q4Matrix),
     Q8(Q8Matrix),
+    /// 嵌入与 LM Head 的 bf16 存储（模型标志 FLAG_BF16_EMBEDDINGS），计算时精确扩展成 f32。
+    BF16(Vec<Bf16>),
 }
 
 impl Default for Weight {
@@ -35,6 +38,7 @@ impl Weight {
             Self::F32(values) => values.iter().all(|value| *value == 0.0),
             Self::Q4(matrix) => (0..matrix.rows).all(|row| matrix.row_scale(row) == 0.0),
             Self::Q8(matrix) => matrix.is_zero(),
+            Self::BF16(values) => values.iter().all(|value| value.to_f32() == 0.0),
         }
     }
 
@@ -59,6 +63,7 @@ impl Weight {
                 }
                 output
             }
+            Self::BF16(values) => values.into_iter().map(Bf16::to_f32).collect(),
         }
     }
 
@@ -70,6 +75,15 @@ impl Weight {
             }
             Self::Q4(matrix) => matrix.dequantize_row(row, output),
             Self::Q8(matrix) => matrix.dequantize_row(row, output),
+            Self::BF16(values) => {
+                let columns = output.len();
+                for (output, value) in output
+                    .iter_mut()
+                    .zip(&values[row * columns..(row + 1) * columns])
+                {
+                    *output = value.to_f32();
+                }
+            }
         }
     }
 
@@ -548,14 +562,9 @@ pub(crate) fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: 
     let tokens = activations.len();
     assert!(tokens > 0 && inputs.len() % tokens == 0);
     let columns = inputs.len() / tokens;
-    if jobs
+    let quantize_q4 = jobs
         .iter()
-        .any(|job| matches!(job.weight, Weight::Q4(_)) && !job.output.is_empty())
-    {
-        for (activation, input) in activations.iter_mut().zip(inputs.chunks_exact(columns)) {
-            activation.quantize(input);
-        }
-    }
+        .any(|job| matches!(job.weight, Weight::Q4(_)) && !job.output.is_empty());
     let int8_block = jobs.iter().find_map(|job| match job.weight {
         Weight::Q8(matrix) if !job.output.is_empty() => Some(matrix.block()),
         _ => None,
@@ -566,9 +575,22 @@ pub(crate) fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: 
             Weight::Q8(matrix) => matrix.block() == block,
             _ => true,
         }));
-        for (activation, input) in activations.iter_mut().zip(inputs.chunks_exact(columns)) {
-            activation.int8.quantize(input, block);
-        }
+    }
+    if quantize_q4 || int8_block.is_some() {
+        // 各 token 的激活量化互不相干；prefill 时分给线程池，避免其他线程空等这一段。
+        let shared = SharedPtr(activations.as_mut_ptr());
+        crate::pool::parallel_units(tokens, columns, &|range| {
+            for token in range {
+                let activation = unsafe { &mut *shared.get().add(token) };
+                let input = &inputs[token * columns..(token + 1) * columns];
+                if quantize_q4 {
+                    activation.quantize(input);
+                }
+                if let Some(block) = int8_block {
+                    activation.int8.quantize(input, block);
+                }
+            }
+        });
     }
     let total_rows: usize = jobs.iter().map(|job| job.output.len() / tokens).sum();
     // 8 的倍数：INT8 矩阵按 8 行一组计算，任务从组的边界开始；其他格式逐行计算，不受影响。
@@ -586,6 +608,7 @@ pub(crate) fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: 
             Weight::F32(values) => assert_eq!(values.len(), rows * columns),
             Weight::Q4(matrix) => assert!(matrix.rows == rows && matrix.columns == columns),
             Weight::Q8(matrix) => assert!(matrix.rows == rows && matrix.columns == columns),
+            Weight::BF16(values) => assert_eq!(values.len(), rows * columns),
         }
         if let Some(bias) = job.bias {
             assert_eq!(bias.len(), rows);
@@ -629,6 +652,17 @@ pub(crate) fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: 
             },
             Weight::Q8(matrix) => unsafe {
                 matrix.compute_rows(activations, start..end, plan.bias, output, plan.rows)
+            },
+            Weight::BF16(values) => unsafe {
+                crate::ops::linear_rows_bf16(
+                    values,
+                    columns,
+                    inputs,
+                    start..end,
+                    plan.bias,
+                    output,
+                    plan.rows,
+                )
             },
         }
     };

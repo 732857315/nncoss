@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 pub(crate) fn parallel_for(tasks: usize, body: &(dyn Fn(usize) + Sync)) {
     #[cfg(not(target_arch = "wasm32"))]
     if tasks > 1 {
@@ -7,6 +9,36 @@ pub(crate) fn parallel_for(tasks: usize, body: &(dyn Fn(usize) + Sync)) {
     for task in 0..tasks {
         body(task);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 测试用：让当前线程上的 `parallel_units` 按顺序执行，以比较并行与顺序的结果。
+    pub(crate) static FORCE_SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 并行处理 `count` 个互不相干的单元（token 或元素段）：分成若干段交给线程池，每段调用一次
+/// `body(范围)`。`work` 是每个单元大约要处理的元素数；总量太小（例如 decode 的一个 token）时
+/// 直接在当前线程按顺序处理，避免唤醒线程的开销。各单元独立，结果与顺序处理逐位相同。
+pub(crate) fn parallel_units(count: usize, work: usize, body: &(dyn Fn(Range<usize>) + Sync)) {
+    #[cfg(not(test))]
+    const MIN_PARALLEL_WORK: usize = 1 << 15;
+    // 测试用的模型很小，门槛降到 1，让并行路径也被测试覆盖。
+    #[cfg(test)]
+    const MIN_PARALLEL_WORK: usize = 1;
+    #[cfg(test)]
+    let serial = FORCE_SERIAL.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let serial = false;
+    let tasks = count.min(threads() * 4);
+    if serial || tasks <= 1 || count.saturating_mul(work) < MIN_PARALLEL_WORK {
+        body(0..count);
+        return;
+    }
+    let chunk = count.div_ceil(tasks);
+    parallel_for(count.div_ceil(chunk), &|task| {
+        body(task * chunk..((task + 1) * chunk).min(count))
+    });
 }
 
 pub(crate) fn threads() -> usize {

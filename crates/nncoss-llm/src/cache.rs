@@ -1,4 +1,4 @@
-use crate::math::{f16_to_f32, f32_to_f16};
+use crate::math::{Bf16, f16_to_f32, f32_to_f16};
 use crate::{Error, Result};
 
 pub(crate) trait KvValue: Copy + Default + Send + Sync + 'static {
@@ -28,6 +28,17 @@ impl KvValue for f32 {
 
     fn to_f32(self) -> f32 {
         self
+    }
+}
+
+/// bf16 权重（嵌入与 LM Head）借用同一套点积：`to_f32` 是精确扩展，结果与 f32 权重逐位相同。
+impl KvValue for Bf16 {
+    fn from_f32(value: f32) -> Self {
+        Bf16::from_f32(value)
+    }
+
+    fn to_f32(self) -> f32 {
+        Bf16::to_f32(self)
     }
 }
 

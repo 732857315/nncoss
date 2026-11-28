@@ -127,6 +127,29 @@ pub(crate) fn f32_to_f16(value: f32) -> u16 {
     }
 }
 
+/// bf16：f32 的高 16 位。扩展回 f32 只是补零，是精确的，因此按 bf16 存储的权重与扩展后的
+/// f32 权重算出的结果可以逐位相同，而读取的字节减半。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub(crate) struct Bf16(pub u16);
+
+impl Bf16 {
+    #[inline(always)]
+    pub(crate) fn to_f32(self) -> f32 {
+        f32::from_bits(u32::from(self.0) << 16)
+    }
+
+    /// 就近舍入，平局取偶；NaN 仍为 NaN。
+    pub(crate) fn from_f32(value: f32) -> Self {
+        let bits = value.to_bits();
+        if value.is_nan() {
+            return Self((bits >> 16) as u16 | 0x0040);
+        }
+        let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+        Self((rounded >> 16) as u16)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +282,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bf16_widens_exactly_and_rounds_to_nearest_even() {
+        for bits in (0..=u16::MAX).step_by(7) {
+            let value = Bf16(bits);
+            if value.to_f32().is_finite() {
+                assert_eq!(Bf16::from_f32(value.to_f32()), value);
+            }
+        }
+        assert_eq!(Bf16::from_f32(1.0).0, 0x3f80);
+        // 1 + 2^-8 恰在两个 bf16 中间，取尾数为偶的 1.0；再加一点就进位。
+        assert_eq!(Bf16::from_f32(f32::from_bits(0x3f80_8000)).0, 0x3f80);
+        assert_eq!(Bf16::from_f32(f32::from_bits(0x3f81_8000)).0, 0x3f82);
+        assert_eq!(Bf16::from_f32(f32::from_bits(0x3f80_8001)).0, 0x3f81);
+        assert!(Bf16::from_f32(f32::NAN).to_f32().is_nan());
+        assert_eq!(Bf16::from_f32(f32::MAX).to_f32(), f32::INFINITY);
     }
 }

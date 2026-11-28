@@ -1,0 +1,8 @@
+# x86-64 的热循环按 32 字节对齐。
+#
+# i7-9750H 等受 Intel JCC 勘误影响的 CPU 上，热循环里的跳转跨越或止于 32 字节边界时用不上解码缓存，
+# 速度随代码在内存中的位置变化：同一份代码只换链接器，单线程 prefill 就相差约 10%。循环对齐后结果稳定，
+# 不依赖链接器碰巧的布局，生成的 token 不变（见 docs/benchmarks.md 的“编译器与工具链”一节）。
+# 只影响 x86-64 目标；WASM 与 ARM 不受影响。环境变量 RUSTFLAGS 会覆盖这里的设置。
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "llvm-args=-align-loops=32"]

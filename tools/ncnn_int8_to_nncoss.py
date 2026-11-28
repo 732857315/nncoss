@@ -4,10 +4,12 @@
 - 7 个投影矩阵：int8 码逐字节保留，ncnn 的每块 scale（还原值 = 码 / scale）换成 nncoss 的
   还原系数 1/scale（f32）；
 - RMSNorm 权重原样保留；
-- 嵌入为 bf16，展开成 f32（无损），与 LM Head 共用。
+- 嵌入为 bf16，默认原样保留为 bf16（FLAG_BF16_EMBEDDINGS，计算时精确扩展成 f32，LM Head 每个 token
+  少读一半字节），与 LM Head 共用；--embeddings f32 时展开成 f32（无损，与旧版文件相同）。
 RoPE theta 默认取 model.json 中 ncnn_llm 实际使用的值，可用 --rope-theta 覆盖。
 
 用法：python tools/ncnn_int8_to_nncoss.py MODEL_DIR OUT.nncossllm [--rope-theta 1000000] [--max-context 40960]
+      [--embeddings bf16|f32]
 """
 
 import argparse
@@ -20,7 +22,7 @@ import numpy as np
 
 BLOCK_SIZE = 64
 BF16_TAG = 0x01348B83
-FLAG_TIED, FLAG_QK_NORM, FLAG_INT8 = 1, 4, 32
+FLAG_TIED, FLAG_QK_NORM, FLAG_INT8, FLAG_BF16_EMBEDDINGS = 1, 4, 32, 256
 
 
 def parse_param(path):
@@ -109,6 +111,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--rope-theta", type=float)
     parser.add_argument("--max-context", type=int, default=40960)
+    parser.add_argument("--embeddings", choices=("bf16", "f32"), default="bf16")
     args = parser.parse_args()
 
     meta = json.loads((args.model_dir / "model.json").read_text(encoding="utf-8"))
@@ -143,18 +146,25 @@ def main():
         raise SystemExit("嵌入长度不是 hidden 的整数倍")
     vocab = raw.size // hidden
     embedding = (raw.astype(np.uint32) << 16).view(np.float32)
+    if not np.isfinite(embedding).all():
+        raise SystemExit("嵌入包含非有限值")
 
     expected = {
         "q": (q_dim, hidden), "k": (kv_dim, hidden), "v": (kv_dim, hidden), "o": (hidden, q_dim),
         "gate": (intermediate, hidden), "up": (intermediate, hidden), "down": (hidden, intermediate),
     }
     flags = FLAG_TIED | FLAG_QK_NORM | FLAG_INT8
+    if args.embeddings == "bf16":
+        flags |= FLAG_BF16_EMBEDDINGS
     with args.output.open("wb") as output:
         output.write(b"NNCSLLM\0")
         output.write(struct.pack("<12I", 1, 1, vocab, hidden, intermediate, layers, heads, kv_heads,
                                  head_dim, args.max_context, flags, 0))
         output.write(struct.pack("<2f", epsilon, theta))
-        output.write(embedding.astype("<f4").tobytes())
+        if args.embeddings == "bf16":
+            output.write(raw.astype("<u2").tobytes())
+        else:
+            output.write(embedding.astype("<f4").tobytes())
         for layer in range(layers):
             g = gemms[layer * 7:(layer + 1) * 7]
             n = norms[layer * 4:(layer + 1) * 4]

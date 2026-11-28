@@ -1,0 +1,13 @@
+[package]
+name = "nncoss-gpuc"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "把 rustc 为 GPU 内核生成的 LLVM IR 改写成 LLVM SPIR-V 后端（Vulkan 计算着色器）能编译的 IR"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "nncoss-gpuc"
+path = "src/main.rs"

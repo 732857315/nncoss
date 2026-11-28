@@ -1,0 +1,20 @@
+{
+  "llvm": "LLVM version 23.1.6",
+  "kernels": [
+    [
+      "vector_add",
+      64
+    ],
+    [
+      "q8_matvec",
+      64
+    ]
+  ],
+  "files": {
+    "crates/nncoss-gpu-kernels/src/gpu.rs": "bea9af2c559b1a55924da75d611a438fe19e4b3920aa77a0a9a31cb9828538af",
+    "crates/nncoss-gpu-kernels/src/lib.rs": "18b7d0544cf4a057926e38c4faf7f6c2c65c51fd749f6331283dbd36e8398ae8",
+    "crates/nncoss-gpuc/src/lib.rs": "62b52b5d655e608aff18edeb3f62058eba24928c48af4e7bcbe90a24951a6840",
+    "crates/nncoss-gpu/kernels/vector_add.spv": "64f51fe07a262b586f7bdf2d347e0e4ed2ddc0f808c26aa2ee7a15b23ffcfbae",
+    "crates/nncoss-gpu/kernels/q8_matvec.spv": "e473f9534fe9936d789830a698daff2cd834d0dde704df8cc0ccd869b0197597"
+  }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "nncoss-gpu-kernels"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "用普通 Rust 编写、经 nncoss-gpuc 与 LLVM 编译成 SPIR-V 的 GPU 内核"
+
+[lib]
+path = "src/lib.rs"

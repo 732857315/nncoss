@@ -173,7 +173,7 @@ python3 tools/gguf_to_nncoss.py model/MNN-Pocket-0.3B-GGUF/MNN-Pocket-0.3B-Instr
 
 ### Qwen3-0.6B INT8（与 ncnn_llm 同一模型对比用）
 
-为了与 [ncnn_llm](https://github.com/futz12/ncnn_llm) 在同一个 INT8 模型上比较，本项目不自己量化，而是把 ncnn 模型库中的 `qwen3_0.6b_int8`（ncnn weight block quant：8 bit、每 64 个元素一块、minmax）原样转换成 INT8 格式（见 README 的 [INT8 分块权重](../README.md#int8-分块权重)）。7 个投影矩阵的 int8 码逐字节保留，ncnn 每块的 scale（还原值 = 码 / scale）换成还原系数 1/scale；RMSNorm 权重原样保留；嵌入在 ncnn 中为 bf16，展开成 f32（无损），与 LM Head 共用。
+为了与 [ncnn_llm](https://github.com/futz12/ncnn_llm) 在同一个 INT8 模型上比较，本项目不自己量化，而是把 ncnn 模型库中的 `qwen3_0.6b_int8`（ncnn weight block quant：8 bit、每 64 个元素一块、minmax）原样转换成 INT8 格式（见 README 的 [INT8 分块权重](../README.md#int8-分块权重)）。7 个投影矩阵的 int8 码逐字节保留，ncnn 每块的 scale（还原值 = 码 / scale）换成还原系数 1/scale；RMSNorm 权重原样保留；嵌入在 ncnn 中为 bf16，默认原样保留为 bf16（flags 第 8 位），与 LM Head 共用。`--embeddings f32` 时展开成 f32（无损），得到与旧版逐字节相同的文件，两种文件生成的 token 完全相同。
 
 ncnn_llm 从这个模型的 `model.json` 读取 RoPE theta，值为 100000；Qwen3-0.6B 原版 `config.json` 为 1000000。为了让两边计算同一个函数，转换默认使用 ncnn_llm 实际用的 100000，可用 `--rope-theta` 改回原版的值。
 
@@ -193,7 +193,8 @@ python3 tools/ncnn_int8_to_nncoss.py model/qwen3_0.6b_int8 model/Qwen3-0.6B-ncnn
 | `qwen3_0.6b_int8/qwen3_decoder.ncnn.bin` | 468,189,184 | `d625e72d8d4bc2d0557e3f96ccc85720e31b44a3cd78b74d01041e5492fd4c54` |
 | `qwen3_0.6b_int8/qwen3_embed_token.ncnn.bin` | 311,164,932 | `297c38d88b9a0196016090f18ac0b84b8975566233bdafc2f610048d8c64cb5b` |
 | `qwen3_0.6b_int8/qwen3_proj_out.ncnn.param` | 179 | `f541d86b9c837bc2718edfacca1ae5e21607f8bf5fdf0f20612386654cb86ca8` |
-| `Qwen3-0.6B-ncnn-int8/qwen3-0.6b-ncnn-int8.nncossllm` | 1,090,519,104 | `70e18ed6e8f9097d4392144ce06e37edf424bb36d4803b6c83d24cf02c00de31` |
+| `Qwen3-0.6B-ncnn-int8/qwen3-0.6b-ncnn-int8.nncossllm`（bf16 嵌入，默认） | 779,354,176 | `7b68d137b64f59a6989fb8816f2621d7c60c47fc0d031fd49adf82281a1dbf92` |
+| 同上，`--embeddings f32` | 1,090,519,104 | `70e18ed6e8f9097d4392144ce06e37edf424bb36d4803b6c83d24cf02c00de31` |
 
 对比方法与结果见[决策记录](decisions.md)。
 

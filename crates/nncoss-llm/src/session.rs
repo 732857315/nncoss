@@ -6,6 +6,7 @@ use crate::ops::{
     AttentionShape, add_assign, apply_rope_table, attention, hadamard_heads, rms_norm_heads,
     rms_norm_into, rope_frequencies, rope_table, swiglu,
 };
+use crate::pool::{SharedPtr, parallel_units};
 use crate::q4::{Activation, Linear, linear_into, linear_many};
 use crate::sampler::Sampler;
 use crate::sparse::{ColumnMatrix, InputSparsity, SparseInput, kept_channels};
@@ -469,46 +470,73 @@ impl Session {
                         ],
                     );
                 }
-                for offset in 0..count {
-                    let query = &mut scratch.query[offset * q_dim..(offset + 1) * q_dim];
-                    let key = &mut scratch.key[offset * kv_dim..(offset + 1) * kv_dim];
-                    let value = &mut scratch.value[offset * kv_dim..(offset + 1) * kv_dim];
-                    if let (Some(q_norm), Some(k_norm)) = (&layer.q_norm, &layer.k_norm) {
-                        rms_norm_heads(
+                // 每个 token 的 Q/K 归一化、RoPE 与旋转互不相干，prefill 时分给线程池；
+                // 写入 KV 缓存要独占缓存，随后按顺序进行。
+                let (query_rows, key_rows, value_rows) = (
+                    SharedPtr(scratch.query.as_mut_ptr()),
+                    SharedPtr(scratch.key.as_mut_ptr()),
+                    SharedPtr(scratch.value.as_mut_ptr()),
+                );
+                let rope = &scratch.rope;
+                parallel_units(count, q_dim + 2 * kv_dim, &|range| {
+                    for offset in range {
+                        let (query, key, value) = unsafe {
+                            (
+                                std::slice::from_raw_parts_mut(
+                                    query_rows.get().add(offset * q_dim),
+                                    q_dim,
+                                ),
+                                std::slice::from_raw_parts_mut(
+                                    key_rows.get().add(offset * kv_dim),
+                                    kv_dim,
+                                ),
+                                std::slice::from_raw_parts_mut(
+                                    value_rows.get().add(offset * kv_dim),
+                                    kv_dim,
+                                ),
+                            )
+                        };
+                        if let (Some(q_norm), Some(k_norm)) = (&layer.q_norm, &layer.k_norm) {
+                            rms_norm_heads(
+                                query,
+                                config.head_count,
+                                config.head_dim,
+                                q_norm,
+                                config.norm_eps,
+                            );
+                            rms_norm_heads(
+                                key,
+                                config.kv_head_count,
+                                config.head_dim,
+                                k_norm,
+                                config.norm_eps,
+                            );
+                        }
+                        let table = &rope[offset * half..(offset + 1) * half];
+                        apply_rope_table(
                             query,
                             config.head_count,
                             config.head_dim,
-                            q_norm,
-                            config.norm_eps,
+                            table,
+                            config.rope_mode,
                         );
-                        rms_norm_heads(
+                        apply_rope_table(
                             key,
                             config.kv_head_count,
                             config.head_dim,
-                            k_norm,
-                            config.norm_eps,
+                            table,
+                            config.rope_mode,
                         );
+                        if rotate {
+                            hadamard_heads(query, config.head_dim);
+                            hadamard_heads(key, config.head_dim);
+                            hadamard_heads(value, config.head_dim);
+                        }
                     }
-                    let table = &scratch.rope[offset * half..(offset + 1) * half];
-                    apply_rope_table(
-                        query,
-                        config.head_count,
-                        config.head_dim,
-                        table,
-                        config.rope_mode,
-                    );
-                    apply_rope_table(
-                        key,
-                        config.kv_head_count,
-                        config.head_dim,
-                        table,
-                        config.rope_mode,
-                    );
-                    if rotate {
-                        hadamard_heads(query, config.head_dim);
-                        hadamard_heads(key, config.head_dim);
-                        hadamard_heads(value, config.head_dim);
-                    }
+                });
+                for offset in 0..count {
+                    let key = &scratch.key[offset * kv_dim..(offset + 1) * kv_dim];
+                    let value = &scratch.value[offset * kv_dim..(offset + 1) * kv_dim];
                     cache.write(layer_index, start + offset, key, value, *max_context)?;
                 }
                 #[cfg(test)]
@@ -543,9 +571,11 @@ impl Session {
                         output: &mut scratch.projected[..count * hidden],
                     }],
                 );
-                add_assign(
+                rows_in_parallel(
                     &mut scratch.state[..count * hidden],
                     &scratch.projected[..count * hidden],
+                    hidden,
+                    add_assign,
                 );
             }
             if !layer.mlp_skipped {
@@ -593,7 +623,12 @@ impl Session {
                         ],
                     );
                 }
-                swiglu(&mut scratch.gate[..inner], &scratch.up[..inner]);
+                rows_in_parallel(
+                    &mut scratch.gate[..inner],
+                    &scratch.up[..inner],
+                    config.intermediate_size,
+                    swiglu,
+                );
                 linear_many(
                     &scratch.gate[..inner],
                     &mut scratch.activations[..count],
@@ -603,9 +638,11 @@ impl Session {
                         output: &mut scratch.projected[..count * hidden],
                     }],
                 );
-                add_assign(
+                rows_in_parallel(
                     &mut scratch.state[..count * hidden],
                     &scratch.projected[..count * hidden],
+                    hidden,
+                    add_assign,
                 );
             }
         }
@@ -677,12 +714,32 @@ fn draft_token(history: &[u32], last: u32) -> Option<u32> {
 }
 
 fn normalize(input: &[f32], weight: &[f32], epsilon: f32, output: &mut [f32], width: usize) {
-    for (input, output) in input
-        .chunks_exact(width)
-        .zip(output.chunks_exact_mut(width))
-    {
-        rms_norm_into(input, weight, epsilon, output);
-    }
+    let rows = (input.len() / width).min(output.len() / width);
+    let shared = SharedPtr(output.as_mut_ptr());
+    parallel_units(rows, width, &|range| {
+        for row in range {
+            let output =
+                unsafe { std::slice::from_raw_parts_mut(shared.get().add(row * width), width) };
+            rms_norm_into(
+                &input[row * width..(row + 1) * width],
+                weight,
+                epsilon,
+                output,
+            );
+        }
+    });
+}
+
+/// 对每个 token 的一行（宽 `width`）执行 `op(target 行, source 行)`，prefill 时分给线程池。
+fn rows_in_parallel(target: &mut [f32], source: &[f32], width: usize, op: fn(&mut [f32], &[f32])) {
+    debug_assert_eq!(target.len(), source.len());
+    let rows = target.len() / width;
+    let shared = SharedPtr(target.as_mut_ptr());
+    parallel_units(rows, width, &|range| {
+        let (start, length) = (range.start * width, range.len() * width);
+        let target = unsafe { std::slice::from_raw_parts_mut(shared.get().add(start), length) };
+        op(target, &source[start..start + length]);
+    });
 }
 
 #[cfg(test)]
@@ -739,6 +796,7 @@ mod tests {
                     let bytes = crate::q8::test_support::encode(&zeros, rows, columns, block);
                     Weight::Q8(crate::q8::Q8Matrix::new(rows, columns, block, bytes).unwrap())
                 }
+                Weight::BF16(values) => Weight::BF16(vec![crate::math::Bf16(0); values.len()]),
             };
         }
         let tokens = [1, 2, 3, 0, 4, 2];
@@ -926,6 +984,86 @@ mod tests {
                 bits(split.last_logits().unwrap()),
                 bits(stepped.last_logits().unwrap())
             );
+        }
+    }
+
+    #[test]
+    fn parallel_prefill_matches_serial_prefill_bit_for_bit() {
+        let tokens: Vec<u32> = (0..24).map(|index| (index * 5 + 2) % 23).collect();
+        for model in [
+            LONG.model(),
+            LONG.quantized_model(),
+            LONG.int8_model(),
+            LONG.int8_model_with(32, true),
+        ] {
+            let model = Arc::new(model);
+            let run = |serial: bool| {
+                crate::pool::FORCE_SERIAL.with(|flag| flag.set(serial));
+                let mut session = Session::new(model.clone(), 0).unwrap();
+                session.prefill(&tokens).unwrap();
+                session.decode(tokens[0]).unwrap();
+                crate::pool::FORCE_SERIAL.with(|flag| flag.set(false));
+                session
+                    .last_logits()
+                    .unwrap()
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(run(true), run(false));
+        }
+    }
+
+    #[test]
+    fn bf16_embeddings_match_their_f32_values_bit_for_bit() {
+        use crate::math::Bf16;
+        use crate::q4::Weight;
+        fn round(weight: &mut Weight, as_bf16: bool) {
+            let values: Vec<Bf16> = std::mem::take(weight)
+                .into_f32()
+                .into_iter()
+                .map(Bf16::from_f32)
+                .collect();
+            *weight = if as_bf16 {
+                Weight::BF16(values)
+            } else {
+                Weight::F32(values.into_iter().map(Bf16::to_f32).collect())
+            };
+        }
+        let tokens: Vec<u32> = (0..40).map(|index| (index * 7 + 3) % 23).collect();
+        for (spec, int8) in [
+            (LONG, false),
+            (LONG, true),
+            (TinySpec { tied: true, ..LONG }, true),
+        ] {
+            let build = |as_bf16: bool| {
+                let mut model = if int8 {
+                    spec.int8_model()
+                } else {
+                    spec.model()
+                };
+                model.config.bf16_embeddings = as_bf16;
+                round(&mut model.token_embedding, as_bf16);
+                if let Some(head) = &mut model.lm_head {
+                    round(head, as_bf16);
+                }
+                model
+            };
+            let run = |model: Model| {
+                let mut session = Session::new(Arc::new(model), 0).unwrap();
+                session.prefill(&tokens[..10]).unwrap();
+                let mut logits = vec![session.last_logits().unwrap().to_vec()];
+                for token in &tokens[10..] {
+                    session.decode(*token).unwrap();
+                    logits.push(session.last_logits().unwrap().to_vec());
+                }
+                logits
+                    .into_iter()
+                    .flatten()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(run(build(true)), run(build(false)), "int8 = {int8}");
         }
     }
 

@@ -688,7 +688,15 @@ fn load(path: &str) -> Result<Model, Box<dyn std::error::Error>> {
 
 分块加载接口是 ABI 版本 1 的增量扩展，已有接口的签名与行为不变；宿主可通过导出符号是否存在判断其可用性。分块可以在任意字节处切分，累计写入不得超过声明的总长度。加载器报告模型格式、长度或分配错误后即释放已解析的权重，后续写入与 `finish` 返回同一错误；空句柄、空指针等参数错误不改变加载器状态。数据未写满就调用 `finish` 按截断处理。`finish` 无论成败只能调用一次，加载器句柄始终需要 `nncoss_llm_model_loader_free` 释放，模型句柄的生命周期与加载器无关。
 
-当前已实现 Q4 权重量化与原生多线程；尚未实现 WASM SIMD、WASM 多线程、GPU、浏览器 JavaScript 宿主和流式文本绑定。f32 权重约占每个参数 4 字节，Q4 约 0.53 字节，模型、KV Cache 与临时张量必须共同满足 wasm32 地址空间及宿主内存限制；超过 `isize::MAX` 字节的模型文件在 wasm32 上只能分块加载，权重总量接近或超过 4 GiB 的模型无法以当前 f32 格式装入 wasm32。
+当前已实现 Q4 权重量化与原生多线程；尚未实现 WASM SIMD、WASM 多线程、GPU 推理（GPU 目前只有下面的内核原型）、浏览器 JavaScript 宿主和流式文本绑定。f32 权重约占每个参数 4 字节，Q4 约 0.53 字节，模型、KV Cache 与临时张量必须共同满足 wasm32 地址空间及宿主内存限制；超过 `isize::MAX` 字节的模型文件在 wasm32 上只能分块加载，权重总量接近或超过 4 GiB 的模型无法以当前 f32 格式装入 wasm32。
+
+### GPU 原型（Vulkan）
+
+内核用普通 Rust 编写，经 rustc（wasm32 LLVM IR）、`nncoss-gpuc` 与 LLVM 23 的 SPIR-V 后端编译成 Vulkan 计算着色器，由 `nncoss-gpu` 调度；macOS 上经 MoltenVK 运行。目前只有 INT8 分块矩阵乘向量：Qwen3-0.6B 的 LM Head（151936×1024）在 AMD Radeon Pro 555X 上每次 3.12 ms（权重 53 GB/s），关闭 Metal 快速数学后与 CPU 参考逐位相同。GPU 路径尚未接入推理流程，编译流程、写法约束、已验证的设备与下一步见 [GPU](docs/gpu.md)。
+
+```sh
+cargo run --release -p nncoss-gpu --example q8_matvec   # 需要 Vulkan，macOS 的环境变量见 docs/gpu.md
+```
 
 ## 知识库与权重改写实验
 
@@ -827,9 +835,9 @@ nncoss migrate resnet50.safetensors --model resnet50 \
 | 桌面与服务器（Linux · macOS · Windows） | 原生可执行文件、动态库或静态库 | x86_64 / aarch64 等；可选 SIMD 与线程加速 | 训练、迁移、服务端推理与多语言嵌入 |
 | 移动设备（Android · iOS 等） | 原生 AOT 库 + 平台语言桥接，或兼容的 WASM 运行环境 | CPU；按平台能力选择加速路径 | App 内推理与微调 |
 | 嵌入式及其他平台 | 兼容的 WASM 运行环境，或 LLVM 目标与平台适配 | 按内存、操作系统服务与指令集裁剪能力 | 设备端计算 |
-| 支持的原生 GPU | 宿主程序 + 编译后的设备内核 + 驱动适配 | NVIDIA（NVPTX）、AMD（AMDGPU）、OpenCL 设备（SPIR-V） | 加速训练与推理 |
+| 支持的原生 GPU | 宿主程序 + 编译后的设备内核 + 驱动适配 | Vulkan 设备（SPIR-V，已有内核原型）、OpenCL 设备（SPIR-V）、NVIDIA（NVPTX）、AMD（AMDGPU） | 加速训练与推理 |
 
-> 浏览器共享内存多线程路径依赖 `SharedArrayBuffer` 与跨源隔离（COOP / COEP），并需相应 WASM 线程构建；另提供单线程产物。Apple GPU 与浏览器 WebGPU 初期使用 CPU 路径。
+> 浏览器共享内存多线程路径依赖 `SharedArrayBuffer` 与跨源隔离（COOP / COEP），并需相应 WASM 线程构建；另提供单线程产物。Vulkan 内核原型已在 macOS（MoltenVK）的 AMD 与 Intel 显卡上验证，尚未接入推理，见 [GPU](docs/gpu.md)；Apple 芯片的 GPU 与浏览器 WebGPU 尚未验证，初期使用 CPU 路径。
 
 ## 设计原则
 
@@ -853,9 +861,12 @@ nncoss/
 │   ├── nncoss-llm/         # f32／Q4 decoder-only 推理原型，WASM 与原生，C ABI
 │   ├── nncoss-web/         # 本地浏览器对话界面，原生后端
 │   ├── nncoss-knowledge/   # 外部知识库、检索与笔记，命令行 nncoss-know
-│   └── nncoss-edit/        # 直接改写 .nncossllm 的权重与删层，命令行 nncoss-edit
+│   ├── nncoss-edit/        # 直接改写 .nncossllm 的权重与删层，命令行 nncoss-edit
+│   ├── nncoss-gpu-kernels/ # GPU 内核（no_std Rust），经 LLVM 编译为 SPIR-V
+│   ├── nncoss-gpuc/        # 把内核的 LLVM IR 改写为 SPIR-V 后端的形式
+│   └── nncoss-gpu/         # Vulkan 运行时与 INT8 matvec，嵌入生成的 SPIR-V
 ├── modelbook/              # 外部资料：测验题、课本清单、OI Wiki；课本 PDF 与知识库只保存在本机
-├── docs/                   # 文档：外部资料、模型、实验记录、CI/CD 验收、命名
+├── docs/                   # 文档：外部资料、模型、实验记录、GPU、CI/CD 验收、命名
 ├── tools/                  # 辅助脚本（Python）：导出、校验、下载、测评与测量
 ├── model/                  # 本地模型文件，不入库，来源见 docs/models.md
 └── tmp/                    # 临时数据：实验输出、日志与中间文件，不入库

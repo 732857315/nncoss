@@ -52,3 +52,31 @@ jobs:
         run: python3 tools/check_wasm_llm.py
       - name: Compare native and WASM against PyTorch goldens
         run: python3 tools/check_golden_llm.py
+
+  gpu-acceptance:
+    name: gpu-acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure Rust
+        run: rustup component add clippy rustfmt && rustup target add wasm32-unknown-unknown
+      - name: Install software Vulkan device
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+      - name: Check committed SPIR-V against kernel sources
+        run: python3 tools/build_gpu_kernels.py --check
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+      - name: Run Clippy
+        run: cargo clippy -p nncoss-gpu -p nncoss-gpuc -p nncoss-gpu-kernels --all-targets -- -D warnings
+      - name: Run Clippy on WASM kernels
+        run: cargo clippy -p nncoss-gpu-kernels --target wasm32-unknown-unknown -- -D warnings
+      - name: Test kernel lowering
+        run: cargo test -p nncoss-gpuc
+      - name: Run kernels on lavapipe
+        env:
+          NNCOSS_GPU_REQUIRED: "1"
+        run: cargo test -p nncoss-gpu --release -- --nocapture

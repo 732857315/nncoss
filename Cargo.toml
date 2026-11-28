@@ -1,5 +1,13 @@
 [workspace]
-members = ["crates/nncoss-llm", "crates/nncoss-web", "crates/nncoss-knowledge", "crates/nncoss-edit"]
+members = [
+    "crates/nncoss-llm",
+    "crates/nncoss-web",
+    "crates/nncoss-knowledge",
+    "crates/nncoss-edit",
+    "crates/nncoss-gpu-kernels",
+    "crates/nncoss-gpuc",
+    "crates/nncoss-gpu",
+]
 resolver = "3"
 
 [profile.release]

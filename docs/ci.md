@@ -1,6 +1,6 @@
 # CI/CD 验收
 
-当前仓库包含设计文档、`nncoss-llm` 早期原型，以及基于它的 `nncoss-web`、`nncoss-knowledge` 与 `nncoss-edit`，验收由 [CI 工作流](../.github/workflows/ci.yml)中的 `docs-acceptance` 与 `llm-acceptance` 检查完成。工作流在推送和 PR 更新时运行，不按修改路径跳过检查。
+当前仓库包含设计文档、`nncoss-llm` 早期原型，以及基于它的 `nncoss-web`、`nncoss-knowledge` 与 `nncoss-edit`，验收由 [CI 工作流](../.github/workflows/ci.yml)中的 `docs-acceptance`、`llm-acceptance` 与 `gpu-acceptance` 检查完成。工作流在推送和 PR 更新时运行，不按修改路径跳过检查。
 
 ## 文档检查
 
@@ -34,14 +34,25 @@
 
 本地执行完整 LLM 验收需先安装 Rust 的 `wasm32-unknown-unknown` 目标，构建两个发布产物，并在 Python 环境安装对应版本的 `wasmtime`。真实模型导出工具另需 `torch` 与 `safetensors`，默认 CI 不下载公开模型；tiny decoder 对拍通过不代表任何具体公开模型已经完成数值或性能验收。`bench` 示例与 `tools/bench_wasm_llm.py` 仅用于本地记录基线，不属于 CI 检查。`tools/check_real_llm.py` 以分块加载对拍本地导出的 Qwen3-0.6B f32 模型（约 2.4 GB，获取方法见[模型说明](models.md)），同样只在本地执行；模型文件不入库，CI 无法运行该检查，其结果不构成 GitHub 验收。
 
+## GPU 原型检查
+
+`gpu-acceptance` 检查 [GPU 原型](gpu.md)：
+
+- `python3 tools/build_gpu_kernels.py --check`：入库的 SPIR-V 与内核源码、`nncoss-gpuc` 改写代码的哈希一致。CI 没有安装 LLVM 23，不重新编译内核；改动内核后需在本地运行该脚本重新生成。
+- `cargo fmt --all --check`，以及 `cargo clippy -p nncoss-gpu -p nncoss-gpuc -p nncoss-gpu-kernels --all-targets -- -D warnings`；内核 crate 另在 `wasm32-unknown-unknown` 目标上执行 Clippy。
+- `cargo test -p nncoss-gpuc`：在固定的 IR 夹具上检查入口属性、缓冲区类型推断、共享内存改写与非法内核的拒绝。
+- 安装 Mesa 的 lavapipe 后，以 `NNCOSS_GPU_REQUIRED=1` 运行 `cargo test -p nncoss-gpu --release`：`vector_add` 与 CPU 逐位一致，`q8_matvec` 与按相同顺序计算的 CPU 参考相符，非法形状被拒绝。没有 Vulkan 设备时测试失败而不是跳过。
+
+lavapipe 在 CPU 上执行 Vulkan，只验证 SPIR-V 与主机代码的正确性；真实 GPU 上的结果与速度只在本地测量，见 [GPU 原型](gpu.md#已验证的范围)。
+
 ## GitHub 合并门禁
 
 工作流文件只负责执行检查，仓库管理员还需在 GitHub 的规则集或分支保护中为 `main` 启用以下条件：
 
 1. 更改必须通过 PR 合并。
-2. 合并前必须通过状态检查，将 GitHub Actions 的 `docs-acceptance` 与 `llm-acceptance` 设为必需检查。
+2. 合并前必须通过状态检查，将 GitHub Actions 的 `docs-acceptance`、`llm-acceptance` 与 `gpu-acceptance` 设为必需检查。
 3. 要求分支与目标分支保持同步，并将规则应用于管理员，不配置绕过权限。
 
-首次检查运行后，可以在 GitHub 的必需检查列表中分别选择 `docs-acceptance` 与 `llm-acceptance`。配置入口为[仓库规则设置](https://github.com/732857315/nncoss/settings/rules)。配置完成后需确认规则处于启用状态且覆盖 `main`；仅有本文件或绿色检查不能证明门禁已经生效。
+首次检查运行后，可以在 GitHub 的必需检查列表中分别选择 `docs-acceptance`、`llm-acceptance` 与 `gpu-acceptance`。配置入口为[仓库规则设置](https://github.com/732857315/nncoss/settings/rules)。配置完成后需确认规则处于启用状态且覆盖 `main`；仅有本文件或绿色检查不能证明门禁已经生效。
 
 PR 最新提交的全部必需检查完成并通过后才能合并。更新 PR 提交后，必须重新确认验收结果；本地检查不能替代 GitHub 验收。

@@ -188,6 +188,18 @@ impl Model {
     }
 }
 
+/// 模型文件开头固定长度的头部字节数（见 [`read_header`]）。
+pub const HEADER_BYTES: usize = HEADER_LENGTH;
+
+/// 只读模型文件开头的 [`HEADER_BYTES`] 个字节，得到配置（不加载权重），用于列出与检查模型。
+pub fn read_header(bytes: &[u8]) -> Result<Config> {
+    parse_header(
+        bytes
+            .get(..HEADER_LENGTH)
+            .ok_or(Error::InvalidModel("模型头部被截断"))?,
+    )
+}
+
 fn parse_header(bytes: &[u8]) -> Result<Config> {
     let mut reader = Reader::new(bytes);
     if reader.take(MODEL_MAGIC.len())? != MODEL_MAGIC {
@@ -810,6 +822,18 @@ mod tests {
         let mut trailing = bytes;
         trailing.push(0);
         assert!(Model::from_bytes(&trailing).is_err());
+    }
+
+    #[test]
+    fn header_alone_gives_the_config() {
+        use crate::test_utils::TinySpec;
+        for spec in TinySpec::wide_variants() {
+            let bytes = spec.bytes();
+            let config = read_header(&bytes[..HEADER_BYTES]).unwrap();
+            assert_eq!(config, *spec.model().config());
+        }
+        assert!(read_header(&[0; 10]).is_err());
+        assert!(read_header(&[0; HEADER_BYTES]).is_err());
     }
 
     #[test]

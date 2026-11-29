@@ -1,0 +1,555 @@
+//! 命令行对话（`nncoss-chat`，也是 `nncoss chat`）。
+//!
+//! 交互模式用 rustyline 编辑输入：方向键移动与翻历史，Tab 补全命令与模型名，历史存在
+//! `tmp/nncoss-chat-history.txt`。回复流式输出；`--prompt` 或从管道读入时只回答后退出，
+//! 标准输出只有回答（思考与统计写到标准错误）。生成时 Ctrl-C 停止。
+
+use std::borrow::Cow;
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use rustyline::completion::{Completer, Pair};
+use rustyline::error::ReadlineError;
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::history::DefaultHistory;
+use rustyline::validate::Validator;
+use rustyline::{Context, Editor, Helper};
+
+use crate::commands::{self, Command, HELP};
+use crate::options::{Args, COMMON_OPTIONS, parse};
+use crate::workbench::{MODEL_ROOT, ModelInfo, Workbench};
+use crate::{ChatError, Conversation, Delta, Finish, GenerationOptions, Turn};
+
+/// 正在生成时 Ctrl-C 只停止生成；否则退出。
+static GENERATING: AtomicBool = AtomicBool::new(false);
+static STOP: AtomicBool = AtomicBool::new(false);
+
+const HISTORY: &str = "tmp/nncoss-chat-history.txt";
+
+fn usage() -> String {
+    format!(
+        "用法: nncoss chat [选项]（或 nncoss-chat）\n\n\
+         不给 --prompt 时进入交互对话；标准输入不是终端时，把读到的全部内容作为一条消息回答后退出。\n\
+         --model 可以是文件路径，也可以是 model/ 下的模型名（nncoss models 列出）。\n\n\
+         选项:\n{COMMON_OPTIONS}\n\
+         \x20 --prompt <文本>        回答后退出；可给多次，依次作为同一个对话的多轮\n\
+         \x20 --stats                非交互模式下也在标准错误输出每轮的统计\n\n\
+         交互命令:\n{HELP}\n\
+         \x20 行末加 \\ 换行继续输入；Tab 补全命令与模型名；生成时 Ctrl-C 停止。"
+    )
+}
+
+/// 终端上的颜色；输出不是终端时为空。
+struct Style {
+    dim: &'static str,
+    user: &'static str,
+    assistant: &'static str,
+    error: &'static str,
+    reset: &'static str,
+}
+
+impl Style {
+    fn new(color: bool) -> Self {
+        if color {
+            Self {
+                dim: "\x1b[2m",
+                user: "\x1b[1;36m",
+                assistant: "\x1b[1;32m",
+                error: "\x1b[31m",
+                reset: "\x1b[0m",
+            }
+        } else {
+            Self {
+                dim: "",
+                user: "",
+                assistant: "",
+                error: "",
+                reset: "",
+            }
+        }
+    }
+}
+
+fn summary(turn: &Turn) -> String {
+    let stats = &turn.stats;
+    let mut parts = vec![format!("{} 个 token", stats.generated_tokens)];
+    if let Some(rate) = stats.decode_rate() {
+        parts.push(format!("{rate:.1} tokens/s"));
+    }
+    parts.push(format!(
+        "首个 token {:.2} s（prefill {} 个）",
+        stats.first_token.as_secs_f64(),
+        stats.prompt_tokens
+    ));
+    match turn.finish {
+        Finish::Done => {}
+        Finish::Length => parts.push("达到长度上限".into()),
+        Finish::Stopped => parts.push("已停止".into()),
+    }
+    parts.join(" · ")
+}
+
+/// 模型列表，当前的模型前加 *。
+pub fn model_table(models: &[ModelInfo], current: Option<&Path>) -> String {
+    if models.is_empty() {
+        return format!("{MODEL_ROOT}/ 下没有 .nncossllm 模型（下载与导出见 docs/models.md）");
+    }
+    let width = models
+        .iter()
+        .map(|model| model.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    models
+        .iter()
+        .map(|model| {
+            let mark = if Some(model.path.as_path()) == current {
+                "*"
+            } else {
+                " "
+            };
+            let padding = " ".repeat(width - model.name.chars().count());
+            format!("{mark} {}{padding}  {}", model.name, model.summary())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 这一轮做什么：发送新消息，或重新生成上一轮。
+enum Action<'a> {
+    Send(&'a str),
+    Retry,
+}
+
+/// 生成一轮：回答写到 `out`，思考写到 `thinking_out`（交互模式下两者都是终端）。
+fn reply(
+    conversation: &mut Conversation,
+    action: Action<'_>,
+    options: &GenerationOptions,
+    out: &mut dyn Write,
+    thinking_out: &mut dyn Write,
+    style: &Style,
+) -> Result<Turn, ChatError> {
+    STOP.store(false, Ordering::SeqCst);
+    GENERATING.store(true, Ordering::SeqCst);
+    let mut in_thinking = false;
+    let mut wrote_thinking = false;
+    let on_delta = |delta: Delta<'_>| {
+        if !delta.text.is_empty() {
+            if delta.thinking {
+                if !in_thinking {
+                    let _ = write!(thinking_out, "{}", style.dim);
+                    in_thinking = true;
+                }
+                let _ = write!(thinking_out, "{}", delta.text);
+                let _ = thinking_out.flush();
+                wrote_thinking = true;
+            } else {
+                if in_thinking {
+                    let _ = write!(thinking_out, "{}", style.reset);
+                    in_thinking = false;
+                }
+                if wrote_thinking {
+                    let _ = writeln!(thinking_out);
+                    let _ = thinking_out.flush();
+                    wrote_thinking = false;
+                }
+                let _ = write!(out, "{}", delta.text);
+                let _ = out.flush();
+            }
+        }
+        !STOP.load(Ordering::SeqCst)
+    };
+    let result = match action {
+        Action::Send(prompt) => conversation.send(prompt, options, on_delta).cloned(),
+        Action::Retry => conversation.retry(options, on_delta).cloned(),
+    };
+    GENERATING.store(false, Ordering::SeqCst);
+    let _ = write!(thinking_out, "{}", style.reset);
+    result
+}
+
+/// 命令行给的 --model：文件路径，或模型名。
+fn resolve_model(workbench: &Workbench, model: &Path) -> Result<PathBuf, String> {
+    if model.is_file() {
+        return Ok(model.to_path_buf());
+    }
+    workbench.find(&model.to_string_lossy())
+}
+
+pub fn main(arguments: Vec<String>) -> ExitCode {
+    let args = match parse(arguments, true) {
+        Ok(Some(args)) => args,
+        Ok(None) => {
+            println!("{}", usage());
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            eprintln!("nncoss chat：{error}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("nncoss chat：{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: Args) -> Result<(), String> {
+    if let Some(threads) = args.threads {
+        // 线程池第一次使用时读取 NNCOSS_THREADS；这里还没有其他线程。
+        unsafe { std::env::set_var("NNCOSS_THREADS", threads.to_string()) };
+    }
+    ctrlc::set_handler(|| {
+        if GENERATING.load(Ordering::SeqCst) {
+            STOP.store(true, Ordering::SeqCst);
+        } else {
+            eprintln!("\x1b[0m");
+            std::process::exit(130);
+        }
+    })
+    .map_err(|error| format!("无法设置 Ctrl-C 的处理：{error}"))?;
+
+    let interactive = args.prompts.is_empty() && io::stdin().is_terminal();
+    let style = Style::new(interactive && io::stdout().is_terminal());
+    let note = Style::new(io::stderr().is_terminal());
+    let mut workbench = Workbench::new(MODEL_ROOT, args.engine.clone());
+    let model = resolve_model(&workbench, &args.engine.model)?;
+    eprintln!("{}正在加载 {} …{}", note.dim, model.display(), note.reset);
+    let started = Instant::now();
+    let engine = workbench.load(&model)?;
+    eprintln!(
+        "{}已加载 {}（{:.1} s）{}",
+        note.dim,
+        engine.description(),
+        started.elapsed().as_secs_f64(),
+        note.reset
+    );
+    let mut conversation = engine
+        .conversation(args.system.as_deref())
+        .map_err(|error| error.to_string())?;
+    if interactive {
+        return Interactive {
+            workbench,
+            conversation,
+            options: args.generation,
+            style,
+            show_stats: true,
+        }
+        .run();
+    }
+    let prompts = if args.prompts.is_empty() {
+        let mut text = String::new();
+        io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|error| format!("读取标准输入失败：{error}"))?;
+        vec![text]
+    } else {
+        args.prompts
+    };
+    let (mut stdout, mut stderr) = (io::stdout(), io::stderr());
+    for prompt in prompts {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            continue;
+        }
+        let turn = reply(
+            &mut conversation,
+            Action::Send(prompt),
+            &args.generation,
+            &mut stdout,
+            &mut stderr,
+            &note,
+        )
+        .map_err(|error| error.to_string())?;
+        println!();
+        if args.stats {
+            eprintln!("{}（{}）{}", note.dim, summary(&turn), note.reset);
+        }
+        if turn.finish == Finish::Stopped {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Tab 补全：命令名，以及 /model 后的模型名。
+struct ChatHelper {
+    models: Vec<String>,
+    /// 提示符的颜色（不是终端时为空）。
+    prompt_color: &'static str,
+}
+
+const COMMAND_NAMES: &[&str] = &[
+    "/models", "/model ", "/retry", "/reset", "/think", "/system ", "/set ", "/save", "/info",
+    "/stats", "/help", "/exit",
+];
+
+impl Completer for ChatHelper {
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        position: usize,
+        _context: &Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let before = &line[..position];
+        let pair = |text: &str| Pair {
+            display: text.trim_end().to_string(),
+            replacement: text.to_string(),
+        };
+        if let Some(name) = before.strip_prefix("/model ") {
+            let lower = name.to_lowercase();
+            let found = self
+                .models
+                .iter()
+                .filter(|model| model.to_lowercase().starts_with(&lower))
+                .map(|model| pair(model))
+                .collect();
+            return Ok(("/model ".len(), found));
+        }
+        if before.starts_with('/') && !before.contains(' ') {
+            let found = COMMAND_NAMES
+                .iter()
+                .filter(|command| command.starts_with(before))
+                .map(|command| pair(command))
+                .collect();
+            return Ok((0, found));
+        }
+        Ok((position, Vec::new()))
+    }
+}
+
+impl Hinter for ChatHelper {
+    type Hint = String;
+}
+
+impl Highlighter for ChatHelper {
+    fn highlight<'l>(&self, line: &'l str, _position: usize) -> Cow<'l, str> {
+        Cow::Borrowed(line)
+    }
+
+    fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
+        &'s self,
+        prompt: &'p str,
+        _default: bool,
+    ) -> Cow<'b, str> {
+        if self.prompt_color.is_empty() {
+            Cow::Borrowed(prompt)
+        } else {
+            Cow::Owned(format!("{}{prompt}\x1b[0m", self.prompt_color))
+        }
+    }
+}
+
+impl Validator for ChatHelper {}
+
+impl Helper for ChatHelper {}
+
+struct Interactive {
+    workbench: Workbench,
+    conversation: Conversation,
+    options: GenerationOptions,
+    style: Style,
+    show_stats: bool,
+}
+
+impl Interactive {
+    fn run(mut self) -> Result<(), String> {
+        let mut editor: Editor<ChatHelper, DefaultHistory> =
+            Editor::new().map_err(|error| format!("无法初始化输入：{error}"))?;
+        editor.set_helper(Some(ChatHelper {
+            models: self
+                .workbench
+                .models()
+                .iter()
+                .map(|model| model.name.clone())
+                .collect(),
+            prompt_color: self.style.user,
+        }));
+        let _ = editor.load_history(HISTORY);
+        println!(
+            "{}输入消息后回车发送；/help 查看命令，Tab 补全，生成时 Ctrl-C 停止，Ctrl-D 退出。{}",
+            self.style.dim, self.style.reset
+        );
+        let mut interrupted = false;
+        loop {
+            let message = match self.read_message(&mut editor) {
+                Ok(message) => message,
+                Err(ReadlineError::Interrupted) => {
+                    if interrupted {
+                        break;
+                    }
+                    interrupted = true;
+                    println!(
+                        "{}（再按一次 Ctrl-C 退出）{}",
+                        self.style.dim, self.style.reset
+                    );
+                    continue;
+                }
+                Err(_) => break,
+            };
+            interrupted = false;
+            let message = message.trim();
+            if message.is_empty() {
+                continue;
+            }
+            let _ = editor.add_history_entry(message);
+            match commands::parse(message) {
+                Some(Ok(Command::Exit)) => break,
+                Some(Ok(command)) => self.command(command),
+                Some(Err(error)) => self.error(&error),
+                None => self.turn(Action::Send(message)),
+            }
+        }
+        if Path::new("tmp").is_dir() {
+            let _ = editor.save_history(HISTORY);
+        }
+        println!();
+        Ok(())
+    }
+
+    /// 读一条消息：行末的反斜杠表示接着下一行。
+    fn read_message(
+        &self,
+        editor: &mut Editor<ChatHelper, DefaultHistory>,
+    ) -> Result<String, ReadlineError> {
+        println!();
+        let mut message = editor.readline("你> ")?;
+        while let Some(continued) = message.strip_suffix('\\') {
+            message = format!("{continued}\n{}", editor.readline("…  ")?);
+        }
+        Ok(message)
+    }
+
+    fn notice(&self, text: &str) {
+        println!("{}{text}{}", self.style.dim, self.style.reset);
+    }
+
+    fn error(&self, text: &str) {
+        println!("{}{text}{}", self.style.error, self.style.reset);
+    }
+
+    fn turn(&mut self, action: Action<'_>) {
+        print!("{}助手>{} ", self.style.assistant, self.style.reset);
+        let _ = io::stdout().flush();
+        let (mut stdout, mut thinking) = (io::stdout(), io::stdout());
+        match reply(
+            &mut self.conversation,
+            action,
+            &self.options,
+            &mut stdout,
+            &mut thinking,
+            &self.style,
+        ) {
+            Ok(turn) => {
+                println!();
+                if self.show_stats {
+                    let (used, capacity) = self.conversation.context();
+                    self.notice(&format!(
+                        "（{} · 上下文 {used}/{capacity}）",
+                        summary(&turn)
+                    ));
+                }
+            }
+            Err(error) => {
+                println!();
+                self.error(&error.to_string());
+            }
+        }
+    }
+
+    fn command(&mut self, command: Command) {
+        match command {
+            Command::Exit => {}
+            Command::Help => println!("{HELP}"),
+            Command::Reset => match self.conversation.reset() {
+                Ok(()) => self.notice("已清空对话。"),
+                Err(error) => self.error(&error.to_string()),
+            },
+            Command::Retry => self.turn(Action::Retry),
+            Command::Info => {
+                let (used, capacity) = self.conversation.context();
+                self.notice(&format!(
+                    "模型：{}\n上下文：{used}/{capacity}，{} 轮\n设置：{}{}",
+                    self.conversation.engine().description(),
+                    self.conversation.turns().len(),
+                    commands::settings(&self.options),
+                    self.conversation
+                        .system()
+                        .map(|system| format!("\n系统提示：{system}"))
+                        .unwrap_or_default()
+                ));
+            }
+            Command::Think(state) => {
+                self.options.thinking = state.unwrap_or(!self.options.thinking);
+                self.notice(if self.options.thinking {
+                    "思考模式：开"
+                } else {
+                    "思考模式：关"
+                });
+            }
+            Command::Stats(state) => self.show_stats = state.unwrap_or(!self.show_stats),
+            Command::System(system) => match self.conversation.set_system(system.as_deref()) {
+                Ok(()) => self.notice(if system.is_some() {
+                    "已更换系统提示，对话已清空。"
+                } else {
+                    "已去掉系统提示，对话已清空。"
+                }),
+                Err(error) => self.error(&error.to_string()),
+            },
+            Command::Models => {
+                self.workbench.rescan();
+                let current = self.conversation.engine().model_path().to_path_buf();
+                println!(
+                    "{}",
+                    model_table(self.workbench.models(), Some(current.as_path()))
+                );
+                self.notice("/model <名字> 换模型（可以只写名字的一部分），对话接着用。");
+            }
+            Command::Model(query) => self.switch(&query),
+            Command::Save(file) => {
+                match commands::save(&self.conversation.transcript(), file.as_deref()) {
+                    Ok(path) => self.notice(&format!("已保存到 {}", path.display())),
+                    Err(error) => self.error(&error),
+                }
+            }
+            Command::Set(None) => self.notice(&commands::settings(&self.options)),
+            Command::Set(Some((key, value))) => {
+                match commands::set(&mut self.options, &key, &value) {
+                    Ok(settings) => self.notice(&settings),
+                    Err(error) => self.error(&error),
+                }
+            }
+        }
+    }
+
+    fn switch(&mut self, query: &str) {
+        let path = match self.workbench.find(query) {
+            Ok(path) => path,
+            Err(error) => return self.error(&error),
+        };
+        self.notice(&format!("正在加载 {} …", path.display()));
+        let started = Instant::now();
+        let engine = match self.workbench.load(&path) {
+            Ok(engine) => engine,
+            Err(error) => return self.error(&error),
+        };
+        let description = engine.description();
+        match self.conversation.switch_engine(engine) {
+            Ok(()) => self.notice(&format!(
+                "已换成 {description}（{:.1} s），对话接着用（{} 轮）。",
+                started.elapsed().as_secs_f64(),
+                self.conversation.turns().len()
+            )),
+            Err(error) => self.error(&format!("没有换成 {description}：{error}")),
+        }
+    }
+}

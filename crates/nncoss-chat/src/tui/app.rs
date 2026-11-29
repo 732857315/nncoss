@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-use nncoss_chat::{Finish, GenerationOptions, Turn};
+use crate::commands::{self, Command as Slash};
+use crate::workbench::ModelInfo;
+use crate::{Finish, GenerationOptions, Turn};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -13,9 +15,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
-use crate::editor::Editor;
-use crate::text::{Markdown, cells, wrap};
-use crate::worker::{Command, Event};
+use super::editor::Editor;
+use super::text::{Markdown, cells, wrap};
+use super::worker::{Command, Event};
 
 /// 输入框最多显示的行数（更多时随光标滚动）。
 const INPUT_ROWS: usize = 6;
@@ -67,6 +69,12 @@ pub struct App {
     pub options: GenerationOptions,
     pub quit: bool,
     description: String,
+    /// 当前模型的文件。
+    model: String,
+    models: Vec<ModelInfo>,
+    /// 选模型的列表打开时，选中的那一项。
+    picker: Option<usize>,
+    show_stats: bool,
     used: usize,
     capacity: usize,
     /// None：跟着最新的内容；Some(行)：固定在这一行开始显示。
@@ -86,12 +94,17 @@ const HELP: &[(&str, &str)] = &[
     ("↑ / ↓", "在输入中上下移动；首行／末行时翻输入历史"),
     ("PgUp / PgDn", "翻看对话（Shift+↑↓ 逐行）"),
     ("Esc / Ctrl+C", "停止生成"),
+    ("F2", "选模型（换模型后对话接着用）"),
+    ("Ctrl+R", "重新生成上一轮的回复"),
     ("Ctrl+L", "清空对话"),
     ("Ctrl+T", "切换思考模式"),
     ("Ctrl+O", "展开／收起思考过程"),
     ("Ctrl+U", "删除光标前的内容"),
     ("Ctrl+C / Ctrl+D", "空闲且输入为空时退出"),
-    ("/reset /think /system", "也可以输入命令；/exit 退出"),
+    (
+        "/model /retry /set /save",
+        "也可以输入命令（/help 列出全部）；/exit 退出",
+    ),
     ("F1", "显示／关闭本帮助"),
 ];
 
@@ -108,6 +121,10 @@ impl App {
             options,
             quit: false,
             description: "正在加载模型…".into(),
+            model: String::new(),
+            models: Vec::new(),
+            picker: None,
+            show_stats: true,
             used: 0,
             capacity: 0,
             scroll: None,
@@ -145,13 +162,48 @@ impl App {
         match event {
             Event::Loaded {
                 description,
+                path,
                 used,
                 capacity,
+                models,
             } => {
                 self.description = description;
+                self.model = path;
+                self.models = models;
                 (self.used, self.capacity) = (used, capacity);
                 self.state = State::Ready;
-                self.notice("模型已加载。输入消息后按 Enter 发送，F1 查看按键。");
+                self.notice("模型已加载。输入消息后按 Enter 发送，F2 换模型，F1 查看按键。");
+            }
+            Event::Models(models) => {
+                let current = self.models_position();
+                self.models = models;
+                if self.picker.is_some() {
+                    self.picker = Some(current.min(self.models.len().saturating_sub(1)));
+                }
+            }
+            Event::Switching(name) => {
+                self.state = State::Loading;
+                self.notice(format!("正在加载 {name} …"));
+            }
+            Event::Switched {
+                description,
+                path,
+                used,
+                capacity,
+                message,
+            } => {
+                self.description = description;
+                self.model = path;
+                (self.used, self.capacity) = (used, capacity);
+                self.state = State::Ready;
+                self.notice(message);
+            }
+            Event::Notice(text) => self.notice(text),
+            Event::Error(text) => {
+                if self.state == State::Loading {
+                    self.state = State::Ready;
+                }
+                self.error(text);
             }
             Event::LoadFailed(error) => {
                 self.description = "加载失败".into();
@@ -222,6 +274,26 @@ impl App {
             self.help = false;
             return;
         }
+        if let Some(selected) = self.picker {
+            let last = self.models.len().saturating_sub(1);
+            match key.code {
+                KeyCode::Esc | KeyCode::F(2) => self.picker = None,
+                KeyCode::Up => self.picker = Some(selected.saturating_sub(1)),
+                KeyCode::Down => self.picker = Some((selected + 1).min(last)),
+                KeyCode::PageUp => self.picker = Some(selected.saturating_sub(8)),
+                KeyCode::PageDown => self.picker = Some((selected + 8).min(last)),
+                KeyCode::Enter => {
+                    self.picker = None;
+                    if let Some(model) = self.models.get(selected) {
+                        let name = model.path.display().to_string();
+                        self.switch(name);
+                    }
+                }
+                KeyCode::Char('c') if control => self.picker = None,
+                _ => {}
+            }
+            return;
+        }
         match key.code {
             KeyCode::Char('c') if control => {
                 if self.generating() {
@@ -245,6 +317,8 @@ impl App {
                 }
             }
             KeyCode::F(1) => self.help = !self.help,
+            KeyCode::F(2) => self.open_picker(),
+            KeyCode::Char('r') if control => self.retry(),
             KeyCode::Char('l') if control => self.reset(),
             KeyCode::Char('t') if control => self.toggle_thinking(),
             KeyCode::Char('o') if control => self.show_thinking = !self.show_thinking,
@@ -285,6 +359,104 @@ impl App {
         }
     }
 
+    /// 当前模型在列表中的位置（不在列表中时为 0）。
+    fn models_position(&self) -> usize {
+        self.models
+            .iter()
+            .position(|model| model.path.display().to_string() == self.model)
+            .unwrap_or(0)
+    }
+
+    fn open_picker(&mut self) {
+        if self.state != State::Ready {
+            return;
+        }
+        let _ = self.commands.send(Command::Models);
+        self.picker = Some(self.models_position());
+    }
+
+    fn switch(&mut self, query: String) {
+        if self.state == State::Ready {
+            let _ = self.commands.send(Command::Switch(query));
+        }
+    }
+
+    /// 去掉上一轮的回复，重新生成。
+    fn retry(&mut self) {
+        if self.state != State::Ready {
+            return;
+        }
+        let Some(index) = self
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::Assistant)
+        else {
+            self.error("还没有可以重新生成的回复");
+            return;
+        };
+        self.messages.remove(index);
+        self.start_reply();
+        let _ = self.commands.send(Command::Retry {
+            options: self.options,
+        });
+    }
+
+    /// 加入一条正在生成的回复，进入生成状态。
+    fn start_reply(&mut self) {
+        let mut reply = Message::new(Role::Assistant, "");
+        reply.streaming = true;
+        self.messages.push(reply);
+        self.scroll = None;
+        self.state = State::Generating {
+            started: Instant::now(),
+            tokens: 0,
+        };
+    }
+
+    fn info(&mut self) {
+        let context = if self.capacity > 0 {
+            format!("{}/{}", self.used, self.capacity)
+        } else {
+            "—".into()
+        };
+        self.notice(format!(
+            "模型：{}\n上下文：{context}\n设置：{}",
+            self.description,
+            commands::settings(&self.options)
+        ));
+    }
+
+    fn command(&mut self, command: Slash) {
+        match command {
+            Slash::Exit => self.quit = true,
+            Slash::Help => self.help = true,
+            Slash::Reset => self.reset(),
+            Slash::Retry => self.retry(),
+            Slash::Info => self.info(),
+            Slash::Think(state) => {
+                if state.is_none_or(|state| state != self.options.thinking) {
+                    self.toggle_thinking();
+                }
+            }
+            Slash::Stats(state) => self.show_stats = state.unwrap_or(!self.show_stats),
+            Slash::System(system) => {
+                let _ = self.commands.send(Command::System(system));
+            }
+            Slash::Models => self.open_picker(),
+            Slash::Model(query) => self.switch(query),
+            Slash::Save(file) => {
+                let _ = self.commands.send(Command::Save(file));
+            }
+            Slash::Set(None) => self.notice(commands::settings(&self.options)),
+            Slash::Set(Some((key, value))) => {
+                match commands::set(&mut self.options, &key, &value) {
+                    Ok(settings) => self.notice(settings),
+                    Err(error) => self.error(error),
+                }
+            }
+        }
+    }
+
     fn toggle_thinking(&mut self) {
         self.options.thinking = !self.options.thinking;
         let state = if self.options.thinking { "开" } else { "关" };
@@ -297,36 +469,13 @@ impl App {
         }
         let text = self.editor.take();
         let text = text.trim();
-        if let Some(command) = text.strip_prefix('/') {
-            let (name, argument) = command
-                .split_once(char::is_whitespace)
-                .map(|(name, rest)| (name, rest.trim()))
-                .unwrap_or((command, ""));
-            match (name, argument) {
-                ("exit" | "quit", _) => self.quit = true,
-                ("reset" | "clear", _) => self.reset(),
-                ("help", _) => self.help = true,
-                ("think", "") => self.toggle_thinking(),
-                ("think", "on") if !self.options.thinking => self.toggle_thinking(),
-                ("think", "off") if self.options.thinking => self.toggle_thinking(),
-                ("think", "on" | "off") => {}
-                ("system", system) => {
-                    let system = (!system.is_empty()).then(|| system.to_string());
-                    let _ = self.commands.send(Command::System(system));
-                }
-                _ => self.error(format!("未知命令 /{name}；F1 查看按键与命令")),
-            }
-            return;
+        match commands::parse(text) {
+            Some(Ok(command)) => return self.command(command),
+            Some(Err(error)) => return self.error(error),
+            None => {}
         }
         self.messages.push(Message::new(Role::User, text));
-        let mut reply = Message::new(Role::Assistant, "");
-        reply.streaming = true;
-        self.messages.push(reply);
-        self.scroll = None;
-        self.state = State::Generating {
-            started: Instant::now(),
-            tokens: 0,
-        };
+        self.start_reply();
         let _ = self.commands.send(Command::Send {
             text: text.to_string(),
             options: self.options,
@@ -399,7 +548,7 @@ impl App {
                         }
                         lines.extend(wrap(&row, width, &indent));
                     }
-                    if let Some(stats) = &message.stats {
+                    if let Some(stats) = message.stats.as_ref().filter(|_| self.show_stats) {
                         lines.extend(wrap(&cells(stats, dim), width, &indent));
                     }
                 }
@@ -438,7 +587,7 @@ impl App {
                 "正在翻看之前的对话 · PgDn 回到最新".to_string()
             }
             State::Ready => {
-                "Enter 发送 · Alt+Enter 换行 · PgUp 翻看 · Ctrl+L 清空 · Ctrl+T 思考 · F1 帮助 · Ctrl+C 退出"
+                "Enter 发送 · F2 换模型 · Ctrl+R 重新生成 · Ctrl+L 清空 · Ctrl+T 思考 · F1 帮助 · Ctrl+C 退出"
                     .to_string()
             }
         };
@@ -523,6 +672,73 @@ impl App {
         if self.help {
             self.draw_help(frame, area);
         }
+        if let Some(selected) = self.picker {
+            self.draw_picker(frame, area, selected);
+        }
+    }
+
+    /// 选模型的列表：当前模型前有 ●，选中的一行反色；列表长时随选中的一项滚动。
+    fn draw_picker(&self, frame: &mut Frame<'_>, area: Rect, selected: usize) {
+        let width = area.width.min(96);
+        let height = (self.models.len() as u16 + 2).clamp(3, area.height.saturating_sub(2).max(3));
+        let popup = Rect {
+            x: area.x + (area.width - width) / 2,
+            y: area.y + (area.height - height) / 2,
+            width,
+            height,
+        };
+        let visible = height.saturating_sub(2) as usize;
+        let first = selected.saturating_sub(visible.saturating_sub(1));
+        let name_width = self
+            .models
+            .iter()
+            .map(|model| model.name.chars().count())
+            .max()
+            .unwrap_or(0);
+        let lines: Vec<Line<'static>> = if self.models.is_empty() {
+            vec![Line::from(
+                " model/ 下没有 .nncossllm 模型（见 docs/models.md）",
+            )]
+        } else {
+            self.models
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(visible)
+                .map(|(index, model)| {
+                    let current = model.path.display().to_string() == self.model;
+                    let padding = " ".repeat(name_width - model.name.chars().count());
+                    let text = format!(
+                        " {} {}{padding}  {}",
+                        if current { "●" } else { " " },
+                        model.name,
+                        model.summary()
+                    );
+                    let style = if index == selected {
+                        Style::default().add_modifier(Modifier::REVERSED)
+                    } else {
+                        Style::default()
+                    };
+                    Line::from(Span::styled(text, style))
+                })
+                .collect()
+        };
+        let left = popup.x.saturating_sub(1).max(area.x);
+        let right = (popup.x + popup.width + 1).min(area.x + area.width);
+        frame.render_widget(
+            Clear,
+            Rect {
+                x: left,
+                width: right - left,
+                ..popup
+            },
+        );
+        frame.render_widget(
+            Paragraph::new(lines).block(
+                Block::bordered().title(" 选模型（↑↓ 选择，Enter 换，Esc 关闭；对话接着用） "),
+            ),
+            popup,
+        );
     }
 
     fn draw_help(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -588,7 +804,7 @@ pub fn summary(turn: &Turn) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nncoss_chat::Stats;
+    use crate::Stats;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyEvent;
@@ -643,8 +859,10 @@ mod tests {
         assert!(inbox.try_recv().is_err(), "加载完成前不能发送");
         app.handle_event(Event::Loaded {
             description: "测试模型 · CPU".into(),
+            path: "m.nncossllm".into(),
             used: 0,
             capacity: 100,
+            models: Vec::new(),
         });
         app.editor.clear();
         typed(&mut app, "你好");
@@ -690,8 +908,10 @@ mod tests {
         let (mut app, inbox) = app();
         app.handle_event(Event::Loaded {
             description: "m".into(),
+            path: "m.nncossllm".into(),
             used: 0,
             capacity: 10,
+            models: Vec::new(),
         });
         typed(&mut app, "问题");
         app.handle_key(key(KeyCode::Enter));
@@ -712,13 +932,91 @@ mod tests {
         assert!(app.quit);
     }
 
+    fn model(name: &str) -> ModelInfo {
+        let model = nncoss_llm::synthetic::SyntheticSpec {
+            vocab: 64,
+            hidden: 32,
+            intermediate: 64,
+            layers: 1,
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 16,
+            max_context: 32,
+            tied: true,
+            qkv_bias: false,
+            qk_norm: false,
+            rope_mode: nncoss_llm::RopeMode::HalfSplit,
+            rope_theta: 10_000.0,
+            seed: 1,
+        }
+        .model(nncoss_llm::synthetic::SyntheticWeights::F32);
+        ModelInfo {
+            name: name.into(),
+            path: format!("model/{name}.nncossllm").into(),
+            config: model.config().clone(),
+            bytes: 1 << 20,
+            tokenizer: "tokenizer.json".into(),
+        }
+    }
+
+    #[test]
+    fn the_picker_switches_models_and_commands_reach_the_worker() {
+        let (mut app, inbox) = app();
+        app.handle_event(Event::Loaded {
+            description: "甲 · CPU".into(),
+            path: "model/甲.nncossllm".into(),
+            used: 0,
+            capacity: 10,
+            models: vec![model("甲"), model("乙")],
+        });
+        app.handle_key(key(KeyCode::F(2)));
+        assert!(matches!(inbox.try_recv(), Ok(Command::Models)));
+        let picker = screen(&mut app, 80, 16);
+        assert!(picker.contains("● 甲") && picker.contains("乙"), "{picker}");
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(
+            matches!(inbox.try_recv(), Ok(Command::Switch(path)) if path == "model/乙.nncossllm")
+        );
+        app.handle_event(Event::Switching("乙".into()));
+        assert_eq!(app.state, State::Loading);
+        app.handle_event(Event::Switched {
+            description: "乙 · CPU".into(),
+            path: "model/乙.nncossllm".into(),
+            used: 0,
+            capacity: 10,
+            message: "已换成 乙".into(),
+        });
+        assert_eq!(app.state, State::Ready);
+        assert!(screen(&mut app, 80, 16).contains("乙 · CPU"));
+        // /set 在界面里改设置；/retry 没有回复时报错，有回复时重新生成。
+        typed(&mut app, "/set temperature 0.2");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.options.sampling.temperature, 0.2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(inbox.try_recv().is_err());
+        assert!(screen(&mut app, 80, 16).contains("还没有可以重新生成的回复"));
+        typed(&mut app, "问");
+        app.handle_key(key(KeyCode::Enter));
+        let _ = inbox.try_recv();
+        app.handle_event(Event::Failed("x".into()));
+        app.messages.push(Message::new(Role::Assistant, "旧回复"));
+        typed(&mut app, "/retry");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(inbox.try_recv(), Ok(Command::Retry { .. })));
+        assert!(app.generating());
+        assert!(!app.messages.iter().any(|message| message.text == "旧回复"));
+    }
+
     #[test]
     fn long_conversations_scroll_and_follow_new_content() {
         let (mut app, _inbox) = app();
         app.handle_event(Event::Loaded {
             description: "m".into(),
+            path: "m.nncossllm".into(),
             used: 0,
             capacity: 10,
+            models: Vec::new(),
         });
         for index in 0..30 {
             app.notice(format!("第 {index} 行"));

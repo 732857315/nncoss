@@ -330,3 +330,50 @@ fn arguments_combine_web_and_chat_options() {
     assert!(parse_args(args(&["--prompt", "x"])).is_err());
     assert!(parse_args(args(&["--chunk-bytes", "0"])).is_err());
 }
+
+#[test]
+fn switching_models_reports_the_result_once() {
+    let app = app();
+    let id = call(&app, "GET", "/", None, "").session().unwrap();
+    // 模拟模式只有一个“模型”：标题栏里没有选模型的表单，换模型返回说明。
+    assert!(
+        !call(&app, "GET", "/", Some(&id), "")
+            .body
+            .contains("action=\"/model\"")
+    );
+    let switched = call(&app, "POST", "/model", Some(&id), "model=other");
+    assert_eq!(switched.status, 303);
+    let page = call(&app, "GET", "/", Some(&id), "");
+    assert!(page.body.contains("没有换模型：模拟模式"), "{}", page.body);
+    let again = call(&app, "GET", "/", Some(&id), "");
+    assert!(!again.body.contains("没有换模型"));
+    assert!(
+        chat(&app, Some(&id), "still")
+            .body
+            .contains("MOCK_REPLY:still")
+    );
+    assert_eq!(call(&app, "POST", "/model", Some(&id), "").status, 400);
+    assert_eq!(call(&app, "GET", "/model", Some(&id), "").status, 405);
+}
+
+#[test]
+fn the_model_picker_lists_choices_and_marks_the_current_one() {
+    let models = vec![
+        ModelChoice {
+            name: "甲".into(),
+            path: "model/a.nncossllm".into(),
+            summary: "Q4".into(),
+        },
+        ModelChoice {
+            name: "<乙>".into(),
+            path: "model/b.nncossllm".into(),
+            summary: "f32".into(),
+        },
+    ];
+    let head = page::head("甲 · CPU", None, &models, "model/b.nncossllm", false);
+    assert!(head.contains("action=\"/model\""));
+    assert!(head.contains(
+        "<option value=\"model/b.nncossllm\" title=\"f32\" selected>&lt;乙&gt;</option>"
+    ));
+    assert!(head.contains("<option value=\"model/a.nncossllm\" title=\"Q4\">甲</option>"));
+}

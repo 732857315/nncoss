@@ -1,6 +1,7 @@
 //! 用合成模型与内存中构造的字节级分词器测试，不需要下载模型。
 
 use super::*;
+use crate::workbench::Workbench;
 
 use nncoss_llm::RopeMode;
 use nncoss_llm::synthetic::{SyntheticSpec, SyntheticWeights};
@@ -58,7 +59,7 @@ const SPEC: SyntheticSpec = SyntheticSpec {
     seed: 0x5eed,
 };
 
-fn engine(device: Device) -> Result<Engine, String> {
+fn engine(device: Device) -> Result<Arc<Engine>, String> {
     let options = EngineOptions {
         model: PathBuf::from("synthetic.nncossllm"),
         device,
@@ -69,6 +70,7 @@ fn engine(device: Device) -> Result<Engine, String> {
         byte_tokenizer(),
         &options,
     )
+    .map(Arc::new)
 }
 
 fn greedy(max_new_tokens: usize) -> GenerationOptions {
@@ -268,4 +270,119 @@ fn gpu_conversation_matches_the_cpu() {
         );
         assert_eq!(on_gpu.context().0, on_cpu.context().0);
     }
+}
+
+#[test]
+fn switching_models_keeps_the_conversation_and_retry_regenerates() {
+    let first = engine(Device::Cpu).unwrap();
+    let options = EngineOptions {
+        model: PathBuf::from("other.nncossllm"),
+        ..EngineOptions::default()
+    };
+    let other_spec = SyntheticSpec {
+        seed: 0xbeef,
+        ..SPEC
+    };
+    let second = Arc::new(
+        Engine::from_parts(
+            other_spec.model(SyntheticWeights::F32),
+            byte_tokenizer(),
+            &options,
+        )
+        .unwrap(),
+    );
+    let mut conversation = first.conversation(Some("系统")).unwrap();
+    assert!(matches!(
+        conversation.retry(&greedy(4), |_| true),
+        Err(ChatError::NoTurns)
+    ));
+    conversation.send("你好", &greedy(4), |_| true).unwrap();
+    conversation.switch_engine(Arc::clone(&second)).unwrap();
+    assert!(Arc::ptr_eq(conversation.engine(), &second));
+    assert_eq!(conversation.turns().len(), 1);
+    let replayed = engine_tokens(&second, &history_text(Some("系统"), conversation.turns()));
+    assert_eq!(conversation.context().0, replayed);
+    conversation.send("再说一遍", &greedy(4), |_| true).unwrap();
+    // 重新生成：轮数不变，最后一轮的提问相同；贪心生成与第一次相同。
+    let before = conversation.turns().last().unwrap().clone();
+    let again = conversation.retry(&greedy(4), |_| true).unwrap().clone();
+    assert_eq!(conversation.turns().len(), 2);
+    assert_eq!(again.user, "再说一遍");
+    assert_eq!(again.reply, before.reply);
+    let transcript = conversation.transcript();
+    assert!(transcript.contains("系统提示：系统"));
+    assert!(transcript.contains("## 你\n\n你好") && transcript.contains("## 你\n\n再说一遍"));
+    // 历史放不进新模型的上下文时留在原来的模型上。
+    let mut long = first.conversation(None).unwrap();
+    long.send(&"x".repeat(250), &greedy(2), |_| true).unwrap();
+    let small = SyntheticSpec {
+        max_context: 64,
+        ..SPEC
+    };
+    let tiny = Arc::new(
+        Engine::from_parts(
+            small.model(SyntheticWeights::F32),
+            byte_tokenizer(),
+            &options,
+        )
+        .unwrap(),
+    );
+    assert!(long.switch_engine(tiny).is_err());
+    assert!(Arc::ptr_eq(long.engine(), &first));
+    long.send("还在", &greedy(2), |_| true).unwrap();
+}
+
+fn engine_tokens(engine: &Engine, text: &str) -> usize {
+    engine.encode(text).unwrap().len()
+}
+
+#[test]
+fn the_workbench_lists_finds_and_caches_models() {
+    let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp"))
+        .join(format!("test-workbench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for (directory, name) in [
+        ("Alpha-0.1B", "alpha-f32"),
+        ("Alpha-0.1B-int8", "alpha-int8"),
+    ] {
+        std::fs::create_dir_all(root.join(directory)).unwrap();
+        std::fs::write(
+            root.join(directory).join(format!("{name}.nncossllm")),
+            SPEC.bytes(),
+        )
+        .unwrap();
+    }
+    byte_tokenizer()
+        .save(root.join("Alpha-0.1B/tokenizer.json"), false)
+        .unwrap();
+    std::fs::write(root.join("not-a-model.nncossllm"), b"nope").unwrap();
+    let mut workbench = Workbench::new(&root, EngineOptions::default());
+    let names: Vec<&str> = workbench
+        .models()
+        .iter()
+        .map(|model| model.name.as_str())
+        .collect();
+    assert_eq!(names, ["alpha-f32", "alpha-int8"]);
+    let model = &workbench.models()[0];
+    assert_eq!(model.format(), "f32");
+    assert!(model.runs_on_gpu() && model.summary().contains("f32"));
+    // 同级目录 Alpha-0.1B 的分词器给 Alpha-0.1B-int8 用。
+    assert_eq!(
+        workbench.models()[1].tokenizer,
+        root.join("Alpha-0.1B/tokenizer.json")
+    );
+    assert!(
+        workbench
+            .find("ALPHA-F")
+            .unwrap()
+            .ends_with("alpha-f32.nncossllm")
+    );
+    assert!(workbench.find("alpha").unwrap_err().contains("多个"));
+    assert!(workbench.find("beta").is_err());
+    let path = workbench.find("alpha-int8").unwrap();
+    let loaded = workbench.load(&path).unwrap();
+    let again = workbench.load(&path).unwrap();
+    assert!(Arc::ptr_eq(&loaded, &again));
+    assert_eq!(loaded.model_path(), path.as_path());
+    let _ = std::fs::remove_dir_all(&root);
 }

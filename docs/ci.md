@@ -1,6 +1,6 @@
 # CI/CD 验收
 
-当前仓库包含设计文档、`nncoss-llm` 早期原型，以及基于它的 `nncoss-web`、`nncoss-knowledge` 与 `nncoss-edit`，验收由 [CI 工作流](../.github/workflows/ci.yml)中的 `docs-acceptance`、`llm-acceptance` 与 `gpu-acceptance` 检查完成。工作流在推送和 PR 更新时运行，不按修改路径跳过检查。
+当前仓库包含设计文档、`nncoss-llm` 早期原型，以及基于它的 `nncoss-chat`（对话引擎、命令行与终端界面）、`nncoss-cli`（统一命令 `nncoss`）、`nncoss-web`、`nncoss-knowledge` 与 `nncoss-edit`，验收由 [CI 工作流](../.github/workflows/ci.yml)中的 `docs-acceptance`、`llm-acceptance` 与 `gpu-acceptance` 检查完成。工作流在推送和 PR 更新时运行，不按修改路径跳过检查。
 
 ## 文档检查
 
@@ -20,10 +20,11 @@
 `llm-acceptance` 执行以下检查：
 
 - `cargo fmt --all --check`。
-- `cargo clippy -p nncoss-llm -p nncoss-web -p nncoss-knowledge -p nncoss-edit --all-targets -- -D warnings`。
+- `cargo clippy -p nncoss-llm -p nncoss-web -p nncoss-knowledge -p nncoss-edit -p nncoss-chat -p nncoss-cli --all-targets -- -D warnings`。
 - 在 debug 与 release 下执行 `cargo test -p nncoss-llm`，覆盖模型解析与非法头字段、分块加载在各特性组合、每个二分切点、每个截断长度与各错误路径上同整块加载的一致性、手算 RoPE 与 GQA 头映射、采样、KV Cache 扩容失败与回退、prefill／decode 失败后的状态保持，以及多层 GQA 模型各特性组合上的增量解码与无缓存参考前向对拍；int8 KV Cache 的按行缩放与扩容、注意力在 f32／f16／int8 三种缓存上与标量参考逐位一致、Hadamard 旋转的正交性，以及 int8 缓存下的 logits 与参考前向的偏差；输入通道稀疏化的按列副本在全保留时与稠密 Q4 内核一致、丢弃通道时等于把这些输入置零后的稠密结果，标量与 AVX2 路径一致，拼接矩阵与多任务分行正确，会话中全保留时与稠密 decode 一致、各部分可单独启用，非 Q4 模型与非法比例被拒绝，并验证 release 的原生 ABI panic 映射、分配错误回归和测试模型与已提交夹具逐字节一致。
 - 执行 `cargo test -p nncoss-web`，覆盖表单解码、HTML 转义、Cookie、mock 对话历史和重置。
 - 执行 `cargo test -p nncoss-knowledge`，覆盖中英文检索分词与 BM25 排序、段落导入与笔记持久化、笔记去重与依据检查、工具调用解析（含 LaTeX 反斜杠的容错）、Qwen 工具模板、资料写进提问的提示格式、追问把握的选项概率归一化和网页正文提取，不加载模型、不访问网络。
+- 执行 `cargo test -p nncoss-chat` 与 `cargo test -p nncoss-cli`：对话引擎的流式输出、停止、多轮的 KV Cache、上下文上限、换模型与重放、重新生成；模型列表与查找；共用的命令与参数；终端界面的输入框、排版、按键与选模型（在 `TestBackend` 上绘制）。GPU 的对比在没有 Vulkan 时跳过，在 `gpu-acceptance` 中运行。
 - 执行 `cargo test -p nncoss-edit`，覆盖 f32 与 Q4 模型上按神经元、KV 头和 Norm 元素的缩放、删除整层后其余张量逐字节保留、越界与非法改动的拒绝，以及改动后模型仍能被加载器正确加载。
 - 使用 `python3 -m unittest discover -s tools -p "test_*.py"` 验证导出器拒绝不支持的 bias，并检查 QKV bias 与 QK norm 的跨层一致性。
 - 分别构建原生与 `wasm32-unknown-unknown` 发布产物，并构建 `nncoss-web` 原生发布产物。
@@ -42,7 +43,7 @@
 - `cargo fmt --all --check`，以及 `cargo clippy -p nncoss-gpu -p nncoss-gpuc -p nncoss-gpu-kernels --all-targets -- -D warnings`；内核 crate 另在 `wasm32-unknown-unknown` 目标上执行 Clippy，nncoss-llm 另带 `synthetic` 特性执行 Clippy。
 - `cargo test -p nncoss-gpuc`：在固定的 IR 夹具与 SPIR-V 片段上检查入口属性、缓冲区类型推断、共享内存改写、load／store 改回元素类型、NaN 判断、合并指令的移动、NoContraction 修饰与非法内核的拒绝。
 - 安装 Mesa 的 lavapipe 后，以 `NNCOSS_GPU_REQUIRED=1` 运行 `cargo test -p nncoss-gpu --release`：除法、开方、取整、f16 转换与 max 在设备上与 CPU 逐位相同（不计次正规数）；`vector_add`、单独的 INT8 矩阵乘向量；合成模型上 GPU 的 decode 与批量 prefill 在每一步都与 nncoss-llm 的 CPU 推理一致，覆盖两种块长、三种嵌入、共享与不共享的 LM Head、偏置、QK 归一化、两种 RoPE、不同的 GQA 分组与跨段的注意力；不支持的模型被拒绝。没有 Vulkan 设备时测试失败而不是跳过。
-- “一致”在 `Gpu::bit_exact()` 为真的设备上是逐位相同，否则是最大误差不超过最大 logit 的 5%。lavapipe 会合并乘加，`Gpu::new` 检测到后给内核加上 NoContraction，之后是逐位相同的设备，CI 中逐位比较；exp 与 SiLU 不比较非有限输入（lavapipe 把 `x × 0` 当作 0）。lavapipe 在调用线程上编译着色器，测试以 `RUST_MIN_STACK=33554432` 运行。
+- “一致”在 `Gpu::bit_exact()` 为真的设备上是逐位相同，否则是最大误差不超过最大 logit 的 5%。lavapipe 会合并乘加，`Gpu::new` 检测到后给内核加上 NoContraction，之后是逐位相同的设备，CI 中逐位比较；exp 与 SiLU 不比较非有限输入（lavapipe 把 `x × 0` 当作 0）。lavapipe 在调用线程上编译着色器，测试以 `RUST_MIN_STACK=33554432` 运行；并行的测试线程偶尔让 lavapipe 崩溃（SIGSEGV），所以用 `--test-threads=1` 逐个运行。同一步还运行 `nncoss-chat` 中 GPU 上的对话与 CPU 贪心生成相同的测试。
 
 lavapipe 在 CPU 上执行 Vulkan，只验证 SPIR-V 与主机代码；真实 GPU 上的结果与速度只在本地测量。
 

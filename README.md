@@ -47,11 +47,14 @@ python3 -m pip install huggingface_hub==0.36.2 tokenizers==0.22.2 wasmtime==50.0
 python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-qwen3-0.6b', local_dir='model/Qwen3-0.6B', allow_patterns=['LICENSE', 'tokenizer.json', 'tokenizer_config.json', 'qwen3-0.6b-q4.nncossllm'])"
 ```
 
-命令行对话（原生后端，流式输出；不给 `--prompt` 时进入交互对话）：
+统一命令 `nncoss`（原生后端，流式输出）：
 
 ```bash
-target/release/nncoss-chat --prompt "用一句话介绍 WebAssembly"
-target/release/nncoss-chat
+target/release/nncoss chat --prompt "用一句话介绍 WebAssembly"   # 回答一次
+target/release/nncoss chat                                       # 交互对话
+target/release/nncoss tui                                        # 全屏终端界面
+target/release/nncoss web                                        # 浏览器界面
+target/release/nncoss models                                     # 列出本地的模型
 ```
 
 Python 辅助宿主的原生单次对话：
@@ -572,35 +575,55 @@ python3 tools/distill_q4_llm.py --model model/Qwen3-0.6B --input tmp/qwen3-0.6b-
 
 ### 命令行对话（原生与 WASM）
 
-`crates/nncoss-chat` 提供 Rust 编写的命令行对话 `nncoss-chat`、全屏的终端界面 `nncoss-tui`，以及它们与计划中的网页界面共用的对话引擎：
+`crates/nncoss-chat` 提供 Rust 编写的命令行对话与全屏的终端界面，以及它们与网页界面共用的对话引擎与模型工作台；`crates/nncoss-cli` 把三者合成统一命令 `nncoss`：`nncoss chat`、`nncoss tui`、`nncoss web` 与 `nncoss models`。原来的 `nncoss-chat`、`nncoss-tui`、`nncoss-web` 仍可直接运行。
 
-- 按 Qwen3 的聊天模板多轮对话，KV Cache 跨轮保留，每轮只 prefill 新的部分。
+- **模型工作台**：
+  - `nncoss models` 列出 `model/` 与其下一层子目录中的 `.nncossllm` 模型（只读文件头），显示格式、参数量、大小与可以运行的设备。
+  - `--model` 可以写文件路径，也可以写模型名或名字的一部分。
+  - 对话中可以换模型，已有的对话在新模型上按文字重放后接着说；历史放不进新模型的上下文时留在原来的模型上。
+- **对话**：
+  - 按 Qwen3 的聊天模板多轮对话，KV Cache 跨轮保留，每轮只 prefill 新的部分。
 - 回复逐个 token 流式输出：多字节字符凑齐后才输出，思考与回答分开显示。
 - 回复默认不限长度，直到模型结束或上下文用满（`--decode` 可设上限）；生成时按 Ctrl-C 停止，已生成的部分留在对话里，可以接着说；空闲时 Ctrl-C 或 Ctrl-D 退出。
 - 默认在 CPU 上运行 Q4 模型（没有时用 f32）；`--gpu` 在独立显卡上运行 INT8 或 f32 模型，不指定 `--model` 时用 INT8（见 [GPU](docs/gpu.md)）。
-- 分词器默认取模型同目录的 `tokenizer.json`，没有时用 `model/Qwen3-0.6B/tokenizer.json`；与模型的词表不配套时报错。
+- 分词器默认依次取模型同目录的 `tokenizer.json`、名字是本目录名开头的同级目录中的（如 `Qwen3-0.6B-ncnn-int8` 用 `Qwen3-0.6B` 的），都没有时用 `model/Qwen3-0.6B/tokenizer.json`；与模型的词表不配套时报错。
 
 ```bash
-cargo build -p nncoss-chat --release
-target/release/nncoss-chat                                   # 交互对话
-target/release/nncoss-chat --prompt "我叫小明。" --prompt "我叫什么名字？"   # 同一个对话的两轮
-echo "1+1 等于几？" | target/release/nncoss-chat                # 从管道读入一条消息
-target/release/nncoss-chat --gpu --think                     # GPU 上的 INT8 模型，显示思考过程
+cargo build --release -p nncoss-cli
+target/release/nncoss chat                                   # 交互对话
+target/release/nncoss chat --model 1.7b                      # 按名字的一部分选模型
+target/release/nncoss chat --prompt "我叫小明。" --prompt "我叫什么名字？"   # 同一个对话的两轮
+echo "1+1 等于几？" | target/release/nncoss chat                # 从管道读入一条消息
+target/release/nncoss chat --gpu --think                     # GPU 上的 INT8 模型，显示思考过程
 ```
 
-交互模式中，`/reset` 清空对话，`/think on|off` 切换思考模式，`/system <文本>` 换系统提示并清空对话，`/stats on|off` 开关每轮后的统计（生成的 token 数、速度、首个 token 的时间、已用的上下文），`/exit` 退出；行末加 `\` 可换行继续输入。非交互模式下标准输出只有回答，加载信息、思考过程与 `--stats` 的统计写到标准错误。`--temperature`、`--top-k`、`--top-p`、`--seed`、`--decode` 与 `--threads` 控制采样、长度与线程数，完整参数见 `nncoss-chat --help`。
+交互模式用 rustyline 编辑输入：方向键移动与翻看历史（存在 `tmp/nncoss-chat-history.txt`），Tab 补全命令与模型名，行末加 `\` 换行继续输入。命令（命令行与终端界面相同）：
 
-终端界面 `nncoss-tui` 与 `nncoss-chat` 的参数相同（没有 `--prompt` 与 `--stats`），需要在终端中运行：
+| 命令 | 作用 |
+|---|---|
+| `/models`、`/model <名字>` | 列出本地的模型；换模型，对话接着用 |
+| `/retry` | 重新生成上一轮的回复 |
+| `/reset`、`/system [文本]` | 清空对话；换系统提示并清空对话 |
+| `/think [on\|off]` | 切换思考模式 |
+| `/set [项 值]` | 查看或修改 temperature、top-k、top-p、decode、seed |
+| `/save [文件]` | 保存对话为 Markdown（默认 `tmp/conversations/`） |
+| `/info`、`/stats [on\|off]` | 当前的模型、上下文与设置；每轮后的统计 |
+| `/help`、`/exit` | 显示命令；退出 |
+
+非交互模式下标准输出只有回答，加载信息、思考过程与 `--stats` 的统计写到标准错误。`--temperature`、`--top-k`、`--top-p`、`--seed`、`--decode` 与 `--threads` 控制采样、长度与线程数，完整参数见 `nncoss chat --help`。
+
+终端界面 `nncoss tui` 与 `nncoss chat` 的参数相同（没有 `--prompt` 与 `--stats`），需要在终端中运行：
 
 ```bash
-target/release/nncoss-tui
-target/release/nncoss-tui --gpu --think
+target/release/nncoss tui
+target/release/nncoss tui --gpu --think
 ```
 
 上方是对话，回复流式显示，并按简单的 Markdown 排版（标题、列表、粗体、行内代码与代码块）；下方是多行输入框。模型在后台线程中运行，生成时界面照常响应。主要按键：
 
 - 发送与输入：Enter 发送；Alt+Enter 或 Ctrl+J 换行；↑↓ 在输入中移动，在首行或末行时翻看输入历史。
-- 生成与对话：Esc 停止生成；Ctrl+L 清空对话；Ctrl+T 切换思考模式；Ctrl+O 展开或收起思考过程。
+- 模型：F2 打开模型列表，↑↓ 选择、Enter 换模型，对话接着用；也可以输入上表的命令。
+- 生成与对话：Esc 停止生成；Ctrl+R 重新生成上一轮；Ctrl+L 清空对话；Ctrl+T 切换思考模式；Ctrl+O 展开或收起思考过程。
 - 翻看与退出：PgUp、PgDn 翻看对话；Ctrl+C 停止生成，空闲且输入为空时退出。
 
 F1 显示全部按键。标题栏显示模型、设备与已用的上下文，状态栏显示生成中的 token 数与速度。
@@ -630,6 +653,7 @@ target/release/nncoss-web
 - **思考与停止**：勾选“思考”时，思考过程实时显示，之后收起。生成时出现“停止”按钮，离开或停止加载页面也会停止生成，已生成的部分保留在对话中。
 - **会话**：每轮下方显示 token 数、速度与首个 token 的时间，标题栏显示模型、设备与已用的上下文。浏览器通过 HttpOnly Cookie 保持独立的会话与 KV Cache。
 - **刷新不重发**：页面带序号，刷新后重新提交表单不会再发一次。
+- **换模型**：标题栏可以选本地的模型（`--gpu` 时只列 GPU 能运行的），每个会话可以用不同的模型，换模型后对话接着用。
 
 模型在一个推理线程中运行，一次生成一个回复，其他会话排队。默认模型与 `nncoss-chat` 相同，Q4 优先、没有时用 f32；`--gpu` 在独立显卡上运行 INT8 或 f32 模型，GPU 上同时保留的对话不超过 3 个（每个对话占一份 KV Cache 显存），被释放的对话再发消息时按历史重放。其余参数与 `nncoss-chat` 相同，另有 `--host`、`--port`、`--mock`：
 
@@ -908,7 +932,8 @@ nncoss/
 ├── Cargo.toml              # workspace
 ├── crates/
 │   ├── nncoss-llm/         # f32／Q4 decoder-only 推理原型，WASM 与原生，C ABI
-│   ├── nncoss-chat/        # 命令行 nncoss-chat、终端界面 nncoss-tui 与共用的对话引擎（CPU／GPU，流式输出）
+│   ├── nncoss-cli/         # 统一命令 nncoss：chat、tui、web、models
+│   ├── nncoss-chat/        # 命令行、终端界面、对话引擎与模型工作台（CPU／GPU，流式输出）
 │   ├── nncoss-web/         # 本地浏览器对话界面，原生后端
 │   ├── nncoss-knowledge/   # 外部知识库、检索与笔记，命令行 nncoss-know
 │   ├── nncoss-edit/        # 直接改写 .nncossllm 的权重与删层，命令行 nncoss-edit

@@ -1,0 +1,206 @@
+//! 命令行、终端界面共用的斜杠命令。
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::GenerationOptions;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Help,
+    Exit,
+    /// 清空对话。
+    Reset,
+    /// 重新生成最后一轮的回复。
+    Retry,
+    /// 当前的模型、上下文与设置。
+    Info,
+    /// None 为切换。
+    Think(Option<bool>),
+    Stats(Option<bool>),
+    /// None 为去掉系统提示。
+    System(Option<String>),
+    /// 列出本地的模型。
+    Models,
+    /// 换模型（名字、路径或部分名字），对话接着用。
+    Model(String),
+    /// 保存对话为 Markdown（不给文件名时自动取名）。
+    Save(Option<String>),
+    /// None 为显示当前设置。
+    Set(Option<(String, String)>),
+}
+
+/// 命令说明（每行一个）。
+pub const HELP: &str = "\
+  /models               列出本地的模型          /model <名字>      换模型，对话接着用
+  /retry                重新生成上一轮的回复    /reset             清空对话
+  /think [on|off]       切换思考模式            /system [文本]     换系统提示并清空对话
+  /set [项 值]          查看或修改采样设置（temperature、top-k、top-p、decode、seed）
+  /save [文件]          保存对话为 Markdown     /info              当前的模型、上下文与设置
+  /stats [on|off]       每轮后的统计            /help              显示命令
+  /exit                 退出";
+
+/// 解析一行输入；不以 `/` 开头时返回 None。
+pub fn parse(line: &str) -> Option<Result<Command, String>> {
+    let command = line.trim().strip_prefix('/')?;
+    let (name, argument) = command
+        .split_once(char::is_whitespace)
+        .map(|(name, rest)| (name, rest.trim()))
+        .unwrap_or((command, ""));
+    let switch = |argument: &str| match argument {
+        "" => Ok(None),
+        "on" | "开" => Ok(Some(true)),
+        "off" | "关" => Ok(Some(false)),
+        other => Err(format!("/{name} 只接受 on 或 off，不是“{other}”")),
+    };
+    let optional = |argument: &str| (!argument.is_empty()).then(|| argument.to_string());
+    Some(match name {
+        "help" | "?" => Ok(Command::Help),
+        "exit" | "quit" => Ok(Command::Exit),
+        "reset" | "clear" => Ok(Command::Reset),
+        "retry" | "regenerate" => Ok(Command::Retry),
+        "info" => Ok(Command::Info),
+        "think" => switch(argument).map(Command::Think),
+        "stats" => switch(argument).map(Command::Stats),
+        "system" => Ok(Command::System(optional(argument))),
+        "models" => Ok(Command::Models),
+        "model" if argument.is_empty() => Ok(Command::Models),
+        "model" => Ok(Command::Model(argument.to_string())),
+        "save" => Ok(Command::Save(optional(argument))),
+        "set" if argument.is_empty() => Ok(Command::Set(None)),
+        "set" => match argument.split_once(char::is_whitespace) {
+            Some((key, value)) => Ok(Command::Set(Some((
+                key.to_string(),
+                value.trim().to_string(),
+            )))),
+            None => Err(format!("/set {argument} 缺少值，例如 /set temperature 0.7")),
+        },
+        _ => Err(format!("未知命令 /{name}；/help 查看命令")),
+    })
+}
+
+/// 当前的采样设置，例如“温度 0.6 · top-k 20 · top-p 0.95 · 长度 不限 · 种子 42 · 思考 关”。
+pub fn settings(options: &GenerationOptions) -> String {
+    let length = match options.max_new_tokens {
+        0 => "不限".to_string(),
+        cap => format!("{cap} 个 token"),
+    };
+    format!(
+        "温度 {} · top-k {} · top-p {} · 长度 {length} · 种子 {} · 思考 {}",
+        options.sampling.temperature,
+        options.sampling.top_k,
+        options.sampling.top_p,
+        options.seed,
+        if options.thinking { "开" } else { "关" }
+    )
+}
+
+/// `/set 项 值`：修改采样设置，返回说明。
+pub fn set(options: &mut GenerationOptions, key: &str, value: &str) -> Result<String, String> {
+    let number = |value: &str| -> Result<f32, String> {
+        value
+            .parse::<f32>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| format!("“{value}”不是数字"))
+    };
+    let count = |value: &str| -> Result<u64, String> {
+        value
+            .parse::<u64>()
+            .map_err(|_| format!("“{value}”不是非负整数"))
+    };
+    match key {
+        "temperature" | "temp" | "温度" => {
+            let temperature = number(value)?;
+            if temperature < 0.0 {
+                return Err("温度不能是负数".into());
+            }
+            options.sampling.temperature = temperature;
+        }
+        "top-k" | "top_k" | "topk" => options.sampling.top_k = count(value)? as usize,
+        "top-p" | "top_p" | "topp" => {
+            let top_p = number(value)?;
+            if top_p <= 0.0 || top_p > 1.0 {
+                return Err("top-p 必须在 (0, 1] 内".into());
+            }
+            options.sampling.top_p = top_p;
+        }
+        "decode" | "length" | "长度" => options.max_new_tokens = count(value)? as usize,
+        "seed" | "种子" => options.seed = count(value)?,
+        other => {
+            return Err(format!(
+                "未知设置“{other}”；可以设 temperature、top-k、top-p、decode、seed"
+            ));
+        }
+    }
+    Ok(settings(options))
+}
+
+/// `/save` 不给文件名时的默认位置：`tmp/conversations/nncoss-<秒>.md`。
+pub fn default_save_path() -> PathBuf {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    PathBuf::from(format!("tmp/conversations/nncoss-{seconds}.md"))
+}
+
+/// 写入对话，返回写到的位置。
+pub fn save(text: &str, file: Option<&str>) -> Result<PathBuf, String> {
+    let path = file.map(PathBuf::from).unwrap_or_else(default_save_path);
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("无法创建 {}：{error}", parent.display()))?;
+    }
+    std::fs::write(&path, text).map_err(|error| format!("无法写入 {}：{error}", path.display()))?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_parse_with_and_without_arguments() {
+        assert_eq!(parse("你好"), None);
+        assert_eq!(parse("/model"), Some(Ok(Command::Models)));
+        assert_eq!(
+            parse("/model qwen3-0.6b-q4"),
+            Some(Ok(Command::Model("qwen3-0.6b-q4".into())))
+        );
+        assert_eq!(parse("/think"), Some(Ok(Command::Think(None))));
+        assert_eq!(parse("/think off"), Some(Ok(Command::Think(Some(false)))));
+        assert!(matches!(parse("/think maybe"), Some(Err(_))));
+        assert_eq!(parse("/system"), Some(Ok(Command::System(None))));
+        assert_eq!(
+            parse("/system 你是助手"),
+            Some(Ok(Command::System(Some("你是助手".into()))))
+        );
+        assert_eq!(
+            parse("/set temperature 0.3"),
+            Some(Ok(Command::Set(Some(("temperature".into(), "0.3".into())))))
+        );
+        assert!(matches!(parse("/set temperature"), Some(Err(_))));
+        assert!(matches!(parse("/bogus"), Some(Err(_))));
+    }
+
+    #[test]
+    fn settings_change_and_reject_bad_values() {
+        let mut options = GenerationOptions::default();
+        assert!(set(&mut options, "temperature", "0.3").is_ok());
+        assert_eq!(options.sampling.temperature, 0.3);
+        assert!(
+            set(&mut options, "decode", "512")
+                .unwrap()
+                .contains("512 个 token")
+        );
+        assert!(set(&mut options, "top-p", "1.5").is_err());
+        assert!(set(&mut options, "temperature", "-1").is_err());
+        assert!(set(&mut options, "top-k", "x").is_err());
+        assert!(set(&mut options, "color", "red").is_err());
+        assert!(settings(&GenerationOptions::default()).contains("长度 不限"));
+    }
+}

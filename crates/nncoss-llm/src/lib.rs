@@ -20,7 +20,9 @@ mod test_utils;
 
 pub use cache::KvPrecision;
 pub use error::Error;
-pub use model::{Config, Model, ModelLoader, RopeMode, TensorLayout, tensor_layout};
+pub use model::{
+    Config, HEADER_BYTES, Model, ModelLoader, RopeMode, TensorLayout, read_header, tensor_layout,
+};
 pub use sampler::{Sampler, SamplingConfig};
 pub use session::Session;
 pub use sparse::InputSparsity;

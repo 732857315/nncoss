@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 publish = false
+autobins = false
 description = "本地对话：命令行、终端界面与共用的对话引擎（CPU 或 GPU，流式输出）"
 
 [lib]
@@ -16,13 +17,14 @@ path = "src/main.rs"
 
 [[bin]]
 name = "nncoss-tui"
-path = "src/tui/main.rs"
+path = "src/bin/nncoss-tui.rs"
 
 [dependencies]
 ctrlc = "3.4"
 nncoss-gpu = { path = "../nncoss-gpu" }
 nncoss-llm = { path = "../nncoss-llm" }
 ratatui = "0.29"
+rustyline = "17"
 tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }
 unicode-width = "0.2"
 

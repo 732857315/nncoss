@@ -193,6 +193,33 @@ fn conversation_keeps_its_cache_across_turns_and_stops_on_request() {
 }
 
 #[test]
+fn restored_conversations_continue_like_the_original() {
+    let engine = engine(Device::Cpu).unwrap();
+    let mut original = engine.conversation(None).unwrap();
+    original.send("你好", &greedy(6), |_| true).unwrap();
+    let saved = original.turns().to_vec();
+    let mut restored = engine.conversation(None).unwrap();
+    restored.restore(saved.clone()).unwrap();
+    assert_eq!(restored.turns().len(), 1);
+    assert_eq!(restored.turns()[0].user, "你好");
+    // 重放的是文字：会话里是整段历史（含这一轮结尾的 <|im_end|>），之后照常接着说。
+    let replayed = engine.encode(&history_text(None, &saved)).unwrap().len();
+    assert_eq!(restored.context().0, replayed);
+    restored.send("然后呢", &greedy(6), |_| true).unwrap();
+    assert_eq!(restored.turns().len(), 2);
+    let too_long = vec![Turn {
+        user: "x".repeat(400),
+        thinking: String::new(),
+        reply: String::new(),
+        stats: Stats::default(),
+        finish: Finish::Done,
+    }];
+    assert!(restored.restore(too_long).is_err());
+    assert!(restored.turns().is_empty());
+    assert_eq!(restored.context().0, 0);
+}
+
+#[test]
 fn full_context_is_reported_and_replies_are_capped() {
     let engine = engine(Device::Cpu).unwrap();
     let mut conversation = engine.conversation(None).unwrap();

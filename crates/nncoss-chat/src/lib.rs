@@ -411,6 +411,17 @@ impl<'e> Conversation<'e> {
         Ok(())
     }
 
+    /// 换成给定的各轮（例如之前为省内存释放的对话）：新建会话，按文字重放系统提示与这些轮。
+    pub fn restore(&mut self, turns: Vec<Turn>) -> Result<(), ChatError> {
+        self.turns = turns;
+        let result = self.rebuild();
+        if result.is_err() {
+            self.turns.clear();
+            self.session = self.engine.new_session()?;
+        }
+        result
+    }
+
     /// 换系统提示并清空对话。
     pub fn set_system(&mut self, system: Option<&str>) -> Result<(), ChatError> {
         self.system = system.map(str::to_string);

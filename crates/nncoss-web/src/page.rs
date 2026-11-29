@@ -1,0 +1,241 @@
+//! 页面的 HTML。没有 JavaScript：
+//!
+//! - 回复边生成边发给浏览器（[`crate::App`] 的 `/chat`），浏览器逐段显示；
+//! - 对话区是 `flex-direction: column-reverse` 的滚动容器，新内容出现时停在底部；
+//! - 输入框在文档中排在对话之前（生成时就能看到），用 `order` 显示在底部；
+//! - 生成时先显示原文，结束后输出排好版的 Markdown，再由 `:has()` 隐藏原文；
+//! - 停止按钮只在生成中的页面上显示（结束时页面末尾出现 `#done`）。
+
+use nncoss_chat::{Finish, Turn};
+
+use crate::markdown::{escape_html, render};
+
+const STYLE: &str = r#"<style>
+:root {
+  color-scheme: light dark;
+  font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  line-height: 1.6;
+  --line: color-mix(in srgb, CanvasText 16%, transparent);
+  --soft: color-mix(in srgb, CanvasText 6%, Canvas);
+  --accent: #2f7d5b;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; background: Canvas; color: CanvasText; }
+.bar { order: 0; display: flex; gap: 0.75rem; align-items: baseline; flex-wrap: wrap;
+  padding: 0.6rem max(1rem, (100% - 48rem) / 2); border-bottom: 1px solid var(--line); }
+.bar h1 { margin: 0; font-size: 1.05rem; }
+.bar span { font-size: 0.85rem; opacity: 0.7; }
+.scroller { order: 1; flex: 1; overflow-y: auto; display: flex; flex-direction: column-reverse; }
+.chat { width: min(48rem, 100% - 2rem); margin: 0 auto; padding: 1rem 0; display: grid; gap: 1rem; }
+.message { display: grid; gap: 0.25rem; }
+.message .who { font-size: 0.8rem; font-weight: 600; opacity: 0.65; }
+.user .body { justify-self: end; max-width: 85%; background: var(--soft); border-radius: 0.9rem;
+  padding: 0.55rem 0.9rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.user .who { justify-self: end; }
+.assistant .body { overflow-wrap: anywhere; }
+.assistant .body > :first-child { margin-top: 0; }
+.assistant .body > :last-child { margin-bottom: 0; }
+.live { white-space: pre-wrap; }
+.live::after { content: "▍"; opacity: 0.6; }
+.rendered { display: none; }
+@supports selector(:has(*)) {
+  .rendered { display: block; }
+  .live:has(+ .rendered) { display: none; }
+}
+.thinking { border-left: 3px solid var(--line); padding: 0 0 0 0.75rem; opacity: 0.75; }
+.thinking summary { cursor: pointer; font-size: 0.85rem; }
+.thought { white-space: pre-wrap; font-size: 0.92rem; }
+.meta { margin: 0; font-size: 0.78rem; opacity: 0.6; }
+.error { color: #c0392b; }
+.empty { opacity: 0.65; text-align: center; padding: 2rem 0; }
+pre { background: var(--soft); padding: 0.75rem; border-radius: 0.5rem; overflow-x: auto; }
+code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 0.9em; }
+:not(pre) > code { background: var(--soft); padding: 0.1em 0.3em; border-radius: 0.3em; }
+table { border-collapse: collapse; }
+th, td { border: 1px solid var(--line); padding: 0.3rem 0.6rem; }
+blockquote { margin: 0; padding-left: 0.75rem; border-left: 3px solid var(--line); opacity: 0.85; }
+.composer { order: 2; border-top: 1px solid var(--line);
+  padding: 0.75rem max(1rem, (100% - 48rem) / 2); display: flex; gap: 0.5rem; align-items: center; }
+.send { flex: 1; display: flex; gap: 0.5rem; align-items: center; }
+.send input[type=text] { flex: 1; min-width: 0; padding: 0.6rem 0.8rem; font: inherit;
+  border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); border-radius: 0.6rem;
+  background: Canvas; color: inherit; }
+.think { font-size: 0.85rem; white-space: nowrap; display: flex; gap: 0.25rem; align-items: center; }
+button { padding: 0.55rem 1rem; font: inherit; border-radius: 0.6rem; cursor: pointer;
+  border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); background: var(--soft); color: inherit; }
+.send button { background: var(--accent); border-color: var(--accent); color: white; }
+button:hover { filter: brightness(1.1); }
+:focus-visible { outline: 3px solid Highlight; outline-offset: 2px; }
+.stop { display: none; }
+body.streaming:not(:has(#done)) .stop { display: block; }
+.stop button { border-color: #c0392b; color: #c0392b; }
+form { margin: 0; }
+</style>"#;
+
+/// 文档开头与标题栏。`context` 为已用与可用的位置数（未知时为 None）。
+pub fn head(description: &str, context: Option<(usize, usize)>, streaming: bool) -> String {
+    let context = match context {
+        Some((used, capacity)) if capacity > 0 => format!(" · 上下文 {used}/{capacity}"),
+        _ => String::new(),
+    };
+    format!(
+        "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <title>nncoss 本地对话</title>\n\
+         <link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ctext y='13' font-size='14'%3En%3C/text%3E%3C/svg%3E\">\n\
+         {STYLE}\n</head>\n<body{}>\n\
+         <header class=\"bar\"><h1>nncoss 本地对话</h1><span>{}{context}</span></header>\n",
+        if streaming {
+            " class=\"streaming\""
+        } else {
+            ""
+        },
+        escape_html(description),
+    )
+}
+
+/// 输入框与按钮。`serial` 防止刷新页面时重复发送；`thinking` 是思考选项的当前状态。
+pub fn composer(serial: u64, thinking: bool, streaming: bool) -> String {
+    let checked = if thinking { " checked" } else { "" };
+    let stop = if streaming {
+        "<form class=\"stop\" method=\"post\" action=\"/stop\"><button type=\"submit\">停止</button></form>"
+    } else {
+        ""
+    };
+    format!(
+        "<footer class=\"composer\">\
+         <form class=\"send\" method=\"post\" action=\"/chat\">\
+         <input type=\"hidden\" name=\"serial\" value=\"{serial}\">\
+         <input type=\"text\" id=\"prompt\" name=\"prompt\" required autofocus autocomplete=\"off\" \
+         maxlength=\"4096\" placeholder=\"输入消息，按 Enter 发送\" aria-label=\"输入消息\">\
+         <label class=\"think\"><input type=\"checkbox\" name=\"think\"{checked}>思考</label>\
+         <button type=\"submit\">发送</button></form>{stop}\
+         <form class=\"reset\" method=\"post\" action=\"/reset\"><button type=\"submit\">清空</button></form>\
+         </footer>\n"
+    )
+}
+
+pub const CONVERSATION_START: &str =
+    "<main class=\"scroller\"><div class=\"chat\" role=\"log\" aria-live=\"polite\">\n";
+
+pub const PAGE_END: &str = "</div></main>\n</body>\n</html>\n";
+
+pub const EMPTY: &str = "<p class=\"empty\">还没有消息。</p>\n";
+
+pub fn user(text: &str) -> String {
+    format!(
+        "<section class=\"message user\"><div class=\"who\">你</div><div class=\"body\">{}</div></section>\n",
+        escape_html(text)
+    )
+}
+
+/// 一轮的统计，例如“48 个 token · 52.3 tokens/s · 首个 token 0.11 s”。
+pub fn summary(turn: &Turn) -> String {
+    let stats = &turn.stats;
+    let mut parts = vec![format!("{} 个 token", stats.generated_tokens)];
+    if let Some(rate) = stats.decode_rate() {
+        parts.push(format!("{rate:.1} tokens/s"));
+    }
+    parts.push(format!(
+        "首个 token {:.2} s",
+        stats.first_token.as_secs_f64()
+    ));
+    match turn.finish {
+        Finish::Done => {}
+        Finish::Length => parts.push("达到长度上限".into()),
+        Finish::Stopped => parts.push("已停止".into()),
+    }
+    parts.join(" · ")
+}
+
+/// 已完成的一轮（历史中）：思考过程收起。
+pub fn turn(turn: &Turn) -> String {
+    let mut html = user(&turn.user);
+    html.push_str("<section class=\"message assistant\"><div class=\"who\">助手</div>");
+    if !turn.thinking.is_empty() {
+        html.push_str(&format!(
+            "<details class=\"thinking\"><summary>思考过程</summary><div class=\"thought\">{}</div></details>",
+            escape_html(&turn.thinking)
+        ));
+    }
+    html.push_str(&format!(
+        "<div class=\"body\">{}</div><p class=\"meta\">{}</p></section>\n",
+        render(&turn.reply),
+        escape_html(&summary(turn))
+    ));
+    html
+}
+
+/// 生成中的一轮按片段输出：开头、思考与回答的原文、结尾。
+pub struct Streaming {
+    in_thinking: bool,
+    in_answer: bool,
+}
+
+impl Streaming {
+    pub fn start() -> (Self, String) {
+        (
+            Self {
+                in_thinking: false,
+                in_answer: false,
+            },
+            "<section class=\"message assistant\"><div class=\"who\">助手</div>".to_string(),
+        )
+    }
+
+    pub fn delta(&mut self, thinking: bool, text: &str) -> String {
+        let mut html = String::new();
+        if thinking && !self.in_thinking && !self.in_answer {
+            html.push_str(
+                "<details class=\"thinking\" open><summary>思考过程</summary><div class=\"thought\">",
+            );
+            self.in_thinking = true;
+        }
+        if !thinking && !self.in_answer {
+            if self.in_thinking {
+                html.push_str("</div></details>");
+                self.in_thinking = false;
+            }
+            html.push_str("<div class=\"body\"><div class=\"live\">");
+            self.in_answer = true;
+        }
+        html.push_str(&escape_html(text));
+        html
+    }
+
+    /// 结束：排好版的回答、统计与 `#done`。
+    pub fn finish(mut self, turn: &Turn) -> String {
+        let mut html = String::new();
+        if self.in_thinking {
+            html.push_str("</div></details>");
+        }
+        if !self.in_answer {
+            html.push_str("<div class=\"body\"><div class=\"live\">");
+            self.in_answer = true;
+        }
+        html.push_str(&format!(
+            "</div><div class=\"rendered\">{}</div></div><p class=\"meta\">{}</p></section>\n\
+             <div id=\"done\"></div>\n",
+            render(&turn.reply),
+            escape_html(&summary(turn))
+        ));
+        html
+    }
+
+    /// 出错：关掉已打开的部分，显示错误。
+    pub fn fail(self, error: &str) -> String {
+        let mut html = String::new();
+        if self.in_thinking {
+            html.push_str("</div></details>");
+        }
+        if self.in_answer {
+            html.push_str("</div></div>");
+        }
+        html.push_str(&format!(
+            "<p class=\"error\">{}</p></section>\n<div id=\"done\"></div>\n",
+            escape_html(error)
+        ));
+        html
+    }
+}

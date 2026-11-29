@@ -12,6 +12,7 @@ ACM 题从 CodeContests 测试集中随机抽取，要求模型写出完整的 P
 
 import argparse
 import json
+import os
 import random
 import re
 import shutil
@@ -30,7 +31,7 @@ SUBJECTIVE = ROOT / "modelbook/eval/gaokao/subjective"
 ACM_PROMPT = ("下面是一道程序设计竞赛题。请用 Python 3 或 C++ 写出完整程序：从标准输入读取，向标准输出输出。"
               "时间限制 {time} 秒。把最终程序放在一个代码块里。\n\n{description}")
 MAX_TESTS = 1000
-# 竞赛代码常用 GCC 的 <bits/stdc++.h>，macOS 的 clang 没有，判题时在临时目录里提供一个等价头文件。
+# 竞赛代码常用 GCC 的 <bits/stdc++.h>，clang 的 libc++ 没有，判题时在临时目录里提供一个等价头文件。
 STDCXX = "".join(f"#include <{name}>\n" for name in (
     "algorithm", "array", "bitset", "cassert", "cctype", "cfloat", "chrono", "climits", "cmath", "complex", "cstdint",
     "cstdio", "cstdlib", "cstring", "ctime", "deque", "fstream", "functional", "iomanip", "iostream", "iterator",
@@ -39,13 +40,9 @@ STDCXX = "".join(f"#include <{name}>\n" for name in (
 GRADES = ((90, "优秀"), (80, "良好"), (70, "普通"), (60, "及格"), (0, "没学会"))
 
 
-def cxx_flags():
-    """macOS Command Line Tools 自带的 c++/v1 目录可能不完整并遮住 SDK 中完整的 libc++ 头文件，此时改用 SDK 的。"""
-    if sys.platform != "darwin" or not shutil.which("xcrun"):
-        return []
-    sdk = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True).stdout.strip()
-    headers = Path(sdk) / "usr/include/c++/v1"
-    return ["-nostdinc++", "-isystem", str(headers)] if (headers / "algorithm").exists() else []
+def cxx_compiler():
+    """判题用的 C++ 编译器：环境变量 CXX 指定的，否则优先 PATH 中的 clang++，再是 g++。"""
+    return os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++")
 
 
 def grade(score):
@@ -122,10 +119,10 @@ def judge_acm(question, reply):
         if language == "cpp":
             source = directory / "main.cpp"
             source.write_text(code, encoding="utf-8")
-            compiler = shutil.which("g++") or shutil.which("clang++")
+            compiler = cxx_compiler()
             (directory / "include/bits").mkdir(parents=True)
             (directory / "include/bits/stdc++.h").write_text(STDCXX, encoding="utf-8")
-            built = subprocess.run([compiler, "-O2", "-std=c++17", *cxx_flags(), "-I", str(directory / "include"), "-o",
+            built = subprocess.run([compiler, "-O2", "-std=c++17", "-I", str(directory / "include"), "-o",
                                     str(directory / "main"), str(source)],
                                    capture_output=True, text=True, timeout=120)
             if built.returncode != 0:

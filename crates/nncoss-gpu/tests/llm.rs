@@ -41,7 +41,7 @@ const BASE: SyntheticSpec = SyntheticSpec {
     seed: 0x5eed,
 };
 
-/// 两组 logits 是否一致：bit_exact 的设备上逐位相同；其他设备（例如在后端合并乘加的 lavapipe）
+/// 两组 logits 是否一致：bit_exact 的设备上逐位相同；其他设备（例如 exp 有 1 ulp 差别的 lavapipe）
 /// 上最大误差不超过最大 logit 的 5%（INT8 激活的取整会放大细小的差别），仍能发现下标与布局的错误。
 fn agree(gpu: &Gpu, cpu: &[f32], other: &[f32]) -> Result<(), String> {
     if gpu.bit_exact() {

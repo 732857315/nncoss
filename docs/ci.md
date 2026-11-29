@@ -42,7 +42,7 @@
 - `cargo fmt --all --check`，以及 `cargo clippy -p nncoss-gpu -p nncoss-gpuc -p nncoss-gpu-kernels --all-targets -- -D warnings`；内核 crate 另在 `wasm32-unknown-unknown` 目标上执行 Clippy，nncoss-llm 另带 `synthetic` 特性执行 Clippy。
 - `cargo test -p nncoss-gpuc`：在固定的 IR 夹具与 SPIR-V 片段上检查入口属性、缓冲区类型推断、共享内存改写、load／store 改回元素类型、NaN 判断、合并指令的移动、NoContraction 修饰与非法内核的拒绝。
 - 安装 Mesa 的 lavapipe 后，以 `NNCOSS_GPU_REQUIRED=1` 运行 `cargo test -p nncoss-gpu --release`：除法、开方、取整、f16 转换与 max 在设备上与 CPU 逐位相同（不计次正规数）；`vector_add`、单独的 INT8 矩阵乘向量；合成模型上 GPU 的 decode 与批量 prefill 在每一步都与 nncoss-llm 的 CPU 推理一致，覆盖两种块长、三种嵌入、共享与不共享的 LM Head、偏置、QK 归一化、两种 RoPE、不同的 GQA 分组与跨段的注意力；不支持的模型被拒绝。没有 Vulkan 设备时测试失败而不是跳过。
-- “一致”在 `Gpu::bit_exact()` 为真的设备上是逐位相同，否则是最大误差不超过最大 logit 的 5%。lavapipe 在自己的 LLVM 后端里合并乘加，不是逐位相同的设备，CI 中按误差比较；逐位相同只在本地的 Radeon Pro 555X 上验证（见 [GPU](gpu.md#已验证的范围)）。
+- “一致”在 `Gpu::bit_exact()` 为真的设备上是逐位相同，否则是最大误差不超过最大 logit 的 5%。lavapipe 上 exp 与 SiLU 有 1 ulp 的差别，不是逐位相同的设备，CI 中按误差比较；逐位相同只在本地的 Radeon Pro 555X 上验证（见 [GPU](gpu.md#已验证的范围)）。
 
 lavapipe 在 CPU 上执行 Vulkan，只验证 SPIR-V 与主机代码；真实 GPU 上的结果与速度只在本地测量。
 

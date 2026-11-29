@@ -111,7 +111,7 @@ CPU 的运算顺序都是确定的（AVX2 与标量路径逐位相同，批量 p
 
 - 除法与开方正确舍入。MoltenVK 默认打开 Metal 的快速数学，`Gpu::new` 经 `VK_EXT_layer_settings` 把它关掉（等同于环境变量 `MVK_CONFIG_FAST_MATH_ENABLED=0`）；仍不满足时返回错误。
 - 乘与加不合并。设备会把 `a × b + c` 合并成一次舍入的乘加时，每个内核在创建管线前由 `nncoss_gpuc::forbid_contraction` 给浮点乘、加、减加上 NoContraction。MoltenVK 关掉快速数学后不合并，用未修改的内核：加上 NoContraction 后 SPIRV-Cross 生成的 Metal 代码慢约 40%。
-- 之后再核对乘加与 exp：都与 CPU 相同时 `Gpu::bit_exact()` 为真。lavapipe（llvmpipe）不满足：它在自己的 LLVM 后端里合并乘加、把 `x × 0` 当作 0，不受 NoContraction 约束，exp 与 SiLU 相差 1 ulp，结果只是接近。
+- 之后再核对乘加与 exp：都与 CPU 相同时 `Gpu::bit_exact()` 为真。lavapipe（llvmpipe 21）不满足：加上 NoContraction 后 `a × b + a` 相同，但 exp 与 SiLU 仍有 1 ulp 的差别，exp(NaN) 也不是 NaN（`x × 0` 被当作 0）；原因可能是它自己的 LLVM 后端仍会合并乘加、化简运算，未确认。这类设备上结果只是接近。
 - GPU 把次正规数当作零（输入、中间结果与输出都是）。推理中的激活远大于 1.2e-38，实际不受影响；涉及次正规数时可能与 CPU 不同。
 
 ## 实现

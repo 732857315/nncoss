@@ -1,17 +1,23 @@
-//! 在 GPU 上运行 nncoss-llm 的 INT8 模型。
+//! 在 GPU 上运行 nncoss-llm 的 INT8 与 f32 模型。
 //!
 //! [`GpuModel`] 把权重改排成分块布局上传到显存：Q/K/V 拼成一个矩阵；gate/up 按组交错（每组前一半
 //! 是 gate 行、后一半是对应的 up 行），在同一组里算出 SwiGLU；q_norm 与 k_norm 放在一起。
 //! [`GpuSession`] 为一个上下文分配 KV Cache 与中间缓冲区，把一个 token 的整个前向录制成一个命令缓冲；
 //! 每个 token 只写入 [位置, token]、提交并读回 logits。
 //!
-//! 每层 6 次调度：Q/K/V（含 RMSNorm 与量化）、Q/K 归一化与 RoPE、注意力、o_proj（含各段合并与
-//! 量化、残差）、gate/up（含 RMSNorm 与量化、SwiGLU）、down_proj（含量化、残差）。各内核逐位复现
-//! CPU 的运算（见 `nncoss-gpu-kernels` 的 llm 模块），所以 logits 与 `nncoss_llm::Session` 相同。
+//! INT8 模型每层 6 次调度：Q/K/V（含 RMSNorm 与量化）、Q/K 归一化与 RoPE、注意力、o_proj（含各段
+//! 合并与量化、残差）、gate/up（含 RMSNorm 与量化、SwiGLU）、down_proj（含量化、残差）。f32 模型
+//! 每层 9 次：RMSNorm 与注意力各段的合并单独调度，矩阵乘向量直接读 f32 的输入。各内核逐位复现
+//! CPU 的运算（见 `nncoss-gpu-kernels` 的 llm 与 dense 模块），所以 logits 与 `nncoss_llm::Session`
+//! 相同。prefill 每批最多 [`PREFILL_BATCH`] 个 token，结果与逐个 decode 相同。
 //!
-//! 支持范围：投影矩阵为 INT8（块长 32 或 64）；嵌入为 bf16、f32 或 INT8；LM Head 为 bf16 或 INT8；
-//! f16 KV Cache（INT8 模型的默认精度）；head_dim 为 16 的倍数、2 的幂且不超过 256；hidden ≤ 2048，
-//! 补齐后的 q_dim 与 intermediate ≤ 6144。prefill 目前逐个 token 进行。
+//! 支持范围：
+//! - INT8 模型：投影矩阵为 INT8（块长 32 或 64），f16 KV Cache；hidden ≤ 2048，补齐后的 q_dim 与
+//!   intermediate ≤ 6144，Q 头不超过 32 个。
+//! - f32 模型：投影矩阵为 f32，f32 KV Cache；hidden、q_dim、intermediate 是 16 的倍数，hidden ≤ 8192。
+//! - 嵌入为 bf16、f32 或 INT8（INT8 只用于 INT8 模型）；LM Head 为 bf16、f32 或 INT8；f32 表的列数
+//!   是 16 的倍数。
+//! - head_dim 为 16 的倍数、2 的幂且不超过 256；上下文不超过 16 × 256 个位置。
 
 use nncoss_llm::export::{ATTENTION_CHUNK, Tensor, TensorView, default_kv_precision, rope_table};
 use nncoss_llm::{Config, KvPrecision, Model, RopeMode};
@@ -19,11 +25,13 @@ use nncoss_llm::{Config, KvPrecision, Model, RopeMode};
 use std::collections::HashMap;
 
 use crate::{
-    ATTENTION, BF16_MATVEC, Buffer, EMBED_BF16, EMBED_F32, EMBED_Q8, Error, FINISH_ROWS, GEMM32,
-    GEMM32_ADD, GEMM64, GEMM64_ADD, Gpu, Kernel, MATVEC_LOADED, MATVEC_LOADED32, MATVEC_MERGE_ADD,
-    MATVEC_MERGE_ADD32, MATVEC_NORM, MATVEC_NORM_SWIGLU, MATVEC_NORM_SWIGLU32, MATVEC_NORM32,
-    MATVEC_QUANTIZE_ADD, MATVEC_QUANTIZE_ADD32, NORM_ROWS, Pipeline, QK_ROPE_CACHE, RMS_NORM,
-    Recording, Result, SWIGLU_ROWS, bytes_of, floats,
+    ATTENTION, ATTENTION_F32, BF16_MATVEC, Buffer, DENSE_GEMM, DENSE_GEMM_ADD, DENSE_GEMM_SWIGLU,
+    DENSE_MATVEC, DENSE_MATVEC_ADD, DENSE_MATVEC_SWIGLU, EMBED_BF16, EMBED_F32, EMBED_Q8, Error,
+    FINISH_ROWS, GEMM32, GEMM32_ADD, GEMM64, GEMM64_ADD, Gpu, Kernel, MATVEC_LOADED,
+    MATVEC_LOADED32, MATVEC_MERGE_ADD, MATVEC_MERGE_ADD32, MATVEC_NORM, MATVEC_NORM_SWIGLU,
+    MATVEC_NORM_SWIGLU32, MATVEC_NORM32, MATVEC_QUANTIZE_ADD, MATVEC_QUANTIZE_ADD32, MERGE_ROWS,
+    NORM_ROWS, Pipeline, QK_ROPE_CACHE, QK_ROPE_CACHE_F32, RMS_NORM, Recording, Result,
+    SWIGLU_ROWS, bytes_of, floats,
 };
 
 /// 矩阵乘向量内核的线程数，也是分块布局中一段的项数。
@@ -32,6 +40,8 @@ const MATVEC: usize = 256;
 const MAX_HIDDEN: usize = 2048;
 const MAX_ACTIVATION: usize = 6144;
 const MAX_ITEMS: usize = 2048;
+/// 内核 `rms_norm` 一次处理的最大长度。
+const MAX_NORM: usize = 8192;
 
 fn unsupported(what: impl Into<String>) -> Error {
     Error(format!("GPU 暂不支持：{}", what.into()))
@@ -271,10 +281,120 @@ struct PrefillWeights {
     down: RowsMatrix,
 }
 
-/// 词嵌入表或 LM Head。
+/// f32 矩阵每组的行数（见内核 `dense` 模块）。
+const DENSE_ROWS: usize = 16;
+
+/// 显存中的 f32 矩阵，分块布局（见内核 `dense` 模块）：每 16 行一组，每步 16 行 × 16 列连续。
+struct Dense {
+    weights: Buffer,
+    /// 输出的个数（SwiGLU 的 gate/up 矩阵为 intermediate）。
+    outputs: usize,
+    /// 补齐后的行数（组数 × 16）。
+    rows: usize,
+    columns: usize,
+}
+
+impl Dense {
+    fn groups(&self) -> u32 {
+        (self.rows / DENSE_ROWS) as u32
+    }
+}
+
+fn f32_values<'a>(view: &TensorView<'a>, name: &str) -> Result<&'a [f32]> {
+    match view.data {
+        Tensor::F32(values) => Ok(values),
+        _ => Err(unsupported(format!("f32 模型中不是 f32 的 {name}"))),
+    }
+}
+
+fn check_columns(columns: usize, name: &str) -> Result<()> {
+    if columns == 0 || !columns.is_multiple_of(16) {
+        return Err(unsupported(format!(
+            "{name} 的列数 {columns} 不是 16 的倍数"
+        )));
+    }
+    Ok(())
+}
+
+/// 改排成分块布局：rows 行（补齐到 16 的倍数，`row` 返回 None 的行为零），每行 columns 个。
+fn tile_dense<'a>(
+    rows: usize,
+    columns: usize,
+    row: impl Fn(usize) -> Option<&'a [f32]>,
+) -> Vec<f32> {
+    let steps = columns / 16;
+    let mut tiled = vec![0.0f32; rows.div_ceil(DENSE_ROWS) * DENSE_ROWS * columns];
+    for index in 0..rows {
+        let Some(values) = row(index) else { continue };
+        let (group, slot) = (index / DENSE_ROWS, index % DENSE_ROWS);
+        for step in 0..steps {
+            let target = ((group * steps + step) * DENSE_ROWS + slot) * 16;
+            tiled[target..target + 16].copy_from_slice(&values[step * 16..step * 16 + 16]);
+        }
+    }
+    tiled
+}
+
+/// 把若干个列数相同的 f32 矩阵按行拼起来上传。
+fn upload_dense(gpu: &Gpu, views: &[TensorView<'_>], name: &str) -> Result<Dense> {
+    let columns = views[0].columns;
+    check_columns(columns, name)?;
+    let mut parts = Vec::with_capacity(views.len());
+    for view in views {
+        if view.columns != columns {
+            return Err(unsupported(format!("{name} 的各部分列数不同")));
+        }
+        parts.push((f32_values(view, name)?, view.rows));
+    }
+    let rows: usize = parts.iter().map(|(_, rows)| rows).sum();
+    let tiled = tile_dense(rows, columns, |mut index| {
+        for &(values, count) in &parts {
+            if index < count {
+                return Some(&values[index * columns..(index + 1) * columns]);
+            }
+            index -= count;
+        }
+        None
+    });
+    Ok(Dense {
+        weights: gpu.upload(bytes_of(&tiled))?,
+        outputs: rows,
+        rows: rows.next_multiple_of(DENSE_ROWS),
+        columns,
+    })
+}
+
+/// gate 与 up 按组交错：第 g 组前 8 行是 gate 的第 8g..8g + 8 行，后 8 行是 up 的同样几行。
+fn upload_dense_gate_up(gpu: &Gpu, gate: TensorView<'_>, up: TensorView<'_>) -> Result<Dense> {
+    let (gate_values, up_values) = (f32_values(&gate, "gate_proj")?, f32_values(&up, "up_proj")?);
+    let (outputs, columns) = (gate.rows, gate.columns);
+    check_columns(columns, "gate/up")?;
+    if (up.rows, up.columns) != (outputs, columns) {
+        return Err(unsupported("gate_proj 与 up_proj 的形状不同"));
+    }
+    let rows = outputs.div_ceil(DENSE_ROWS / 2) * DENSE_ROWS;
+    let tiled = tile_dense(rows, columns, |index| {
+        let (group, slot) = (index / DENSE_ROWS, index % DENSE_ROWS);
+        let half = DENSE_ROWS / 2;
+        let (source, row) = if slot < half {
+            (gate_values, group * half + slot)
+        } else {
+            (up_values, group * half + slot - half)
+        };
+        (row < outputs).then(|| &source[row * columns..(row + 1) * columns])
+    });
+    Ok(Dense {
+        weights: gpu.upload(bytes_of(&tiled))?,
+        outputs,
+        rows,
+        columns,
+    })
+}
+
+/// 词嵌入表或 LM Head。f32 表为分块布局：LM Head 按矩阵乘向量读，嵌入按行读同一份。
 enum Table {
     Bf16(Buffer),
-    F32(Buffer),
+    F32(Dense),
     Int8(Matrix),
 }
 
@@ -286,7 +406,7 @@ fn upload_table(gpu: &Gpu, view: TensorView<'_>, block: usize, name: &str) -> Re
             }
             Table::Bf16(gpu.upload(bytes_of(&tile_bf16(bits, view.rows, view.columns)))?)
         }
-        Tensor::F32(values) => Table::F32(gpu.upload(bytes_of(values))?),
+        Tensor::F32(_) => Table::F32(upload_dense(gpu, &[view], name)?),
         Tensor::Int8(_) => Table::Int8(upload_int8(gpu, &[view], block, name)?),
         Tensor::Q4 => return Err(unsupported(format!("Q4 的 {name}"))),
     })
@@ -308,31 +428,60 @@ fn tile_bf16(bits: &[u16], rows: usize, columns: usize) -> Vec<u16> {
     tiled
 }
 
+/// 投影矩阵的类型，决定 KV Cache 的精度（INT8 模型 f16，f32 模型 f32）与所用的内核。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Int8,
+    Dense,
+}
+
+/// 一层的投影矩阵。
+enum Projections {
+    /// decode 用分块布局，prefill 另存一份每个线程一行的布局。
+    Int8 {
+        qkv: Matrix,
+        o: Matrix,
+        gate_up: Matrix,
+        down: Matrix,
+        prefill: Box<PrefillWeights>,
+    },
+    /// decode 与 prefill 读同一份。
+    Dense {
+        qkv: Dense,
+        o: Dense,
+        gate_up: Dense,
+        down: Dense,
+    },
+}
+
 struct Layer {
     attn_norm: Buffer,
-    qkv: Matrix,
     bias: Option<Buffer>,
     norms: Option<Buffer>,
-    o: Matrix,
     ffn_norm: Buffer,
-    gate_up: Matrix,
-    down: Matrix,
-    prefill: PrefillWeights,
+    projections: Projections,
     attention_skipped: bool,
     mlp_skipped: bool,
 }
 
 struct Pipelines {
     embed: Pipeline,
+    rms_norm: Pipeline,
+    bf16: Pipeline,
+    rope: Pipeline,
+    attention: Pipeline,
+    /// INT8 投影矩阵或 INT8 的 LM Head 用到时建立。
+    int8: Option<Int8Pipelines>,
+    /// f32 投影矩阵或 f32 的 LM Head 用到时建立。
+    dense: Option<DensePipelines>,
+}
+
+struct Int8Pipelines {
     norm: Pipeline,
     norm_swiglu: Pipeline,
     quantize_add: Pipeline,
     merge_add: Pipeline,
     loaded: Pipeline,
-    rms_norm: Pipeline,
-    bf16: Pipeline,
-    rope: Pipeline,
-    attention: Pipeline,
     norm_rows: Pipeline,
     swiglu_rows: Pipeline,
     finish_rows: Pipeline,
@@ -340,10 +489,32 @@ struct Pipelines {
     gemm_add: Pipeline,
 }
 
+struct DensePipelines {
+    matvec: Pipeline,
+    matvec_add: Pipeline,
+    matvec_swiglu: Pipeline,
+    gemm: Pipeline,
+    gemm_add: Pipeline,
+    gemm_swiglu: Pipeline,
+    merge: Pipeline,
+}
+
+impl Pipelines {
+    fn int8(&self) -> &Int8Pipelines {
+        self.int8.as_ref().expect("用到 INT8 矩阵时已建立")
+    }
+
+    fn dense(&self) -> &DensePipelines {
+        self.dense.as_ref().expect("用到 f32 矩阵时已建立")
+    }
+}
+
 /// 上传到显存的模型。
 pub struct GpuModel {
     gpu: Gpu,
     config: Config,
+    kind: Kind,
+    /// INT8 的块长（f32 模型为 0）。
     block: usize,
     pipelines: Pipelines,
     embedding: Table,
@@ -359,7 +530,7 @@ impl GpuModel {
     /// 检查模型是否在支持范围内，并把权重上传到显存。
     pub fn new(gpu: &Gpu, model: &Model) -> Result<Self> {
         let config = model.config().clone();
-        check(&config)?;
+        let kind = check(&config)?;
         let block = config.int8_block;
         let embedding = upload_table(gpu, model.embedding(), block, "词嵌入")?;
         let head = if config.tied_embeddings {
@@ -367,9 +538,6 @@ impl GpuModel {
         } else {
             Some(upload_table(gpu, model.lm_head(), block, "LM Head")?)
         };
-        if matches!(head.as_ref().unwrap_or(&embedding), Table::F32(_)) {
-            return Err(unsupported("f32 的 LM Head"));
-        }
         let mut layers = Vec::with_capacity(config.layer_count);
         for index in 0..config.layer_count {
             let view = model.layer(index);
@@ -382,58 +550,100 @@ impl GpuModel {
                 (Some(q), Some(k)) => Some(gpu.upload(bytes_of(&[q, k].concat()))?),
                 _ => None,
             };
-            let qkv = RowMajor::new(&[view.q, view.k, view.v], block, "Q/K/V")?;
-            let o = RowMajor::new(&[view.o], block, "o_proj")?;
-            let gate_up = RowMajor::new(&[view.gate, view.up], block, "gate/up")?;
-            let down = RowMajor::new(&[view.down], block, "down_proj")?;
-            let tiled = |matrix: &RowMajor, name: &str| {
-                let group_rows = rows_per_group(matrix.blocks(block));
-                upload_matrix(gpu, matrix, block, group_rows, matrix.rows, name)
+            let projections = match kind {
+                Kind::Int8 => {
+                    let qkv = RowMajor::new(&[view.q, view.k, view.v], block, "Q/K/V")?;
+                    let o = RowMajor::new(&[view.o], block, "o_proj")?;
+                    let gate_up = RowMajor::new(&[view.gate, view.up], block, "gate/up")?;
+                    let down = RowMajor::new(&[view.down], block, "down_proj")?;
+                    let tiled = |matrix: &RowMajor, name: &str| {
+                        let group_rows = rows_per_group(matrix.blocks(block));
+                        upload_matrix(gpu, matrix, block, group_rows, matrix.rows, name)
+                    };
+                    Projections::Int8 {
+                        qkv: tiled(&qkv, "Q/K/V")?,
+                        o: tiled(&o, "o_proj")?,
+                        gate_up: upload_gate_up(gpu, view.gate, view.up, block)?,
+                        down: tiled(&down, "down_proj")?,
+                        prefill: Box::new(PrefillWeights {
+                            qkv: RowsMatrix::new(gpu, &qkv, block)?,
+                            o: RowsMatrix::new(gpu, &o, block)?,
+                            gate_up: RowsMatrix::new(gpu, &gate_up, block)?,
+                            down: RowsMatrix::new(gpu, &down, block)?,
+                        }),
+                    }
+                }
+                Kind::Dense => Projections::Dense {
+                    qkv: upload_dense(gpu, &[view.q, view.k, view.v], "Q/K/V")?,
+                    o: upload_dense(gpu, &[view.o], "o_proj")?,
+                    gate_up: upload_dense_gate_up(gpu, view.gate, view.up)?,
+                    down: upload_dense(gpu, &[view.down], "down_proj")?,
+                },
             };
             layers.push(Layer {
                 attn_norm: gpu.upload(bytes_of(view.attn_norm))?,
-                qkv: tiled(&qkv, "Q/K/V")?,
                 bias,
                 norms,
-                o: tiled(&o, "o_proj")?,
                 ffn_norm: gpu.upload(bytes_of(view.ffn_norm))?,
-                gate_up: upload_gate_up(gpu, view.gate, view.up, block)?,
-                down: tiled(&down, "down_proj")?,
-                prefill: PrefillWeights {
-                    qkv: RowsMatrix::new(gpu, &qkv, block)?,
-                    o: RowsMatrix::new(gpu, &o, block)?,
-                    gate_up: RowsMatrix::new(gpu, &gate_up, block)?,
-                    down: RowsMatrix::new(gpu, &down, block)?,
-                },
+                projections,
                 attention_skipped: view.attention_skipped,
                 mlp_skipped: view.mlp_skipped,
             });
         }
-        let pick =
-            |wide: Kernel, narrow: Kernel| gpu.pipeline(if block == 64 { wide } else { narrow });
+        let head_table = head.as_ref().unwrap_or(&embedding);
+        let int8 = if kind == Kind::Int8 || matches!(head_table, Table::Int8(_)) {
+            let pick = |wide: Kernel, narrow: Kernel| {
+                gpu.pipeline(if block == 64 { wide } else { narrow })
+            };
+            Some(Int8Pipelines {
+                norm: pick(MATVEC_NORM, MATVEC_NORM32)?,
+                norm_swiglu: pick(MATVEC_NORM_SWIGLU, MATVEC_NORM_SWIGLU32)?,
+                quantize_add: pick(MATVEC_QUANTIZE_ADD, MATVEC_QUANTIZE_ADD32)?,
+                merge_add: pick(MATVEC_MERGE_ADD, MATVEC_MERGE_ADD32)?,
+                loaded: pick(MATVEC_LOADED, MATVEC_LOADED32)?,
+                norm_rows: gpu.pipeline(NORM_ROWS)?,
+                swiglu_rows: gpu.pipeline(SWIGLU_ROWS)?,
+                finish_rows: gpu.pipeline(FINISH_ROWS)?,
+                gemm: pick(GEMM64, GEMM32)?,
+                gemm_add: pick(GEMM64_ADD, GEMM32_ADD)?,
+            })
+        } else {
+            None
+        };
+        let dense = if kind == Kind::Dense || matches!(head_table, Table::F32(_)) {
+            Some(DensePipelines {
+                matvec: gpu.pipeline(DENSE_MATVEC)?,
+                matvec_add: gpu.pipeline(DENSE_MATVEC_ADD)?,
+                matvec_swiglu: gpu.pipeline(DENSE_MATVEC_SWIGLU)?,
+                gemm: gpu.pipeline(DENSE_GEMM)?,
+                gemm_add: gpu.pipeline(DENSE_GEMM_ADD)?,
+                gemm_swiglu: gpu.pipeline(DENSE_GEMM_SWIGLU)?,
+                merge: gpu.pipeline(MERGE_ROWS)?,
+            })
+        } else {
+            None
+        };
+        let f32_cache = kind == Kind::Dense;
         let pipelines = Pipelines {
             embed: gpu.pipeline(match embedding {
                 Table::Bf16(_) => EMBED_BF16,
                 Table::F32(_) => EMBED_F32,
                 Table::Int8(_) => EMBED_Q8,
             })?,
-            norm: pick(MATVEC_NORM, MATVEC_NORM32)?,
-            norm_swiglu: pick(MATVEC_NORM_SWIGLU, MATVEC_NORM_SWIGLU32)?,
-            quantize_add: pick(MATVEC_QUANTIZE_ADD, MATVEC_QUANTIZE_ADD32)?,
-            merge_add: pick(MATVEC_MERGE_ADD, MATVEC_MERGE_ADD32)?,
-            loaded: pick(MATVEC_LOADED, MATVEC_LOADED32)?,
             rms_norm: gpu.pipeline(RMS_NORM)?,
             bf16: gpu.pipeline(BF16_MATVEC)?,
-            rope: gpu.pipeline(QK_ROPE_CACHE)?,
-            attention: gpu.pipeline(ATTENTION)?,
-            norm_rows: gpu.pipeline(NORM_ROWS)?,
-            swiglu_rows: gpu.pipeline(SWIGLU_ROWS)?,
-            finish_rows: gpu.pipeline(FINISH_ROWS)?,
-            gemm: pick(GEMM64, GEMM32)?,
-            gemm_add: pick(GEMM64_ADD, GEMM32_ADD)?,
+            rope: gpu.pipeline(if f32_cache {
+                QK_ROPE_CACHE_F32
+            } else {
+                QK_ROPE_CACHE
+            })?,
+            attention: gpu.pipeline(if f32_cache { ATTENTION_F32 } else { ATTENTION })?,
+            int8,
+            dense,
         };
         Ok(Self {
             gpu: gpu.clone(),
+            kind,
             block,
             pipelines,
             embedding,
@@ -458,42 +668,65 @@ impl GpuModel {
     }
 }
 
-fn check(config: &Config) -> Result<()> {
-    if !config.int8 || config.quantized {
-        return Err(unsupported("投影矩阵不是 INT8 的模型"));
+/// 模型是否在支持范围内（见模块说明），返回投影矩阵的类型。
+fn check(config: &Config) -> Result<Kind> {
+    if config.quantized {
+        return Err(unsupported("Q4 模型"));
     }
-    let block = config.int8_block;
-    if block != 32 && block != 64 {
-        return Err(unsupported("INT8 块长"));
-    }
-    if default_kv_precision(config) != KvPrecision::F16 {
-        return Err(unsupported("f16 以外的 KV Cache"));
+    let kind = if config.int8 { Kind::Int8 } else { Kind::Dense };
+    // KV Cache 用 Session::new 的默认精度：INT8 模型 f16，f32 模型 f32。
+    let cache = match kind {
+        Kind::Int8 => KvPrecision::F16,
+        Kind::Dense => KvPrecision::F32,
+    };
+    if default_kv_precision(config) != cache {
+        return Err(unsupported("KV Cache 的精度"));
     }
     let head_dim = config.head_dim;
     if !head_dim.is_multiple_of(16) || !head_dim.is_power_of_two() || head_dim > 256 {
         return Err(unsupported(format!("head_dim = {head_dim}")));
-    }
-    if !head_dim.is_multiple_of(block) {
-        return Err(unsupported("head_dim 不是块长的倍数"));
     }
     // 注意力内核用 ⌈2^16 / group⌉ 相乘再右移代替除法，head × (group − 1) < 2^16 时精确。
     let group = config.head_count / config.kv_head_count;
     if config.head_count * (group - 1) >= 1 << 16 {
         return Err(unsupported(format!("每个 KV 头对应 {group} 个 Q 头")));
     }
-    if config.hidden_size > MAX_HIDDEN {
-        return Err(unsupported(format!("hidden = {}", config.hidden_size)));
+    match kind {
+        Kind::Int8 => {
+            let block = config.int8_block;
+            if block != 32 && block != 64 {
+                return Err(unsupported("INT8 块长"));
+            }
+            if !head_dim.is_multiple_of(block) {
+                return Err(unsupported("head_dim 不是块长的倍数"));
+            }
+            if config.hidden_size > MAX_HIDDEN {
+                return Err(unsupported(format!("hidden = {}", config.hidden_size)));
+            }
+            // o_proj 的输入在共享内存中合并（2048 个 f32），intermediate 量化时直接读显存。
+            if config.q_dim() > MAX_HIDDEN
+                || config.intermediate_size.next_multiple_of(block) > MAX_ACTIVATION
+            {
+                return Err(unsupported("q_dim 超过 2048 或 intermediate 超过 6144"));
+            }
+            if config.head_count > 32 {
+                return Err(unsupported("Q 头超过 32 个"));
+            }
+        }
+        Kind::Dense => {
+            if config.int8_embeddings {
+                return Err(unsupported("f32 模型的 INT8 嵌入"));
+            }
+            check_columns(config.hidden_size, "hidden")?;
+            check_columns(config.q_dim(), "q_dim")?;
+            check_columns(config.intermediate_size, "intermediate")?;
+            // RMSNorm 把一行暂存在共享内存里。
+            if config.hidden_size > MAX_NORM {
+                return Err(unsupported(format!("hidden = {}", config.hidden_size)));
+            }
+        }
     }
-    // o_proj 的输入在共享内存中合并（2048 个 f32），intermediate 量化时直接读显存。
-    if config.q_dim() > MAX_HIDDEN
-        || config.intermediate_size.next_multiple_of(block) > MAX_ACTIVATION
-    {
-        return Err(unsupported("q_dim 超过 2048 或 intermediate 超过 6144"));
-    }
-    if config.head_count > 32 {
-        return Err(unsupported("Q 头超过 32 个"));
-    }
-    Ok(())
+    Ok(kind)
 }
 
 /// 一个 token 的前向中的一类调度，用于分别计时（[`GpuSession::profile`]）。
@@ -542,6 +775,8 @@ struct Indices {
     head_norm: usize,
     rope: usize,
     attention: usize,
+    /// f32 模型合并注意力各段（`merge_rows`）。
+    merge: usize,
     /// 每层的 Q/K/V、o_proj、gate/up、down_proj。
     layers: Vec<[usize; 4]>,
     head: usize,
@@ -558,6 +793,8 @@ struct Scratch {
     qkv: Buffer,
     hidden: Buffer,
     partials: Buffer,
+    /// f32 模型：合并后的注意力输出（o_proj 的输入）。
+    merged: Buffer,
     logits: Buffer,
     rope: Buffer,
     caches: Vec<Buffer>,
@@ -800,7 +1037,12 @@ impl Scratch {
                 table.push(cosine);
             }
         }
-        let v_offset = kv_heads * capacity * half;
+        // 每个位置一行：f16 缓存 head_dim / 2 个 u32，f32 缓存 head_dim 个。
+        let row_words = match model.kind {
+            Kind::Int8 => half,
+            Kind::Dense => head_dim,
+        };
+        let v_offset = kv_heads * capacity * row_words;
         let mut caches = Vec::with_capacity(config.layer_count);
         for _ in 0..config.layer_count {
             caches.push(gpu.zeroed(2 * v_offset * 4)?);
@@ -817,7 +1059,7 @@ impl Scratch {
             _ => constant(&[hidden as u32])?,
         };
         let norm = constant(&[hidden as u32, epsilon])?;
-        let head_width = hidden.next_multiple_of(model.block);
+        let head_width = hidden.next_multiple_of(model.block.max(1));
         let head_norm = constant(&[hidden as u32, epsilon, shift, head_width as u32])?;
         let rope = constant(&[
             heads as u32,
@@ -857,25 +1099,56 @@ impl Scratch {
                 head_dim.trailing_zeros(),
             ]
         };
+        // f32 矩阵：[输出个数, 列数, 偏置]。
+        let dense = |matrix: &Dense, bias: bool| {
+            [
+                matrix.outputs as u32,
+                matrix.columns as u32,
+                u32::from(bias),
+            ]
+        };
         let mut layers = Vec::with_capacity(model.layers.len());
         for layer in &model.layers {
-            layers.push([
-                constant(&matvec(&layer.qkv, layer.bias.is_some(), hidden))?,
-                constant(&matvec(&layer.o, false, q_dim))?,
-                constant(&matvec(&layer.gate_up, false, hidden))?,
-                constant(&matvec(&layer.down, false, inner))?,
-            ]);
+            let bias = layer.bias.is_some();
+            layers.push(match &layer.projections {
+                Projections::Int8 {
+                    qkv,
+                    o,
+                    gate_up,
+                    down,
+                    ..
+                } => [
+                    constant(&matvec(qkv, bias, hidden))?,
+                    constant(&matvec(o, false, q_dim))?,
+                    constant(&matvec(gate_up, false, hidden))?,
+                    constant(&matvec(down, false, inner))?,
+                ],
+                Projections::Dense {
+                    qkv,
+                    o,
+                    gate_up,
+                    down,
+                } => [
+                    constant(&dense(qkv, bias))?,
+                    constant(&dense(o, false))?,
+                    constant(&dense(gate_up, false))?,
+                    constant(&dense(down, false))?,
+                ],
+            });
         }
         let head = match model.head.as_ref().unwrap_or(&model.embedding) {
             Table::Int8(matrix) => constant(&matvec(matrix, false, hidden))?,
-            _ => constant(&[config.vocab_size as u32, hidden as u32])?,
+            Table::F32(matrix) => constant(&dense(matrix, false))?,
+            Table::Bf16(_) => constant(&[config.vocab_size as u32, hidden as u32])?,
         };
+        let merge = constant(&[heads as u32, head_dim as u32, q_dim as u32, chunks as u32])?;
         Ok(Self {
             state: gpu.zeroed(hidden * 4)?,
             normalized: gpu.zeroed(hidden * 4)?,
             qkv: gpu.zeroed((q_dim + 2 * kv_dim) * 4)?,
             hidden: gpu.zeroed(inner * 4)?,
             partials: gpu.zeroed(chunks * heads * (head_dim + 2) * 4)?,
+            merged: gpu.zeroed(q_dim * 4)?,
             logits: gpu.zeroed(config.vocab_size * 4)?,
             rope: gpu.upload(bytes_of(&table))?,
             caches,
@@ -889,6 +1162,7 @@ impl Scratch {
                 head_norm,
                 rope,
                 attention,
+                merge,
                 layers,
                 head,
             },
@@ -919,8 +1193,8 @@ impl Scratch {
             params: p(params),
             step,
         };
-        // 嵌入、LM Head（bf16 时另有一次 RMSNorm），每层 6 次。
-        let capacity = 3 + model.layers.len() * 6;
+        // 嵌入、LM Head（另有一次 RMSNorm 或量化），每层最多 9 次（f32 模型；INT8 模型 6 次）。
+        let capacity = 3 + model.layers.len() * 9;
         model.gpu.record(capacity, |r| {
             let mut dispatch =
                 |stage: Stage, pipeline: &Pipeline, buffers: &[&Buffer], groups: [u32; 3]| {
@@ -940,7 +1214,7 @@ impl Scratch {
                 Table::F32(table) => dispatch(
                     Stage::Embed,
                     &pipelines.embed,
-                    &[table, state, step, p(indices.embed)],
+                    &[&table.weights, state, step, p(indices.embed)],
                     groups(hidden, 256),
                 )?,
                 Table::Int8(matrix) => dispatch(
@@ -956,21 +1230,63 @@ impl Scratch {
                     groups(hidden, 256),
                 )?,
             }
+            // RMSNorm（f32 模型）：state → normalized。
+            let norm = |dispatch: &mut Dispatch<'_>, stage: Stage, weight: &Buffer| {
+                dispatch(
+                    stage,
+                    &pipelines.rms_norm,
+                    &[state, weight, &self.normalized, p(indices.norm)],
+                    [1, 1, 1],
+                )
+            };
+            // f32 矩阵乘向量：0 权重，1 输入，2 输出，3 偏置，4 参数。
+            let dense = |dispatch: &mut Dispatch<'_>,
+                         stage: Stage,
+                         pipeline: &Pipeline,
+                         matrix: &Dense,
+                         input: &Buffer,
+                         output: &Buffer,
+                         bias: &Buffer,
+                         params: usize| {
+                dispatch(
+                    stage,
+                    pipeline,
+                    &[&matrix.weights, input, output, bias, p(params)],
+                    [matrix.groups(), 1, 1],
+                )
+            };
             for ((layer, cache), index) in
                 model.layers.iter().zip(&self.caches).zip(&indices.layers)
             {
                 if !layer.attention_skipped {
                     let bias = layer.bias.as_ref().unwrap_or(dummy);
-                    let qkv = call(
-                        &pipelines.norm,
-                        &layer.qkv,
-                        state,
-                        &layer.attn_norm,
-                        &self.qkv,
-                        bias,
-                        index[0],
-                    );
-                    dispatch(Stage::Qkv, qkv.pipeline, &qkv.buffers(), qkv.groups())?;
+                    match &layer.projections {
+                        Projections::Int8 { qkv, .. } => {
+                            let qkv = call(
+                                &pipelines.int8().norm,
+                                qkv,
+                                state,
+                                &layer.attn_norm,
+                                &self.qkv,
+                                bias,
+                                index[0],
+                            );
+                            dispatch(Stage::Qkv, qkv.pipeline, &qkv.buffers(), qkv.groups())?;
+                        }
+                        Projections::Dense { qkv, .. } => {
+                            norm(&mut dispatch, Stage::Qkv, &layer.attn_norm)?;
+                            dense(
+                                &mut dispatch,
+                                Stage::Qkv,
+                                &pipelines.dense().matvec,
+                                qkv,
+                                &self.normalized,
+                                &self.qkv,
+                                bias,
+                                index[0],
+                            )?;
+                        }
+                    }
                     dispatch(
                         Stage::Rope,
                         &pipelines.rope,
@@ -997,48 +1313,97 @@ impl Scratch {
                         ],
                         [self.chunks as u32, heads as u32, 1],
                     )?;
-                    let output = call(
-                        &pipelines.merge_add,
-                        &layer.o,
-                        &self.partials,
-                        dummy,
-                        state,
-                        dummy,
-                        index[1],
-                    );
-                    dispatch(
-                        Stage::Output,
-                        output.pipeline,
-                        &output.buffers(),
-                        output.groups(),
-                    )?;
+                    match &layer.projections {
+                        Projections::Int8 { o, .. } => {
+                            let output = call(
+                                &pipelines.int8().merge_add,
+                                o,
+                                &self.partials,
+                                dummy,
+                                state,
+                                dummy,
+                                index[1],
+                            );
+                            dispatch(
+                                Stage::Output,
+                                output.pipeline,
+                                &output.buffers(),
+                                output.groups(),
+                            )?;
+                        }
+                        Projections::Dense { o, .. } => {
+                            dispatch(
+                                Stage::Output,
+                                &pipelines.dense().merge,
+                                &[&self.partials, step, &self.merged, p(indices.merge)],
+                                [heads as u32, 1, 1],
+                            )?;
+                            dense(
+                                &mut dispatch,
+                                Stage::Output,
+                                &pipelines.dense().matvec_add,
+                                o,
+                                &self.merged,
+                                state,
+                                dummy,
+                                index[1],
+                            )?;
+                        }
+                    }
                 }
                 if !layer.mlp_skipped {
-                    let gate_up = call(
-                        &pipelines.norm_swiglu,
-                        &layer.gate_up,
-                        state,
-                        &layer.ffn_norm,
-                        &self.hidden,
-                        dummy,
-                        index[2],
-                    );
-                    dispatch(
-                        Stage::GateUp,
-                        gate_up.pipeline,
-                        &gate_up.buffers(),
-                        gate_up.groups(),
-                    )?;
-                    let down = call(
-                        &pipelines.quantize_add,
-                        &layer.down,
-                        &self.hidden,
-                        dummy,
-                        state,
-                        dummy,
-                        index[3],
-                    );
-                    dispatch(Stage::Down, down.pipeline, &down.buffers(), down.groups())?;
+                    match &layer.projections {
+                        Projections::Int8 { gate_up, down, .. } => {
+                            let gate_up = call(
+                                &pipelines.int8().norm_swiglu,
+                                gate_up,
+                                state,
+                                &layer.ffn_norm,
+                                &self.hidden,
+                                dummy,
+                                index[2],
+                            );
+                            dispatch(
+                                Stage::GateUp,
+                                gate_up.pipeline,
+                                &gate_up.buffers(),
+                                gate_up.groups(),
+                            )?;
+                            let down = call(
+                                &pipelines.int8().quantize_add,
+                                down,
+                                &self.hidden,
+                                dummy,
+                                state,
+                                dummy,
+                                index[3],
+                            );
+                            dispatch(Stage::Down, down.pipeline, &down.buffers(), down.groups())?;
+                        }
+                        Projections::Dense { gate_up, down, .. } => {
+                            norm(&mut dispatch, Stage::GateUp, &layer.ffn_norm)?;
+                            dense(
+                                &mut dispatch,
+                                Stage::GateUp,
+                                &pipelines.dense().matvec_swiglu,
+                                gate_up,
+                                &self.normalized,
+                                &self.hidden,
+                                dummy,
+                                index[2],
+                            )?;
+                            dense(
+                                &mut dispatch,
+                                Stage::Down,
+                                &pipelines.dense().matvec_add,
+                                down,
+                                &self.hidden,
+                                state,
+                                dummy,
+                                index[3],
+                            )?;
+                        }
+                    }
                 }
             }
             match model.head.as_ref().unwrap_or(&model.embedding) {
@@ -1046,7 +1411,7 @@ impl Scratch {
                     // 先量化一次，各组只读量化好的激活。
                     dispatch(
                         Stage::Head,
-                        &pipelines.norm_rows,
+                        &pipelines.int8().norm_rows,
                         &[
                             state,
                             &model.final_norm,
@@ -1058,7 +1423,7 @@ impl Scratch {
                         [1, 1, 1],
                     )?;
                     let head = call(
-                        &pipelines.loaded,
+                        &pipelines.int8().loaded,
                         matrix,
                         &self.head_values,
                         &self.head_scales,
@@ -1069,12 +1434,7 @@ impl Scratch {
                     dispatch(Stage::Head, head.pipeline, &head.buffers(), head.groups())?;
                 }
                 Table::Bf16(table) => {
-                    dispatch(
-                        Stage::Head,
-                        &pipelines.rms_norm,
-                        &[state, &model.final_norm, &self.normalized, p(indices.norm)],
-                        [1, 1, 1],
-                    )?;
+                    norm(&mut dispatch, Stage::Head, &model.final_norm)?;
                     dispatch(
                         Stage::Head,
                         &pipelines.bf16,
@@ -1082,7 +1442,19 @@ impl Scratch {
                         groups(config.vocab_size, 32),
                     )?;
                 }
-                Table::F32(_) => unreachable!("GpuModel::new 已拒绝 f32 的 LM Head"),
+                Table::F32(table) => {
+                    norm(&mut dispatch, Stage::Head, &model.final_norm)?;
+                    dense(
+                        &mut dispatch,
+                        Stage::Head,
+                        &pipelines.dense().matvec,
+                        table,
+                        &self.normalized,
+                        &self.logits,
+                        dummy,
+                        indices.head,
+                    )?;
+                }
             }
             if keep(Stage::Head) {
                 r.copy(&self.logits, &self.logits_host, config.vocab_size * 4);
@@ -1124,13 +1496,16 @@ impl Prefill {
             config.head_count,
         );
         let (q_dim, kv_dim, head_dim) = (config.q_dim(), config.kv_dim(), config.head_dim);
-        let block = model.block;
+        let block = model.block.max(1);
+        // INT8 模型：激活的码（每个 token 一行，补齐到整块）；f32 模型：RMSNorm 的输出与合并后的
+        // 注意力输出（每个 token 一行 hidden 或 q_dim 个）。
         let width = hidden
             .next_multiple_of(block)
             .max(q_dim)
             .max(inner.next_multiple_of(64));
         let chunks = capacity.div_ceil(ATTENTION_CHUNK);
-        // 每个输出缓冲区末尾留一个空位，GEMM 把超出范围的结果写到那里。
+        // 每个输出缓冲区末尾留一个空位，GEMM 把超出范围的结果写到那里。f32 模型的 SwiGLU 输出
+        // （每个 token 一行 intermediate 个）也写在 gate_up 里。
         Ok(Self {
             state: gpu.zeroed((batch * hidden + 1) * 4)?,
             qkv: gpu.zeroed((batch * (q_dim + 2 * kv_dim) + 1) * 4)?,
@@ -1174,7 +1549,7 @@ impl Prefill {
             (config.head_count, config.kv_head_count, config.head_dim);
         let (q_dim, kv_dim) = (config.q_dim(), config.kv_dim());
         let qkv_dim = q_dim + 2 * kv_dim;
-        let block = model.block;
+        let block = model.block.max(1);
         let shift = model.shift();
         let epsilon = config.norm_eps.to_bits();
         let chunks = scratch.chunks;
@@ -1196,7 +1571,7 @@ impl Prefill {
             q_dim as u32,
             chunks as u32,
         ])?;
-        // [rows, blocks, 偏置, tokens, width, 输出每行的长度, 空位]
+        // INT8：[rows, blocks, 偏置, tokens, width, 输出每行的长度, 空位]
         let gemm = |matrix: &RowsMatrix, bias: bool, width: usize, stride: usize, spare: usize| {
             [
                 matrix.rows as u32,
@@ -1208,39 +1583,67 @@ impl Prefill {
                 spare as u32,
             ]
         };
+        // f32：[输出个数, 列数, 偏置, tokens, 输入每行的长度, 输出每行的长度, 空位]
+        let dense = |matrix: &Dense, bias: bool, input: usize, output: usize, spare: usize| {
+            [
+                matrix.outputs as u32,
+                matrix.columns as u32,
+                u32::from(bias),
+                tokens as u32,
+                input as u32,
+                output as u32,
+                spare as u32,
+            ]
+        };
         let mut layers = Vec::new();
         for layer in &model.layers {
-            let weights = &layer.prefill;
-            layers.push([
-                constant(&gemm(
-                    &weights.qkv,
-                    layer.bias.is_some(),
-                    hidden_width,
-                    qkv_dim,
-                    PREFILL_BATCH * qkv_dim,
-                ))?,
-                constant(&gemm(
-                    &weights.o,
-                    false,
-                    q_dim,
-                    hidden,
-                    PREFILL_BATCH * hidden,
-                ))?,
-                constant(&gemm(
-                    &weights.gate_up,
-                    false,
-                    hidden_width,
-                    2 * inner,
-                    PREFILL_BATCH * 2 * inner,
-                ))?,
-                constant(&gemm(
-                    &weights.down,
-                    false,
-                    inner_width,
-                    hidden,
-                    PREFILL_BATCH * hidden,
-                ))?,
-            ]);
+            let bias = layer.bias.is_some();
+            layers.push(match &layer.projections {
+                Projections::Int8 {
+                    prefill: weights, ..
+                } => [
+                    constant(&gemm(
+                        &weights.qkv,
+                        bias,
+                        hidden_width,
+                        qkv_dim,
+                        PREFILL_BATCH * qkv_dim,
+                    ))?,
+                    constant(&gemm(
+                        &weights.o,
+                        false,
+                        q_dim,
+                        hidden,
+                        PREFILL_BATCH * hidden,
+                    ))?,
+                    constant(&gemm(
+                        &weights.gate_up,
+                        false,
+                        hidden_width,
+                        2 * inner,
+                        PREFILL_BATCH * 2 * inner,
+                    ))?,
+                    constant(&gemm(
+                        &weights.down,
+                        false,
+                        inner_width,
+                        hidden,
+                        PREFILL_BATCH * hidden,
+                    ))?,
+                ],
+                Projections::Dense {
+                    qkv,
+                    o,
+                    gate_up,
+                    down,
+                } => [
+                    constant(&dense(qkv, bias, hidden, qkv_dim, PREFILL_BATCH * qkv_dim))?,
+                    constant(&dense(o, false, q_dim, hidden, PREFILL_BATCH * hidden))?,
+                    // SwiGLU 的输出写在 gate_up 缓冲区里，每个 token 一行 intermediate 个。
+                    constant(&dense(gate_up, false, hidden, inner, PREFILL_BATCH * inner))?,
+                    constant(&dense(down, false, inner, hidden, PREFILL_BATCH * hidden))?,
+                ],
+            });
         }
         let token_groups = tokens.div_ceil(16) as u32;
         let rows = tokens as u32;
@@ -1259,16 +1662,18 @@ impl Prefill {
                 Table::Bf16(_) => (hidden / 2).div_ceil(256),
                 _ => hidden.div_ceil(256),
             } as u32;
+            let embed_params = &scratch.params[scratch.indices.embed];
             match &model.embedding {
-                Table::Bf16(table) | Table::F32(table) => dispatch(
+                Table::Bf16(table) => dispatch(
                     Stage::Embed,
                     &pipelines.embed,
-                    &[
-                        table,
-                        &self.state,
-                        step,
-                        &scratch.params[scratch.indices.embed],
-                    ],
+                    &[table, &self.state, step, embed_params],
+                    [embed_groups, rows, 1],
+                )?,
+                Table::F32(table) => dispatch(
+                    Stage::Embed,
+                    &pipelines.embed,
+                    &[&table.weights, &self.state, step, embed_params],
                     [embed_groups, rows, 1],
                 )?,
                 Table::Int8(matrix) => dispatch(
@@ -1279,60 +1684,114 @@ impl Prefill {
                         &matrix.descales,
                         &self.state,
                         step,
-                        &scratch.params[scratch.indices.embed],
+                        embed_params,
                     ],
                     [embed_groups, rows, 1],
                 )?,
             }
             let activation = [&self.values, &self.sums, &self.scales];
+            // INT8：每个 token 一行的激活（码、每块码之和、还原系数）× 每个线程一行的权重。
+            let gemm = |dispatch: &mut Dispatch<'_>,
+                        stage: Stage,
+                        pipeline: &Pipeline,
+                        matrix: &RowsMatrix,
+                        output: &Buffer,
+                        bias: &Buffer,
+                        params: usize| {
+                dispatch(
+                    stage,
+                    pipeline,
+                    &[
+                        &matrix.codes,
+                        &matrix.descales,
+                        activation[0],
+                        activation[1],
+                        activation[2],
+                        output,
+                        bias,
+                        p(params),
+                    ],
+                    [matrix.groups(), token_groups, 1],
+                )
+            };
+            // INT8：RMSNorm 后量化。
+            let norm_rows = |dispatch: &mut Dispatch<'_>, stage: Stage, weight: &Buffer| {
+                dispatch(
+                    stage,
+                    &pipelines.int8().norm_rows,
+                    &[
+                        &self.state,
+                        weight,
+                        activation[0],
+                        activation[1],
+                        activation[2],
+                        p(norm),
+                    ],
+                    [1, rows, 1],
+                )
+            };
+            // f32：组 (16 个 token, 16 行)，读 decode 用的同一份权重。
+            let dense = |dispatch: &mut Dispatch<'_>,
+                         stage: Stage,
+                         pipeline: &Pipeline,
+                         matrix: &Dense,
+                         input: &Buffer,
+                         output: &Buffer,
+                         bias: &Buffer,
+                         params: usize| {
+                dispatch(
+                    stage,
+                    pipeline,
+                    &[&matrix.weights, input, output, bias, p(params)],
+                    [token_groups, matrix.groups(), 1],
+                )
+            };
+            // f32：每个 token 的 RMSNorm，state → values（每行 hidden 个）。
+            let norm_dense = |dispatch: &mut Dispatch<'_>, stage: Stage, weight: &Buffer| {
+                dispatch(
+                    stage,
+                    &pipelines.rms_norm,
+                    &[
+                        &self.state,
+                        weight,
+                        &self.values,
+                        &scratch.params[scratch.indices.norm],
+                    ],
+                    [1, rows, 1],
+                )
+            };
             for ((layer, cache), index) in model.layers.iter().zip(&scratch.caches).zip(&layers) {
-                let weights = &layer.prefill;
-                let gemm = |dispatch: &mut Dispatch<'_>,
-                            stage: Stage,
-                            pipeline: &Pipeline,
-                            matrix: &RowsMatrix,
-                            output: &Buffer,
-                            bias: &Buffer,
-                            params: usize| {
-                    dispatch(
-                        stage,
-                        pipeline,
-                        &[
-                            &matrix.codes,
-                            &matrix.descales,
-                            activation[0],
-                            activation[1],
-                            activation[2],
-                            output,
-                            bias,
-                            p(params),
-                        ],
-                        [matrix.groups(), token_groups, 1],
-                    )
-                };
                 if !layer.attention_skipped {
-                    dispatch(
-                        Stage::Qkv,
-                        &pipelines.norm_rows,
-                        &[
-                            &self.state,
-                            &layer.attn_norm,
-                            activation[0],
-                            activation[1],
-                            activation[2],
-                            p(norm),
-                        ],
-                        [1, rows, 1],
-                    )?;
-                    gemm(
-                        &mut dispatch,
-                        Stage::Qkv,
-                        &pipelines.gemm,
-                        &weights.qkv,
-                        &self.qkv,
-                        layer.bias.as_ref().unwrap_or(dummy),
-                        index[0],
-                    )?;
+                    let bias = layer.bias.as_ref().unwrap_or(dummy);
+                    match &layer.projections {
+                        Projections::Int8 {
+                            prefill: weights, ..
+                        } => {
+                            norm_rows(&mut dispatch, Stage::Qkv, &layer.attn_norm)?;
+                            gemm(
+                                &mut dispatch,
+                                Stage::Qkv,
+                                &pipelines.int8().gemm,
+                                &weights.qkv,
+                                &self.qkv,
+                                bias,
+                                index[0],
+                            )?;
+                        }
+                        Projections::Dense { qkv, .. } => {
+                            norm_dense(&mut dispatch, Stage::Qkv, &layer.attn_norm)?;
+                            dense(
+                                &mut dispatch,
+                                Stage::Qkv,
+                                &pipelines.dense().gemm,
+                                qkv,
+                                &self.values,
+                                &self.qkv,
+                                bias,
+                                index[0],
+                            )?;
+                        }
+                    }
                     dispatch(
                         Stage::Rope,
                         &pipelines.rope,
@@ -1359,74 +1818,121 @@ impl Prefill {
                         ],
                         [chunks as u32, heads as u32, rows],
                     )?;
-                    dispatch(
-                        Stage::Output,
-                        &pipelines.finish_rows,
-                        &[
-                            &self.partials,
-                            step,
-                            activation[0],
-                            activation[1],
-                            activation[2],
-                            p(finish),
-                        ],
-                        [heads as u32, rows, 1],
-                    )?;
-                    gemm(
-                        &mut dispatch,
-                        Stage::Output,
-                        &pipelines.gemm_add,
-                        &weights.o,
-                        &self.state,
-                        dummy,
-                        index[1],
-                    )?;
+                    match &layer.projections {
+                        Projections::Int8 {
+                            prefill: weights, ..
+                        } => {
+                            dispatch(
+                                Stage::Output,
+                                &pipelines.int8().finish_rows,
+                                &[
+                                    &self.partials,
+                                    step,
+                                    activation[0],
+                                    activation[1],
+                                    activation[2],
+                                    p(finish),
+                                ],
+                                [heads as u32, rows, 1],
+                            )?;
+                            gemm(
+                                &mut dispatch,
+                                Stage::Output,
+                                &pipelines.int8().gemm_add,
+                                &weights.o,
+                                &self.state,
+                                dummy,
+                                index[1],
+                            )?;
+                        }
+                        Projections::Dense { o, .. } => {
+                            // 合并后的注意力输出写到 values（每行 q_dim 个）。
+                            dispatch(
+                                Stage::Output,
+                                &pipelines.dense().merge,
+                                &[
+                                    &self.partials,
+                                    step,
+                                    &self.values,
+                                    &scratch.params[scratch.indices.merge],
+                                ],
+                                [heads as u32, rows, 1],
+                            )?;
+                            dense(
+                                &mut dispatch,
+                                Stage::Output,
+                                &pipelines.dense().gemm_add,
+                                o,
+                                &self.values,
+                                &self.state,
+                                dummy,
+                                index[1],
+                            )?;
+                        }
+                    }
                 }
                 if !layer.mlp_skipped {
-                    dispatch(
-                        Stage::GateUp,
-                        &pipelines.norm_rows,
-                        &[
-                            &self.state,
-                            &layer.ffn_norm,
-                            activation[0],
-                            activation[1],
-                            activation[2],
-                            p(norm),
-                        ],
-                        [1, rows, 1],
-                    )?;
-                    gemm(
-                        &mut dispatch,
-                        Stage::GateUp,
-                        &pipelines.gemm,
-                        &weights.gate_up,
-                        &self.gate_up,
-                        dummy,
-                        index[2],
-                    )?;
-                    dispatch(
-                        Stage::Down,
-                        &pipelines.swiglu_rows,
-                        &[
-                            &self.gate_up,
-                            dummy,
-                            activation[0],
-                            activation[1],
-                            activation[2],
-                            p(swiglu),
-                        ],
-                        [inner.div_ceil(64) as u32, rows, 1],
-                    )?;
-                    gemm(
-                        &mut dispatch,
-                        Stage::Down,
-                        &pipelines.gemm_add,
-                        &weights.down,
-                        &self.state,
-                        dummy,
-                        index[3],
-                    )?;
+                    match &layer.projections {
+                        Projections::Int8 {
+                            prefill: weights, ..
+                        } => {
+                            norm_rows(&mut dispatch, Stage::GateUp, &layer.ffn_norm)?;
+                            gemm(
+                                &mut dispatch,
+                                Stage::GateUp,
+                                &pipelines.int8().gemm,
+                                &weights.gate_up,
+                                &self.gate_up,
+                                dummy,
+                                index[2],
+                            )?;
+                            dispatch(
+                                Stage::Down,
+                                &pipelines.int8().swiglu_rows,
+                                &[
+                                    &self.gate_up,
+                                    dummy,
+                                    activation[0],
+                                    activation[1],
+                                    activation[2],
+                                    p(swiglu),
+                                ],
+                                [inner.div_ceil(64) as u32, rows, 1],
+                            )?;
+                            gemm(
+                                &mut dispatch,
+                                Stage::Down,
+                                &pipelines.int8().gemm_add,
+                                &weights.down,
+                                &self.state,
+                                dummy,
+                                index[3],
+                            )?;
+                        }
+                        Projections::Dense { gate_up, down, .. } => {
+                            norm_dense(&mut dispatch, Stage::GateUp, &layer.ffn_norm)?;
+                            dense(
+                                &mut dispatch,
+                                Stage::GateUp,
+                                &pipelines.dense().gemm_swiglu,
+                                gate_up,
+                                &self.values,
+                                &self.gate_up,
+                                dummy,
+                                index[2],
+                            )?;
+                            dense(
+                                &mut dispatch,
+                                Stage::Down,
+                                &pipelines.dense().gemm_add,
+                                down,
+                                &self.gate_up,
+                                &self.state,
+                                dummy,
+                                index[3],
+                            )?;
+                        }
+                    }
                 }
             }
             // 最后一个 token 的 state 交给 LM Head（decode 的 state）。

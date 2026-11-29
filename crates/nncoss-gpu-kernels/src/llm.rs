@@ -12,7 +12,7 @@
 
 use crate::gpu::{
     F32Buffer, SharedF32, SharedU32, U32Buffer, U32x4Buffer, barrier, from_bits, group_id,
-    local_id, sqrt, thread_id, to_i32, unpack_half,
+    local_id, sqrt, thread_id, to_bits, to_i32, unpack_half,
 };
 use crate::math::{abs, exp, f32_to_f16, max, min, round_away, silu};
 
@@ -111,8 +111,9 @@ pub extern "C" fn embed_bf16() {
     }
 }
 
-/// state = f32 词嵌入的第 token 行。每组 256 个线程。
-/// 缓冲区：0 表（f32），1 state，2 step，3 参数 [hidden]。
+/// state = f32 词嵌入的第 token 行。表为 f32 矩阵的分块布局（见 `dense` 模块，LM Head 也读它）：
+/// 每 16 行一组，每步 16 行 × 16 列连续。每组 256 个线程。
+/// 缓冲区：0 表（f32），1 state，2 step，3 参数 [hidden]。hidden 是 16 的倍数。
 #[unsafe(no_mangle)]
 pub extern "C" fn embed_f32() {
     let (table, state, step, params) = (
@@ -125,10 +126,9 @@ pub extern "C" fn embed_f32() {
     let hidden = params.get(0);
     let token = group_id(1);
     if index < hidden {
-        state.set(
-            token * hidden + index,
-            table.get(step.get(1 + token) * hidden + index),
-        );
+        let row = step.get(1 + token);
+        let at = (((row / 16) * (hidden / 16) + index / 16) * 16 + row % 16) * 16 + index % 16;
+        state.set(token * hidden + index, table.get(at));
     }
 }
 
@@ -261,7 +261,8 @@ pub(crate) fn sum_squares<const SIZE: u32>(
 }
 
 /// RMSNorm（CPU `rms_norm_into`）：scale = 1 / sqrt(平方和 / n + eps)，输出 (x × scale) × weight。
-/// 一个工作组，256 个线程，n ≤ 8192。缓冲区：0 输入，1 权重，2 输出，3 参数 [n, eps 的位]。
+/// 组 (1, token)：每个 token 一个工作组（decode 只有第 0 个），输入与输出每个 token 一行 n 个。
+/// 256 个线程，n ≤ 8192。缓冲区：0 输入，1 权重，2 输出，3 参数 [n, eps 的位]。
 #[unsafe(no_mangle)]
 pub extern "C" fn rms_norm() {
     let (input, weight, output, params) = (
@@ -273,16 +274,20 @@ pub extern "C" fn rms_norm() {
     let values = Staging {};
     let local = local_id(0);
     let (n, epsilon) = (params.get(0), from_bits(params.get(1)));
+    let row = group_id(1) * n;
     let mut index = local;
     while index < n {
-        values.set(padded(index), input.get(index));
+        values.set(padded(index), input.get(row + index));
         index += 256;
     }
     barrier();
     let scale = 1.0 / sqrt(sum_squares(values, Lanes {}, n) / n as f32 + epsilon);
     let mut index = local;
     while index < n {
-        output.set(index, values.get(padded(index)) * scale * weight.get(index));
+        output.set(
+            row + index,
+            values.get(padded(index)) * scale * weight.get(index),
+        );
         index += 256;
     }
 }
@@ -891,7 +896,8 @@ type HeadLanes = SharedF32<8, 8>;
 /// 每组一个头：先是 heads 个 Q 头，再是 kv_heads 个 K 头，最后 kv_heads 个 V 头。每组 128 个线程。
 ///
 /// Q、K：可选的逐头 RMSNorm（CPU `rms_norm_heads`，8 路平方和），再按 RoPE 表旋转
-/// （CPU `apply_rope_table`）；Q 写回 qkv，K 转成 f16 写入缓存。V 只转成 f16 写入缓存。
+/// （CPU `apply_rope_table`）；Q 写回 qkv，K 写入缓存。V 只写入缓存。f16 缓存（INT8 模型）
+/// 两个 f16 打包成一个 u32，f32 缓存（f32 模型）每个 u32 存一个 f32 的位。
 /// 缓冲区：0 qkv（f32：Q、K、V 依次排列），1 范数权重（q_norm 后接 k_norm），
 /// 2 RoPE 表（[位置][head_dim/2] 个 (sin, cos)），3 KV 缓存（u32：K 在前，V 从 v_offset 个 u32 起），
 /// 4 step，5 参数 [heads, kv_heads, head_dim, 容量, qk_norm, rope_mode（0 前后两半，1 相邻两个），
@@ -901,6 +907,17 @@ type HeadLanes = SharedF32<8, 8>;
 /// 指针的 phi，Vulkan 的 SPIR-V 不允许。
 #[unsafe(no_mangle)]
 pub extern "C" fn qk_rope_cache() {
+    qk_rope_cache_with::<false>();
+}
+
+/// f32 缓存的 [`qk_rope_cache`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn qk_rope_cache_f32() {
+    qk_rope_cache_with::<true>();
+}
+
+#[inline(always)]
+fn qk_rope_cache_with<const F32: bool>() {
     let (qkv, norms, table) = (F32Buffer::<0>, F32Buffer::<1>, F32Buffer::<2>);
     let (cache, step, params) = (U32Buffer::<3>, U32Buffer::<4>, U32Buffer::<5>);
     let values = Head {};
@@ -1002,6 +1019,15 @@ pub extern "C" fn qk_rope_cache() {
             qkv.set(start + d, values.get(d));
             d += 128;
         }
+    } else if F32 {
+        let mut d = local;
+        while d < head_dim {
+            cache.set(
+                cache_base + (kv_head * capacity + position) * head_dim + d,
+                to_bits(values.get(d)),
+            );
+            d += 128;
+        }
     } else {
         let mut word = local;
         while word < half {
@@ -1097,14 +1123,88 @@ fn key_dot(keys: U32x4Buffer<1>, query: Query, row: u32, head_dim: u32) -> f32 {
     )
 }
 
-/// V 第 position 行第 d 维（f16）。
+/// f32 缓存的 [`key_dot`]：16 字节是 4 个 f32，每次前进 16 维读 4 个 16 字节。
 #[inline(always)]
-fn value_at(values: U32Buffer<2>, base: u32, position: u32, half: u32, d: u32) -> f32 {
-    let word = values.get(base + position * half + d / 2);
-    if d % 2 == 0 {
-        unpack_half::<0>(word)
+fn key_dot_f32(keys: U32x4Buffer<1>, query: Query, row: u32, head_dim: u32) -> f32 {
+    let (mut l0, mut l1, mut l2, mut l3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut l4, mut l5, mut l6, mut l7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut h0, mut h1, mut h2, mut h3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut h4, mut h5, mut h6, mut h7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut offset = 0u32;
+    while offset < head_dim {
+        let unit = row + offset / 4;
+        let (a0, a1, a2, a3) = (
+            from_bits(keys.get::<0>(unit)),
+            from_bits(keys.get::<1>(unit)),
+            from_bits(keys.get::<2>(unit)),
+            from_bits(keys.get::<3>(unit)),
+        );
+        let (a4, a5, a6, a7) = (
+            from_bits(keys.get::<0>(unit + 1)),
+            from_bits(keys.get::<1>(unit + 1)),
+            from_bits(keys.get::<2>(unit + 1)),
+            from_bits(keys.get::<3>(unit + 1)),
+        );
+        let (b0, b1, b2, b3) = (
+            from_bits(keys.get::<0>(unit + 2)),
+            from_bits(keys.get::<1>(unit + 2)),
+            from_bits(keys.get::<2>(unit + 2)),
+            from_bits(keys.get::<3>(unit + 2)),
+        );
+        let (b4, b5, b6, b7) = (
+            from_bits(keys.get::<0>(unit + 3)),
+            from_bits(keys.get::<1>(unit + 3)),
+            from_bits(keys.get::<2>(unit + 3)),
+            from_bits(keys.get::<3>(unit + 3)),
+        );
+        l0 += query.get(offset) * a0;
+        l1 += query.get(offset + 1) * a1;
+        l2 += query.get(offset + 2) * a2;
+        l3 += query.get(offset + 3) * a3;
+        l4 += query.get(offset + 4) * a4;
+        l5 += query.get(offset + 5) * a5;
+        l6 += query.get(offset + 6) * a6;
+        l7 += query.get(offset + 7) * a7;
+        h0 += query.get(offset + 8) * b0;
+        h1 += query.get(offset + 9) * b1;
+        h2 += query.get(offset + 10) * b2;
+        h3 += query.get(offset + 11) * b3;
+        h4 += query.get(offset + 12) * b4;
+        h5 += query.get(offset + 13) * b5;
+        h6 += query.get(offset + 14) * b6;
+        h7 += query.get(offset + 15) * b7;
+        offset += 16;
+    }
+    sum_lanes(
+        l0 + h0,
+        l1 + h1,
+        l2 + h2,
+        l3 + h3,
+        l4 + h4,
+        l5 + h5,
+        l6 + h6,
+        l7 + h7,
+    )
+}
+
+/// V 第 position 行第 d 维。f16 缓存每行 head_dim / 2 个 u32，f32 缓存每行 head_dim 个。
+#[inline(always)]
+fn value_at<const F32: bool>(
+    values: U32Buffer<2>,
+    base: u32,
+    position: u32,
+    head_dim: u32,
+    d: u32,
+) -> f32 {
+    if F32 {
+        from_bits(values.get(base + position * head_dim + d))
     } else {
-        unpack_half::<1>(word)
+        let word = values.get(base + position * (head_dim / 2) + d / 2);
+        if d % 2 == 0 {
+            unpack_half::<0>(word)
+        } else {
+            unpack_half::<1>(word)
+        }
     }
 }
 
@@ -1120,6 +1220,17 @@ fn value_at(values: U32Buffer<2>, base: u32, position: u32, half: u32, d: u32) -
 /// head_dim 为 16 的倍数且不超过 256；每个 KV 头对应 group 个 Q 头。
 #[unsafe(no_mangle)]
 pub extern "C" fn attention() {
+    attention_with::<false>();
+}
+
+/// f32 缓存的 [`attention`]（CPU `chunk_blocked_f32`，与 f16 缓存的运算顺序相同）。
+#[unsafe(no_mangle)]
+pub extern "C" fn attention_f32() {
+    attention_with::<true>();
+}
+
+#[inline(always)]
+fn attention_with<const F32: bool>() {
     let (qkv, keys, values, partials) = (
         F32Buffer::<0>,
         U32x4Buffer::<1>,
@@ -1156,17 +1267,18 @@ pub extern "C" fn attention() {
         d += 128;
     }
     barrier();
-    // 分数：每个线程两个位置。
-    let vectors = head_dim / 8;
+    // 分数：每个线程两个位置。K 的一行是 head_dim / 8（f16）或 head_dim / 4（f32）个 16 字节。
+    let vectors = if F32 { head_dim / 4 } else { head_dim / 8 };
     let mut candidate = f32::NEG_INFINITY;
     let mut j = local;
     while j < length {
-        let score = key_dot(
-            keys,
-            query,
-            (kv_head * capacity + begin + j) * vectors,
-            head_dim,
-        ) * scale;
+        let row = (kv_head * capacity + begin + j) * vectors;
+        let dot = if F32 {
+            key_dot_f32(keys, query, row, head_dim)
+        } else {
+            key_dot(keys, query, row, head_dim)
+        };
+        let score = dot * scale;
         probabilities.set(j, score);
         candidate = max(candidate, score);
         j += 128;
@@ -1223,8 +1335,8 @@ pub extern "C" fn attention() {
         rest += 1;
     }
     // 输出：第 d 维依次累加 权重 × V[d]。
-    let half = head_dim / 2;
-    let base = v_offset + (kv_head * capacity + begin) * half;
+    let row_words = if F32 { head_dim } else { head_dim / 2 };
+    let base = v_offset + (kv_head * capacity + begin) * row_words;
     let width = head_dim + 2;
     let slot = ((token * chunks + chunk) * heads + head) * width;
     let mut d = local;
@@ -1233,16 +1345,16 @@ pub extern "C" fn attention() {
         let mut j = 0u32;
         while j + 8 <= length {
             let (v0, v1, v2, v3) = (
-                value_at(values, base, j, half, d),
-                value_at(values, base, j + 1, half, d),
-                value_at(values, base, j + 2, half, d),
-                value_at(values, base, j + 3, half, d),
+                value_at::<F32>(values, base, j, head_dim, d),
+                value_at::<F32>(values, base, j + 1, head_dim, d),
+                value_at::<F32>(values, base, j + 2, head_dim, d),
+                value_at::<F32>(values, base, j + 3, head_dim, d),
             );
             let (v4, v5, v6, v7) = (
-                value_at(values, base, j + 4, half, d),
-                value_at(values, base, j + 5, half, d),
-                value_at(values, base, j + 6, half, d),
-                value_at(values, base, j + 7, half, d),
+                value_at::<F32>(values, base, j + 4, head_dim, d),
+                value_at::<F32>(values, base, j + 5, head_dim, d),
+                value_at::<F32>(values, base, j + 6, head_dim, d),
+                value_at::<F32>(values, base, j + 7, head_dim, d),
             );
             sum += probabilities.get(j) * v0;
             sum += probabilities.get(j + 1) * v1;
@@ -1255,7 +1367,7 @@ pub extern "C" fn attention() {
             j += 8;
         }
         while j < length {
-            sum += probabilities.get(j) * value_at(values, base, j, half, d);
+            sum += probabilities.get(j) * value_at::<F32>(values, base, j, head_dim, d);
             j += 1;
         }
         // 空段（count ≤ begin）也写出：合并时只读用到的段。

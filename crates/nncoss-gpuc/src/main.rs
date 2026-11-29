@@ -1,7 +1,11 @@
 //! 命令行：
 //!
 //! - `nncoss-gpuc kernel <rustc 的 .ll> <内核名> <每组线程数> <输出.ll>`：opt 之前的改写；
-//! - `nncoss-gpuc shared <opt 之后的 .ll> <输出.ll>`：opt 之后改写共享内存访问。
+//! - `nncoss-gpuc shared <opt 之后的 .ll> <输出.ll>`：opt 之后改写共享内存访问；
+//! - `nncoss-gpuc merges <llc 输出的 .spv> <输出.spv>`：把合并指令移到分支之前。
+//!
+//! `nncoss_gpuc::forbid_contraction` 给浮点乘、加、减加上 NoContraction，由 nncoss-gpu 在运行时按设备决定
+//! 是否使用（见 docs/gpu.md）。
 //!
 //! 完整流程见 tools/build_gpu_kernels.py。
 
@@ -19,7 +23,21 @@ fn run(arguments: &[String]) -> Result<(), String> {
             write(output, nncoss_gpuc::lower_kernel(&read(input)?, kernel, threads)?)
         }
         [command, input, output] if command == "shared" => write(output, nncoss_gpuc::lower_shared(&read(input)?)?),
-        _ => Err("用法：nncoss-gpuc kernel <输入.ll> <内核名> <每组线程数> <输出.ll>\n      nncoss-gpuc shared <输入.ll> <输出.ll>".into()),
+        [command, input, output] if command == "merges" => {
+            let bytes = std::fs::read(input).map_err(|error| format!("读取 {input}：{error}"))?;
+            let words: Vec<u32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| u32::from_le_bytes(*chunk))
+                .collect();
+            let fixed: Vec<u8> = nncoss_gpuc::fix_merges(&words)?
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect();
+            std::fs::write(output, fixed).map_err(|error| format!("写入 {output}：{error}"))
+        }
+        _ => Err("用法：nncoss-gpuc kernel <输入.ll> <内核名> <每组线程数> <输出.ll>\n      nncoss-gpuc shared <输入.ll> <输出.ll>\n      nncoss-gpuc merges <输入.spv> <输出.spv>".into()),
     }
 }
 

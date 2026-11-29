@@ -34,16 +34,17 @@
 
 本地执行完整 LLM 验收需先安装 Rust 的 `wasm32-unknown-unknown` 目标，构建两个发布产物，并在 Python 环境安装对应版本的 `wasmtime`。真实模型导出工具另需 `torch` 与 `safetensors`，默认 CI 不下载公开模型；tiny decoder 对拍通过不代表任何具体公开模型已经完成数值或性能验收。`bench` 示例与 `tools/bench_wasm_llm.py` 仅用于本地记录基线，不属于 CI 检查。`tools/check_real_llm.py` 以分块加载对拍本地导出的 Qwen3-0.6B f32 模型（约 2.4 GB，获取方法见[模型说明](models.md)），同样只在本地执行；模型文件不入库，CI 无法运行该检查，其结果不构成 GitHub 验收。
 
-## GPU 原型检查
+## GPU 检查
 
-`gpu-acceptance` 检查 [GPU 原型](gpu.md)：
+`gpu-acceptance` 检查 [GPU](gpu.md) 推理：
 
 - `python3 tools/build_gpu_kernels.py --check`：入库的 SPIR-V 与内核源码、`nncoss-gpuc` 改写代码的哈希一致。CI 没有安装 LLVM 23，不重新编译内核；改动内核后需在本地运行该脚本重新生成。
-- `cargo fmt --all --check`，以及 `cargo clippy -p nncoss-gpu -p nncoss-gpuc -p nncoss-gpu-kernels --all-targets -- -D warnings`；内核 crate 另在 `wasm32-unknown-unknown` 目标上执行 Clippy。
-- `cargo test -p nncoss-gpuc`：在固定的 IR 夹具上检查入口属性、缓冲区类型推断、共享内存改写与非法内核的拒绝。
-- 安装 Mesa 的 lavapipe 后，以 `NNCOSS_GPU_REQUIRED=1` 运行 `cargo test -p nncoss-gpu --release`：`vector_add` 与 CPU 逐位一致，`q8_matvec` 与按相同顺序计算的 CPU 参考相符，非法形状被拒绝。没有 Vulkan 设备时测试失败而不是跳过。
+- `cargo fmt --all --check`，以及 `cargo clippy -p nncoss-gpu -p nncoss-gpuc -p nncoss-gpu-kernels --all-targets -- -D warnings`；内核 crate 另在 `wasm32-unknown-unknown` 目标上执行 Clippy，nncoss-llm 另带 `synthetic` 特性执行 Clippy。
+- `cargo test -p nncoss-gpuc`：在固定的 IR 夹具与 SPIR-V 片段上检查入口属性、缓冲区类型推断、共享内存改写、load／store 改回元素类型、NaN 判断、合并指令的移动、NoContraction 修饰与非法内核的拒绝。
+- 安装 Mesa 的 lavapipe 后，以 `NNCOSS_GPU_REQUIRED=1` 运行 `cargo test -p nncoss-gpu --release`：除法、开方、取整、f16 转换与 max 在设备上与 CPU 逐位相同（不计次正规数）；`vector_add`、单独的 INT8 矩阵乘向量；合成模型上 GPU 的 decode 与批量 prefill 在每一步都与 nncoss-llm 的 CPU 推理一致，覆盖两种块长、三种嵌入、共享与不共享的 LM Head、偏置、QK 归一化、两种 RoPE、不同的 GQA 分组与跨段的注意力；不支持的模型被拒绝。没有 Vulkan 设备时测试失败而不是跳过。
+- “一致”在 `Gpu::bit_exact()` 为真的设备上是逐位相同，否则是最大误差不超过最大 logit 的 5%。lavapipe 会合并乘加，`Gpu::new` 检测到后给内核加上 NoContraction，之后是逐位相同的设备，CI 中逐位比较；exp 与 SiLU 不比较非有限输入（lavapipe 把 `x × 0` 当作 0）。lavapipe 在调用线程上编译着色器，测试以 `RUST_MIN_STACK=33554432` 运行。
 
-lavapipe 在 CPU 上执行 Vulkan，只验证 SPIR-V 与主机代码的正确性；真实 GPU 上的结果与速度只在本地测量，见 [GPU 原型](gpu.md#已验证的范围)。
+lavapipe 在 CPU 上执行 Vulkan，只验证 SPIR-V 与主机代码；真实 GPU 上的结果与速度只在本地测量。
 
 ## GitHub 合并门禁
 

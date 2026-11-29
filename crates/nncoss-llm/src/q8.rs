@@ -122,6 +122,22 @@ impl Q8Matrix {
         self.block
     }
 
+    /// 还原成文件中的行主序布局：rows × width 个码与 rows × blocks 个还原系数。
+    pub(crate) fn row_major(&self) -> (Vec<i8>, Vec<f32>) {
+        let mut codes = vec![0_i8; self.rows * self.width];
+        let mut descales = vec![0.0_f32; self.rows * self.blocks];
+        for row in 0..self.rows {
+            for step in 0..self.width / STEP {
+                let start = row * self.width + step * STEP;
+                codes[start..start + STEP].copy_from_slice(self.step_codes(row, step));
+            }
+            for index in 0..self.blocks {
+                descales[row * self.blocks + index] = self.descale(row, index);
+            }
+        }
+        (codes, descales)
+    }
+
     pub(crate) fn descale(&self, row: usize, block: usize) -> f32 {
         self.descales[((row / PANEL_ROWS) * self.blocks + block) * PANEL_ROWS + row % PANEL_ROWS]
     }
@@ -467,7 +483,7 @@ impl Activation8 {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "synthetic"))]
 pub(crate) mod test_support {
     use super::*;
 

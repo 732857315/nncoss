@@ -1,0 +1,881 @@
+//! Vulkan 设备、缓冲区、计算管线与预先录制的命令缓冲。
+
+use std::ffi::{CStr, CString};
+use std::sync::Arc;
+use std::time::Instant;
+
+use ash::vk;
+
+use crate::{Error, Kernel, Result};
+
+fn error(context: &str, result: vk::Result) -> Error {
+    Error(format!("{context}：{result}"))
+}
+
+/// 选择哪一块 GPU。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preference {
+    /// 独立显卡（显存带宽高），没有时用第一块。
+    Discrete,
+    /// 集成显卡。
+    Integrated,
+}
+
+pub(crate) struct Device {
+    instance: &'static ash::Instance,
+    physical: vk::PhysicalDevice,
+    device: ash::Device,
+    queue: vk::Queue,
+    family: u32,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_device(None);
+        }
+    }
+}
+
+/// 整个进程共用一个 Vulkan 实例，建立后不销毁：销毁实例时 Vulkan loader 可能卸载驱动的动态库，
+/// 而驱动的后台线程（如 lavapipe）还在运行，进程会崩溃。
+struct Vulkan {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+}
+
+static VULKAN: std::sync::OnceLock<std::result::Result<Vulkan, String>> =
+    std::sync::OnceLock::new();
+
+fn vulkan() -> Result<&'static Vulkan> {
+    VULKAN
+        .get_or_init(|| unsafe { create_instance() })
+        .as_ref()
+        .map_err(|message| Error(message.clone()))
+}
+
+unsafe fn create_instance() -> std::result::Result<Vulkan, String> {
+    unsafe {
+        let entry = ash::Entry::load().map_err(|error| format!("加载 Vulkan：{error}"))?;
+        let available = entry
+            .enumerate_instance_extension_properties(None)
+            .map_err(|e| format!("列出实例扩展：{e}"))?;
+        let has = |name: &CStr| {
+            available
+                .iter()
+                .any(|property| property.extension_name_as_c_str() == Ok(name))
+        };
+        // MoltenVK 等“可移植”实现只在请求了 portability enumeration 后才会被列出。
+        let mut extensions = Vec::new();
+        let mut flags = vk::InstanceCreateFlags::empty();
+        if has(ash::khr::portability_enumeration::NAME) {
+            extensions.push(ash::khr::portability_enumeration::NAME.as_ptr());
+            flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+        }
+        // MoltenVK 默认按需打开 Metal 的快速数学，除法与开方不再正确舍入；经 VK_EXT_layer_settings
+        // 关掉它（与环境变量 MVK_CONFIG_FAST_MATH_ENABLED=0 相同）。
+        let never = 0u32.to_le_bytes();
+        let mut fast_math = vk::LayerSettingEXT::default()
+            .layer_name(c"MoltenVK")
+            .setting_name(c"MVK_CONFIG_FAST_MATH_ENABLED")
+            .ty(vk::LayerSettingTypeEXT::UINT32)
+            .values(&never);
+        // ash 的 values 按字节数设置个数，这里是一个 u32。
+        fast_math.value_count = 1;
+        let settings = [fast_math];
+        let mut layer_settings = vk::LayerSettingsCreateInfoEXT::default().settings(&settings);
+        let has_settings = has(ash::ext::layer_settings::NAME);
+        if has_settings {
+            extensions.push(ash::ext::layer_settings::NAME.as_ptr());
+        }
+        let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let mut create = vk::InstanceCreateInfo::default()
+            .application_info(&application)
+            .enabled_extension_names(&extensions)
+            .flags(flags);
+        if has_settings {
+            create = create.push_next(&mut layer_settings);
+        }
+        let instance = entry
+            .create_instance(&create, None)
+            .map_err(|e| format!("创建 Vulkan 实例：{e}"))?;
+        Ok(Vulkan {
+            _entry: entry,
+            instance,
+        })
+    }
+}
+
+/// 一块 GPU 与它的计算队列。克隆共享同一个设备。
+#[derive(Clone)]
+pub struct Gpu {
+    device: Arc<Device>,
+    name: String,
+    /// 设备会把乘与加合并成一次舍入的乘加：创建管线前给内核加上 NoContraction。
+    exact: bool,
+    /// 加上 NoContraction 之后，乘加与 exp 等运算与 CPU 逐位相同。
+    bit_exact: bool,
+}
+
+/// GPU 可以访问的缓冲区：显存中的，或主机可见并常驻映射的（[`Gpu::host_buffer`]）。
+pub struct Buffer {
+    device: Arc<Device>,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    bytes: usize,
+    mapped: *mut u8,
+}
+
+// 映射的指针只在 &mut self／&self 的方法里使用，与 Vulkan 句柄一样可以跨线程移动。
+unsafe impl Send for Buffer {}
+unsafe impl Sync for Buffer {}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mapped.is_null() {
+                self.device.device.unmap_memory(self.memory);
+            }
+            self.device.device.destroy_buffer(self.buffer, None);
+            self.device.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+impl Buffer {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// 写入主机可见的缓冲区。GPU 正在使用时不能调用。
+    pub fn write(&self, offset: usize, data: &[u8]) {
+        assert!(!self.mapped.is_null(), "只能写主机可见的缓冲区");
+        assert!(offset + data.len() <= self.bytes, "写入越界");
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.mapped.add(offset), data.len())
+        };
+    }
+
+    /// 读取主机可见的缓冲区。GPU 正在使用时不能调用。
+    pub fn read(&self, offset: usize, data: &mut [u8]) {
+        assert!(!self.mapped.is_null(), "只能读主机可见的缓冲区");
+        assert!(offset + data.len() <= self.bytes, "读取越界");
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.mapped.add(offset), data.as_mut_ptr(), data.len())
+        };
+    }
+}
+
+/// 创建好的计算管线。
+pub struct Pipeline {
+    device: Arc<Device>,
+    module: vk::ShaderModule,
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    bindings: usize,
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        unsafe {
+            let device = &self.device.device;
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+            device.destroy_shader_module(self.module, None);
+        }
+    }
+}
+
+impl Pipeline {
+    pub fn bindings(&self) -> usize {
+        self.bindings
+    }
+}
+
+/// 录制好的一串命令，可以反复提交。引用的缓冲区与管线必须比它活得久。
+pub struct Recording {
+    device: Arc<Device>,
+    pool: vk::CommandPool,
+    command: vk::CommandBuffer,
+    descriptors: vk::DescriptorPool,
+    fence: vk::Fence,
+    dispatches: usize,
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        unsafe {
+            let device = &self.device.device;
+            let _ = device.wait_for_fences(&[self.fence], true, u64::MAX);
+            device.destroy_fence(self.fence, None);
+            device.destroy_descriptor_pool(self.descriptors, None);
+            device.destroy_command_pool(self.pool, None);
+        }
+    }
+}
+
+impl Recording {
+    /// 录制的调度次数。
+    pub fn dispatches(&self) -> usize {
+        self.dispatches
+    }
+}
+
+/// [`Gpu::record`] 中的录制器：每次调度之后自动加一道内存屏障。
+pub struct Recorder<'a> {
+    device: &'a ash::Device,
+    command: vk::CommandBuffer,
+    descriptors: vk::DescriptorPool,
+    dispatches: usize,
+    barriers: bool,
+}
+
+impl Recorder<'_> {
+    /// 用 `buffers` 作为绑定 0..n 调度 groups 个工作组。
+    pub fn dispatch(
+        &mut self,
+        pipeline: &Pipeline,
+        buffers: &[&Buffer],
+        groups: [u32; 3],
+    ) -> Result<()> {
+        assert_eq!(
+            buffers.len(),
+            pipeline.bindings,
+            "缓冲区个数与管线的绑定数不同"
+        );
+        unsafe {
+            let set_layouts = [pipeline.set_layout];
+            let set = self
+                .device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.descriptors)
+                        .set_layouts(&set_layouts),
+                )
+                .map_err(|e| error("分配描述符集", e))?[0];
+            let infos: Vec<[vk::DescriptorBufferInfo; 1]> = buffers
+                .iter()
+                .map(|buffer| {
+                    [vk::DescriptorBufferInfo::default()
+                        .buffer(buffer.buffer)
+                        .range(vk::WHOLE_SIZE)]
+                })
+                .collect();
+            let writes: Vec<_> = infos
+                .iter()
+                .enumerate()
+                .map(|(binding, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(info)
+                })
+                .collect();
+            self.device.update_descriptor_sets(&writes, &[]);
+            self.device.cmd_bind_pipeline(
+                self.command,
+                vk::PipelineBindPoint::COMPUTE,
+                pipeline.pipeline,
+            );
+            self.device.cmd_bind_descriptor_sets(
+                self.command,
+                vk::PipelineBindPoint::COMPUTE,
+                pipeline.layout,
+                0,
+                &[set],
+                &[],
+            );
+            self.device
+                .cmd_dispatch(self.command, groups[0], groups[1], groups[2]);
+            if self.barriers {
+                self.barrier();
+            }
+        }
+        self.dispatches += 1;
+        Ok(())
+    }
+
+    /// 与 [`Recorder::dispatch`] 相同，但之后不加内存屏障（只用于测量）。
+    pub fn dispatch_unordered(
+        &mut self,
+        pipeline: &Pipeline,
+        buffers: &[&Buffer],
+        groups: [u32; 3],
+    ) -> Result<()> {
+        let barrier = std::mem::replace(&mut self.barriers, false);
+        let result = self.dispatch(pipeline, buffers, groups);
+        self.barriers = barrier;
+        result
+    }
+
+    /// 复制 `bytes` 字节。
+    pub fn copy(&mut self, source: &Buffer, target: &Buffer, bytes: usize) {
+        self.copy_region(source, 0, target, 0, bytes);
+    }
+
+    /// 从 source 的第 source_offset 字节起复制 `bytes` 字节到 target 的第 target_offset 字节。
+    pub fn copy_region(
+        &mut self,
+        source: &Buffer,
+        source_offset: usize,
+        target: &Buffer,
+        target_offset: usize,
+        bytes: usize,
+    ) {
+        assert!(source_offset + bytes <= source.bytes && target_offset + bytes <= target.bytes);
+        unsafe {
+            self.device.cmd_copy_buffer(
+                self.command,
+                source.buffer,
+                target.buffer,
+                &[vk::BufferCopy::default()
+                    .src_offset(source_offset as u64)
+                    .dst_offset(target_offset as u64)
+                    .size(bytes as u64)],
+            );
+            self.barrier();
+        }
+    }
+
+    fn barrier(&self) {
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::HOST_READ,
+            );
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.command,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER
+                    | vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+        }
+    }
+}
+
+/// 每个描述符集最多的绑定数。
+const MAX_BINDINGS: u32 = 8;
+
+impl Gpu {
+    /// 加载 Vulkan 并打开一块 GPU。macOS 上需要 MoltenVK 与 Vulkan loader（见 docs/gpu.md）。
+    pub fn new(preference: Preference) -> Result<Gpu> {
+        unsafe {
+            let instance = &vulkan()?.instance;
+            let devices = instance
+                .enumerate_physical_devices()
+                .map_err(|e| error("列出 GPU", e))?;
+            let wanted = match preference {
+                Preference::Discrete => vk::PhysicalDeviceType::DISCRETE_GPU,
+                Preference::Integrated => vk::PhysicalDeviceType::INTEGRATED_GPU,
+            };
+            let Some(physical) = devices
+                .iter()
+                .copied()
+                .find(|device| {
+                    instance.get_physical_device_properties(*device).device_type == wanted
+                })
+                .or_else(|| devices.first().copied())
+            else {
+                return Err(Error("没有可用的 GPU".into()));
+            };
+            let properties = instance.get_physical_device_properties(physical);
+            let name = CStr::from_ptr(properties.device_name.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+            let Some(family) = instance
+                .get_physical_device_queue_family_properties(physical)
+                .iter()
+                .position(|family| family.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            else {
+                return Err(Error(format!("{name} 没有计算队列")));
+            };
+            let family = family as u32;
+            let device_extensions = instance
+                .enumerate_device_extension_properties(physical)
+                .map_err(|e| error("列出设备扩展", e))?;
+            let mut enabled = Vec::new();
+            if device_extensions.iter().any(|property| {
+                property.extension_name_as_c_str() == Ok(ash::khr::portability_subset::NAME)
+            }) {
+                enabled.push(ash::khr::portability_subset::NAME.as_ptr());
+            }
+            // LLVM 生成的 SPIR-V 声明了 Int8 能力，设备支持时打开对应的特性。
+            let mut supported = vk::PhysicalDeviceVulkan12Features::default();
+            let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported);
+            instance.get_physical_device_features2(physical, &mut query);
+            let mut features = vk::PhysicalDeviceVulkan12Features::default()
+                .shader_int8(supported.shader_int8 == vk::TRUE)
+                .storage_buffer8_bit_access(supported.storage_buffer8_bit_access == vk::TRUE);
+            let priorities = [1.0];
+            let queues = [vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(family)
+                .queue_priorities(&priorities)];
+            let device = instance
+                .create_device(
+                    physical,
+                    &vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&queues)
+                        .enabled_extension_names(&enabled)
+                        .push_next(&mut features),
+                    None,
+                )
+                .map_err(|e| error("创建逻辑设备", e))?;
+            let queue = device.get_device_queue(family, 0);
+            let mut gpu = Gpu {
+                device: Arc::new(Device {
+                    instance,
+                    physical,
+                    device,
+                    queue,
+                    family,
+                }),
+                name,
+                exact: false,
+                bit_exact: false,
+            };
+            gpu.exact = !gpu.probe()?;
+            gpu.bit_exact = gpu.probe()?;
+            Ok(gpu)
+        }
+    }
+
+    /// 在设备上核对浮点运算（用当前是否加 NoContraction 的设置）：除法与开方必须正确舍入，否则无法
+    /// 与 CPU 逐位相同，返回错误；返回乘加（a × b + a）与 nncoss-llm 的 exp 是否都与 CPU 逐位相同。
+    fn probe(&self) -> Result<bool> {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 8.0
+        };
+        let count = 4096usize;
+        let a: Vec<f32> = (0..count).map(|_| next()).collect();
+        let b: Vec<f32> = (0..count).map(|_| next() + 9.0).collect();
+        let buffers = [
+            self.upload(bytes_of(&a))?,
+            self.upload(bytes_of(&b))?,
+            self.buffer(count * 12 * 4)?,
+            self.upload(bytes_of(&[count as u32]))?,
+        ];
+        let pipeline = self.pipeline(crate::PROBE_MATH)?;
+        let references: Vec<&Buffer> = buffers.iter().collect();
+        self.dispatch(
+            &pipeline,
+            &references,
+            [(count as u32).div_ceil(64), 1, 1],
+            1,
+        )?;
+        let out = floats(&self.download(&buffers[2])?);
+        let mut same = true;
+        for index in 0..count {
+            let (x, y) = (a[index], b[index]);
+            let at = |slot: usize| out[index * 12 + slot].to_bits();
+            if at(0) != (x / y).to_bits() || at(1) != x.abs().sqrt().to_bits() {
+                return Err(Error(format!(
+                    "{} 的除法或开方不是正确舍入，无法与 CPU 逐位相同（macOS 上需关闭 MoltenVK 的快速数学）",
+                    self.name
+                )));
+            }
+            same &= at(10) == (x * y + x).to_bits();
+            same &= at(3) == nncoss_llm::export::exp(x).to_bits();
+        }
+        Ok(same)
+    }
+
+    /// 结果是否与 CPU 逐位相同：除法、开方正确舍入（`Gpu::new` 已核对），加上必要的 NoContraction
+    /// 之后乘加与 exp 也相同。不相同的设备上结果只是接近。
+    pub fn bit_exact(&self) -> bool {
+        self.bit_exact
+    }
+
+    /// 是否给内核加了 NoContraction（设备会合并乘加时）。
+    pub fn exact(&self) -> bool {
+        self.exact
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn allocate(&self, bytes: usize, host: bool) -> Result<Buffer> {
+        unsafe {
+            let device = &self.device.device;
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST;
+            let buffer = device
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(bytes.max(16) as u64)
+                        .usage(usage),
+                    None,
+                )
+                .map_err(|e| error("创建缓冲区", e))?;
+            let requirements = device.get_buffer_memory_requirements(buffer);
+            let memory_properties = self
+                .device
+                .instance
+                .get_physical_device_memory_properties(self.device.physical);
+            let wanted = if host {
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+            } else {
+                vk::MemoryPropertyFlags::DEVICE_LOCAL
+            };
+            let Some(index) = (0..memory_properties.memory_type_count).find(|index| {
+                requirements.memory_type_bits & (1 << index) != 0
+                    && memory_properties.memory_types[*index as usize]
+                        .property_flags
+                        .contains(wanted)
+            }) else {
+                device.destroy_buffer(buffer, None);
+                return Err(Error("没有合适的内存类型".into()));
+            };
+            let memory = match device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(index),
+                None,
+            ) {
+                Ok(memory) => memory,
+                Err(e) => {
+                    device.destroy_buffer(buffer, None);
+                    return Err(error("分配显存", e));
+                }
+            };
+            let mut result = Buffer {
+                device: self.device.clone(),
+                buffer,
+                memory,
+                bytes,
+                mapped: std::ptr::null_mut(),
+            };
+            device
+                .bind_buffer_memory(buffer, memory, 0)
+                .map_err(|e| error("绑定显存", e))?;
+            if host {
+                result.mapped = device
+                    .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                    .map_err(|e| error("映射内存", e))?
+                    .cast();
+            }
+            Ok(result)
+        }
+    }
+
+    /// 在显存中分配 `bytes` 字节（内容未定义）。
+    pub fn buffer(&self, bytes: usize) -> Result<Buffer> {
+        self.allocate(bytes, false)
+    }
+
+    /// 分配主机可见、常驻映射的缓冲区，用 [`Buffer::write`]／[`Buffer::read`] 访问。
+    pub fn host_buffer(&self, bytes: usize) -> Result<Buffer> {
+        self.allocate(bytes, true)
+    }
+
+    /// 在显存中分配 `bytes` 字节并清零。
+    pub fn zeroed(&self, bytes: usize) -> Result<Buffer> {
+        let buffer = self.buffer(bytes)?;
+        self.submit(|command| unsafe {
+            self.device
+                .device
+                .cmd_fill_buffer(command, buffer.buffer, 0, vk::WHOLE_SIZE, 0);
+        })?;
+        Ok(buffer)
+    }
+
+    /// 经暂存区把数据复制到显存。
+    pub fn upload(&self, data: &[u8]) -> Result<Buffer> {
+        let target = self.buffer(data.len())?;
+        let staging = self.host_buffer(data.len())?;
+        staging.write(0, data);
+        self.copy(&staging, &target, data.len())?;
+        Ok(target)
+    }
+
+    /// 经暂存区把显存中的数据读回主机。
+    pub fn download(&self, source: &Buffer) -> Result<Vec<u8>> {
+        let staging = self.host_buffer(source.bytes)?;
+        self.copy(source, &staging, source.bytes)?;
+        let mut data = vec![0; source.bytes];
+        staging.read(0, &mut data);
+        Ok(data)
+    }
+
+    /// 录制并提交一段命令，等它完成，返回从提交到完成的秒数。
+    fn submit(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<f64> {
+        unsafe {
+            let device = &self.device.device;
+            let pool = device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(self.device.family),
+                    None,
+                )
+                .map_err(|e| error("创建命令池", e))?;
+            let result = (|| {
+                let command = device
+                    .allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(pool)
+                            .command_buffer_count(1),
+                    )
+                    .map_err(|e| error("分配命令缓冲", e))?[0];
+                device
+                    .begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())
+                    .map_err(|e| error("开始录制", e))?;
+                record(command);
+                device
+                    .end_command_buffer(command)
+                    .map_err(|e| error("结束录制", e))?;
+                let fence = device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+                    .map_err(|e| error("创建栅栏", e))?;
+                let commands = [command];
+                let started = Instant::now();
+                let submitted = device
+                    .queue_submit(
+                        self.device.queue,
+                        &[vk::SubmitInfo::default().command_buffers(&commands)],
+                        fence,
+                    )
+                    .and_then(|_| device.wait_for_fences(&[fence], true, u64::MAX));
+                let seconds = started.elapsed().as_secs_f64();
+                device.destroy_fence(fence, None);
+                submitted.map_err(|e| error("提交并等待", e))?;
+                Ok(seconds)
+            })();
+            device.destroy_command_pool(pool, None);
+            result
+        }
+    }
+
+    fn copy(&self, source: &Buffer, target: &Buffer, bytes: usize) -> Result<()> {
+        self.submit(|command| unsafe {
+            self.device.device.cmd_copy_buffer(
+                command,
+                source.buffer,
+                target.buffer,
+                &[vk::BufferCopy::default().size(bytes as u64)],
+            );
+        })
+        .map(|_| ())
+    }
+
+    /// 为内核创建计算管线，绑定 0..kernel.bindings 都是存储缓冲区。
+    pub fn pipeline(&self, kernel: Kernel) -> Result<Pipeline> {
+        unsafe {
+            let device = &self.device.device;
+            let mut words: Vec<u32> = kernel
+                .spirv
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| u32::from_le_bytes(*chunk))
+                .collect();
+            if self.exact {
+                words = nncoss_gpuc::forbid_contraction(&words).map_err(Error)?;
+            }
+            let module = device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+                .map_err(|e| error("创建着色器模块", e))?;
+            let descriptor_bindings: Vec<_> = (0..kernel.bindings as u32)
+                .map(|binding| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                })
+                .collect();
+            let set_layout = device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&descriptor_bindings),
+                    None,
+                )
+                .map_err(|e| error("创建描述符布局", e))?;
+            let set_layouts = [set_layout];
+            let layout = device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
+                    None,
+                )
+                .map_err(|e| error("创建管线布局", e))?;
+            let entry = CString::new(kernel.entry).expect("入口名不含 NUL");
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(&entry);
+            let pipeline = device
+                .create_compute_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::ComputePipelineCreateInfo::default()
+                        .stage(stage)
+                        .layout(layout)],
+                    None,
+                )
+                .map_err(|(_, e)| error("创建计算管线", e))?[0];
+            Ok(Pipeline {
+                device: self.device.clone(),
+                module,
+                set_layout,
+                layout,
+                pipeline,
+                bindings: kernel.bindings,
+            })
+        }
+    }
+
+    /// 录制一串命令（最多 `capacity` 次调度），之后用 [`Gpu::run`] 反复提交。
+    pub fn record(
+        &self,
+        capacity: usize,
+        record: impl FnOnce(&mut Recorder<'_>) -> Result<()>,
+    ) -> Result<Recording> {
+        unsafe {
+            let device = &self.device.device;
+            let pool = device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(self.device.family),
+                    None,
+                )
+                .map_err(|e| error("创建命令池", e))?;
+            let sizes = [vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(capacity.max(1) as u32 * MAX_BINDINGS)];
+            let descriptors = match device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(capacity.max(1) as u32)
+                    .pool_sizes(&sizes),
+                None,
+            ) {
+                Ok(descriptors) => descriptors,
+                Err(e) => {
+                    device.destroy_command_pool(pool, None);
+                    return Err(error("创建描述符池", e));
+                }
+            };
+            let fence = device
+                .create_fence(
+                    &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                    None,
+                )
+                .map_err(|e| error("创建栅栏", e));
+            let fence = match fence {
+                Ok(fence) => fence,
+                Err(e) => {
+                    device.destroy_descriptor_pool(descriptors, None);
+                    device.destroy_command_pool(pool, None);
+                    return Err(e);
+                }
+            };
+            let mut recording = Recording {
+                device: self.device.clone(),
+                pool,
+                command: vk::CommandBuffer::null(),
+                descriptors,
+                fence,
+                dispatches: 0,
+            };
+            recording.command = device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .command_buffer_count(1),
+                )
+                .map_err(|e| error("分配命令缓冲", e))?[0];
+            device
+                .begin_command_buffer(recording.command, &vk::CommandBufferBeginInfo::default())
+                .map_err(|e| error("开始录制", e))?;
+            let mut recorder = Recorder {
+                device,
+                command: recording.command,
+                descriptors,
+                dispatches: 0,
+                barriers: true,
+            };
+            record(&mut recorder)?;
+            recording.dispatches = recorder.dispatches;
+            device
+                .end_command_buffer(recording.command)
+                .map_err(|e| error("结束录制", e))?;
+            Ok(recording)
+        }
+    }
+
+    /// 提交录制好的命令并等它完成，返回从提交到完成的秒数。
+    pub fn run(&self, recording: &Recording) -> Result<f64> {
+        unsafe {
+            let device = &self.device.device;
+            device
+                .reset_fences(&[recording.fence])
+                .map_err(|e| error("重置栅栏", e))?;
+            let commands = [recording.command];
+            let started = Instant::now();
+            device
+                .queue_submit(
+                    self.device.queue,
+                    &[vk::SubmitInfo::default().command_buffers(&commands)],
+                    recording.fence,
+                )
+                .and_then(|_| device.wait_for_fences(&[recording.fence], true, u64::MAX))
+                .map_err(|e| error("提交并等待", e))?;
+            Ok(started.elapsed().as_secs_f64())
+        }
+    }
+
+    /// 一次性调度：用 `buffers` 作为绑定 0..n 调度 `groups` 个工作组，重复 `repeat` 次，
+    /// 返回每次的平均秒数。
+    pub fn dispatch(
+        &self,
+        pipeline: &Pipeline,
+        buffers: &[&Buffer],
+        groups: [u32; 3],
+        repeat: u32,
+    ) -> Result<f64> {
+        let recording = self.record(repeat as usize, |recorder| {
+            for _ in 0..repeat {
+                recorder.dispatch(pipeline, buffers, groups)?;
+            }
+            Ok(())
+        })?;
+        Ok(self.run(&recording)? / repeat.max(1) as f64)
+    }
+}
+
+/// 把 f32、u32 这样没有填充字节的值看作字节。
+pub fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
+}
+
+/// 小端字节转成 f32。
+pub fn floats(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+
+/// 小端字节转成 u32。
+pub fn words(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+        .collect()
+}

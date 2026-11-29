@@ -1,131 +1,170 @@
 # GPU：Rust 内核经 LLVM 编译到 Vulkan
 
-本文记录 nncoss 的 GPU 原型。内核用普通 Rust 编写，经 rustc、`nncoss-gpuc` 与 LLVM 23 的 SPIR-V 后端编译成 Vulkan 计算着色器，由 `nncoss-gpu` 通过 Vulkan 调度。
+nncoss 的 GPU 推理原型。内核用普通 Rust 编写，经 rustc、`nncoss-gpuc` 与 LLVM 23 的 SPIR-V 后端编译成 Vulkan 计算着色器，由 `nncoss-gpu` 通过 Vulkan 调度；macOS 上经 MoltenVK 转成 Metal 运行。
 
-目前只有 INT8 分块矩阵乘向量（decode 的线性层与 LM Head）和一个向量加法测试内核，尚未接入 `nncoss-llm` 的推理流程。已验证的范围见[已验证的范围](#已验证的范围)，其他 GPU、驱动与平台都未经验证。
+`GpuModel`／`GpuSession` 在 GPU 上运行 nncoss-llm 的 INT8 模型（prefill 与 decode），**logits 与 CPU 推理逐位相同**。只针对 AMD Radeon Pro 555X 优化与验证，其他 GPU、驱动与平台见[已验证的范围](#已验证的范围)。
 
 ## 组成
 
 | 位置 | 作用 |
 |---|---|
-| [`crates/nncoss-gpu-kernels`](../crates/nncoss-gpu-kernels) | 内核源码（`no_std` Rust）与 `gpu` 模块：缓冲区、共享内存、线程编号与屏障 |
-| [`crates/nncoss-gpuc`](../crates/nncoss-gpuc) | 把 rustc 生成的 wasm32 LLVM IR 改写成 SPIR-V 后端能接受的形式 |
+| [`crates/nncoss-gpu-kernels`](../crates/nncoss-gpu-kernels) | 内核源码（`no_std` Rust）：`gpu` 模块（缓冲区、共享内存、线程编号、屏障、数学与子组函数）、`math`（与 CPU 逐位相同的 exp、silu、f16 转换等）、`llm`（decode）、`prefill`（多个 token） |
+| [`crates/nncoss-gpuc`](../crates/nncoss-gpuc) | 把 rustc 生成的 wasm32 LLVM IR 改写成 SPIR-V 后端能接受的形式，并修正后端生成的 SPIR-V |
 | [`tools/build_gpu_kernels.py`](../tools/build_gpu_kernels.py) | 串起整条编译流程，生成 `crates/nncoss-gpu/kernels/*.spv` 与哈希清单 |
-| [`crates/nncoss-gpu`](../crates/nncoss-gpu) | Vulkan 运行时（[ash](https://crates.io/crates/ash) 0.38）：设备、显存、管线、调度与 `Q8Matvec` |
+| [`crates/nncoss-gpu`](../crates/nncoss-gpu) | Vulkan 运行时（[ash](https://crates.io/crates/ash) 0.38）：设备、显存、预先录制的命令缓冲、`GpuModel`／`GpuSession`；单独的 `Q8Matvec` 测速 |
+| `nncoss_llm::export` | 只读访问已加载模型的权重（INT8 按文件中的行主序还原）与 RoPE 表，供 GPU 上传 |
+| `nncoss_llm::synthetic`（feature `synthetic`） | 测试用的合成模型，nncoss-gpu 的测试用它与 CPU 对拍 |
 
 生成的 SPIR-V 入库，`nncoss-gpu` 用 `include_bytes!` 嵌入，构建 nncoss 不需要 LLVM 23。Vulkan 在运行时动态加载，没有 Vulkan 的机器上 `Gpu::new` 返回错误，其余代码照常编译与运行。
+
+## 用法
+
+```rust
+use std::sync::Arc;
+use nncoss_gpu::{Gpu, GpuModel, GpuSession, Preference};
+use nncoss_llm::Model;
+
+let model = Arc::new(Model::from_bytes(&std::fs::read("qwen3-0.6b-ncnn-int8.nncossllm")?)?);
+let gpu = Gpu::new(Preference::Discrete)?;
+let gpu_model = GpuModel::new(&gpu, &model)?;
+let mut session = GpuSession::new(&gpu_model, 2048)?;
+session.prefill(&prompt)?;
+let logits = session.last_logits()?; // 与 nncoss_llm::Session 逐位相同
+```
+
+示例与测速：
+
+```sh
+V=/path/to/vulkan-prefix   # MoltenVK 与 Vulkan loader（见下文）
+export DYLD_LIBRARY_PATH=$V/lib VK_ICD_FILENAMES=$V/share/vulkan/icd.d/MoltenVK_icd.json MVK_CONFIG_LOG_LEVEL=1
+cargo run --release -p nncoss-gpu --example llm -- --model model.nncossllm \
+  --tokens prompt.txt --decode 64 --compare --profile
+```
+
+`--compare` 同时在 CPU 上计算，比较 prefill 之后与每一步 decode 的全部 logits；`--profile` 分别计时 decode 与一批 prefill 中的每类调度。输出的 `greedy_checksum` 与 nncoss-llm 的 `bench` 算法相同。
 
 ## 编译流程
 
 ```text
-crates/nncoss-gpu-kernels/src/lib.rs
+crates/nncoss-gpu-kernels/src/*.rs
    │  rustc --target wasm32-unknown-unknown -C opt-level=0 --emit=llvm-ir
    ▼
-nncoss-gpuc kernel   入口函数加上 "hlsl.shader"="compute" 与 "hlsl.numthreads"；
-   │                 缓冲区读写换成 llvm.spv.resource.*，线程编号与屏障换成 llvm.spv.* 内建量
+nncoss-gpuc kernel   入口加上 "hlsl.shader"="compute" 与 "hlsl.numthreads"；缓冲区读写换成
+   │                 llvm.spv.resource.*，线程编号、屏障、子组运算换成 llvm.spv.* 内建量，
+   │                 sqrt、fma、trunc 等换成 LLVM 内建函数
    ▼
 opt -O3 -mtriple=spirv-unknown-vulkan1.3-compute
    ▼
-nncoss-gpuc shared   共享内存访问换成 addrspace(3) 的工作组数组
+nncoss-gpuc shared   共享内存访问换成 addrspace(3) 的工作组数组；类型与指针元素不同的 load／store
+   │                 改回元素类型；fcmp uno／ord 改成与自身比较
    ▼
-llc -O3 -mtriple=spirv-unknown-vulkan1.3-compute -filetype=obj   →  *.spv
+llc -O3 -disable-lsr -mtriple=spirv-unknown-vulkan1.3-compute -filetype=obj
+   ▼
+nncoss-gpuc merges   合并指令（OpSelectionMerge／OpLoopMerge）移到所属的分支之前   →  *.spv
    ▼
 spirv-val --target-env vulkan1.2
 ```
 
-wasm32 是 rustc 自带、不依赖操作系统的目标，内核与 nncoss 其他代码一样先得到 LLVM IR。各阶段这样安排的原因：
-
-- **rustc 用 -O0**：rustc 不知道屏障是 convergent 的，优化时会把屏障复制进分支，生成非法的 SPIR-V。先在 -O0 下把屏障改写成 `llvm.spv.group.memory.barrier.with.group.sync`，再交给 opt 优化。-O0 下只有标了 `#[inline(always)]` 的函数会内联，所以内核不能调用 core 里的函数。
-- **共享内存在 opt 之后改写**：opt 会把类型化的数组下标改成字节偏移，SPIR-V 后端在逻辑寻址下处理不了。共享内存的读写先保留为函数调用，opt 之后再改成 `[N x float] addrspace(3)` 上的类型化下标。
-- **每个缓冲区的名字唯一**：`llvm.spv.resource.handlefrombinding` 的名字参数相同时，后端会把不同绑定合并成一个资源。
-
-在本机运行 `tools/build_gpu_kernels.py`：
+wasm32 是 rustc 自带、不依赖操作系统的目标，内核与 nncoss 其他代码一样先得到 LLVM IR。在本机运行：
 
 ```sh
 NNCOSS_LLVM_BIN=/path/to/llvm-23/bin NNCOSS_SPIRV_TOOLS_BIN=/path/to/spirv-tools/bin \
-  python3 tools/build_gpu_kernels.py
+  python3 tools/build_gpu_kernels.py          # 全部内核，并更新清单
+python3 tools/build_gpu_kernels.py --check    # 只核对哈希，不需要 LLVM（CI 用）
 ```
 
-LLVM 23 与 SPIRV-Tools 的取得方式不限，需要 `llc --version` 列出 `spirv` 目标。当前入库的 SPIR-V 由 conda-forge 的 LLVM 23.1.6 与 spirv-tools 2026.4 生成。脚本同时写出 `crates/nncoss-gpu/kernels/manifest.json`，记录内核源码、`nncoss-gpuc` 改写代码与 SPIR-V 的 SHA-256。`python3 tools/build_gpu_kernels.py --check` 只核对这些哈希、不需要 LLVM，CI 用它发现改了内核却没有重新生成 SPIR-V 的提交。
+LLVM 23 与 SPIRV-Tools 的取得方式不限，需要 `llc --version` 列出 `spirv` 目标。当前入库的 SPIR-V 由 conda-forge 的 LLVM 23.1.6 与 spirv-tools 2026.4 生成。给内核名作参数时只编译这些内核（调试用），不更新清单。
 
-## 内核写法
+### LLVM 23 SPIR-V 后端的问题与绕开方法
 
-内核只通过 `gpu` 模块访问 GPU：
+这些问题都在本仓库的内核上遇到，尚未向 LLVM 报告：
 
-```rust
-use nncoss_gpu_kernels::gpu::{F32Buffer, U32Buffer, thread_id};
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 屏障被复制进分支 | rustc 优化时不知道屏障是 convergent 的 | rustc 用 -O0，先改写再交给 opt |
+| 共享内存下标变成字节偏移，后端无法表达 | opt 规范化 GEP | 共享内存访问在 opt 之后才改写 |
+| `SPIRVLegalizePointerCast` 崩溃 | opt 把“位转换后再存”合并成存另一种类型（如向 f32 缓冲区存 i32）；`or disjoint` 作下标 | 改回元素类型加 bitcast；`or disjoint` 改成 `add` |
+| 循环里访问共享内存时 llc 崩溃 | llc 的循环强度削减（LSR）生成字节偏移的 GEP | `llc -disable-lsr` |
+| `OpUnordered requires Kernel` | `x != x` 被 opt 改成 `fcmp uno` | 改成 `fcmp une x, x` 等与自身比较 |
+| `OpSelectionMerge must immediately precede ...` | 后端把普通指令排在合并指令与分支之间 | `nncoss-gpuc merges` 在 SPIR-V 中移动合并指令 |
+| 结构化控制流不合法、指针 phi | 多个提前返回、嵌套的短路条件、按条件选择两个缓冲区 | 内核写成“先算出所有值再选择”、不提前返回；两种数据放进同一个缓冲区按偏移区分 |
 
-/// out[i] = a[i] + b[i]。每组 64 个线程。
-/// 缓冲区：0 a，1 b，2 out（f32），3 参数 [元素个数]（u32）。
-#[unsafe(no_mangle)]
-pub extern "C" fn vector_add() {
-    let (a, b, out, params) = (F32Buffer::<0>, F32Buffer::<1>, F32Buffer::<2>, U32Buffer::<3>);
-    let index = thread_id(0);
-    if index < params.get(0) {
-        out.set(index, a.get(index) + b.get(index));
-    }
-}
-```
+### 内核写法
 
-- 缓冲区用常量泛型表示绑定号：`F32Buffer<B>`、`U32Buffer<B>`；共享内存为 `SharedF32<SLOT, SIZE>`；另有 `thread_id`、`local_id`、`group_id` 与 `barrier`。
-- 不使用指针，不调用 core 里的函数：用 `while` 而不是区间 `for`，不用切片和数组下标，不用 `min` 等方法，辅助函数标 `#[inline(always)]`。
-- 屏障必须放在组内所有线程都会执行到的位置。
-- 每个内核在文档注释里写明缓冲区的绑定与每组线程数，主机端按同样的约定调度；新增内核时同时加入 `tools/build_gpu_kernels.py` 的 `KERNELS` 列表。
+- 只通过 `gpu` 模块访问缓冲区、共享内存、线程编号与屏障，不使用指针；缓冲区用常量泛型表示绑定号（`F32Buffer<B>`、`U32x4Buffer<B>`），共享内存为 `SharedF32<SLOT, SIZE>`。
+- rustc -O0 只内联 `#[inline(always)]` 的函数：不调用 core 的方法（用 `while` 而不是区间 `for`，不用切片、数组下标与 `min`、`is_nan` 等），不用闭包；宏里的变量名要从调用处传入（宏卫生）。
+- 屏障放在组内所有线程都会执行到的位置；条件在组内一致时可以放在条件里。
+- 不按条件写缓冲区时写到一个空位，减少分支（GEMM 的输出）。
+- 子组的大小不可信：MoltenVK 在 555X 上报告 32，实际是 64（测试 `subgroups_report_their_layout`），跨线程的归约都经共享内存。
 
-LLVM 23 的 SPIR-V 后端还有两处会崩溃（`SPIRVLegalizePointerCast`），内核里做了绕开处理：
+## 如何与 CPU 逐位相同
 
-- 共享内存下标中的 `or disjoint`：`nncoss-gpuc shared` 把它改成等价的 `add`。
-- 在循环里读共享内存再写出到缓冲区：`q8_matvec` 的最后求和改为展开的 64 次加法，顺序与循环相同。
+CPU 的运算顺序都是确定的（AVX2 与标量路径逐位相同，批量 prefill 与逐个 token 的 decode 逐位相同），GPU 内核照抄每一步：
 
-这两处问题尚未向 LLVM 报告。
+- **INT8 线性层**：激活按块量化为 int8（absmax/127，四舍五入远离零），每块的整数点积精确，再按块的顺序累加 `点积 × (权重系数 × 激活系数)`。GPU 上每 (行, 块) 的整数点积在哪个线程算都一样，按块顺序的累加由一个线程完成。prefill 的 GEMM 把权重存成 code + 128 的无符号字节，用 f32 乘加：部分和都是绝对值小于 2^24 的整数，在 f32 中精确，减去 128·Σa 即为整数点积。
+- **bf16 LM Head**：CPU 每行 16 路，第 L 路依次累加第 16i + L 列，再按固定的树合并；GPU 每行两个线程各负责 8 路。
+- **RMSNorm**：8 路平方和按 CPU 的顺序（每路依次累加），再 `sum_lanes`、`sqrt`、`1/x`。
+- **注意力**：按 CPU 的 256 个位置一段、`dot_rows` 的 16 路点积、自写的 `exp` 多项式、8 路求和、依次累加 V，再按段的顺序在线合并。
+- **f16 KV Cache**：照抄 CPU 的就近取偶转换；读取用硬件的 f16 → f32（精确）。
 
-## INT8 矩阵乘向量
+设备上的前提由 `Gpu::new` 核对：
 
-`q8_matvec` 的权重布局与 nncoss 的 INT8 文件相同：每 64 个元素一块，每块一个 f32 还原系数，int8 码按行连续存放。每个工作组 64 个线程算 8 行：
+- 除法与开方正确舍入。MoltenVK 默认打开 Metal 的快速数学，`Gpu::new` 经 `VK_EXT_layer_settings` 把它关掉（等同于环境变量 `MVK_CONFIG_FAST_MATH_ENABLED=0`）；仍不满足时返回错误。
+- 乘与加不合并。设备会把 `a × b + c` 合并成一次舍入的乘加时，每个内核在创建管线前由 `nncoss_gpuc::forbid_contraction` 给浮点乘、加、减加上 NoContraction。MoltenVK 关掉快速数学后不合并，用未修改的内核：加上 NoContraction 后 SPIRV-Cross 生成的 Metal 代码慢约 40%。
+- 之后再核对乘加与 exp：都与 CPU 相同时 `Gpu::bit_exact()` 为真，否则结果只是接近。lavapipe（llvmpipe 21）不加 NoContraction 时会合并乘加，加上之后除 exp(NaN) 外都相同（它把 `x × 0` 当作 0，exp(NaN) 不是 NaN；推理中不会出现）。lavapipe 在调用线程上用 LLVM 编译着色器，需要较大的栈（CI 中 `RUST_MIN_STACK=33554432`）。
+- GPU 把次正规数当作零（输入、中间结果与输出都是）。推理中的激活远大于 1.2e-38，实际不受影响；涉及次正规数时可能与 CPU 不同。
 
-1. 先把 x 协作读入共享内存。
-2. 线程按 lane、lane+64、… 读 4 字节一组的码，相邻线程读相邻的地址，访存可以合并；同一份 x 同时用于 8 行。
-3. 部分和写入共享内存，每行由一个线程按 lane 顺序求和。
+## 实现
 
-求和顺序固定，`q8_matvec_reference` 在 CPU 上按同样的顺序计算，可以逐位核对。目前要求列数是 64 的倍数且不超过 1024（x 放在共享内存里），Qwen3-0.6B 中除 down_proj（3072 列）外的线性层都满足。
+一个 token 的 decode 录制成一个命令缓冲，每个 token 只写入 [位置, token]、提交、读回 logits。每层 6 次调度：
+
+| 调度 | 内容 |
+|---|---|
+| RMSNorm + Q/K/V | 每组先算 RMSNorm 并量化（写入共享内存），再做 INT8 矩阵乘向量；可加偏置 |
+| Q/K 归一化与 RoPE | 每组一个头；K、V 转成 f16 写入缓存 |
+| 注意力 | 组 (段, Q 头)，每段 256 个位置 |
+| 合并 + o_proj | 每组先合并各段并量化，再矩阵乘向量，加到残差上 |
+| RMSNorm + gate/up + SwiGLU | gate 与 up 按组交错，同一组算出 silu(gate) × up |
+| down_proj | 每组量化 SwiGLU 的输出，再矩阵乘向量，加到残差上 |
+
+另有嵌入与 LM Head（bf16 时另有一次 RMSNorm；INT8 时先量化一次再读）。权重上传时改排：decode 的 INT8 矩阵为分块布局（每组若干行，相邻线程读相邻的 16 字节），bf16 表每 32 行一组、每步 32 行 × 16 个 bf16 连续。
+
+prefill 每批最多 256 个 token：每个 token 的 RMSNorm、RoPE、注意力、合并与 SwiGLU 各在网格中多一维；线性层用 GEMM（每组 64 行 × 16 个 token，每块的激活先读进共享内存），权重另存一份“每个线程一行”的布局（Qwen3-0.6B 多占约 440 MB 显存）。最后一个 token 的 state 交给 decode 的 LM Head。
 
 ## 已验证的范围
 
-本机为 MacBook Pro（macOS 15.8.1，Intel i7-9750H），Vulkan 由 conda-forge 的 MoltenVK 1.4.2 与 Vulkan loader 1.4.357 提供。运行时设置：
+本机为 MacBook Pro（macOS 15.8.1，Intel i7-9750H），Vulkan 由 conda-forge 的 MoltenVK 1.4.2 与 Vulkan loader 1.4.357 提供。
 
-```sh
-V=/path/to/vulkan-prefix
-export DYLD_LIBRARY_PATH=$V/lib VK_ICD_FILENAMES=$V/share/vulkan/icd.d/MoltenVK_icd.json
-export MVK_CONFIG_LOG_LEVEL=1            # 只输出错误
-export MVK_CONFIG_FAST_MATH_ENABLED=0    # 关闭 Metal 快速数学，AMD 上与 CPU 逐位一致
-cargo run --release -p nncoss-gpu --example q8_matvec [discrete|integrated]
-```
+| 模型 | 比较的范围 | 结果 |
+|---|---|---|
+| Qwen3-0.6B INT8（ncnn，64 元素一块，bf16 嵌入与 LM Head） | 256 个 token 的 prefill 与之后 64 步 decode | logits 逐位相同，生成的 token 与 CPU `bench` 相同 |
+| Qwen3-0.6B Q8_0（32 元素一块，INT8 嵌入） | 同上 | 同上 |
+| MNN-Pocket-0.3B Q8_0（14 个 Q 头对 2 个 KV 头） | 同上 | 同上 |
+| 合成模型（CI 中在 lavapipe 上，加上 NoContraction） | 块长 32／64；bf16／f32／INT8 嵌入；共享与不共享的 LM Head；Q/K/V 偏置；QK 归一化；两种 RoPE；每个 KV 头 2／4／8 个 Q 头；补齐的列；跨段的注意力；多批 prefill | 每一步逐位相同 |
 
-Qwen3-0.6B 形状的随机 INT8 权重，x 为 1024 维，下表为调度 100–1000 次的平均值。每块显卡先完整跑一轮再计时，因为 macOS 会给闲置的独立显卡降频。“逐位相同”是与 CPU 参考顺序比较、结果逐位相同的行数比例：
+速度（同一时段测量，机器负载 4–6.5；prefill 256 个 token，decode 64 个 token，贪心；CPU 为 nncoss-llm 的 `bench`，6 线程）：
 
-| GPU | 内核 | FFN 3072×1024 | LM Head 151936×1024 | 逐位相同 |
-|---|---|---|---|---|
-| AMD Radeon Pro 555X（4 GB GDDR5） | 每线程一行 | 0.769 ms，4.3 GB/s | 12.459 ms，13.3 GB/s | 全部 |
-| | 每组 4 行协作 | 0.312 ms，10.7 GB/s | 15.058 ms，11.0 GB/s | 全部 |
-| | **每组 8 行、x 进共享内存（入库）** | **0.095 ms，35.2 GB/s** | **3.119 ms，53.0 GB/s** | 全部 |
-| Intel UHD Graphics 630（共享内存） | 每线程一行 | 0.273 ms，12.2 GB/s | 9.570 ms，17.3 GB/s | 约 22% |
-| | **每组 8 行（入库）** | **0.198 ms，16.9 GB/s** | **9.985 ms，16.6 GB/s** | 约 24% |
+| 模型 | CPU prefill | GPU prefill | CPU decode | GPU decode |
+|---|---:|---:|---:|---:|
+| Qwen3-0.6B INT8 | 287.3 | 237.0 | 30.3 | **40.0** |
+| Qwen3-0.6B Q8_0 | 267.5 | 199.7 | 34.9 | 33.0 |
+| MNN-Pocket-0.3B Q8_0 | 482.7 | 311.2 | 69.0 | 59.8 |
 
-- 带宽按权重字节（int8 码与还原系数）计算。在 Radeon 上，同一流程编译的 `vector_add` 达到 79.1 GB/s，接近显存的理论带宽；Intel 上为 23.1 GB/s，受系统内存带宽限制，三种写法差别不大。
-- Radeon 关闭快速数学后与 CPU 参考逐位相同，打开后约 27% 的行逐位相同，最大相对误差 2.5e-7。Intel 无论是否打开都只有约四分之一的行逐位相同，最大相对误差 2.5e-7，原因可能是驱动合并了乘加，尚未确认。
-- MoltenVK 下的 Intel UHD 630 不支持子组操作，内核只用共享内存归约。
+单位为 tokens/s。555X 只在 INT8 模型（bf16 LM Head）的 decode 上快于 6 核 CPU，其余都更慢。GPU 运行时 CPU 空闲。
 
-CI 的 `gpu-acceptance` 在 Ubuntu 上安装 Mesa 的 lavapipe（CPU 上的 Vulkan 实现），设置 `NNCOSS_GPU_REQUIRED=1` 运行 `nncoss-gpu` 的测试：没有 Vulkan 设备时测试失败而不是跳过。lavapipe 只验证 SPIR-V 与主机代码的正确性，不代表任何 GPU 的速度。
+Intel UHD Graphics 630：256 个 token 的一批 prefill 触发 macOS 的 GPU 超时（`kIOAccelCommandBufferCallbackErrorTimeout`），不在支持范围内。
+
+## 为什么不更快
+
+- **每次调度的固定开销**：Metal 在 555X 上顺序执行各次调度，极小的调度每次约 8–25 µs（随 GPU 频率变化，`examples/overhead.rs`），去掉调度之间的内存屏障也一样。decode 每个 token 约 170 次调度。
+- **小矩阵读不满带宽**：每个线程一行的 INT8 矩阵乘向量在 4096 × 1024（4 MB）上只有 36 GB/s，16384 × 1024 为 57 GB/s，65536 × 1024 为 76 GB/s。decode 的矩阵大多是 2–6 MB，一次调度里约有 60–70 µs 无法和读取重叠；bf16 LM Head（311 MB）达到约 72 GB/s。把整数点积换成 f32 乘加、改变访存方式都没有明显变化，瓶颈不在计算。
+- **串行的小步骤**：为了逐位相同，RMSNorm 的 8 路平方和、量化时的峰值等必须按 CPU 的顺序串行执行，每次几十微秒；融合进矩阵乘向量省掉了调度，但仍在每组的开头串行执行。
+- **prefill 的 GEMM 只达到 FMA 峰值的 10%–25%**：试过 4 × 4 的寄存器分块（更慢）、按存储体错开共享内存（几乎无变化）；没有 GPU 指令级的分析工具，原因未确定。
 
 ## 其他接口与路线
 
-- **OpenCL**：macOS 只有已弃用的 Apple OpenCL 1.2，只接受 OpenCL C 源码，不能载入 SPIR-V。AI 只能用 Rust 编写功能代码，因此这条路暂不实现；在支持 OpenCL 2.1／3.0 SPIR-V 的平台上，可以用同一流程改为 `spirv64` 目标生成内核。
+- **OpenCL**：macOS 只有已弃用的 Apple OpenCL 1.2，只接受 OpenCL C 源码，不能载入 SPIR-V；同一流程改为 `spirv64` 目标即可生成支持 SPIR-V 的 OpenCL 的内核，尚未实现。
 - **Metal**：目前经 MoltenVK 运行 Vulkan，没有直接生成 Metal 代码。
 - **CubeCL**：曾试过用 CubeCL 0.11.4 写内核，最后改用现在的流程。它自己生成的 SPIR-V 在 MoltenVK 上编译失败（缺少 `gl_WorkGroupID` 的声明），只能经 WGSL 转换，引入约 500 个依赖，内核也要用 CubeCL 的专用写法。现在的流程只用 rustc 与 LLVM，与 nncoss 其他代码共用同一套编译器，符合 [README](../README.md#编译流水线) 中 Rust → LLVM IR → GPU 内核的设计。
 
-下一步：
-
-- 用于 prefill 的分块矩阵乘；
-- 列数超过 1024 的 matvec（down_proj）；
-- 在 GPU 上完成整个前向：RMSNorm、RoPE、注意力与 KV Cache、SwiGLU、LM Head；
-- 接入 `nncoss-llm`，再与 CPU 及 llama.cpp 的 Vulkan 后端比较端到端速度。
+支持范围：投影矩阵为 INT8（块长 32 或 64）；嵌入为 bf16、f32 或 INT8，LM Head 为 bf16 或 INT8；f16 KV Cache；head_dim 为 16 的倍数、2 的幂且不超过 256；hidden 与 q_dim ≤ 2048，intermediate ≤ 6144；上下文 ≤ 4096。Q4 与 f32 模型、采样（目前由调用方按 logits 采样）、投机解码尚未支持。

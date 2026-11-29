@@ -11,8 +11,21 @@
 //!
 //! 每个内核的说明里写明缓冲区的绑定与每组线程数，主机端（`nncoss-gpu`）按同样的约定调用。
 #![cfg_attr(target_arch = "wasm32", no_std)]
+// 内核不能调用 core 的方法（见上），Clippy 建议的 is_nan、is_multiple_of、div_ceil 等写法都会
+// 变成对 core 的调用，所以关掉这些建议。
+#![allow(
+    clippy::eq_op,
+    clippy::manual_is_multiple_of,
+    clippy::manual_div_ceil,
+    clippy::manual_range_contains,
+    clippy::manual_clamp
+)]
 
 pub mod gpu;
+mod llm;
+pub mod math;
+mod prefill;
+mod probe;
 
 use gpu::{F32Buffer, SharedF32, U32Buffer, barrier, group_id, local_id, thread_id};
 
@@ -97,7 +110,7 @@ fn add_eight(total: f32, start: u32) -> f32 {
 /// 缓冲区：0 码（每个 u32 打包 4 个 int8，小端），1 还原系数，2 x，3 输出（f32），
 /// 4 参数 [rows, columns]（u32）。columns 是 64 的倍数且不超过 1024；按 rows/8 个工作组调度。
 #[unsafe(no_mangle)]
-pub extern "C" fn q8_matvec() {
+pub extern "C" fn q8_matvec_f32() {
     let (x, out, params) = (F32Buffer::<2>, F32Buffer::<3>, U32Buffer::<4>);
     let shared = Shared {};
     let lane = local_id(0);

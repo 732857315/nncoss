@@ -1,8 +1,10 @@
 """把 crates/nncoss-gpu-kernels 中的 Rust 内核编译成 Vulkan 的 SPIR-V，写到 crates/nncoss-gpu/kernels/。
 
 流程：rustc（wasm32，-O0，只做 #[inline(always)] 内联）→ nncoss-gpuc kernel → LLVM opt -O3
-→ nncoss-gpuc shared → LLVM llc（SPIR-V 后端）→ spirv-val。先改写再优化，优化器才知道屏障是
-convergent 的；共享内存访问放到 opt 之后再改写，避免 opt 把类型化下标改成字节偏移（见 docs/gpu.md）。
+→ nncoss-gpuc shared → LLVM llc（SPIR-V 后端，关闭循环强度削减）→ nncoss-gpuc merges → spirv-val。
+先改写再优化，优化器才知道屏障是 convergent 的；共享内存访问放到 opt 之后再改写，避免 opt 把类型化
+下标改成字节偏移；llc 的循环强度削减同样会生成字节偏移；merges 修正后端排错位置的合并指令
+（见 docs/gpu.md）。
 
 需要带 SPIR-V 后端的 LLVM 23（opt、llc）与 SPIRV-Tools 的 spirv-val。用环境变量 NNCOSS_LLVM_BIN、
 NNCOSS_SPIRV_TOOLS_BIN 指定所在目录，未设置时从 PATH 查找。中间文件写到 tmp/gpu-kernels/。
@@ -10,7 +12,8 @@ NNCOSS_SPIRV_TOOLS_BIN 指定所在目录，未设置时从 PATH 查找。中间
 生成的 SPIR-V 入库，同时写出 kernels/manifest.json，记录内核源码、编译器改写代码与 SPIR-V 的 SHA-256。
 `--check` 只核对这些哈希，不需要 LLVM：CI 用它发现改了内核却没有重新生成 SPIR-V 的提交。
 
-用法：python3 tools/build_gpu_kernels.py [--check]
+用法：python3 tools/build_gpu_kernels.py [--check | 内核名…]
+只给内核名时只编译这些内核（调试用），不更新清单。
 """
 import hashlib
 import json
@@ -26,7 +29,16 @@ OUTPUT = ROOT / "crates/nncoss-gpu/kernels"
 WORK = ROOT / "tmp/gpu-kernels"
 TRIPLE = "spirv-unknown-vulkan1.3-compute"
 # 内核名与每组线程数，与 nncoss-gpu 的调度一致。
-KERNELS = [("vector_add", 64), ("q8_matvec", 64)]
+KERNELS = [
+    ("vector_add", 64), ("q8_matvec_f32", 64), ("probe_math", 64), ("probe_subgroup", 64),
+    ("embed_bf16", 256), ("embed_f32", 256), ("embed_q8", 256), ("rms_norm", 256),
+    ("matvec_norm", 256), ("matvec_norm32", 256), ("matvec_norm_swiglu", 256),
+    ("matvec_norm_swiglu32", 256), ("matvec_quantize_add", 256), ("matvec_quantize_add32", 256),
+    ("matvec_merge_add", 256), ("matvec_merge_add32", 256), ("matvec_loaded", 256),
+    ("matvec_loaded32", 256), ("bf16_matvec", 64),
+    ("qk_rope_cache", 128), ("attention", 128), ("norm_rows", 256), ("swiglu_rows", 64),
+    ("finish_rows", 128), ("gemm64", 64), ("gemm64_add", 64), ("gemm32", 64), ("gemm32_add", 64),
+]
 MANIFEST = OUTPUT / "manifest.json"
 # 决定 SPIR-V 内容的源码。
 SOURCES = sorted(ROOT.glob("crates/nncoss-gpu-kernels/src/*.rs")) + [ROOT / "crates/nncoss-gpuc/src/lib.rs"]
@@ -77,8 +89,10 @@ def check():
 def main():
     if sys.argv[1:] == ["--check"]:
         return check()
-    if sys.argv[1:]:
-        sys.exit("用法：python3 tools/build_gpu_kernels.py [--check]")
+    known = {kernel for kernel, _ in KERNELS}
+    subset = sys.argv[1:]
+    if any(name not in known for name in subset):
+        sys.exit("用法：python3 tools/build_gpu_kernels.py [--check | 内核名…]")
     opt, llc = tool("opt", "NNCOSS_LLVM_BIN"), tool("llc", "NNCOSS_LLVM_BIN")
     validator = tool("spirv-val", "NNCOSS_SPIRV_TOOLS_BIN")
     version = run(llc, "--version")
@@ -94,14 +108,25 @@ def main():
         "--target", "wasm32-unknown-unknown", "-C", "opt-level=0", "-C", "panic=abort",
         "-C", "debug-assertions=off", "-C", "overflow-checks=off", "--emit=llvm-ir", "-o", module, SOURCE)
     for kernel, threads in KERNELS:
+        if subset and kernel not in subset:
+            continue
         lowered, optimized, final = (WORK / f"{kernel}.{stage}.ll" for stage in ("kernel", "opt", "shared"))
         spirv = OUTPUT / f"{kernel}.spv"
         run(gpuc, "kernel", module, kernel, threads, lowered)
         run(opt, "-O3", f"-mtriple={TRIPLE}", "-S", lowered, "-o", optimized)
         run(gpuc, "shared", optimized, final)
-        run(llc, "-O3", f"-mtriple={TRIPLE}", "-filetype=obj", final, "-o", spirv)
-        run(validator, "--target-env", "vulkan1.2", spirv)
+        raw = WORK / f"{kernel}.llc.spv"
+        run(llc, "-O3", "-disable-lsr", f"-mtriple={TRIPLE}", "-filetype=obj", final, "-o", raw)
+        run(gpuc, "merges", raw, spirv)
+        try:
+            run(validator, "--target-env", "vulkan1.2", spirv)
+        except SystemExit:
+            spirv.unlink()  # 不留下未通过校验的 SPIR-V
+            raise
         print(f"{spirv.relative_to(ROOT)}：{spirv.stat().st_size} 字节，spirv-val 通过")
+    if subset:
+        print("只编译了部分内核，未更新清单")
+        return
     manifest = {"llvm": llvm, "kernels": [list(kernel) for kernel in KERNELS], "files": hashes()}
     MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 

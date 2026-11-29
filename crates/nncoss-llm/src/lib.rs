@@ -3,6 +3,7 @@
 mod abi;
 mod cache;
 mod error;
+pub mod export;
 mod math;
 mod model;
 mod ops;
@@ -12,6 +13,8 @@ mod q8;
 mod sampler;
 mod session;
 mod sparse;
+#[cfg(feature = "synthetic")]
+pub mod synthetic;
 #[cfg(test)]
 mod test_utils;
 

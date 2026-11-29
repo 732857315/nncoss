@@ -233,7 +233,7 @@ fn full_context_is_reported_and_replies_are_capped() {
     // 剩下的位置不够 max_new_tokens 时，回复在上下文的上限前结束。
     let near = "y".repeat(280);
     let turn = conversation
-        .send(&near, &greedy(1000), |_| true)
+        .send(&near, &greedy(0), |_| true)
         .unwrap()
         .clone();
     let (used, capacity) = conversation.context();

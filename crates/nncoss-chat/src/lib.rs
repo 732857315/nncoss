@@ -89,7 +89,7 @@ impl Default for EngineOptions {
 /// 一次回复的设置。
 #[derive(Clone, Copy, Debug)]
 pub struct GenerationOptions {
-    /// 回复最多的 token 数（思考也算在内）。
+    /// 回复最多的 token 数（思考也算在内）；0 表示不限，直到模型结束或上下文用满。
     pub max_new_tokens: usize,
     pub sampling: SamplingConfig,
     /// 第 n 轮用 seed + n，同一个对话里每轮的随机数不同、整体可复现。
@@ -101,7 +101,7 @@ pub struct GenerationOptions {
 impl Default for GenerationOptions {
     fn default() -> Self {
         Self {
-            max_new_tokens: 1024,
+            max_new_tokens: 0,
             sampling: SamplingConfig {
                 temperature: 0.6,
                 top_k: 20,
@@ -458,7 +458,10 @@ impl<'e> Conversation<'e> {
         if room == 0 {
             return Err(ChatError::ContextFull { used, capacity });
         }
-        let limit = options.max_new_tokens.min(room);
+        let limit = match options.max_new_tokens {
+            0 => room,
+            cap => cap.min(room),
+        };
         let seed = options.seed.wrapping_add(self.turns.len() as u64);
         let mut stream = Stream::new(engine, on_delta);
         let started = Instant::now();

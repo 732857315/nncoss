@@ -13,7 +13,7 @@ pub const COMMON_OPTIONS: &str = "  --model <路径>         模型文件；默�
   --threads <数量>       CPU 线程数（默认全部核心，同 NNCOSS_THREADS）
   --system <文本>        系统提示
   --think                允许模型先思考（显示思考过程）
-  --decode <数量>        每次回复最多生成的 token 数，默认 1024
+  --decode <数量>        每次回复最多生成的 token 数；默认不限（直到模型结束或上下文用满）
   --temperature <值>     采样温度，默认 0.6；0 为贪心
   --top-k <数量>         默认 20
   --top-p <值>           默认 0.95

@@ -60,26 +60,29 @@ enum Block {
     Quote,
 }
 
+/// 结束当前的块；列表的最后一项总是开着的（之后可能还有续行）。
 fn close(html: &mut String, block: &mut Block) {
     html.push_str(match block {
         Block::None => "",
         Block::Paragraph => "</p>",
-        Block::Unordered => "</ul>",
-        Block::Ordered => "</ol>",
+        Block::Unordered => "</li></ul>",
+        Block::Ordered => "</li></ol>",
         Block::Quote => "</blockquote>",
     });
     *block = Block::None;
 }
 
-/// “1. 内容”的内容部分。
-fn ordered_item(line: &str) -> Option<&str> {
+/// “12. 内容”的编号与内容部分。
+fn ordered_item(line: &str) -> Option<(u32, &str)> {
     let digits = line.chars().take_while(char::is_ascii_digit).count();
     if digits == 0 || digits > 9 {
         return None;
     }
-    line[digits..]
+    let number = line[..digits].parse().ok()?;
+    let content = line[digits..]
         .strip_prefix(". ")
-        .or_else(|| line[digits..].strip_prefix(") "))
+        .or_else(|| line[digits..].strip_prefix(") "))?;
+    Some((number, content))
 }
 
 fn table_cells(line: &str) -> Vec<&str> {
@@ -177,37 +180,54 @@ pub fn render(text: &str) -> String {
             index += 1;
             continue;
         }
+        let mut start = 1;
         let (kind, content) = if let Some(item) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
             .or_else(|| trimmed.strip_prefix("+ "))
         {
             (Block::Unordered, item)
-        } else if let Some(item) = ordered_item(trimmed) {
+        } else if let Some((number, item)) = ordered_item(trimmed) {
+            start = number;
             (Block::Ordered, item)
         } else if let Some(quote) = trimmed.strip_prefix('>') {
             (Block::Quote, quote.trim_start())
         } else {
             (Block::Paragraph, trimmed)
         };
+        let in_list = matches!(block, Block::Unordered | Block::Ordered);
+        let indented = line.starts_with("  ") || line.starts_with('\t');
+        if in_list && kind == Block::Paragraph && indented {
+            // 列表项缩进的续行：仍在这一项里。
+            html.push_str("<br>");
+            html.push_str(&inline(content));
+            index += 1;
+            continue;
+        }
         match (&block, &kind) {
-            (Block::Unordered, Block::Unordered) | (Block::Ordered, Block::Ordered) => {}
+            (Block::Unordered, Block::Unordered) | (Block::Ordered, Block::Ordered) => {
+                html.push_str("</li>");
+            }
             (Block::Paragraph, Block::Paragraph) | (Block::Quote, Block::Quote) => {
                 html.push_str("<br>");
             }
             _ => {
                 close(&mut html, &mut block);
-                html.push_str(match kind {
-                    Block::Unordered => "<ul>",
-                    Block::Ordered => "<ol>",
-                    Block::Quote => "<blockquote>",
-                    _ => "<p>",
-                });
+                match kind {
+                    Block::Unordered => html.push_str("<ul>"),
+                    // 被空行或其他内容隔开的编号列表接着原来的编号。
+                    Block::Ordered if start != 1 => {
+                        html.push_str(&format!("<ol start=\"{start}\">"));
+                    }
+                    Block::Ordered => html.push_str("<ol>"),
+                    Block::Quote => html.push_str("<blockquote>"),
+                    _ => html.push_str("<p>"),
+                }
                 block = kind;
             }
         }
         if matches!(block, Block::Unordered | Block::Ordered) {
-            html.push_str(&format!("<li>{}</li>", inline(content)));
+            html.push_str(&format!("<li>{}", inline(content)));
         } else {
             html.push_str(&inline(content));
         }
@@ -248,6 +268,19 @@ mod tests {
         );
         // 没有结束的代码块到结尾为止。
         assert_eq!(render("```\na"), "<pre><code>a</code></pre>");
+    }
+
+    #[test]
+    fn numbered_items_keep_their_numbers_and_continuation_lines() {
+        assert_eq!(
+            render("12. **大暑**  \n    热量达到顶峰。\n\n13. **立秋**\n    气温下降"),
+            "<ol start=\"12\"><li><strong>大暑</strong><br>热量达到顶峰。</li></ol>\
+             <ol start=\"13\"><li><strong>立秋</strong><br>气温下降</li></ol>"
+        );
+        assert_eq!(
+            render("- 甲\n  续\n不缩进"),
+            "<ul><li>甲<br>续</li></ul><p>不缩进</p>"
+        );
     }
 
     #[test]

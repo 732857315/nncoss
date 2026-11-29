@@ -18,6 +18,8 @@ use nncoss_gpu::{Gpu, GpuModel, GpuSession, Preference};
 use nncoss_llm::{Config, Model, ModelLoader, Sampler, SamplingConfig, Session};
 use tokenizers::Tokenizer;
 
+pub mod options;
+
 /// 默认模型：已导出的 Q4，否则 f32（CPU）；GPU 默认用 INT8，否则 f32。
 pub const DEFAULT_Q4_MODEL: &str = "model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm";
 pub const DEFAULT_INT8_MODEL: &str = "model/Qwen3-0.6B-ncnn-int8/qwen3-0.6b-ncnn-int8.nncossllm";

@@ -572,7 +572,7 @@ python3 tools/distill_q4_llm.py --model model/Qwen3-0.6B --input tmp/qwen3-0.6b-
 
 ### 命令行对话（原生与 WASM）
 
-`crates/nncoss-chat` 提供 Rust 编写的命令行对话 `nncoss-chat`，以及命令行、计划中的终端界面与网页界面共用的对话引擎：
+`crates/nncoss-chat` 提供 Rust 编写的命令行对话 `nncoss-chat`、全屏的终端界面 `nncoss-tui`，以及它们与计划中的网页界面共用的对话引擎：
 
 - 按 Qwen3 的聊天模板多轮对话，KV Cache 跨轮保留，每轮只 prefill 新的部分。
 - 回复逐个 token 流式输出：多字节字符凑齐后才输出，思考与回答分开显示。
@@ -589,6 +589,21 @@ target/release/nncoss-chat --gpu --think --decode 2048        # GPU 上的 INT8 
 ```
 
 交互模式中，`/reset` 清空对话，`/think on|off` 切换思考模式，`/system <文本>` 换系统提示并清空对话，`/stats on|off` 开关每轮后的统计（生成的 token 数、速度、首个 token 的时间、已用的上下文），`/exit` 退出；行末加 `\` 可换行继续输入。非交互模式下标准输出只有回答，加载信息、思考过程与 `--stats` 的统计写到标准错误。`--temperature`、`--top-k`、`--top-p`、`--seed`、`--decode` 与 `--threads` 控制采样、长度与线程数，完整参数见 `nncoss-chat --help`。
+
+终端界面 `nncoss-tui` 与 `nncoss-chat` 的参数相同（没有 `--prompt` 与 `--stats`），需要在终端中运行：
+
+```bash
+target/release/nncoss-tui
+target/release/nncoss-tui --gpu --think
+```
+
+上方是对话，回复流式显示，并按简单的 Markdown 排版（标题、列表、粗体、行内代码与代码块）；下方是多行输入框。模型在后台线程中运行，生成时界面照常响应。主要按键：
+
+- 发送与输入：Enter 发送；Alt+Enter 或 Ctrl+J 换行；↑↓ 在输入中移动，在首行或末行时翻看输入历史。
+- 生成与对话：Esc 停止生成；Ctrl+L 清空对话；Ctrl+T 切换思考模式；Ctrl+O 展开或收起思考过程。
+- 翻看与退出：PgUp、PgDn 翻看对话；Ctrl+C 停止生成，空闲且输入为空时退出。
+
+F1 显示全部按键。标题栏显示模型、设备与已用的上下文，状态栏显示生成中的 token 数与速度。
 
 `tools/run_qwen3.py` 是直接输入文字的 Python 辅助宿主，复用 `nncoss-llm` 的原生动态库或 WASM 流式 ABI，不是独立语言绑定。`--target` 默认为 `wasm`，`--tokenizer` 默认为模型同目录的 `tokenizer.json`；不传 `--model` 时默认读取本地导出的 Qwen3-0.6B f32，因此使用已发布 Q4 应显式传入模型路径。
 
@@ -884,7 +899,7 @@ nncoss/
 ├── Cargo.toml              # workspace
 ├── crates/
 │   ├── nncoss-llm/         # f32／Q4 decoder-only 推理原型，WASM 与原生，C ABI
-│   ├── nncoss-chat/        # 命令行对话 nncoss-chat 与共用的对话引擎（CPU／GPU，流式输出）
+│   ├── nncoss-chat/        # 命令行 nncoss-chat、终端界面 nncoss-tui 与共用的对话引擎（CPU／GPU，流式输出）
 │   ├── nncoss-web/         # 本地浏览器对话界面，原生后端
 │   ├── nncoss-knowledge/   # 外部知识库、检索与笔记，命令行 nncoss-know
 │   ├── nncoss-edit/        # 直接改写 .nncossllm 的权重与删层，命令行 nncoss-edit

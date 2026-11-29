@@ -21,6 +21,7 @@
     clippy::manual_clamp
 )]
 
+mod dense;
 pub mod gpu;
 mod llm;
 pub mod math;

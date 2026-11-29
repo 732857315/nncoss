@@ -4,7 +4,8 @@
 //! tools/build_gpu_kernels.py），生成的 SPIR-V 嵌在本 crate 里。Vulkan 在运行时动态加载，
 //! 没有 Vulkan 的机器上 [`Gpu::new`] 返回错误，其余代码照常编译。macOS 上经 MoltenVK 运行。
 //!
-//! - [`GpuModel`]／[`GpuSession`]：在 GPU 上做 INT8 模型的 decode，逐位复现 nncoss-llm 的 CPU 推理；
+//! - [`GpuModel`]／[`GpuSession`]：在 GPU 上运行 INT8 与 f32 模型的 prefill 与 decode，逐位复现
+//!   nncoss-llm 的 CPU 推理；
 //! - [`Q8Matvec`]：单独的 INT8 矩阵乘向量，用于测速。
 
 use std::fmt;
@@ -70,6 +71,15 @@ kernels! {
     GEMM64_ADD = "gemm64_add", 64, 8;
     GEMM32 = "gemm32", 64, 8;
     GEMM32_ADD = "gemm32_add", 64, 8;
+    QK_ROPE_CACHE_F32 = "qk_rope_cache_f32", 128, 6;
+    ATTENTION_F32 = "attention_f32", 128, 6;
+    MERGE_ROWS = "merge_rows", 128, 4;
+    DENSE_MATVEC = "dense_matvec", 256, 5;
+    DENSE_MATVEC_ADD = "dense_matvec_add", 256, 5;
+    DENSE_MATVEC_SWIGLU = "dense_matvec_swiglu", 256, 5;
+    DENSE_GEMM = "dense_gemm", 256, 5;
+    DENSE_GEMM_ADD = "dense_gemm_add", 256, 5;
+    DENSE_GEMM_SWIGLU = "dense_gemm_swiglu", 256, 5;
 }
 
 #[derive(Debug)]

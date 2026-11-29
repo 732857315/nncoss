@@ -2,13 +2,13 @@
 
 nncoss 的 GPU 推理原型。内核用普通 Rust 编写，经 rustc、`nncoss-gpuc` 与 LLVM 23 的 SPIR-V 后端编译成 Vulkan 计算着色器，由 `nncoss-gpu` 通过 Vulkan 调度；macOS 上经 MoltenVK 转成 Metal 运行。
 
-`GpuModel`／`GpuSession` 在 GPU 上运行 nncoss-llm 的 INT8 模型（prefill 与 decode），**logits 与 CPU 推理逐位相同**。只针对 AMD Radeon Pro 555X 优化与验证，其他 GPU、驱动与平台见[已验证的范围](#已验证的范围)。
+`GpuModel`／`GpuSession` 在 GPU 上运行 nncoss-llm 的 INT8 与 f32 模型（prefill 与 decode），**logits 与 CPU 推理逐位相同**。只针对 AMD Radeon Pro 555X 优化与验证，其他 GPU、驱动与平台见[已验证的范围](#已验证的范围)。
 
 ## 组成
 
 | 位置 | 作用 |
 |---|---|
-| [`crates/nncoss-gpu-kernels`](../crates/nncoss-gpu-kernels) | 内核源码（`no_std` Rust）：`gpu` 模块（缓冲区、共享内存、线程编号、屏障、数学与子组函数）、`math`（与 CPU 逐位相同的 exp、silu、f16 转换等）、`llm`（decode）、`prefill`（多个 token） |
+| [`crates/nncoss-gpu-kernels`](../crates/nncoss-gpu-kernels) | 内核源码（`no_std` Rust）：`gpu` 模块（缓冲区、共享内存、线程编号、屏障、数学与子组函数）、`math`（与 CPU 逐位相同的 exp、silu、f16 转换等）、`llm`（decode）、`prefill`（INT8 模型的多个 token）、`dense`（f32 权重的矩阵乘向量与矩阵乘） |
 | [`crates/nncoss-gpuc`](../crates/nncoss-gpuc) | 把 rustc 生成的 wasm32 LLVM IR 改写成 SPIR-V 后端能接受的形式，并修正后端生成的 SPIR-V |
 | [`tools/build_gpu_kernels.py`](../tools/build_gpu_kernels.py) | 串起整条编译流程，生成 `crates/nncoss-gpu/kernels/*.spv` 与哈希清单 |
 | [`crates/nncoss-gpu`](../crates/nncoss-gpu) | Vulkan 运行时（[ash](https://crates.io/crates/ash) 0.38）：设备、显存、预先录制的命令缓冲、`GpuModel`／`GpuSession`；单独的 `Q8Matvec` 测速 |
@@ -103,6 +103,8 @@ CPU 的运算顺序都是确定的（AVX2 与标量路径逐位相同，批量 p
 
 - **INT8 线性层**：激活按块量化为 int8（absmax/127，四舍五入远离零），每块的整数点积精确，再按块的顺序累加 `点积 × (权重系数 × 激活系数)`。GPU 上每 (行, 块) 的整数点积在哪个线程算都一样，按块顺序的累加由一个线程完成。prefill 的 GEMM 把权重存成 code + 128 的无符号字节，用 f32 乘加：部分和都是绝对值小于 2^24 的整数，在 f32 中精确，减去 128·Σa 即为整数点积。
 - **bf16 LM Head**：CPU 每行 16 路，第 L 路依次累加第 16i + L 列，再按固定的树合并；GPU 每行两个线程各负责 8 路。
+- **f32 线性层与 LM Head**：与 bf16 相同的 16 路（`dot_avx2`，先乘后加），GPU 每行 16 个线程各负责一路，最后经共享内存按同样的树合并。prefill 的 GEMM 每个线程一路、16 个 token，每个 token 的累加顺序与 decode 相同。列数须是 16 的倍数（CPU 把不足 16 的余数最后依次累加，GPU 不支持这种形状）。
+- **f32 KV Cache**（f32 模型的默认精度）：K、V 按 f32 原样存放；注意力的运算顺序与 f16 缓存相同（CPU `chunk_blocked_f32`）。
 - **RMSNorm**：8 路平方和按 CPU 的顺序（每路依次累加），再 `sum_lanes`、`sqrt`、`1/x`。
 - **注意力**：按 CPU 的 256 个位置一段、`dot_rows` 的 16 路点积、自写的 `exp` 多项式、8 路求和、依次累加 V，再按段的顺序在线合并。
 - **f16 KV Cache**：照抄 CPU 的就近取偶转换；读取用硬件的 f16 → f32（精确）。
@@ -131,6 +133,8 @@ CPU 的运算顺序都是确定的（AVX2 与标量路径逐位相同，批量 p
 
 prefill 每批最多 256 个 token：每个 token 的 RMSNorm、RoPE、注意力、合并与 SwiGLU 各在网格中多一维；线性层用 GEMM（每组 64 行 × 16 个 token，每块的激活先读进共享内存），权重另存一份“每个线程一行”的布局（Qwen3-0.6B 多占约 440 MB 显存）。最后一个 token 的 state 交给 decode 的 LM Head。
 
+f32 模型每层 9 次调度：RMSNorm、Q/K/V、RoPE、注意力、各段合并（`merge_rows`）、o_proj、RMSNorm、gate/up + SwiGLU、down_proj。RMSNorm 与合并单独调度，矩阵乘直接从显存读 f32 的输入；与 INT8 模型相比，每个矩阵是 4 倍大，多出的调度开销所占比例很小。权重为每 16 行一组、每步 16 行 × 16 列（1 KB）连续的布局，decode 的矩阵乘向量与 prefill 的 GEMM 读同一份，不另存；共享的 f32 嵌入也只存一份，嵌入按行读、LM Head 按矩阵读。prefill 的 GEMM 每组 16 行 × 16 个 token，每 256 列把 16 个 token 的激活读进共享内存；网格的第一维是 token，同一组行的各组同时运行，权重多从 L2 缓存读到。Qwen3-0.6B f32 约占 2.4 GB 显存（不含 KV Cache）。
+
 ## 已验证的范围
 
 本机为 MacBook Pro（macOS 15.8.1，Intel i7-9750H），Vulkan 由 conda-forge 的 MoltenVK 1.4.2 与 Vulkan loader 1.4.357 提供。
@@ -140,7 +144,9 @@ prefill 每批最多 256 个 token：每个 token 的 RMSNorm、RoPE、注意力
 | Qwen3-0.6B INT8（ncnn，64 元素一块，bf16 嵌入与 LM Head） | 256 个 token 的 prefill 与之后 64 步 decode | logits 逐位相同，生成的 token 与 CPU `bench` 相同 |
 | Qwen3-0.6B Q8_0（32 元素一块，INT8 嵌入） | 同上 | 同上 |
 | MNN-Pocket-0.3B Q8_0（14 个 Q 头对 2 个 KV 头） | 同上 | 同上 |
-| 合成模型（CI 中在 lavapipe 上，加上 NoContraction） | 块长 32／64；bf16／f32／INT8 嵌入；共享与不共享的 LM Head；Q/K/V 偏置；QK 归一化；两种 RoPE；每个 KV 头 2／4／8 个 Q 头；补齐的列；跨段的注意力；多批 prefill | 每一步逐位相同 |
+| Qwen3-0.6B f32（共享的 f32 嵌入，f32 KV Cache） | 256 个 token 的 prefill 与之后 32 步 decode 与 CPU 逐步比较；64 步 decode 生成的 token | logits 逐位相同，生成的 token 与 CPU `bench` 相同 |
+| MNN-Pocket-0.3B-qat f32 | 同上 | 同上 |
+| 合成模型（CI 中在 lavapipe 上，加上 NoContraction） | INT8 模型：块长 32／64；bf16／f32／INT8 嵌入；f32 模型；共享与不共享的 LM Head（bf16、f32、INT8）；Q/K/V 偏置；QK 归一化；两种 RoPE；每个 KV 头 2／4／8 个 Q 头；补齐的列；跨段的注意力；多批 prefill | 每一步逐位相同 |
 
 速度（同一时段测量，机器负载 4–6.5；prefill 256 个 token，decode 64 个 token，贪心；CPU 为 nncoss-llm 的 `bench`，6 线程）：
 
@@ -151,6 +157,17 @@ prefill 每批最多 256 个 token：每个 token 的 RMSNorm、RoPE、注意力
 | MNN-Pocket-0.3B Q8_0 | 482.7 | 311.2 | 69.0 | 59.8 |
 
 单位为 tokens/s。555X 只在 INT8 模型（bf16 LM Head）的 decode 上快于 6 核 CPU，其余都更慢。GPU 运行时 CPU 空闲。
+
+f32 模型（2026-11-29，交替运行两轮，第二轮倒序，机器负载 2.6–7.7；两个数字分别是两轮的结果，相同时只写一个；GPU 的速度与 CPU 线程数无关，两组都测了）：
+
+| 模型 | 设备 | prefill 6 线程 | decode 6 线程 | prefill 1 线程 | decode 1 线程 |
+|---|---|---|---|---|---|
+| Qwen3-0.6B f32 | CPU | 106.4 / 112.2 | 12.5 / 12.7 | 28.0 / 29.7 | 6.0 / 6.5 |
+| Qwen3-0.6B f32 | GPU | **197.4 / 197.6** | **26.6** | **197.6** | **26.7 / 26.6** |
+| MNN-Pocket-0.3B-qat f32 | CPU | 186.2 / 210.0 | 21.8 / 25.3 | 53.6 / 56.8 | 14.4 / 14.5 |
+| MNN-Pocket-0.3B-qat f32 | GPU | **354.1 / 362.0** | **47.4 / 47.1** | **356.8 / 362.2** | **47.1 / 47.0** |
+
+f32 模型上 555X 的 prefill 约为 6 核 CPU 的 1.8 倍，decode 约 2 倍；相对单核 CPU，prefill 6–7 倍，decode 3–4 倍。Qwen3-0.6B f32 每个 token 读约 2.4 GB 权重，GPU decode 约 63 GB/s（显存带宽约 81 GB/s），CPU 约 30 GB/s。与 INT8 模型不同，这里每个矩阵有 8–25 MB，调度的固定开销与读不满带宽的影响都小得多，接近两者带宽之比。
 
 Intel UHD Graphics 630：256 个 token 的一批 prefill 触发 macOS 的 GPU 超时（`kIOAccelCommandBufferCallbackErrorTimeout`），不在支持范围内。
 

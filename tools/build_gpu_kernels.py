@@ -38,6 +38,9 @@ KERNELS = [
     ("matvec_loaded32", 256), ("bf16_matvec", 64),
     ("qk_rope_cache", 128), ("attention", 128), ("norm_rows", 256), ("swiglu_rows", 64),
     ("finish_rows", 128), ("gemm64", 64), ("gemm64_add", 64), ("gemm32", 64), ("gemm32_add", 64),
+    ("qk_rope_cache_f32", 128), ("attention_f32", 128), ("merge_rows", 128),
+    ("dense_matvec", 256), ("dense_matvec_add", 256), ("dense_matvec_swiglu", 256),
+    ("dense_gemm", 256), ("dense_gemm_add", 256), ("dense_gemm_swiglu", 256),
 ]
 MANIFEST = OUTPUT / "manifest.json"
 # 决定 SPIR-V 内容的源码。

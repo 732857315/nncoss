@@ -1,4 +1,4 @@
-//! GPU 的 decode 与 nncoss-llm 的 CPU 推理逐位对拍（合成模型，不需要下载）。
+//! GPU 的 decode 与 prefill 与 nncoss-llm 的 CPU 推理逐位对拍（合成的 INT8 与 f32 模型，不需要下载）。
 //! 没有 Vulkan 时跳过；设置 NNCOSS_GPU_REQUIRED=1 时改为失败。
 
 use std::sync::Arc;
@@ -143,8 +143,70 @@ fn wide_heads_with_f32_embeddings_and_bf16_head() {
 #[test]
 fn unsupported_models_are_rejected() {
     let Some(gpu) = gpu() else { return };
-    let model = BASE.model(SyntheticWeights::F32);
+    // f32 矩阵乘按 16 列一步，hidden 不是 16 的倍数时不支持。
+    let spec = SyntheticSpec {
+        hidden: 200,
+        ..BASE
+    };
+    let model = spec.model(SyntheticWeights::F32);
     assert!(GpuModel::new(&gpu, &model).is_err());
+}
+
+/// f32 模型：投影矩阵与嵌入为 f32，f32 KV Cache，LM Head 读嵌入（不共享时读自己的 f32 表）。
+#[test]
+fn f32_model_matches_the_cpu_bit_for_bit() {
+    let Some(gpu) = gpu() else { return };
+    compare(&gpu, BASE, SyntheticWeights::F32, 300);
+    let spec = SyntheticSpec {
+        heads: 8,
+        kv_heads: 2,
+        head_dim: 32,
+        tied: true,
+        qkv_bias: true,
+        qk_norm: false,
+        rope_mode: RopeMode::Interleaved,
+        max_context: 64,
+        seed: 0xabcd,
+        ..BASE
+    };
+    compare(&gpu, spec, SyntheticWeights::F32, 40);
+}
+
+#[test]
+fn f32_batched_prefill_matches_the_cpu_bit_for_bit() {
+    let Some(gpu) = gpu() else { return };
+    compare_prefill(&gpu, BASE, SyntheticWeights::F32, 290);
+    let spec = SyntheticSpec {
+        hidden: 512,
+        intermediate: 1360,
+        heads: 4,
+        kv_heads: 1,
+        head_dim: 128,
+        tied: true,
+        qkv_bias: true,
+        max_context: 48,
+        seed: 0x1234,
+        ..BASE
+    };
+    compare_prefill(&gpu, spec, SyntheticWeights::F32, 40);
+}
+
+/// INT8 模型共享 f32 的嵌入：LM Head 用 f32 的矩阵乘向量。
+#[test]
+fn int8_with_tied_f32_embeddings_matches_the_cpu_bit_for_bit() {
+    let Some(gpu) = gpu() else { return };
+    let spec = SyntheticSpec {
+        tied: true,
+        max_context: 48,
+        seed: 0x77,
+        ..BASE
+    };
+    let weights = SyntheticWeights::Int8 {
+        block: 64,
+        embeddings: SyntheticEmbeddings::F32,
+    };
+    compare(&gpu, spec, weights, 20);
+    compare_prefill(&gpu, spec, weights, 40);
 }
 
 /// 批量 prefill（多个 64 个 token 的批与一个不满的批，跨过一个注意力段）与 CPU 的 prefill

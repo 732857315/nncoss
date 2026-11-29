@@ -157,3 +157,8 @@ pub fn default_kv_precision(config: &Config) -> KvPrecision {
 
 /// CPU 注意力在一段里处理的位置数（不同段之间用在线 softmax 合并）。
 pub const ATTENTION_CHUNK: usize = crate::ops::ATTENTION_CHUNK;
+
+/// CPU 推理用的 exp（多项式逼近，注意力与 SiLU 都用它），供其他后端核对。
+pub fn exp(value: f32) -> f32 {
+    crate::ops::exp(value)
+}

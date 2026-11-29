@@ -10,7 +10,7 @@ use nncoss_llm::{RopeMode, Session};
 fn gpu() -> Option<Gpu> {
     match Gpu::new(Preference::Discrete) {
         Ok(gpu) => {
-            eprintln!("GPU：{}", gpu.name());
+            eprintln!("GPU：{}，逐位相同：{}", gpu.name(), gpu.bit_exact());
             Some(gpu)
         }
         Err(error) if std::env::var_os("NNCOSS_GPU_REQUIRED").is_some_and(|value| value == "1") => {
@@ -41,8 +41,33 @@ const BASE: SyntheticSpec = SyntheticSpec {
     seed: 0x5eed,
 };
 
+/// 两组 logits 是否一致：bit_exact 的设备上逐位相同；其他设备（例如在后端合并乘加的 lavapipe）
+/// 上最大误差不超过最大 logit 的 5%（INT8 激活的取整会放大细小的差别），仍能发现下标与布局的错误。
+fn agree(gpu: &Gpu, cpu: &[f32], other: &[f32]) -> Result<(), String> {
+    if gpu.bit_exact() {
+        return match (0..cpu.len()).find(|&index| cpu[index].to_bits() != other[index].to_bits()) {
+            None => Ok(()),
+            Some(first) => Err(format!(
+                "第一个不同的是 {first}：CPU {} GPU {}",
+                cpu[first], other[first]
+            )),
+        };
+    }
+    let peak = cpu.iter().fold(0.0f32, |peak, value| peak.max(value.abs()));
+    let error = cpu
+        .iter()
+        .zip(other)
+        .fold(0.0f32, |error, (a, b)| error.max((a - b).abs()));
+    if error <= 0.05 * peak {
+        Ok(())
+    } else {
+        Err(format!("最大误差 {error}，最大 logit {peak}"))
+    }
+}
+
 /// 逐个 token 解码 `steps` 次（超过 256 个位置时注意力分成多段并合并），每一步比较全部 logits。
 fn compare(gpu: &Gpu, spec: SyntheticSpec, weights: SyntheticWeights, steps: usize) {
+    let gpu_device = gpu;
     let model = Arc::new(spec.model(weights));
     let gpu_model = GpuModel::new(gpu, &model).unwrap();
     let mut on_gpu = GpuSession::new(&gpu_model, spec.max_context).unwrap();
@@ -56,16 +81,8 @@ fn compare(gpu: &Gpu, spec: SyntheticSpec, weights: SyntheticWeights, steps: usi
         on_cpu.decode(token).unwrap();
         on_gpu.decode(token).unwrap();
         let (cpu, gpu) = (on_cpu.last_logits().unwrap(), on_gpu.last_logits().unwrap());
-        let differing: Vec<usize> = (0..cpu.len())
-            .filter(|&index| cpu[index].to_bits() != gpu[index].to_bits())
-            .collect();
-        if let Some(&first) = differing.first() {
-            panic!(
-                "{weights:?} 第 {position} 个位置有 {} 个 logits 不同，第一个是 {first}：CPU {} GPU {}",
-                differing.len(),
-                cpu[first],
-                gpu[first]
-            );
+        if let Err(message) = agree(gpu_device, cpu, gpu) {
+            panic!("{weights:?} 第 {position} 个位置的 logits 不一致：{message}");
         }
     }
 }
@@ -142,20 +159,21 @@ fn compare_prefill(gpu: &Gpu, spec: SyntheticSpec, weights: SyntheticWeights, pr
         .collect();
     on_cpu.prefill(&tokens).unwrap();
     on_gpu.prefill(&tokens).unwrap();
-    let same =
-        |cpu: &[f32], gpu: &[f32]| cpu.iter().zip(gpu).all(|(a, b)| a.to_bits() == b.to_bits());
-    assert!(
-        same(on_cpu.last_logits().unwrap(), on_gpu.last_logits().unwrap()),
-        "{weights:?} prefill 之后的 logits 不同"
-    );
+    if let Err(message) = agree(
+        gpu,
+        on_cpu.last_logits().unwrap(),
+        on_gpu.last_logits().unwrap(),
+    ) {
+        panic!("{weights:?} prefill 之后的 logits 不一致：{message}");
+    }
     for step in 0..5u32 {
         let token = (step * 31 + 7) % spec.vocab as u32;
         on_cpu.decode(token).unwrap();
         on_gpu.decode(token).unwrap();
-        assert!(
-            same(on_cpu.last_logits().unwrap(), on_gpu.last_logits().unwrap()),
-            "{weights:?} prefill 之后第 {step} 步 decode 的 logits 不同"
-        );
+        let (cpu, other) = (on_cpu.last_logits().unwrap(), on_gpu.last_logits().unwrap());
+        if let Err(message) = agree(gpu, cpu, other) {
+            panic!("{weights:?} prefill 之后第 {step} 步 decode 的 logits 不一致：{message}");
+        }
     }
 }
 

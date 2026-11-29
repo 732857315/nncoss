@@ -4,7 +4,7 @@ use crate::*;
 fn gpu() -> Option<Gpu> {
     match Gpu::new(Preference::Discrete) {
         Ok(gpu) => {
-            eprintln!("GPU：{}", gpu.name());
+            eprintln!("GPU：{}，逐位相同：{}", gpu.name(), gpu.bit_exact());
             Some(gpu)
         }
         Err(error) if std::env::var_os("NNCOSS_GPU_REQUIRED").is_some_and(|value| value == "1") => {
@@ -251,7 +251,13 @@ fn device_math_matches_the_cpu_bit_for_bit() {
     for example in &examples {
         eprintln!("  {example}");
     }
-    assert!(mismatches.iter().all(|count| *count == 0));
+    // 除法、开方、取整、f16 转换与 max 在任何设备上都必须相同；exp、silu、乘加在 bit_exact 的设备上相同。
+    for (slot, count) in mismatches.iter().enumerate() {
+        if [3, 4, 10].contains(&slot) && !gpu.bit_exact() {
+            continue;
+        }
+        assert_eq!(*count, 0, "{} 有 {count} 个结果与 CPU 不同", names[slot]);
+    }
 }
 
 /// 子组的实际大小由各线程编号之和推出：MoltenVK 在 AMD 上报告 32，实际是 64。

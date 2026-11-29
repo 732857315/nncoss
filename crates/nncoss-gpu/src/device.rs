@@ -47,6 +47,8 @@ pub struct Gpu {
     name: String,
     /// 设备会把乘与加合并成一次舍入的乘加：创建管线前给内核加上 NoContraction。
     exact: bool,
+    /// 加上 NoContraction 之后，乘加与 exp 等运算与 CPU 逐位相同。
+    bit_exact: bool,
 }
 
 /// GPU 可以访问的缓冲区：显存中的，或主机可见并常驻映射的（[`Gpu::host_buffer`]）。
@@ -421,15 +423,17 @@ impl Gpu {
                 }),
                 name,
                 exact: false,
+                bit_exact: false,
             };
-            gpu.exact = gpu.contracts()?;
+            gpu.exact = !gpu.probe()?;
+            gpu.bit_exact = gpu.probe()?;
             Ok(gpu)
         }
     }
 
-    /// 在设备上核对浮点运算：除法与开方必须正确舍入（否则无法与 CPU 逐位相同，返回错误）；
-    /// 返回设备是否会把 a × b + c 合并成一次舍入的乘加。
-    fn contracts(&self) -> Result<bool> {
+    /// 在设备上核对浮点运算（用当前是否加 NoContraction 的设置）：除法与开方必须正确舍入，否则无法
+    /// 与 CPU 逐位相同，返回错误；返回乘加（a × b + a）与 nncoss-llm 的 exp 是否都与 CPU 逐位相同。
+    fn probe(&self) -> Result<bool> {
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut next = || {
             state ^= state << 13;
@@ -455,7 +459,7 @@ impl Gpu {
             1,
         )?;
         let out = floats(&self.download(&buffers[2])?);
-        let mut fused = false;
+        let mut same = true;
         for index in 0..count {
             let (x, y) = (a[index], b[index]);
             let at = |slot: usize| out[index * 12 + slot].to_bits();
@@ -465,9 +469,16 @@ impl Gpu {
                     self.name
                 )));
             }
-            fused |= at(10) != (x * y + x).to_bits();
+            same &= at(10) == (x * y + x).to_bits();
+            same &= at(3) == nncoss_llm::export::exp(x).to_bits();
         }
-        Ok(fused)
+        Ok(same)
+    }
+
+    /// 结果是否与 CPU 逐位相同：除法、开方正确舍入（`Gpu::new` 已核对），加上必要的 NoContraction
+    /// 之后乘加与 exp 也相同。不相同的设备（例如在后端合并乘加的软件实现）上结果只是接近。
+    pub fn bit_exact(&self) -> bool {
+        self.bit_exact
     }
 
     /// 是否给内核加了 NoContraction（设备会合并乘加时）。

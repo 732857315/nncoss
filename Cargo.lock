@@ -588,8 +588,7 @@ version = "0.1.0"
 name = "nncoss-web"
 version = "0.1.0"
 dependencies = [
- "nncoss-llm",
- "tokenizers",
+ "nncoss-chat",
 ]
 
 [[package]]

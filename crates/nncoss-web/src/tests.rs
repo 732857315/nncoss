@@ -1,0 +1,332 @@
+use super::*;
+
+fn app() -> App {
+    App::new(Backend::Mock, None, GenerationOptions::default()).unwrap()
+}
+
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Set-Cookie 中的会话编号。
+    fn session(&self) -> Option<String> {
+        self.header("Set-Cookie")?
+            .split(';')
+            .next()?
+            .strip_prefix("nncoss_sid=")
+            .map(str::to_string)
+    }
+}
+
+fn call(app: &App, method: &str, target: &str, session: Option<&str>, body: &str) -> Reply {
+    let mut headers = Vec::new();
+    if let Some(session) = session {
+        headers.push(("cookie".to_string(), format!("nncoss_sid={session}")));
+    }
+    let request = Request {
+        method: method.to_string(),
+        target: target.to_string(),
+        headers,
+        body: body.as_bytes().to_vec(),
+    };
+    let mut out = Vec::new();
+    app.respond(&request, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .filter_map(|line| line.split_once(": "))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    Reply {
+        status,
+        headers,
+        body: body.to_string(),
+    }
+}
+
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() {
+                (byte as char).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+fn chat(app: &App, session: Option<&str>, prompt: &str) -> Reply {
+    call(
+        app,
+        "POST",
+        "/chat",
+        session,
+        &format!("prompt={}", encode(prompt)),
+    )
+}
+
+#[test]
+fn form_decodes_percent_and_plus_sequences() {
+    let body = b"prompt=%E4%BD%A0%E5%A5%BD%2Bworld&extra=1";
+    assert_eq!(
+        form_value(body, "prompt").unwrap().as_deref(),
+        Some("你好+world")
+    );
+    assert_eq!(
+        form_value(b"prompt=hello+world", "prompt")
+            .unwrap()
+            .as_deref(),
+        Some("hello world")
+    );
+    assert_eq!(form_value(b"other=1", "prompt").unwrap(), None);
+    assert!(form_value(b"prompt=%zz", "prompt").is_err());
+    assert!(form_value(b"prompt=%FF", "prompt").is_err());
+}
+
+#[test]
+fn user_and_model_text_is_escaped() {
+    assert_eq!(
+        escape_html("<script>&\"'</script>"),
+        "&lt;script&gt;&amp;&quot;&#39;&lt;/script&gt;"
+    );
+    let app = app();
+    let reply = chat(&app, None, "<script>alert(1)</script>");
+    assert_eq!(reply.status, 200);
+    assert!(!reply.body.contains("<script>alert(1)</script>"));
+    assert!(reply.body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(reply.body.contains("MOCK_REPLY:&lt;script&gt;"));
+    let page = call(&app, "GET", "/", reply.session().as_deref(), "");
+    assert!(!page.body.contains("<script>"));
+}
+
+#[test]
+fn cookies_are_web_safe_and_parse_from_headers() {
+    assert_eq!(
+        set_cookie_header("abc123"),
+        "nncoss_sid=abc123; Path=/; HttpOnly; SameSite=Lax"
+    );
+    assert_eq!(valid_session_id("abc123").as_deref(), Some("abc123"));
+    assert!(valid_session_id("bad;id").is_none());
+    assert!(valid_session_id("").is_none());
+    let headers = vec![(
+        "cookie".to_string(),
+        "theme=dark; nncoss_sid=deadbeef; other=1".to_string(),
+    )];
+    assert_eq!(request_cookie(&headers).as_deref(), Some("deadbeef"));
+    let invalid = vec![("cookie".to_string(), "nncoss_sid=bad%id".to_string())];
+    assert_eq!(request_cookie(&invalid), None);
+}
+
+#[test]
+fn clients_keep_isolated_histories() {
+    let app = app();
+    let first = chat(&app, None, "hello");
+    let id = first.session().unwrap();
+    assert!(first.body.contains("MOCK_REPLY:hello"));
+    let same = chat(&app, Some(&id), "second-turn");
+    assert!(same.session().is_none());
+    for text in [
+        "hello",
+        "MOCK_REPLY:hello",
+        "second-turn",
+        "MOCK_REPLY:second-turn",
+    ] {
+        assert!(same.body.contains(text), "{text}");
+    }
+    let other = call(&app, "GET", "/", None, "");
+    let other_id = other.session().unwrap();
+    assert_ne!(other_id, id);
+    assert!(!other.body.contains("hello"));
+    let other_chat = chat(&app, Some(&other_id), "CLIENT_B");
+    assert!(other_chat.body.contains("CLIENT_B"));
+    assert!(!other_chat.body.contains("hello"));
+}
+
+#[test]
+fn empty_prompts_do_not_change_history_and_reset_clears_it() {
+    let app = app();
+    let initial = call(&app, "GET", "/", None, "");
+    let id = initial.session().unwrap();
+    let initial = call(&app, "GET", "/", Some(&id), "");
+    assert_eq!(chat(&app, Some(&id), "").body, initial.body);
+    assert_eq!(chat(&app, Some(&id), "   \n ").body, initial.body);
+    chat(&app, Some(&id), "kept");
+    let reset = call(&app, "POST", "/reset", Some(&id), "");
+    assert_eq!(reset.status, 303);
+    assert_eq!(reset.header("Location"), Some("/"));
+    let cleared = call(&app, "GET", "/", Some(&id), "");
+    assert!(!cleared.body.contains("kept"));
+    assert!(cleared.body.contains("还没有消息。"));
+}
+
+#[test]
+fn oversized_prompts_are_rejected_without_changing_history() {
+    let app = app();
+    let id = call(&app, "GET", "/", None, "").session().unwrap();
+    let initial = call(&app, "GET", "/", Some(&id), "");
+    let too_long = "x".repeat(MAX_PROMPT_BYTES + 1);
+    assert_eq!(chat(&app, Some(&id), &too_long).status, 413);
+    assert_eq!(call(&app, "GET", "/", Some(&id), "").body, initial.body);
+    let at_limit = "x".repeat(MAX_PROMPT_BYTES);
+    assert_eq!(chat(&app, Some(&id), &at_limit).status, 200);
+}
+
+#[test]
+fn responses_include_security_headers_and_favicon() {
+    let app = app();
+    let page = call(&app, "GET", "/", None, "");
+    assert!(page.body.contains("rel=\"icon\""));
+    assert!(page.body.contains("data:image/svg+xml"));
+    assert_eq!(page.header("X-Content-Type-Options"), Some("nosniff"));
+    assert_eq!(page.header("Referrer-Policy"), Some("no-referrer"));
+    assert_eq!(page.header("X-Frame-Options"), Some("DENY"));
+    assert_eq!(page.header("Cache-Control"), Some("no-store"));
+    let policy = page.header("Content-Security-Policy").unwrap();
+    assert!(policy.contains("frame-ancestors 'none'") && policy.contains("default-src 'none'"));
+    assert!(!page.body.contains("<script"));
+    assert_eq!(call(&app, "GET", "/favicon.ico", None, "").status, 204);
+    assert_eq!(call(&app, "GET", "/chat", None, "").status, 405);
+    assert_eq!(call(&app, "POST", "/", None, "").status, 405);
+    assert_eq!(call(&app, "GET", "/nope", None, "").status, 404);
+    // 流式的响应也带同样的头，只是没有 Content-Length。
+    let streamed = chat(&app, None, "hi");
+    assert_eq!(streamed.header("X-Frame-Options"), Some("DENY"));
+    assert!(streamed.header("Content-Length").is_none());
+    assert!(streamed.header("Content-Security-Policy").is_some());
+}
+
+#[test]
+fn request_lines_are_bounded_before_allocation() {
+    let mut short = std::io::Cursor::new(b"GET / HTTP/1.1\r\n".to_vec());
+    assert_eq!(
+        read_line_bounded(&mut short, MAX_REQUEST_LINE)
+            .unwrap()
+            .unwrap(),
+        b"GET / HTTP/1.1\r\n".to_vec()
+    );
+    let mut long = std::io::Cursor::new(vec![b'a'; MAX_REQUEST_LINE + 1]);
+    assert!(read_line_bounded(&mut long, MAX_REQUEST_LINE).is_err());
+}
+
+#[test]
+fn resubmitted_forms_from_old_pages_are_not_sent_again() {
+    let app = app();
+    let id = call(&app, "GET", "/", None, "").session().unwrap();
+    let page = call(&app, "GET", "/", Some(&id), "");
+    assert!(page.body.contains("name=\"serial\" value=\"0\""));
+    let first = call(&app, "POST", "/chat", Some(&id), "serial=0&prompt=a");
+    assert!(first.body.contains("MOCK_REPLY:a"));
+    // 生成中的页面上的表单已经带着下一个序号。
+    assert!(first.body.contains("name=\"serial\" value=\"1\""));
+    // 刷新页面：浏览器用旧的序号重新提交。
+    let again = call(&app, "POST", "/chat", Some(&id), "serial=0&prompt=a");
+    assert!(!again.body.contains("class=\"streaming\""));
+    assert_eq!(again.body.matches("MOCK_REPLY:a").count(), 1);
+    let next = call(&app, "POST", "/chat", Some(&id), "serial=1&prompt=b");
+    assert!(next.body.contains("MOCK_REPLY:b"));
+}
+
+#[test]
+fn streamed_pages_show_input_first_and_finish_with_rendered_markdown() {
+    let app = app();
+    let reply = call(
+        &app,
+        "POST",
+        "/chat",
+        None,
+        "serial=0&prompt=**%E7%B2%97**&think=on",
+    );
+    let body = &reply.body;
+    let composer = body.find("class=\"composer\"").unwrap();
+    let conversation = body.find("class=\"scroller\"").unwrap();
+    assert!(composer < conversation, "输入框应当在对话之前");
+    assert!(body.contains("<body class=\"streaming\">"));
+    assert!(body.contains("action=\"/stop\""));
+    assert!(body.contains("<div class=\"live\">MOCK_REPLY:**粗**</div>"));
+    assert!(body.contains("<div class=\"rendered\"><p>MOCK_REPLY:<strong>粗</strong></p></div>"));
+    assert!(body.contains("<div id=\"done\"></div>"));
+    assert!(body.contains("name=\"think\" checked"));
+    assert!(body.ends_with("</html>\n"));
+    // 之后的普通页面：排好版的历史，没有停止按钮，思考选项保持勾选。
+    let page = call(&app, "GET", "/", reply.session().as_deref(), "");
+    assert!(page.body.contains("<strong>粗</strong>"));
+    assert!(!page.body.contains("action=\"/stop\""));
+    assert!(page.body.contains("name=\"think\" checked"));
+    assert!(page.body.contains("1 个 token"));
+}
+
+#[test]
+fn page_loads_and_stop_do_not_hang_on_a_busy_conversation() {
+    let app = Arc::new(app());
+    let id = call(&app, "GET", "/", None, "").session().unwrap();
+    let (_, _, client) = app.client(Some(&id));
+    client.lock().busy = true;
+    let (sender, receiver) = channel();
+    let worker = Arc::clone(&app);
+    let session = id.clone();
+    std::thread::spawn(move || {
+        let page = call(&worker, "GET", "/", Some(&session), "");
+        let _ = sender.send(page.status);
+    });
+    assert_eq!(receiver.recv_timeout(Duration::from_secs(2)), Ok(200));
+    // 停止会等这一轮结束：另一个线程结束它之后 /stop 返回。
+    let finisher = Arc::clone(&client);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        finisher.finish(None);
+    });
+    let stop = call(&app, "POST", "/stop", Some(&id), "");
+    assert_eq!(stop.status, 303);
+    assert!(!client.lock().busy);
+    assert!(client.lock().stop.load(Ordering::SeqCst));
+}
+
+#[test]
+fn arguments_combine_web_and_chat_options() {
+    let args = |list: &[&str]| {
+        list.iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+    };
+    let options = parse_args(args(&[
+        "--port",
+        "9000",
+        "--mock",
+        "--decode",
+        "4",
+        "--think",
+        "--chunk-bytes",
+        "4096",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(options.port, 9000);
+    assert!(options.mock);
+    assert_eq!(options.chat.generation.max_new_tokens, 4);
+    assert!(options.chat.generation.thinking);
+    assert_eq!(options.chat.engine.chunk_bytes, 4096);
+    assert!(parse_args(args(&["--help"])).unwrap().is_none());
+    assert!(parse_args(args(&["--port", "x"])).is_err());
+    assert!(parse_args(args(&["--prompt", "x"])).is_err());
+    assert!(parse_args(args(&["--chunk-bytes", "0"])).is_err());
+}

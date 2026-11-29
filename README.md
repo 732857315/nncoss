@@ -576,7 +576,7 @@ python3 tools/distill_q4_llm.py --model model/Qwen3-0.6B --input tmp/qwen3-0.6b-
 
 - 按 Qwen3 的聊天模板多轮对话，KV Cache 跨轮保留，每轮只 prefill 新的部分。
 - 回复逐个 token 流式输出：多字节字符凑齐后才输出，思考与回答分开显示。
-- 生成时按 Ctrl-C 停止，已生成的部分留在对话里，可以接着说；空闲时 Ctrl-C 或 Ctrl-D 退出。
+- 回复默认不限长度，直到模型结束或上下文用满（`--decode` 可设上限）；生成时按 Ctrl-C 停止，已生成的部分留在对话里，可以接着说；空闲时 Ctrl-C 或 Ctrl-D 退出。
 - 默认在 CPU 上运行 Q4 模型（没有时用 f32）；`--gpu` 在独立显卡上运行 INT8 或 f32 模型，不指定 `--model` 时用 INT8（见 [GPU](docs/gpu.md)）。
 - 分词器默认取模型同目录的 `tokenizer.json`，没有时用 `model/Qwen3-0.6B/tokenizer.json`；与模型的词表不配套时报错。
 
@@ -585,7 +585,7 @@ cargo build -p nncoss-chat --release
 target/release/nncoss-chat                                   # 交互对话
 target/release/nncoss-chat --prompt "我叫小明。" --prompt "我叫什么名字？"   # 同一个对话的两轮
 echo "1+1 等于几？" | target/release/nncoss-chat                # 从管道读入一条消息
-target/release/nncoss-chat --gpu --think --decode 2048        # GPU 上的 INT8 模型，显示思考过程
+target/release/nncoss-chat --gpu --think                     # GPU 上的 INT8 模型，显示思考过程
 ```
 
 交互模式中，`/reset` 清空对话，`/think on|off` 切换思考模式，`/system <文本>` 换系统提示并清空对话，`/stats on|off` 开关每轮后的统计（生成的 token 数、速度、首个 token 的时间、已用的上下文），`/exit` 退出；行末加 `\` 可换行继续输入。非交互模式下标准输出只有回答，加载信息、思考过程与 `--stats` 的统计写到标准错误。`--temperature`、`--top-k`、`--top-p`、`--seed`、`--decode` 与 `--threads` 控制采样、长度与线程数，完整参数见 `nncoss-chat --help`。
@@ -616,21 +616,30 @@ python3 tools/run_qwen3.py --target wasm --model model/Qwen3-0.6B/qwen3-0.6b-q4.
 
 ### 本地 Web 对话界面
 
-`crates/nncoss-web` 提供本地浏览器聊天界面，使用 Rust HTTP 服务、Rust Tokenizer 和 `nncoss-llm` 原生后端（见 [Q4 量化与原生加速](#q4-量化与原生加速)），不包含 JavaScript。模型只加载一次，浏览器通过 HttpOnly Cookie 保持独立会话和 KV Cache；每次生成由全局推理锁串行执行，空消息不会进入历史，页面提供清空对话操作。服务默认只绑定 `127.0.0.1`。
+`crates/nncoss-web` 提供本地浏览器聊天界面：Rust HTTP 服务，页面不含 JavaScript，对话逻辑与命令行、终端界面共用 `nncoss-chat` 的引擎。服务默认只绑定 `127.0.0.1`。
 
 ```bash
 cargo build -p nncoss-web --release
 target/release/nncoss-web
 ```
 
-随后在浏览器打开 `http://127.0.0.1:8765/`。未指定 `--model` 时，若本地已导出 `model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm` 则优先加载该 Q4 模型（约 304 MiB），否则加载本地导出的约 2.4 GiB f32 模型；启动日志会打印实际加载的路径。f32 模型在上述测试机上 decode 约 11.8 tokens/s、prefill 约 115 tokens/s，受每个 token 读取约 2.4 GB 权重的内存带宽限制。常用参数：
+随后在浏览器打开 `http://127.0.0.1:8765/`。
+
+- **流式显示**：回复边生成边发给浏览器（响应不带长度，以关闭连接结束），逐段显示。对话区停在最新的内容，输入框固定在底部；回车发送，发送后输入框保持焦点。
+- **排版**：结束后显示排好版的 Markdown（标题、列表、粗体、代码、表格等），所有文字都先转义。
+- **思考与停止**：勾选“思考”时，思考过程实时显示，之后收起。生成时出现“停止”按钮，离开或停止加载页面也会停止生成，已生成的部分保留在对话中。
+- **会话**：每轮下方显示 token 数、速度与首个 token 的时间，标题栏显示模型、设备与已用的上下文。浏览器通过 HttpOnly Cookie 保持独立的会话与 KV Cache。
+- **刷新不重发**：页面带序号，刷新后重新提交表单不会再发一次。
+
+模型在一个推理线程中运行，一次生成一个回复，其他会话排队。默认模型与 `nncoss-chat` 相同，Q4 优先、没有时用 f32；`--gpu` 在独立显卡上运行 INT8 或 f32 模型，GPU 上同时保留的对话不超过 3 个（每个对话占一份 KV Cache 显存），被释放的对话再发消息时按历史重放。其余参数与 `nncoss-chat` 相同，另有 `--host`、`--port`、`--mock`：
 
 ```bash
-target/release/nncoss-web --decode 32 --temperature 0.6 --top-k 20 --top-p 0.95
+target/release/nncoss-web --think --decode 4096
+target/release/nncoss-web --gpu --model model/Qwen3-0.6B/qwen3-0.6b-f32.nncossllm
 target/release/nncoss-web --model /path/to/model.nncossllm --tokenizer /path/to/tokenizer.json
 ```
 
-界面不嵌入 WASM 运行时，使用原生后端；WASM 推理仍通过 `nncoss-llm` 的流式 ABI 验证。无模型的 mock 验收会构建服务并检查表单、UTF-8、HTML 转义、Cookie 隔离、空消息和清空操作：
+无模型的 mock 验收会构建服务，检查表单、UTF-8、HTML 转义、Cookie 隔离、空消息和清空操作：
 
 ```bash
 python3 tools/check_web_ui.py

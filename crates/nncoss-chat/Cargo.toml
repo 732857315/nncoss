@@ -1,0 +1,24 @@
+[package]
+name = "nncoss-chat"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "本地对话：命令行与共用的对话引擎（CPU 或 GPU，流式输出）"
+
+[lib]
+name = "nncoss_chat"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nncoss-chat"
+path = "src/main.rs"
+
+[dependencies]
+ctrlc = "3.4"
+nncoss-gpu = { path = "../nncoss-gpu" }
+nncoss-llm = { path = "../nncoss-llm" }
+tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }
+
+[dev-dependencies]
+nncoss-llm = { path = "../nncoss-llm", features = ["synthetic"] }

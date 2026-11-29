@@ -47,7 +47,14 @@ python3 -m pip install huggingface_hub==0.36.2 tokenizers==0.22.2 wasmtime==50.0
 python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-qwen3-0.6b', local_dir='model/Qwen3-0.6B', allow_patterns=['LICENSE', 'tokenizer.json', 'tokenizer_config.json', 'qwen3-0.6b-q4.nncossllm'])"
 ```
 
-原生单次对话：
+命令行对话（原生后端，流式输出；不给 `--prompt` 时进入交互对话）：
+
+```bash
+target/release/nncoss-chat --prompt "用一句话介绍 WebAssembly"
+target/release/nncoss-chat
+```
+
+Python 辅助宿主的原生单次对话：
 
 ```bash
 python3 tools/run_qwen3.py --target native \
@@ -565,6 +572,24 @@ python3 tools/distill_q4_llm.py --model model/Qwen3-0.6B --input tmp/qwen3-0.6b-
 
 ### 命令行对话（原生与 WASM）
 
+`crates/nncoss-chat` 提供 Rust 编写的命令行对话 `nncoss-chat`，以及命令行、计划中的终端界面与网页界面共用的对话引擎：
+
+- 按 Qwen3 的聊天模板多轮对话，KV Cache 跨轮保留，每轮只 prefill 新的部分。
+- 回复逐个 token 流式输出：多字节字符凑齐后才输出，思考与回答分开显示。
+- 生成时按 Ctrl-C 停止，已生成的部分留在对话里，可以接着说；空闲时 Ctrl-C 或 Ctrl-D 退出。
+- 默认在 CPU 上运行 Q4 模型（没有时用 f32）；`--gpu` 在独立显卡上运行 INT8 或 f32 模型，不指定 `--model` 时用 INT8（见 [GPU](docs/gpu.md)）。
+- 分词器默认取模型同目录的 `tokenizer.json`，没有时用 `model/Qwen3-0.6B/tokenizer.json`；与模型的词表不配套时报错。
+
+```bash
+cargo build -p nncoss-chat --release
+target/release/nncoss-chat                                   # 交互对话
+target/release/nncoss-chat --prompt "我叫小明。" --prompt "我叫什么名字？"   # 同一个对话的两轮
+echo "1+1 等于几？" | target/release/nncoss-chat                # 从管道读入一条消息
+target/release/nncoss-chat --gpu --think --decode 2048        # GPU 上的 INT8 模型，显示思考过程
+```
+
+交互模式中，`/reset` 清空对话，`/think on|off` 切换思考模式，`/system <文本>` 换系统提示并清空对话，`/stats on|off` 开关每轮后的统计（生成的 token 数、速度、首个 token 的时间、已用的上下文），`/exit` 退出；行末加 `\` 可换行继续输入。非交互模式下标准输出只有回答，加载信息、思考过程与 `--stats` 的统计写到标准错误。`--temperature`、`--top-k`、`--top-p`、`--seed`、`--decode` 与 `--threads` 控制采样、长度与线程数，完整参数见 `nncoss-chat --help`。
+
 `tools/run_qwen3.py` 是直接输入文字的 Python 辅助宿主，复用 `nncoss-llm` 的原生动态库或 WASM 流式 ABI，不是独立语言绑定。`--target` 默认为 `wasm`，`--tokenizer` 默认为模型同目录的 `tokenizer.json`；不传 `--model` 时默认读取本地导出的 Qwen3-0.6B f32，因此使用已发布 Q4 应显式传入模型路径。
 
 ```bash
@@ -859,6 +884,7 @@ nncoss/
 ├── Cargo.toml              # workspace
 ├── crates/
 │   ├── nncoss-llm/         # f32／Q4 decoder-only 推理原型，WASM 与原生，C ABI
+│   ├── nncoss-chat/        # 命令行对话 nncoss-chat 与共用的对话引擎（CPU／GPU，流式输出）
 │   ├── nncoss-web/         # 本地浏览器对话界面，原生后端
 │   ├── nncoss-knowledge/   # 外部知识库、检索与笔记，命令行 nncoss-know
 │   ├── nncoss-edit/        # 直接改写 .nncossllm 的权重与删层，命令行 nncoss-edit

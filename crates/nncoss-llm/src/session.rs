@@ -230,6 +230,21 @@ impl Session {
         max_new_tokens: usize,
         eos_tokens: &[u32],
     ) -> Result<Vec<u32>> {
+        self.generate_with(prompt, max_new_tokens, eos_tokens, |_| true)
+    }
+
+    /// 与 [`Session::generate`] 相同，每得到一个 token 就调用一次 `on_token`（流式输出）。
+    ///
+    /// `on_token` 返回 false 时停止生成：这个 token 仍计入结果并写入 KV Cache，之后可以接着
+    /// prefill 或 decode。返回的 token 与 `on_token` 收到的依次相同；一直返回 true 时结果与
+    /// `generate` 逐个相同。
+    pub fn generate_with(
+        &mut self,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        eos_tokens: &[u32],
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<Vec<u32>> {
         self.prefill(prompt)?;
         let mut generated = Vec::with_capacity(max_new_tokens);
         if max_new_tokens == 0 {
@@ -241,6 +256,10 @@ impl Session {
                 break;
             }
             generated.push(pending);
+            if !on_token(pending) {
+                self.decode(pending)?;
+                break;
+            }
             let draft = if generated.len() < max_new_tokens {
                 self.draft(pending)
             } else {
@@ -272,7 +291,7 @@ impl Session {
             self.accepted += 1;
             generated.push(draft);
             self.use_block_logits(1);
-            if generated.len() == max_new_tokens {
+            if !on_token(draft) || generated.len() == max_new_tokens {
                 break;
             }
             pending = self.sample_next()?;
@@ -1180,6 +1199,44 @@ mod tests {
                 bits(replay.last_logits().unwrap())
             );
             assert_eq!(session.history, replay.history);
+        }
+    }
+
+    #[test]
+    fn streamed_generation_reports_each_token_and_stops_consistently() {
+        let model = Arc::new(LONG.model());
+        let prompt = repetitive_prompt();
+        let mut plain = Session::new(model.clone(), 0).unwrap();
+        let reference = plain.generate(&prompt, 20, &[]).unwrap();
+        let mut seen = Vec::new();
+        let mut streamed = Session::new(model.clone(), 0).unwrap();
+        let generated = streamed
+            .generate_with(&prompt, 20, &[], |token| {
+                seen.push(token);
+                true
+            })
+            .unwrap();
+        assert_eq!(generated, reference);
+        assert_eq!(seen, reference);
+        // 推测解码打开时，在每个位置停下都只留下已报告的 token，会话可以接着用。
+        for stop in 1..20 {
+            let mut session = Session::new(model.clone(), 0).unwrap();
+            let mut count = 0;
+            let generated = session
+                .generate_with(&prompt, 20, &[], |_| {
+                    count += 1;
+                    count < stop
+                })
+                .unwrap();
+            assert_eq!(generated, reference[..stop]);
+            assert_eq!(session.position(), prompt.len() + stop);
+            let mut replay = Session::new(model.clone(), 0).unwrap();
+            replay.prefill(&prompt).unwrap();
+            replay.prefill(&generated).unwrap();
+            assert_eq!(
+                bits(session.last_logits().unwrap()),
+                bits(replay.last_logits().unwrap())
+            );
         }
     }
 

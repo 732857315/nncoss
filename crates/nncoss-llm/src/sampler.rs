@@ -17,8 +17,10 @@ impl Default for SamplingConfig {
     }
 }
 
+/// 按 [`SamplingConfig`] 从 logits 中取下一个 token（与 [`crate::Session`] 内部用的相同）。
+/// 供在其他后端（如 GPU）上算出 logits 的调用方使用。
 #[derive(Debug)]
-pub(crate) struct Sampler {
+pub struct Sampler {
     config: SamplingConfig,
     rng: SplitMix64,
 }
@@ -49,7 +51,7 @@ impl Sampler {
         Ok(self.pick(&candidates, total))
     }
 
-    pub fn sample_with_draft(&mut self, logits: &[f32], draft: u32) -> Result<(bool, u32)> {
+    pub(crate) fn sample_with_draft(&mut self, logits: &[f32], draft: u32) -> Result<(bool, u32)> {
         if self.config.temperature == 0.0 {
             check(logits)?;
             let token = greedy(logits)?;

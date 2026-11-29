@@ -1,0 +1,131 @@
+//! GPU 的 decode 与 nncoss-llm 的 CPU 推理逐位对拍（合成模型，不需要下载）。
+//! 没有 Vulkan 时跳过；设置 NNCOSS_GPU_REQUIRED=1 时改为失败。
+
+use std::sync::Arc;
+
+use nncoss_gpu::{Gpu, GpuModel, GpuSession, Preference};
+use nncoss_llm::synthetic::{SyntheticEmbeddings, SyntheticSpec, SyntheticWeights};
+use nncoss_llm::{RopeMode, Session};
+
+fn gpu() -> Option<Gpu> {
+    match Gpu::new(Preference::Discrete) {
+        Ok(gpu) => {
+            eprintln!("GPU：{}", gpu.name());
+            Some(gpu)
+        }
+        Err(error) if std::env::var_os("NNCOSS_GPU_REQUIRED").is_some_and(|value| value == "1") => {
+            panic!("NNCOSS_GPU_REQUIRED=1 但没有可用的 Vulkan 设备：{error}")
+        }
+        Err(error) => {
+            eprintln!("跳过：{error}");
+            None
+        }
+    }
+}
+
+const BASE: SyntheticSpec = SyntheticSpec {
+    vocab: 500,
+    hidden: 256,
+    // 不是 64 的倍数：覆盖激活与权重的补齐。
+    intermediate: 720,
+    layers: 2,
+    heads: 4,
+    kv_heads: 2,
+    head_dim: 64,
+    max_context: 320,
+    tied: false,
+    qkv_bias: false,
+    qk_norm: true,
+    rope_mode: RopeMode::HalfSplit,
+    rope_theta: 1_000_000.0,
+    seed: 0x5eed,
+};
+
+/// 逐个 token 解码 `steps` 次（超过 256 个位置时注意力分成多段并合并），每一步比较全部 logits。
+fn compare(gpu: &Gpu, spec: SyntheticSpec, weights: SyntheticWeights, steps: usize) {
+    let model = Arc::new(spec.model(weights));
+    let gpu_model = GpuModel::new(gpu, &model).unwrap();
+    let mut on_gpu = GpuSession::new(&gpu_model, spec.max_context).unwrap();
+    let mut on_cpu = Session::new(model.clone(), spec.max_context).unwrap();
+    let mut state = spec.seed;
+    for position in 0..steps {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let token = ((state >> 33) % spec.vocab as u64) as u32;
+        on_cpu.decode(token).unwrap();
+        on_gpu.decode(token).unwrap();
+        let (cpu, gpu) = (on_cpu.last_logits().unwrap(), on_gpu.last_logits().unwrap());
+        let differing: Vec<usize> = (0..cpu.len())
+            .filter(|&index| cpu[index].to_bits() != gpu[index].to_bits())
+            .collect();
+        if let Some(&first) = differing.first() {
+            panic!(
+                "{weights:?} 第 {position} 个位置有 {} 个 logits 不同，第一个是 {first}：CPU {} GPU {}",
+                differing.len(),
+                cpu[first],
+                gpu[first]
+            );
+        }
+    }
+}
+
+#[test]
+fn int8_block64_with_bf16_embeddings_matches_the_cpu_bit_for_bit() {
+    let Some(gpu) = gpu() else { return };
+    let weights = SyntheticWeights::Int8 {
+        block: 64,
+        embeddings: SyntheticEmbeddings::Bf16,
+    };
+    compare(&gpu, BASE, weights, 300);
+}
+
+#[test]
+fn int8_block32_with_int8_tied_embeddings_bias_and_interleaved_rope() {
+    let Some(gpu) = gpu() else { return };
+    let spec = SyntheticSpec {
+        heads: 8,
+        kv_heads: 2,
+        head_dim: 32,
+        tied: true,
+        qkv_bias: true,
+        qk_norm: false,
+        rope_mode: RopeMode::Interleaved,
+        max_context: 64,
+        seed: 0xabcd,
+        ..BASE
+    };
+    let weights = SyntheticWeights::Int8 {
+        block: 32,
+        embeddings: SyntheticEmbeddings::Int8,
+    };
+    compare(&gpu, spec, weights, 40);
+}
+
+#[test]
+fn wide_heads_with_f32_embeddings_and_bf16_head() {
+    let Some(gpu) = gpu() else { return };
+    let spec = SyntheticSpec {
+        hidden: 512,
+        intermediate: 1024,
+        heads: 4,
+        kv_heads: 1,
+        head_dim: 128,
+        max_context: 48,
+        seed: 0x1234,
+        ..BASE
+    };
+    // 嵌入为 bf16、LM Head 不共享：两者都上传为 bf16。
+    let weights = SyntheticWeights::Int8 {
+        block: 64,
+        embeddings: SyntheticEmbeddings::Bf16,
+    };
+    compare(&gpu, spec, weights, 30);
+}
+
+#[test]
+fn unsupported_models_are_rejected() {
+    let Some(gpu) = gpu() else { return };
+    let model = BASE.model(SyntheticWeights::F32);
+    assert!(GpuModel::new(&gpu, &model).is_err());
+}

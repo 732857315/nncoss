@@ -23,7 +23,7 @@ use nncoss_chat::{GenerationOptions, Turn};
 
 pub use markdown::escape_html;
 use page::Streaming;
-pub use worker::Backend;
+pub use worker::{Backend, ModelChoice};
 use worker::{Job, Piece};
 
 const COOKIE_NAME: &str = "nncoss_sid";
@@ -48,6 +48,10 @@ struct ClientState {
     context: Option<(usize, usize)>,
     /// 上一次是否勾选了“思考”。
     thinking: Option<bool>,
+    /// 这个会话选的模型（None 为默认模型）与它的说明。
+    model: Option<(String, String)>,
+    /// 下一次显示页面时的一条提示（换模型的结果）。
+    notice: Option<String>,
 }
 
 #[derive(Default)]
@@ -91,6 +95,9 @@ impl Client {
 pub struct App {
     jobs: Mutex<Sender<Job>>,
     description: String,
+    /// 默认模型的文件与可选的模型。
+    default_model: String,
+    models: Vec<ModelChoice>,
     options: GenerationOptions,
     clients: Mutex<HashMap<String, Arc<Client>>>,
     counter: AtomicU64,
@@ -107,6 +114,8 @@ impl App {
         Ok(Self {
             jobs: Mutex::new(jobs),
             description: info.description,
+            default_model: info.path,
+            models: info.models,
             options,
             clients: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(1),
@@ -141,15 +150,28 @@ impl App {
         (id, true, client)
     }
 
-    /// 完整的页面（不在生成）。
-    fn page(&self, state: &ClientState) -> String {
-        let mut html = page::head(&self.description, state.context, false);
+    /// 页面开头：标题栏（含选模型）与这个会话的模型说明。
+    fn head(&self, state: &ClientState, streaming: bool) -> String {
+        let (path, description) = state
+            .model
+            .as_ref()
+            .map(|(path, description)| (path.as_str(), description.as_str()))
+            .unwrap_or((self.default_model.as_str(), self.description.as_str()));
+        page::head(description, state.context, &self.models, path, streaming)
+    }
+
+    /// 完整的页面（不在生成）。显示一次换模型的提示。
+    fn page(&self, state: &mut ClientState) -> String {
+        let mut html = self.head(state, false);
         html.push_str(&page::composer(
             state.serial,
             state.thinking.unwrap_or(self.options.thinking),
             false,
         ));
         html.push_str(page::CONVERSATION_START);
+        if let Some(notice) = state.notice.take() {
+            html.push_str(&page::notice(&notice));
+        }
         if state.turns.is_empty() {
             html.push_str(page::EMPTY);
         }
@@ -169,10 +191,38 @@ impl App {
             ("GET", "/favicon.ico") => Response::text(204, "").write(out),
             ("GET", "/") => {
                 let (id, set_cookie, client) = self.client(cookie.as_deref());
-                let html = self.page(&client.lock());
+                let html = self.page(&mut client.lock());
                 Response::html(200, html, set_cookie.then(|| set_cookie_header(&id))).write(out)
             }
             ("POST", "/chat") => self.chat(request, cookie.as_deref(), out),
+            ("POST", "/model") => {
+                let (id, set_cookie, client) = self.client(cookie.as_deref());
+                let cookie = set_cookie.then(|| set_cookie_header(&id));
+                let Ok(Some(model)) = form_value(&request.body, "model") else {
+                    return Response::text(400, "invalid form").write(out);
+                };
+                let mut state = client.stop_and_wait();
+                let (replies, reply) = channel();
+                let sent = self.send_job(Job::Switch {
+                    client: id,
+                    model: model.clone(),
+                    history: state.turns.clone(),
+                    replies,
+                });
+                // 加载模型可能要几秒：等着，换好后回到对话。
+                state.notice = Some(match reply.recv() {
+                    Ok(Ok((path, description))) if sent => {
+                        let notice = format!("已换成 {description}，对话接着用。");
+                        state.model = Some((path, description));
+                        state.context = None;
+                        notice
+                    }
+                    Ok(Err(error)) => format!("没有换模型：{error}"),
+                    _ => "推理线程已退出".to_string(),
+                });
+                drop(state);
+                Response::redirect("/", cookie).write(out)
+            }
             ("POST", "/stop") => {
                 let (id, set_cookie, client) = self.client(cookie.as_deref());
                 drop(client.stop_and_wait());
@@ -188,9 +238,11 @@ impl App {
                 self.send_job(Job::Reset { client: id.clone() });
                 Response::redirect("/", set_cookie.then(|| set_cookie_header(&id))).write(out)
             }
-            (_, "/chat" | "/stop" | "/reset") => Response::text(405, "method not allowed")
-                .with_allow("POST")
-                .write(out),
+            (_, "/chat" | "/stop" | "/reset" | "/model") => {
+                Response::text(405, "method not allowed")
+                    .with_allow("POST")
+                    .write(out)
+            }
             (_, "/" | "/healthz") => Response::text(405, "method not allowed")
                 .with_allow("GET")
                 .write(out),
@@ -219,7 +271,7 @@ impl App {
         let mut state = client.lock();
         // 空消息，或旧页面（刷新时重新提交）：只显示当前的对话。
         if prompt.is_empty() || serial.is_some_and(|serial| serial != state.serial) {
-            let html = self.page(&state);
+            let html = self.page(&mut state);
             return Response::html(200, html, cookie_header).write(out);
         }
         // 上一轮还在生成（另一个标签页或刚离开的页面）：先停下来。
@@ -239,7 +291,8 @@ impl App {
         state.stop = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&state.stop);
         let history = state.turns.clone();
-        let mut html = page::head(&self.description, state.context, true);
+        let model = state.model.clone();
+        let mut html = self.head(&state, true);
         html.push_str(&page::composer(state.serial, thinking, true));
         html.push_str(page::CONVERSATION_START);
         for turn in &state.turns {
@@ -257,6 +310,7 @@ impl App {
         };
         if !self.send_job(Job::Send {
             client: id,
+            model: model.map(|(path, _)| path),
             prompt: prompt.to_string(),
             options,
             history,

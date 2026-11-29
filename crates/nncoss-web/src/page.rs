@@ -8,6 +8,7 @@
 
 use nncoss_chat::{Finish, Turn};
 
+use crate::ModelChoice;
 use crate::markdown::{escape_html, render};
 
 const STYLE: &str = r#"<style>
@@ -26,6 +27,12 @@ body { display: flex; flex-direction: column; background: Canvas; color: CanvasT
   padding: 0.6rem max(1rem, (100% - 48rem) / 2); border-bottom: 1px solid var(--line); }
 .bar h1 { margin: 0; font-size: 1.05rem; }
 .bar span { font-size: 0.85rem; opacity: 0.7; }
+.bar form { margin-left: auto; display: flex; gap: 0.4rem; align-items: center; }
+.bar select { max-width: 16rem; padding: 0.3rem; font: inherit; font-size: 0.85rem;
+  border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); border-radius: 0.4rem;
+  background: Canvas; color: inherit; }
+.bar button { padding: 0.3rem 0.7rem; font-size: 0.85rem; }
+.notice { margin: 0; text-align: center; font-size: 0.85rem; opacity: 0.75; }
 .scroller { order: 1; flex: 1; overflow-y: auto; display: flex; flex-direction: column-reverse; }
 .chat { width: min(48rem, 100% - 2rem); margin: 0 auto; padding: 1rem 0; display: grid; gap: 1rem; }
 .message { display: grid; gap: 0.25rem; }
@@ -73,11 +80,42 @@ body.streaming:not(:has(#done)) .stop { display: block; }
 form { margin: 0; }
 </style>"#;
 
-/// 文档开头与标题栏。`context` 为已用与可用的位置数（未知时为 None）。
-pub fn head(description: &str, context: Option<(usize, usize)>, streaming: bool) -> String {
+/// 文档开头与标题栏。`context` 为已用与可用的位置数（未知时为 None）；`models` 不止一个时
+/// 标题栏里有选模型的表单（`current` 为当前模型的文件）。
+pub fn head(
+    description: &str,
+    context: Option<(usize, usize)>,
+    models: &[ModelChoice],
+    current: &str,
+    streaming: bool,
+) -> String {
     let context = match context {
         Some((used, capacity)) if capacity > 0 => format!(" · 上下文 {used}/{capacity}"),
         _ => String::new(),
+    };
+    let picker = if models.len() > 1 {
+        let options: String = models
+            .iter()
+            .map(|model| {
+                format!(
+                    "<option value=\"{}\" title=\"{}\"{}>{}</option>",
+                    escape_html(&model.path),
+                    escape_html(&model.summary),
+                    if model.path == current {
+                        " selected"
+                    } else {
+                        ""
+                    },
+                    escape_html(&model.name)
+                )
+            })
+            .collect();
+        format!(
+            "<form method=\"post\" action=\"/model\"><select name=\"model\" aria-label=\"模型\">{options}</select>\
+             <button type=\"submit\">换模型</button></form>"
+        )
+    } else {
+        String::new()
     };
     format!(
         "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n\
@@ -85,7 +123,7 @@ pub fn head(description: &str, context: Option<(usize, usize)>, streaming: bool)
          <title>nncoss 本地对话</title>\n\
          <link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ctext y='13' font-size='14'%3En%3C/text%3E%3C/svg%3E\">\n\
          {STYLE}\n</head>\n<body{}>\n\
-         <header class=\"bar\"><h1>nncoss 本地对话</h1><span>{}{context}</span></header>\n",
+         <header class=\"bar\"><h1>nncoss 本地对话</h1><span>{}{context}</span>{picker}</header>\n",
         if streaming {
             " class=\"streaming\""
         } else {
@@ -122,6 +160,10 @@ pub const CONVERSATION_START: &str =
 pub const PAGE_END: &str = "</div></main>\n</body>\n</html>\n";
 
 pub const EMPTY: &str = "<p class=\"empty\">还没有消息。</p>\n";
+
+pub fn notice(text: &str) -> String {
+    format!("<p class=\"notice\">{}</p>\n", escape_html(text))
+}
 
 pub fn user(text: &str) -> String {
     format!(

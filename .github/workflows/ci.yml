@@ -35,9 +35,9 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all --check
       - name: Run Clippy
-        run: cargo clippy -p nncoss-llm -p nncoss-web -p nncoss-knowledge -p nncoss-edit -p nncoss-chat --all-targets -- -D warnings
+        run: cargo clippy -p nncoss-llm -p nncoss-web -p nncoss-knowledge -p nncoss-edit -p nncoss-chat -p nncoss-cli --all-targets -- -D warnings
       - name: Test native runtime
-        run: cargo test -p nncoss-llm && cargo test -p nncoss-llm --release && cargo test -p nncoss-web && cargo test -p nncoss-knowledge && cargo test -p nncoss-edit && cargo test -p nncoss-chat
+        run: cargo test -p nncoss-llm && cargo test -p nncoss-llm --release && cargo test -p nncoss-web && cargo test -p nncoss-knowledge && cargo test -p nncoss-edit && cargo test -p nncoss-chat && cargo test -p nncoss-cli
       - name: Test model exporter validation
         run: python3 -m unittest discover -s tools -p "test_*.py"
       - name: Build native runtime
@@ -83,4 +83,5 @@ jobs:
           NNCOSS_GPU_REQUIRED: "1"
           # lavapipe 在调用线程上用 LLVM 编译着色器，测试线程默认 2 MiB 的栈不够。
           RUST_MIN_STACK: "33554432"
-        run: cargo test -p nncoss-gpu --release -- --nocapture && cargo test -p nncoss-chat --release --lib gpu -- --nocapture
+        # 逐个运行：lavapipe 在并行的测试线程中偶尔崩溃（SIGSEGV）。
+        run: cargo test -p nncoss-gpu --release -- --nocapture --test-threads=1 && cargo test -p nncoss-chat --release --lib gpu -- --nocapture --test-threads=1

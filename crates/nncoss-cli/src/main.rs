@@ -1,0 +1,75 @@
+//! nncoss：统一的命令入口。对话的三种界面共用 `nncoss-chat` 的引擎与模型工作台。
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use nncoss_chat::cli::model_table;
+use nncoss_chat::workbench::{MODEL_ROOT, scan};
+
+const USAGE: &str = "\
+nncoss：基于 WASM 与 LLVM 的跨平台神经网络框架（早期原型）
+
+用法: nncoss <命令> [选项]
+
+命令:
+  chat      命令行对话：交互，或用 --prompt／管道回答一次
+  tui       全屏的终端对话界面
+  web       本地浏览器对话界面（默认 http://127.0.0.1:8765/）
+  models    列出本地的模型（默认 model/ 目录）
+  help      显示本帮助；nncoss <命令> --help 查看各命令的选项
+
+三种对话界面都可以用 --model <名字或路径> 选模型、--gpu 在显卡上运行，对话中可以换模型
+（命令行与终端界面用 /model，终端界面也可以按 F2，网页在标题栏选）。";
+
+fn models(arguments: &[String]) -> ExitCode {
+    if arguments
+        .iter()
+        .any(|argument| argument == "-h" || argument == "--help")
+    {
+        println!(
+            "用法: nncoss models [目录]\n\n列出目录（默认 {MODEL_ROOT}/）与其下一层子目录中的 .nncossllm 模型：\n\
+             名字、格式、参数量、大小与可以运行的设备。对话中用 /model <名字> 换模型。"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let root = arguments
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(MODEL_ROOT));
+    let models = scan(&root);
+    println!("{}", model_table(&models, None));
+    ExitCode::SUCCESS
+}
+
+fn main() -> ExitCode {
+    let mut arguments = std::env::args().skip(1);
+    let Some(command) = arguments.next() else {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    };
+    let rest: Vec<String> = arguments.collect();
+    match command.as_str() {
+        "chat" => nncoss_chat::cli::main(rest),
+        "tui" => nncoss_chat::tui::main(rest),
+        "web" => match nncoss_web::run_from_args(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("nncoss web：{error}");
+                ExitCode::from(2)
+            }
+        },
+        "models" => models(&rest),
+        "help" | "-h" | "--help" => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        "-V" | "--version" => {
+            println!("nncoss {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("nncoss：未知命令 {other}\n\n{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}

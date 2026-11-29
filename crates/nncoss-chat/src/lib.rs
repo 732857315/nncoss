@@ -18,7 +18,13 @@ use nncoss_gpu::{Gpu, GpuModel, GpuSession, Preference};
 use nncoss_llm::{Config, Model, ModelLoader, Sampler, SamplingConfig, Session};
 use tokenizers::Tokenizer;
 
+pub mod cli;
+pub mod commands;
 pub mod options;
+pub mod tui;
+pub mod workbench;
+
+pub use workbench::{ModelInfo, Workbench};
 
 /// 默认模型：已导出的 Q4，否则 f32（CPU）；GPU 默认用 INT8，否则 f32。
 pub const DEFAULT_Q4_MODEL: &str = "model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm";
@@ -52,14 +58,36 @@ pub fn default_model(device: Device) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(candidates[candidates.len() - 1]))
 }
 
-/// 未指定分词器时：模型同目录的 tokenizer.json，没有时用 [`DEFAULT_TOKENIZER`]。
+/// 未指定分词器时依次找：模型同目录的 tokenizer.json；同级目录中名字是本目录名开头的那个
+/// （如 `Qwen3-0.6B-ncnn-int8` 用 `Qwen3-0.6B`，`MNN-Pocket-0.3B-GGUF` 用 `MNN-Pocket-0.3B`，
+/// 取最长的）；都没有时用 [`DEFAULT_TOKENIZER`]。
 pub fn default_tokenizer(model: &Path) -> PathBuf {
     let beside = model.with_file_name("tokenizer.json");
     if beside.is_file() {
-        beside
-    } else {
-        PathBuf::from(DEFAULT_TOKENIZER)
+        return beside;
     }
+    let directory = model.parent();
+    let name = directory
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned());
+    let siblings = directory
+        .and_then(Path::parent)
+        .and_then(|root| std::fs::read_dir(root).ok());
+    if let (Some(name), Some(siblings)) = (name, siblings) {
+        let best = siblings
+            .flatten()
+            .filter_map(|entry| {
+                let sibling = entry.file_name().to_string_lossy().into_owned();
+                let tokenizer = entry.path().join("tokenizer.json");
+                (sibling != name && name.starts_with(&sibling) && tokenizer.is_file())
+                    .then_some((sibling.len(), tokenizer))
+            })
+            .max_by_key(|(length, _)| *length);
+        if let Some((_, tokenizer)) = best {
+            return tokenizer;
+        }
+    }
+    PathBuf::from(DEFAULT_TOKENIZER)
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +148,8 @@ pub enum ChatError {
         used: usize,
         capacity: usize,
     },
+    /// 还没有可以重新生成的回复。
+    NoTurns,
     Tokenizer(String),
     Generation(String),
 }
@@ -131,6 +161,7 @@ impl fmt::Display for ChatError {
                 formatter,
                 "上下文已满（已用 {used} / {capacity} 个位置），请清空对话后再试"
             ),
+            ChatError::NoTurns => write!(formatter, "还没有可以重新生成的回复"),
             ChatError::Tokenizer(message) => write!(formatter, "分词失败：{message}"),
             ChatError::Generation(message) => write!(formatter, "生成失败：{message}"),
         }
@@ -271,10 +302,21 @@ impl Engine {
         format!("{name} · {}", self.device_name)
     }
 
-    /// 开始一个新对话，可带系统提示。
-    pub fn conversation(&self, system: Option<&str>) -> Result<Conversation<'_>, ChatError> {
+    pub fn model_path(&self) -> &Path {
+        &self.model_path
+    }
+
+    pub fn device(&self) -> Device {
+        match self.backend {
+            Backend::Cpu(_) => Device::Cpu,
+            Backend::Gpu(_) => Device::Gpu,
+        }
+    }
+
+    /// 开始一个新对话，可带系统提示。对话持有引擎的引用计数，换模型见 [`Conversation::switch_engine`]。
+    pub fn conversation(self: &Arc<Self>, system: Option<&str>) -> Result<Conversation, ChatError> {
         Ok(Conversation {
-            engine: self,
+            engine: Arc::clone(self),
             session: self.new_session()?,
             system: system.map(str::to_string),
             turns: Vec::new(),
@@ -376,8 +418,8 @@ pub struct Delta<'a> {
     pub text: &'a str,
 }
 
-pub struct Conversation<'e> {
-    engine: &'e Engine,
+pub struct Conversation {
+    engine: Arc<Engine>,
     session: Backed,
     system: Option<String>,
     turns: Vec<Turn>,
@@ -385,9 +427,61 @@ pub struct Conversation<'e> {
     open: bool,
 }
 
-impl<'e> Conversation<'e> {
+impl Conversation {
     pub fn turns(&self) -> &[Turn] {
         &self.turns
+    }
+
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.engine
+    }
+
+    /// 换一个模型接着说：在新模型上按文字重放系统提示与已有的各轮。
+    /// 重放失败（例如历史超出新模型的上下文）时留在原来的模型上并返回错误。
+    pub fn switch_engine(&mut self, engine: Arc<Engine>) -> Result<(), ChatError> {
+        let previous = std::mem::replace(&mut self.engine, engine);
+        match self.rebuild() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.engine = previous;
+                self.rebuild()?;
+                Err(error)
+            }
+        }
+    }
+
+    /// 去掉最后一轮的回复，用同一个提问重新生成。
+    pub fn retry(
+        &mut self,
+        options: &GenerationOptions,
+        on_delta: impl FnMut(Delta<'_>) -> bool,
+    ) -> Result<&Turn, ChatError> {
+        let last = self.turns.pop().ok_or(ChatError::NoTurns)?;
+        if let Err(error) = self.rebuild() {
+            self.turns.push(last);
+            return Err(error);
+        }
+        self.send(&last.user, options, on_delta)
+    }
+
+    /// 对话的 Markdown 文本（保存用）。
+    pub fn transcript(&self) -> String {
+        let mut text = format!("# nncoss 对话\n\n模型：{}\n", self.engine.description());
+        if let Some(system) = &self.system {
+            text.push_str(&format!("\n系统提示：{system}\n"));
+        }
+        for turn in &self.turns {
+            text.push_str(&format!("\n## 你\n\n{}\n\n## 助手\n\n", turn.user));
+            if !turn.thinking.is_empty() {
+                for line in turn.thinking.lines() {
+                    text.push_str(&format!("> {line}\n"));
+                }
+                text.push('\n');
+            }
+            text.push_str(&turn.reply);
+            text.push('\n');
+        }
+        text
     }
 
     pub fn system(&self) -> Option<&str> {
@@ -435,7 +529,7 @@ impl<'e> Conversation<'e> {
         options: &GenerationOptions,
         on_delta: impl FnMut(Delta<'_>) -> bool,
     ) -> Result<&Turn, ChatError> {
-        let engine = self.engine;
+        let engine = Arc::clone(&self.engine);
         let mut text = String::new();
         if self.session.position() == 0 {
             if let Some(system) = &self.system {
@@ -463,7 +557,7 @@ impl<'e> Conversation<'e> {
             cap => cap.min(room),
         };
         let seed = options.seed.wrapping_add(self.turns.len() as u64);
-        let mut stream = Stream::new(engine, on_delta);
+        let mut stream = Stream::new(&engine, on_delta);
         let started = Instant::now();
         let generated = match &mut self.session {
             Backed::Cpu(session) => session

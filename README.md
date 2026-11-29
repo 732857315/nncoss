@@ -605,6 +605,7 @@ target/release/nncoss chat --gpu --think                     # GPU 上的 INT8 �
 | `/retry` | 重新生成上一轮的回复 |
 | `/reset`、`/system [文本]` | 清空对话；换系统提示并清空对话 |
 | `/think [on\|off]` | 切换思考模式 |
+| `/search [on\|off]` | 联网搜索：提问前先找资料，回答后列出来源 |
 | `/set [项 值]` | 查看或修改 temperature、top-k、top-p、decode、seed |
 | `/save [文件]` | 保存对话为 Markdown（默认 `tmp/conversations/`） |
 | `/info`、`/stats [on\|off]` | 当前的模型、上下文与设置；每轮后的统计 |
@@ -623,10 +624,36 @@ target/release/nncoss tui --gpu --think
 
 - 发送与输入：Enter 发送；Alt+Enter 或 Ctrl+J 换行；↑↓ 在输入中移动，在首行或末行时翻看输入历史。
 - 模型：F2 打开模型列表，↑↓ 选择、Enter 换模型，对话接着用；也可以输入上表的命令。
+- 联网：Ctrl+S 切换联网搜索，来源列在回答下方。
 - 生成与对话：Esc 停止生成；Ctrl+R 重新生成上一轮；Ctrl+L 清空对话；Ctrl+T 切换思考模式；Ctrl+O 展开或收起思考过程。
 - 翻看与退出：PgUp、PgDn 翻看对话；Ctrl+C 停止生成，空闲且输入为空时退出。
 
 F1 显示全部按键。标题栏显示模型、设备与已用的上下文，状态栏显示生成中的 token 数与速度。
+
+#### 联网搜索
+
+三种界面都可以联网搜索：命令行与终端界面用 `--search` 或 `/search on`，终端界面也可以按 Ctrl+S，网页勾选“联网”。
+
+- **流程**：每次提问先用搜索引擎找资料，读前两个网页的正文，把标题、网址与摘录（约 2400 字）连同编号放在提问前面交给模型，回答后列出来源。
+- **重用**：资料记在这一轮里，重新生成与换模型重放时照样带上。
+- **浏览器工具**（`nncoss_chat::browser`）：有 Chrome、Chromium 或 Edge 时，用 Rust 实现的 Chrome DevTools 协议客户端打开搜索页与网页。
+  - 用独立的配置目录 `tmp/nncoss-browser`，不碰你自己的浏览器资料。
+  - 默认显示窗口；只用 Target、Page、DOM 命令读取 HTML，不在页面中执行脚本。
+  - 依次用 Bing 与搜狗。
+  - 网站要求验证时停下来，请在这个浏览器窗口中完成验证后再问，程序不会绕过验证码。
+  - 实测：不带 Cookie 的程序请求与无窗口的浏览器，常被搜索引擎返回无关结果或验证码。所以默认显示窗口；没有浏览器时才直接发 HTTP 请求。
+- **会发出的请求**：只有搜索词与要读的网址。搜索词发给 Bing／搜狗，网页从各自的网站读取。
+- **环境变量**：
+
+  | 变量 | 作用 |
+  |---|---|
+  | `NNCOSS_BROWSER` | 指定浏览器程序 |
+  | `NNCOSS_BROWSER_HEADLESS=1` | 不显示窗口 |
+  | `NNCOSS_SEARCH_HTTP=1` | 不用浏览器 |
+
+```bash
+target/release/nncoss chat --search --prompt "2025年诺贝尔物理学奖颁给了谁？"
+```
 
 `tools/run_qwen3.py` 是直接输入文字的 Python 辅助宿主，复用 `nncoss-llm` 的原生动态库或 WASM 流式 ABI，不是独立语言绑定。`--target` 默认为 `wasm`，`--tokenizer` 默认为模型同目录的 `tokenizer.json`；不传 `--model` 时默认读取本地导出的 Qwen3-0.6B f32，因此使用已发布 Q4 应显式传入模型路径。
 
@@ -654,6 +681,7 @@ target/release/nncoss-web
 - **会话**：每轮下方显示 token 数、速度与首个 token 的时间，标题栏显示模型、设备与已用的上下文。浏览器通过 HttpOnly Cookie 保持独立的会话与 KV Cache。
 - **刷新不重发**：页面带序号，刷新后重新提交表单不会再发一次。
 - **换模型**：标题栏可以选本地的模型（`--gpu` 时只列 GPU 能运行的），每个会话可以用不同的模型，换模型后对话接着用。
+- **联网**：勾选“联网”时先搜索（见[联网搜索](#联网搜索)），回答下方列出来源链接。
 
 模型在一个推理线程中运行，一次生成一个回复，其他会话排队。默认模型与 `nncoss-chat` 相同，Q4 优先、没有时用 f32；`--gpu` 在独立显卡上运行 INT8 或 f32 模型，GPU 上同时保留的对话不超过 3 个（每个对话占一份 KV Cache 显存），被释放的对话再发消息时按历史重放。其余参数与 `nncoss-chat` 相同，另有 `--host`、`--port`、`--mock`：
 

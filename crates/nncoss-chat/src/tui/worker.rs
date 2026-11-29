@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Instant;
 
 use crate::commands;
+use crate::search::{Grounding, Searcher};
 use crate::workbench::{MODEL_ROOT, ModelInfo, Workbench};
 use crate::{Conversation, Delta, EngineOptions, GenerationOptions, Turn};
 
@@ -17,6 +18,8 @@ pub enum Command {
     Send {
         text: String,
         options: GenerationOptions,
+        /// 先联网搜索。
+        search: bool,
     },
     /// 重新生成最后一轮。
     Retry {
@@ -122,11 +125,37 @@ fn run(
         capacity,
         models: workbench.models().to_vec(),
     });
+    let searcher = Searcher::new();
     for command in inbox {
         let event = match command {
-            Command::Send { text, options } => {
+            Command::Send {
+                text,
+                options,
+                search,
+            } => {
+                let grounding = if search {
+                    let _ = outbox.send(Event::Notice(format!("正在联网搜索：{text} …")));
+                    match searcher.ground(&text) {
+                        Ok(grounding) => {
+                            let _ = outbox.send(Event::Notice(format!(
+                                "找到 {} 条资料。",
+                                grounding.sources.len()
+                            )));
+                            grounding
+                        }
+                        Err(error) => {
+                            let _ =
+                                outbox.send(Event::Error(format!("{error}；这一轮不带资料回答。")));
+                            Grounding::default()
+                        }
+                    }
+                } else {
+                    Grounding::default()
+                };
                 generate(&mut conversation, outbox, stop, |conversation, on_delta| {
-                    conversation.send(&text, &options, on_delta).cloned()
+                    conversation
+                        .send_grounded(&text, grounding, &options, on_delta)
+                        .cloned()
                 })
             }
             Command::Retry { options } => {

@@ -266,6 +266,7 @@ fn streamed_pages_show_input_first_and_finish_with_rendered_markdown() {
     assert!(body.contains("<div class=\"rendered\"><p>MOCK_REPLY:<strong>粗</strong></p></div>"));
     assert!(body.contains("<div id=\"done\"></div>"));
     assert!(body.contains("name=\"think\" checked"));
+    assert!(body.contains("name=\"search\">联网"));
     assert!(body.ends_with("</html>\n"));
     // 之后的普通页面：排好版的历史，没有停止按钮，思考选项保持勾选。
     let page = call(&app, "GET", "/", reply.session().as_deref(), "");
@@ -376,4 +377,42 @@ fn the_model_picker_lists_choices_and_marks_the_current_one() {
         "<option value=\"model/b.nncossllm\" title=\"f32\" selected>&lt;乙&gt;</option>"
     ));
     assert!(head.contains("<option value=\"model/a.nncossllm\" title=\"Q4\">甲</option>"));
+}
+
+#[test]
+fn search_sources_are_listed_as_safe_links() {
+    use nncoss_chat::{Finish, Grounding, Source, Stats};
+    let turn = nncoss_chat::Turn {
+        user: "问".into(),
+        thinking: String::new(),
+        reply: "答 [1]".into(),
+        stats: Stats::default(),
+        finish: Finish::Done,
+        grounding: Grounding {
+            query: "问".into(),
+            sources: vec![
+                Source {
+                    title: "<标题>".into(),
+                    url: "https://example.com/a?b=1&c=\"2\"".into(),
+                    snippet: String::new(),
+                },
+                Source {
+                    title: "不是网址".into(),
+                    url: "javascript:alert(1)".into(),
+                    snippet: String::new(),
+                },
+            ],
+            context: "资料：".into(),
+        },
+    };
+    let html = page::turn(&turn);
+    assert!(html.contains(
+        "<li><a href=\"https://example.com/a?b=1&amp;c=&quot;2&quot;\" target=\"_blank\" rel=\"noopener noreferrer\">&lt;标题&gt;</a></li>"
+    ));
+    assert!(html.contains("<li>不是网址</li>"));
+    assert!(!html.contains("javascript:"));
+    // 资料只交给模型，页面上显示的是原来的提问。
+    assert!(!html.contains("资料："));
+    assert!(page::searched(&Ok(3)).contains("找到 3 条资料"));
+    assert!(page::searched(&Err("<失败>".into())).contains("&lt;失败&gt;"));
 }

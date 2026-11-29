@@ -18,12 +18,15 @@ use nncoss_gpu::{Gpu, GpuModel, GpuSession, Preference};
 use nncoss_llm::{Config, Model, ModelLoader, Sampler, SamplingConfig, Session};
 use tokenizers::Tokenizer;
 
+pub mod browser;
 pub mod cli;
 pub mod commands;
 pub mod options;
+pub mod search;
 pub mod tui;
 pub mod workbench;
 
+pub use search::{Grounding, Searcher, Source};
 pub use workbench::{ModelInfo, Workbench};
 
 /// 默认模型：已导出的 Q4，否则 f32（CPU）；GPU 默认用 INT8，否则 f32。
@@ -408,6 +411,15 @@ pub struct Turn {
     pub reply: String,
     pub stats: Stats,
     pub finish: Finish,
+    /// 这一轮放进提问的参考资料（联网搜索；没有时为默认值）。
+    pub grounding: Grounding,
+}
+
+impl Turn {
+    /// 实际发给模型的提问：参考资料在前，问题在后。
+    pub fn prompt(&self) -> String {
+        format!("{}{}", self.grounding.context, self.user)
+    }
 }
 
 /// 流式输出的一段文字。多字节字符没凑齐时 `text` 为空，这时也会回调（便于随时停止）。
@@ -461,7 +473,8 @@ impl Conversation {
             self.turns.push(last);
             return Err(error);
         }
-        self.send(&last.user, options, on_delta)
+        let grounding = last.grounding.clone();
+        self.send_grounded(&last.user, grounding, options, on_delta)
     }
 
     /// 对话的 Markdown 文本（保存用）。
@@ -480,6 +493,17 @@ impl Conversation {
             }
             text.push_str(&turn.reply);
             text.push('\n');
+            if !turn.grounding.sources.is_empty() {
+                text.push_str(&format!("\n联网搜索“{}”的来源：\n\n", turn.grounding.query));
+                for (index, source) in turn.grounding.sources.iter().enumerate() {
+                    text.push_str(&format!(
+                        "{}. [{}]({})\n",
+                        index + 1,
+                        source.title,
+                        source.url
+                    ));
+                }
+            }
         }
         text
     }
@@ -529,6 +553,18 @@ impl Conversation {
         options: &GenerationOptions,
         on_delta: impl FnMut(Delta<'_>) -> bool,
     ) -> Result<&Turn, ChatError> {
+        self.send_grounded(user, Grounding::default(), options, on_delta)
+    }
+
+    /// 带参考资料（如联网搜索的结果）发送：资料放在提问前面，并记在这一轮里（重新生成与
+    /// 换模型重放时照样带上）。
+    pub fn send_grounded(
+        &mut self,
+        user: &str,
+        grounding: Grounding,
+        options: &GenerationOptions,
+        on_delta: impl FnMut(Delta<'_>) -> bool,
+    ) -> Result<&Turn, ChatError> {
         let engine = Arc::clone(&self.engine);
         let mut text = String::new();
         if self.session.position() == 0 {
@@ -540,7 +576,8 @@ impl Conversation {
             text.push_str("<|im_end|>\n");
         }
         text.push_str(&format!(
-            "<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"
+            "<|im_start|>user\n{}{user}<|im_end|>\n<|im_start|>assistant\n",
+            grounding.context
         ));
         if !options.thinking {
             text.push_str(NO_THINKING);
@@ -610,6 +647,7 @@ impl Conversation {
                 total,
             },
             finish,
+            grounding,
         });
         Ok(self.turns.last().expect("刚加入"))
     }
@@ -640,7 +678,7 @@ fn history_text(system: Option<&str>, turns: &[Turn]) -> String {
     for turn in turns {
         text.push_str(&format!(
             "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-            turn.user
+            turn.prompt()
         ));
         if turn.thinking.is_empty() {
             text.push_str(NO_THINKING);

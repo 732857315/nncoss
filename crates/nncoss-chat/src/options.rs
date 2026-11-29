@@ -13,6 +13,7 @@ pub const COMMON_OPTIONS: &str = "  --model <路径>         模型文件；默�
   --threads <数量>       CPU 线程数（默认全部核心，同 NNCOSS_THREADS）
   --system <文本>        系统提示
   --think                允许模型先思考（显示思考过程）
+  --search               联网搜索：每次提问先用搜索引擎找资料，连同来源一起交给模型
   --decode <数量>        每次回复最多生成的 token 数；默认不限（直到模型结束或上下文用满）
   --temperature <值>     采样温度，默认 0.6；0 为贪心
   --top-k <数量>         默认 20
@@ -31,6 +32,8 @@ pub struct Args {
     pub prompts: Vec<String>,
     /// `--stats`（只有命令行接受）。
     pub stats: bool,
+    /// `--search`：每次提问先联网搜索。
+    pub search: bool,
 }
 
 fn number<T: std::str::FromStr>(text: String, name: &str) -> Result<T, String> {
@@ -43,6 +46,7 @@ pub fn parse(arguments: Vec<String>, batch: bool) -> Result<Option<Args>, String
     let mut engine = EngineOptions::default();
     let mut generation = GenerationOptions::default();
     let (mut prompts, mut system, mut threads, mut stats) = (Vec::new(), None, None, false);
+    let mut search = false;
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         let mut value = || {
@@ -58,6 +62,7 @@ pub fn parse(arguments: Vec<String>, batch: bool) -> Result<Option<Args>, String
             "--threads" => threads = Some(number(value()?, "--threads")?),
             "--system" => system = Some(value()?),
             "--think" => generation.thinking = true,
+            "--search" => search = true,
             "--decode" => generation.max_new_tokens = number(value()?, "--decode")?,
             "--temperature" => generation.sampling.temperature = number(value()?, "--temperature")?,
             "--top-k" => generation.sampling.top_k = number(value()?, "--top-k")?,
@@ -87,6 +92,7 @@ pub fn parse(arguments: Vec<String>, batch: bool) -> Result<Option<Args>, String
         threads,
         prompts,
         stats,
+        search,
     }))
 }
 

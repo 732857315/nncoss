@@ -48,6 +48,8 @@ struct ClientState {
     context: Option<(usize, usize)>,
     /// 上一次是否勾选了“思考”。
     thinking: Option<bool>,
+    /// 上一次是否勾选了“联网”。
+    search: Option<bool>,
     /// 这个会话选的模型（None 为默认模型）与它的说明。
     model: Option<(String, String)>,
     /// 下一次显示页面时的一条提示（换模型的结果）。
@@ -95,6 +97,8 @@ impl Client {
 pub struct App {
     jobs: Mutex<Sender<Job>>,
     description: String,
+    /// 启动参数 --search：没有序号的表单（脚本）是否联网。
+    search: bool,
     /// 默认模型的文件与可选的模型。
     default_model: String,
     models: Vec<ModelChoice>,
@@ -114,6 +118,7 @@ impl App {
         Ok(Self {
             jobs: Mutex::new(jobs),
             description: info.description,
+            search: false,
             default_model: info.path,
             models: info.models,
             options,
@@ -166,6 +171,7 @@ impl App {
         html.push_str(&page::composer(
             state.serial,
             state.thinking.unwrap_or(self.options.thinking),
+            state.search.unwrap_or(self.search),
             false,
         ));
         html.push_str(page::CONVERSATION_START);
@@ -252,9 +258,12 @@ impl App {
 
     fn chat(&self, request: &Request, cookie: Option<&str>, out: &mut dyn Write) -> io::Result<()> {
         let field = |name| form_value(&request.body, name);
-        let (Ok(prompt), Ok(serial), Ok(think)) =
-            (field("prompt"), field("serial"), field("think"))
-        else {
+        let (Ok(prompt), Ok(serial), Ok(think), Ok(search)) = (
+            field("prompt"),
+            field("serial"),
+            field("think"),
+            field("search"),
+        ) else {
             return Response::text(400, "invalid form").write(out);
         };
         if prompt
@@ -285,7 +294,13 @@ impl App {
         } else {
             self.options.thinking
         };
+        let search = if serial.is_some() {
+            search.is_some()
+        } else {
+            self.search
+        };
         state.thinking = Some(thinking);
+        state.search = Some(search);
         state.busy = true;
         state.serial += 1;
         state.stop = Arc::new(AtomicBool::new(false));
@@ -293,7 +308,7 @@ impl App {
         let history = state.turns.clone();
         let model = state.model.clone();
         let mut html = self.head(&state, true);
-        html.push_str(&page::composer(state.serial, thinking, true));
+        html.push_str(&page::composer(state.serial, thinking, search, true));
         html.push_str(page::CONVERSATION_START);
         for turn in &state.turns {
             html.push_str(&page::turn(turn));
@@ -312,6 +327,7 @@ impl App {
             client: id,
             model: model.map(|(path, _)| path),
             prompt: prompt.to_string(),
+            search,
             options,
             history,
             stop: Arc::clone(&stop),
@@ -340,6 +356,7 @@ impl App {
         let mut streaming = streaming;
         loop {
             match pieces.recv() {
+                Ok(Piece::Searched(result)) => write(&page::searched(&result)),
                 Ok(Piece::Delta { thinking, text }) => write(&streaming.delta(thinking, &text)),
                 Ok(Piece::Done {
                     turn,
@@ -738,11 +755,13 @@ pub fn serve(options: Options) -> Result<(), String> {
         );
         Backend::Engine(options.chat.engine.clone())
     };
-    let app = Arc::new(App::new(
+    let mut app = App::new(
         backend,
         options.chat.system.clone(),
         options.chat.generation,
-    )?);
+    )?;
+    app.search = options.chat.search;
+    let app = Arc::new(app);
     let listener = TcpListener::bind((options.host.as_str(), options.port))
         .map_err(|error| format!("无法绑定 {}:{}：{error}", options.host, options.port))?;
     eprintln!(

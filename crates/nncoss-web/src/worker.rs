@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::Duration;
 
+use nncoss_chat::search::{Grounding, Searcher};
 use nncoss_chat::workbench::{MODEL_ROOT, Workbench};
 use nncoss_chat::{
     Conversation, Delta, Device, EngineOptions, Finish, GenerationOptions, Stats, Turn,
@@ -45,6 +46,8 @@ pub enum Job {
         model: Option<String>,
         prompt: String,
         options: GenerationOptions,
+        /// 先联网搜索。
+        search: bool,
         /// 推理线程里没有这个会话的对话时，按它重放。
         history: Vec<Turn>,
         stop: Arc<AtomicBool>,
@@ -63,6 +66,8 @@ pub enum Job {
 }
 
 pub enum Piece {
+    /// 联网搜索的结果：找到的资料条数，或失败的原因（这一轮不带资料回答）。
+    Searched(Result<usize, String>),
     Delta {
         thinking: bool,
         text: String,
@@ -129,6 +134,7 @@ fn mock(inbox: &Receiver<Job>) {
                         total: Duration::ZERO,
                     },
                     finish,
+                    grounding: Grounding::default(),
                 };
                 let _ = replies.send(Piece::Done {
                     turn: Box::new(turn),
@@ -190,6 +196,7 @@ fn serve(
     // 会话 → (对话, 最近使用的序号)。
     let mut conversations: HashMap<String, (Conversation, u64)> = HashMap::new();
     let mut clock = 0u64;
+    let searcher = Searcher::new();
     for job in inbox {
         clock += 1;
         match job {
@@ -231,6 +238,7 @@ fn serve(
                 model,
                 prompt,
                 options,
+                search,
                 history,
                 stop,
                 replies,
@@ -257,15 +265,28 @@ fn serve(
                 }
                 let (conversation, used) = conversations.get_mut(&client).expect("刚加入");
                 *used = clock;
-                let result = conversation.send(&prompt, &options, |delta: Delta<'_>| {
-                    if !delta.text.is_empty() {
-                        let _ = replies.send(Piece::Delta {
-                            thinking: delta.thinking,
-                            text: delta.text.to_string(),
-                        });
-                    }
-                    !stop.load(Ordering::SeqCst)
-                });
+                let grounding = if search {
+                    let result = searcher.ground(&prompt);
+                    let _ = replies.send(Piece::Searched(
+                        result
+                            .as_ref()
+                            .map(|grounding| grounding.sources.len())
+                            .map_err(Clone::clone),
+                    ));
+                    result.unwrap_or_default()
+                } else {
+                    Grounding::default()
+                };
+                let result =
+                    conversation.send_grounded(&prompt, grounding, &options, |delta: Delta<'_>| {
+                        if !delta.text.is_empty() {
+                            let _ = replies.send(Piece::Delta {
+                                thinking: delta.thinking,
+                                text: delta.text.to_string(),
+                            });
+                        }
+                        !stop.load(Ordering::SeqCst)
+                    });
                 let piece = match result {
                     Ok(turn) => {
                         let turn = Box::new(turn.clone());

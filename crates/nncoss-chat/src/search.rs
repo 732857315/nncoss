@@ -1,0 +1,587 @@
+//! 联网搜索：用搜索引擎找资料（先搜狗，失败或没有结果时用 Bing），取前几个网页的正文，
+//! 整理成一段“参考资料”放进这一轮的提问，并记下来源。
+//!
+//! 引擎的选择来自实测：不带 Cookie 的请求，Bing 有时返回与搜索词无关的结果，百度要求验证，
+//! DuckDuckGo 返回反爬验证；搜狗的结果相关，且每条结果带有真实网址（`data-url`）。
+//!
+//! 有 Chrome（或 Chromium、Edge）时用浏览器工具（[`crate::browser`]）打开搜索页与网页：
+//! 不带 Cookie 的程序请求常被当成机器人，返回无关结果或验证码；没有浏览器时直接发 HTTP 请求。
+//! 网站要求验证时报错，由使用者在浏览器窗口中完成，不自动绕过。请求中只有搜索词与要读的网址。
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use crate::browser::{Browser, Page, find_browser, needs_verification};
+
+/// 一条搜索结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+/// 一轮的参考资料：放进提问的文字与来源。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Grounding {
+    pub query: String,
+    pub sources: Vec<Source>,
+    /// 放在提问前面的文字（含来源编号）。
+    pub context: String,
+}
+
+/// 资料的总字数上限（约 2000 个 token）。
+pub const CONTEXT_CHARS: usize = 2400;
+/// 取正文的网页数。
+pub const PAGES: usize = 2;
+const RESULTS: usize = 6;
+const ATTEMPTS: usize = 3;
+
+/// 解码 HTML 实体（常见的命名实体与数字实体）。
+pub fn unescape(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        output.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after.find(';').filter(|end| *end <= 10);
+        let decoded = end.and_then(|end| {
+            let entity = &after[1..end];
+            let character = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" | "#39" => Some('\''),
+                "nbsp" | "ensp" | "emsp" => Some(' '),
+                "middot" => Some('·'),
+                _ => entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .or_else(|| {
+                        entity
+                            .strip_prefix('#')
+                            .and_then(|digits| digits.parse().ok())
+                    })
+                    .and_then(char::from_u32),
+            };
+            character.map(|character| (character, end))
+        });
+        match decoded {
+            Some((character, end)) => {
+                output.push(character);
+                rest = &after[end + 1..];
+            }
+            None => {
+                output.push('&');
+                rest = &after[1..];
+            }
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+/// 去掉标签、解码实体、合并空白。
+pub fn html_to_text(fragment: &str) -> String {
+    let mut text = String::with_capacity(fragment.len());
+    let mut in_tag = false;
+    for character in fragment.chars() {
+        match character {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                text.push(' ');
+            }
+            _ if !in_tag => text.push(character),
+            _ => {}
+        }
+    }
+    let text = unescape(&text);
+    let mut collapsed = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    collapsed
+}
+
+/// `<tag ...>` 到对应的 `</tag>` 之间的各段内容（不处理嵌套的同名标签）。`open` 之后必须是
+/// `>`、空白或 `/`，`<p` 不会匹配 `<pre>`。
+fn elements<'a>(html: &'a str, open: &str, close: &str) -> Vec<&'a str> {
+    let mut found = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find(open) {
+        let after = &rest[start + open.len()..];
+        if !after.starts_with(['>', ' ', '\t', '\n', '\r', '/']) {
+            rest = after;
+            continue;
+        }
+        let Some(body_start) = after.find('>') else {
+            break;
+        };
+        let body = &after[body_start + 1..];
+        let Some(end) = body.find(close) else {
+            break;
+        };
+        found.push(&body[..end]);
+        rest = &body[end + close.len()..];
+    }
+    found
+}
+
+/// 属性的值（双引号）。
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!("{name}=\"");
+    let start = tag.find(&key)? + key.len();
+    let end = tag[start..].find('"')?;
+    Some(&tag[start..start + end])
+}
+
+/// Bing 的跳转链接里 `u=a1<base64url>` 是真正的网址。
+pub fn decode_bing_url(href: &str) -> String {
+    let href = unescape(href);
+    let encoded = href
+        .split(['?', '&'])
+        .find_map(|part| part.strip_prefix("u=a1"))
+        .map(|value| value.trim_end_matches('='));
+    let Some(encoded) = encoded else {
+        return href;
+    };
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut bytes = Vec::new();
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for byte in encoded.bytes() {
+        let Some(value) = alphabet.iter().position(|candidate| *candidate == byte) else {
+            return href;
+        };
+        buffer = (buffer << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    match String::from_utf8(bytes) {
+        Ok(url) if url.starts_with("http") => url,
+        _ => href,
+    }
+}
+
+/// 解析 Bing 结果页：每个 `<li class="b_algo">` 的标题、网址与摘要。
+pub fn parse_bing(html: &str) -> Vec<Source> {
+    let mut sources = Vec::new();
+    for item in elements(html, "<li class=\"b_algo\"", "</li>") {
+        let Some(heading) = elements(item, "<h2", "</h2>").into_iter().next() else {
+            continue;
+        };
+        let Some(link_start) = heading.find("<a ") else {
+            continue;
+        };
+        let link = &heading[link_start..];
+        let Some(href) = attribute(link, "href") else {
+            continue;
+        };
+        let title = html_to_text(heading);
+        let snippet = elements(item, "<p", "</p>")
+            .into_iter()
+            .map(html_to_text)
+            .find(|text| !text.is_empty())
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        sources.push(Source {
+            title,
+            url: decode_bing_url(href),
+            snippet,
+        });
+    }
+    sources
+}
+
+/// 去掉 `open` 到 `close` 之间的部分（脚本、样式）。
+fn remove_blocks(html: &str, open: &str, close: &str) -> String {
+    let mut cleaned = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find(open) {
+        cleaned.push_str(&rest[..start]);
+        match rest[start..].find(close) {
+            Some(end) => rest = &rest[start + end + close.len()..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    cleaned.push_str(rest);
+    cleaned
+}
+
+/// 解析搜狗结果页：每个 `<div class="vrwrap">` 的标题（`h3.vr-title` 中的链接）、网址
+/// （`data-url`，没有时用搜狗的跳转链接）与摘要（`space-txt` 等）。
+pub fn parse_sogou(html: &str) -> Vec<Source> {
+    const BLOCK: &str = "<div class=\"vrwrap\"";
+    let mut sources = Vec::new();
+    let starts: Vec<usize> = html.match_indices(BLOCK).map(|(index, _)| index).collect();
+    for (number, &start) in starts.iter().enumerate() {
+        let end = starts.get(number + 1).copied().unwrap_or(html.len());
+        let block = &html[start..end];
+        let Some(heading) = block.find("<h3 class=\"vr-title") else {
+            continue;
+        };
+        let Some(link) = block[heading..].find("<a ").map(|offset| heading + offset) else {
+            continue;
+        };
+        let Some(text_start) = block[link..].find('>').map(|offset| link + offset + 1) else {
+            continue;
+        };
+        let Some(text_end) = block[text_start..]
+            .find("</a>")
+            .map(|offset| text_start + offset)
+        else {
+            continue;
+        };
+        let title = html_to_text(&block[text_start..text_end]);
+        if title.is_empty() {
+            continue;
+        }
+        let href = attribute(&block[link..text_start], "href").unwrap_or_default();
+        let url = attribute(block, "data-url")
+            .map(unescape)
+            .filter(|url| url.starts_with("http"))
+            .unwrap_or_else(|| {
+                if href.starts_with('/') {
+                    format!("https://www.sogou.com{}", unescape(href))
+                } else {
+                    unescape(href)
+                }
+            });
+        let snippet = ["space-txt", "star-wiki", "text-layout"]
+            .iter()
+            .find_map(|class| {
+                let at = block[text_end..].find(class)? + text_end;
+                let body = block[at..].find('>')? + at + 1;
+                // 摘要中有 <em> 等标签：到 </div> 或 </p> 为止。
+                let close = ["</div>", "</p>"]
+                    .iter()
+                    .filter_map(|tag| block[body..].find(tag))
+                    .min()?
+                    + body;
+                let text = html_to_text(&block[body..close]);
+                (!text.is_empty()).then_some(text)
+            })
+            .unwrap_or_default();
+        sources.push(Source {
+            title,
+            url,
+            snippet,
+        });
+    }
+    sources
+}
+
+/// 网页的正文：去掉脚本与样式后，各个 `<p>` 中的文字（太短的段落多是导航，跳过）。
+pub fn page_text(html: &str) -> String {
+    let cleaned = remove_blocks(
+        &remove_blocks(html, "<script", "</script>"),
+        "<style",
+        "</style>",
+    );
+    let paragraphs: Vec<String> = elements(&cleaned, "<p", "</p>")
+        .into_iter()
+        .map(html_to_text)
+        .filter(|text| text.chars().count() >= 20)
+        .collect();
+    paragraphs.join("\n")
+}
+
+/// 前 `limit` 个字符（按字符截断，不切开多字节字符）。
+fn prefix(text: &str, limit: usize) -> &str {
+    text.char_indices()
+        .nth(limit)
+        .map_or(text, |(index, _)| &text[..index])
+}
+
+/// 整理成放进提问的资料：每个来源一段（标题、网址、摘要或正文摘录），总长不超过 `budget` 个字符。
+pub fn build_context(query: &str, sources: &[Source], pages: &[String], budget: usize) -> String {
+    let mut context =
+        format!("以下是联网搜索“{query}”得到的资料（来自搜索引擎，可能不完整或有误）：\n");
+    let per_source = budget / sources.len().max(1);
+    for (index, source) in sources.iter().enumerate() {
+        let body = pages
+            .get(index)
+            .filter(|text| !text.is_empty())
+            .map(String::as_str)
+            .unwrap_or(&source.snippet);
+        let limit = per_source.saturating_sub(source.title.chars().count());
+        context.push_str(&format!(
+            "\n[{}] {}（{}）\n{}\n",
+            index + 1,
+            source.title,
+            source.url,
+            prefix(body, limit.max(40))
+        ));
+    }
+    context.push_str("\n请参考这些资料回答下面的问题，用到资料时标出来源编号，如 [1]；资料与问题无关时照常回答。\n\n问题：");
+    context
+}
+
+/// 怎样取网页。
+enum Fetcher {
+    /// 直接发 HTTP 请求（失败时重试几次：网络不稳时 TLS 握手常常中断）。
+    Http(ureq::Agent),
+    /// 本机浏览器，第一次用到时启动，之后一直开着。
+    Browser(Mutex<Option<Box<Browser>>>),
+}
+
+/// 搜索与取网页。
+pub struct Searcher {
+    fetcher: Fetcher,
+}
+
+impl Default for Searcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Searcher {
+    /// 有浏览器时用浏览器，否则直接发 HTTP 请求；`NNCOSS_SEARCH_HTTP=1` 时总是直接请求。
+    pub fn new() -> Self {
+        let http = std::env::var_os("NNCOSS_SEARCH_HTTP").is_some_and(|value| value == "1");
+        if !http && find_browser().is_some() {
+            Self::with_browser()
+        } else {
+            Self::with_http()
+        }
+    }
+
+    pub fn with_http() -> Self {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(12)))
+            .user_agent("Mozilla/5.0")
+            .build()
+            .into();
+        Self {
+            fetcher: Fetcher::Http(agent),
+        }
+    }
+
+    pub fn with_browser() -> Self {
+        Self {
+            fetcher: Fetcher::Browser(Mutex::new(None)),
+        }
+    }
+
+    /// 例如“浏览器”或“HTTP”。
+    pub fn method(&self) -> &'static str {
+        match self.fetcher {
+            Fetcher::Http(_) => "HTTP",
+            Fetcher::Browser(_) => "浏览器",
+        }
+    }
+
+    fn fetch(&self, url: &str) -> Result<Page, String> {
+        match &self.fetcher {
+            Fetcher::Http(agent) => {
+                let mut last = String::new();
+                for _ in 0..ATTEMPTS {
+                    let response = agent
+                        .get(url)
+                        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
+                        .call();
+                    match response {
+                        Ok(mut response) => {
+                            let bytes = response
+                                .body_mut()
+                                .with_config()
+                                .limit(4 << 20)
+                                .read_to_vec()
+                                .map_err(|error| error.to_string())?;
+                            let html = String::from_utf8(bytes)
+                                .map_err(|_| "网页不是 UTF-8 编码".to_string())?;
+                            return Ok(Page {
+                                url: url.to_string(),
+                                html,
+                            });
+                        }
+                        Err(error) => last = error.to_string(),
+                    }
+                }
+                Err(last)
+            }
+            Fetcher::Browser(browser) => {
+                let mut browser = browser
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if browser.is_none() {
+                    *browser = Some(Box::new(Browser::launch()?));
+                }
+                let result = browser
+                    .as_mut()
+                    .expect("刚启动")
+                    .fetch(url, Duration::from_secs(15));
+                if result.is_err() {
+                    // 连接可能断了：下次重新启动。
+                    *browser = None;
+                }
+                result
+            }
+        }
+    }
+
+    fn get(&self, url: &str) -> Result<String, String> {
+        let page = self.fetch(url)?;
+        if needs_verification(&page) {
+            return Err(match self.fetcher {
+                Fetcher::Browser(_) => {
+                    "网站要求验证，请在打开的浏览器窗口中完成验证后再试".to_string()
+                }
+                Fetcher::Http(_) => "网站要求验证".to_string(),
+            });
+        }
+        Ok(page.html)
+    }
+
+    /// 搜索，返回前几条结果：先搜狗，失败或没有结果时用 Bing。
+    pub fn search(&self, query: &str) -> Result<Vec<Source>, String> {
+        let encoded: String = query
+            .bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                    (byte as char).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect();
+        let bing = (
+            "Bing",
+            format!("https://www.bing.com/search?q={encoded}&setlang=zh-Hans"),
+            parse_bing as fn(&str) -> Vec<Source>,
+        );
+        let sogou = (
+            "搜狗",
+            format!("https://www.sogou.com/web?query={encoded}"),
+            parse_sogou as fn(&str) -> Vec<Source>,
+        );
+        // 浏览器中 Bing 的结果相关；直接请求时 Bing 常返回无关结果，先用搜狗。
+        let engines = match self.fetcher {
+            Fetcher::Browser(_) => [bing, sogou],
+            Fetcher::Http(_) => [sogou, bing],
+        };
+        let mut failures = Vec::new();
+        for (name, url, parse) in engines {
+            match self.get(&url) {
+                Ok(html) => {
+                    let mut sources = parse(&html);
+                    if sources.is_empty() {
+                        failures.push(format!("{name}没有解析到结果"));
+                        continue;
+                    }
+                    sources.truncate(RESULTS);
+                    return Ok(sources);
+                }
+                Err(error) => failures.push(format!("{name}：{error}")),
+            }
+        }
+        Err(format!("搜索失败（{}）", failures.join("；")))
+    }
+
+    /// 搜索并取前 [`PAGES`] 个网页的正文，整理成资料。
+    pub fn ground(&self, query: &str) -> Result<Grounding, String> {
+        let query = prefix(query.trim(), 100).to_string();
+        let sources = self.search(&query)?;
+        let pages: Vec<String> = sources
+            .iter()
+            .take(PAGES)
+            .map(|source| {
+                self.get(&source.url)
+                    .map(|html| page_text(&html))
+                    .unwrap_or_default()
+            })
+            .collect();
+        let context = build_context(&query, &sources, &pages, CONTEXT_CHARS);
+        Ok(Grounding {
+            query,
+            sources,
+            context,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BING: &str = r#"<ol id="b_results"><li class="b_algo" data-x="1"><div><h2><a target="_blank" href="https://www.bing.com/ck/a?!&amp;&amp;p=abc&amp;u=a1aHR0cHM6Ly96aC53aWtpcGVkaWEub3JnL3dpa2kv6ZW_5Z-O&amp;ntb=1">长城 - <strong>维基百科</strong></a></h2></div><div class="b_caption"><p class="b_lineclamp2">长城，又称万里长城，是中国古代的军事防御工事&nbsp;&amp;…</p></div></li><li class="b_algo"><h2><a href="https://example.com/a?b=1&amp;c=2">Example</a></h2><p>摘要</p></li><li class="b_ad"><h2><a href="x">广告</a></h2></li></ol>"#;
+
+    #[test]
+    fn bing_results_are_parsed_with_real_urls() {
+        let sources = parse_bing(BING);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].title, "长城 - 维基百科");
+        assert_eq!(sources[0].url, "https://zh.wikipedia.org/wiki/长城");
+        assert_eq!(
+            sources[0].snippet,
+            "长城，又称万里长城，是中国古代的军事防御工事 &…"
+        );
+        assert_eq!(sources[1].url, "https://example.com/a?b=1&c=2");
+    }
+
+    const SOGOU: &str = r#"<div class="vrwrap"> <div class="struct201102"> <h3 class="vr-title ellipsis " vrcid="title.ba18e87"> <a class=" " target="_blank" href="/link?url=hedJjaC291" ><em><!--red_beg-->2025年诺贝尔物理学奖<!--red_end--></em>解读:他们在宏观尺度重现“薛定谔的猫” </a> </h3> <div class="text-layout " > <div class="fz-mid space-txt" vrsid="otherLayout.013e5ad"> 北京时间10月7日,<em><!--red_beg-->2025年诺贝尔物理学奖<!--red_end--></em>正式公布,获奖者为约翰·克拉克(JohnClarke)... </div> </div> <div class="r-sech" data-url="https://m.cyol.com/gb/articles/2025-10/08/content_Bb2xMEflYb.html" data-rank="8"></div> </div></div><div class="vrwrap"><h3 class="vr-title"><a href="/link?url=abc&amp;x=1">没有真实网址</a></h3></div><div class="vrwrap"><p>不是结果</p></div>"#;
+
+    #[test]
+    fn sogou_results_are_parsed_with_real_urls() {
+        let sources = parse_sogou(SOGOU);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(
+            sources[0].title,
+            "2025年诺贝尔物理学奖 解读:他们在宏观尺度重现“薛定谔的猫”"
+        );
+        assert_eq!(
+            sources[0].url,
+            "https://m.cyol.com/gb/articles/2025-10/08/content_Bb2xMEflYb.html"
+        );
+        assert_eq!(
+            sources[0].snippet,
+            "北京时间10月7日, 2025年诺贝尔物理学奖 正式公布,获奖者为约翰·克拉克(JohnClarke)..."
+        );
+        assert_eq!(sources[1].url, "https://www.sogou.com/link?url=abc&x=1");
+        assert_eq!(sources[1].snippet, "");
+    }
+
+    #[test]
+    fn html_is_reduced_to_text() {
+        assert_eq!(
+            unescape("a&amp;b&lt;&#20013;&#x6587;&bogus;&"),
+            "a&b<中文&bogus;&"
+        );
+        assert_eq!(html_to_text("<b>粗</b>  体\n<br/>文字"), "粗 体 文字");
+        let page = "<html><style>p{}</style><script>var p = '<p>不是正文</p>';</script>\
+                    <p>导航</p><p>长城是中国古代的军事防御工程，修筑的历史可上溯到西周时期。</p>\
+                    <pre>代码块中的内容不是段落，长度也超过二十个字符了。</pre>\
+                    <div><p class=\"x\">明长城西起嘉峪关，东至虎山，全长约 8851.8 千米。</p></div></html>";
+        assert_eq!(
+            page_text(page),
+            "长城是中国古代的军事防御工程，修筑的历史可上溯到西周时期。\n明长城西起嘉峪关，东至虎山，全长约 8851.8 千米。"
+        );
+    }
+
+    #[test]
+    fn the_context_lists_numbered_sources_within_the_budget() {
+        let sources = parse_bing(BING);
+        let pages = vec!["正文".repeat(1000), String::new()];
+        let context = build_context("长城多长", &sources, &pages, 400);
+        assert!(context.starts_with("以下是联网搜索“长城多长”得到的资料"));
+        assert!(context.contains("[1] 长城 - 维基百科（https://zh.wikipedia.org/wiki/长城）"));
+        assert!(context.contains("[2] Example（https://example.com/a?b=1&c=2）\n摘要"));
+        assert!(context.ends_with("问题："));
+        assert!(context.chars().count() < 600, "{}", context.chars().count());
+    }
+}

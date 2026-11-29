@@ -4,105 +4,32 @@
 //! 回答（思考与统计写到标准错误）。Ctrl-C 停止当前的生成，空闲时退出。
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use nncoss_chat::{
-    ChatError, Conversation, Delta, Device, Engine, EngineOptions, Finish, GenerationOptions, Turn,
-    default_model,
-};
+use nncoss_chat::options::{Args as Cli, COMMON_OPTIONS, parse};
+use nncoss_chat::{ChatError, Conversation, Delta, Engine, Finish, GenerationOptions, Turn};
 
 /// 正在生成时 Ctrl-C 只停止生成；否则退出。
 static GENERATING: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 
-const USAGE: &str = "\
-用法: nncoss-chat [选项]
-
-不给 --prompt 时进入交互对话；标准输入不是终端时，把读到的全部内容作为一条消息回答后退出。
-
-选项:
-  --model <路径>         模型文件；默认 CPU 用 model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm，
-                         GPU 用 model/Qwen3-0.6B-ncnn-int8/qwen3-0.6b-ncnn-int8.nncossllm，
-                         不存在时都用 model/Qwen3-0.6B/qwen3-0.6b-f32.nncossllm
-  --tokenizer <路径>     分词器；默认模型同目录的 tokenizer.json，否则 model/Qwen3-0.6B/tokenizer.json
-  --gpu                  在独立显卡上运行（INT8 与 f32 模型；macOS 上的环境变量见 docs/gpu.md）
-  --threads <数量>       CPU 线程数（默认全部核心，同 NNCOSS_THREADS）
-  --prompt <文本>        回答后退出；可给多次，依次作为同一个对话的多轮
-  --system <文本>        系统提示
-  --think                允许模型先思考（显示思考过程）
-  --decode <数量>        每次回复最多生成的 token 数，默认 1024
-  --temperature <值>     采样温度，默认 0.6；0 为贪心
-  --top-k <数量>         默认 20
-  --top-p <值>           默认 0.95
-  --seed <值>            默认 42
-  --context <数量>       GPU 上一个对话最多的位置数，默认 4096
-  --stats                非交互模式下也在标准错误输出每轮的统计
-  -h, --help             显示帮助
-
-交互命令:
-  /reset          清空对话          /think on|off   切换思考模式
+const COMMANDS: &str = "  /reset          清空对话          /think on|off   切换思考模式
   /stats on|off   每轮后的统计      /system <文本>  换系统提示并清空对话
   /help           显示命令          /exit           退出（也可以按 Ctrl-D）
   行末加 \\ 换行继续输入；生成时按 Ctrl-C 停止。";
 
-struct Cli {
-    engine: EngineOptions,
-    generation: GenerationOptions,
-    prompts: Vec<String>,
-    system: Option<String>,
-    threads: Option<usize>,
-    stats: bool,
-}
-
-fn parse(arguments: Vec<String>) -> Result<Option<Cli>, String> {
-    let mut model = None;
-    let mut engine = EngineOptions::default();
-    let mut generation = GenerationOptions::default();
-    let (mut prompts, mut system, mut threads, mut stats) = (Vec::new(), None, None, false);
-    let mut arguments = arguments.into_iter();
-    while let Some(argument) = arguments.next() {
-        let mut value = || {
-            arguments
-                .next()
-                .ok_or_else(|| format!("{argument} 缺少参数值"))
-        };
-        fn number<T: std::str::FromStr>(text: String, name: &str) -> Result<T, String> {
-            text.parse().map_err(|_| format!("{name} 的值无效：{text}"))
-        }
-        match argument.as_str() {
-            "-h" | "--help" => return Ok(None),
-            "--model" => model = Some(PathBuf::from(value()?)),
-            "--tokenizer" => engine.tokenizer = Some(PathBuf::from(value()?)),
-            "--gpu" => engine.device = Device::Gpu,
-            "--threads" => threads = Some(number(value()?, "--threads")?),
-            "--prompt" => prompts.push(value()?),
-            "--system" => system = Some(value()?),
-            "--think" => generation.thinking = true,
-            "--decode" => generation.max_new_tokens = number(value()?, "--decode")?,
-            "--temperature" => generation.sampling.temperature = number(value()?, "--temperature")?,
-            "--top-k" => generation.sampling.top_k = number(value()?, "--top-k")?,
-            "--top-p" => generation.sampling.top_p = number(value()?, "--top-p")?,
-            "--seed" => generation.seed = number(value()?, "--seed")?,
-            "--context" => engine.gpu_context = number(value()?, "--context")?,
-            "--stats" => stats = true,
-            other => return Err(format!("未知参数：{other}（--help 查看用法）")),
-        }
-    }
-    engine.model = model.unwrap_or_else(|| default_model(engine.device));
-    if threads == Some(0) {
-        return Err("--threads 必须大于 0".into());
-    }
-    Ok(Some(Cli {
-        engine,
-        generation,
-        prompts,
-        system,
-        threads,
-        stats,
-    }))
+fn usage() -> String {
+    format!(
+        "用法: nncoss-chat [选项]\n\n\
+         不给 --prompt 时进入交互对话；标准输入不是终端时，把读到的全部内容作为一条消息回答后退出。\n\
+         全屏的终端界面见 nncoss-tui。\n\n\
+         选项:\n{COMMON_OPTIONS}\n\
+         \x20 --prompt <文本>        回答后退出；可给多次，依次作为同一个对话的多轮\n\
+         \x20 --stats                非交互模式下也在标准错误输出每轮的统计\n\n\
+         交互命令:\n{COMMANDS}"
+    )
 }
 
 /// 终端上的颜色；输出不是终端时为空。
@@ -330,7 +257,7 @@ fn interactive_loop(
                 .unwrap_or((command, ""));
             match (name, argument) {
                 ("exit" | "quit", _) => break,
-                ("help", _) => println!("{}", USAGE.split("交互命令:").nth(1).unwrap_or("")),
+                ("help", _) => println!("{COMMANDS}"),
                 ("reset" | "clear", _) => match conversation.reset() {
                     Ok(()) => println!("{}已清空对话。{}", style.dim, style.reset),
                     Err(error) => println!("{}{error}{}", style.error, style.reset),
@@ -395,10 +322,10 @@ fn interactive_loop(
 }
 
 fn main() -> ExitCode {
-    let cli = match parse(std::env::args().skip(1).collect()) {
+    let cli = match parse(std::env::args().skip(1).collect(), true) {
         Ok(Some(cli)) => cli,
         Ok(None) => {
-            println!("{USAGE}");
+            println!("{}", usage());
             return ExitCode::SUCCESS;
         }
         Err(error) => {
@@ -412,45 +339,5 @@ fn main() -> ExitCode {
             eprintln!("nncoss-chat：{error}");
             ExitCode::FAILURE
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|value| value.to_string()).collect()
-    }
-
-    #[test]
-    fn options_parse_and_reject_bad_values() {
-        let cli = parse(args(&[
-            "--model",
-            "m.nncossllm",
-            "--gpu",
-            "--prompt",
-            "一",
-            "--prompt",
-            "二",
-            "--think",
-            "--decode",
-            "16",
-            "--temperature",
-            "0",
-        ]))
-        .unwrap()
-        .unwrap();
-        assert_eq!(cli.engine.model, PathBuf::from("m.nncossllm"));
-        assert_eq!(cli.engine.device, Device::Gpu);
-        assert_eq!(cli.prompts, ["一", "二"]);
-        assert!(cli.generation.thinking);
-        assert_eq!(cli.generation.max_new_tokens, 16);
-        assert_eq!(cli.generation.sampling.temperature, 0.0);
-        assert!(parse(args(&["--help"])).unwrap().is_none());
-        assert!(parse(args(&["--decode", "x"])).is_err());
-        assert!(parse(args(&["--decode"])).is_err());
-        assert!(parse(args(&["--threads", "0"])).is_err());
-        assert!(parse(args(&["--bogus"])).is_err());
     }
 }

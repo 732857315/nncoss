@@ -22,8 +22,7 @@ pub enum Preference {
 }
 
 pub(crate) struct Device {
-    _entry: ash::Entry,
-    instance: ash::Instance,
+    instance: &'static ash::Instance,
     physical: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
@@ -35,8 +34,76 @@ impl Drop for Device {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
         }
+    }
+}
+
+/// 整个进程共用一个 Vulkan 实例，建立后不销毁：销毁实例时 Vulkan loader 可能卸载驱动的动态库，
+/// 而驱动的后台线程（如 lavapipe）还在运行，进程会崩溃。
+struct Vulkan {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+}
+
+static VULKAN: std::sync::OnceLock<std::result::Result<Vulkan, String>> =
+    std::sync::OnceLock::new();
+
+fn vulkan() -> Result<&'static Vulkan> {
+    VULKAN
+        .get_or_init(|| unsafe { create_instance() })
+        .as_ref()
+        .map_err(|message| Error(message.clone()))
+}
+
+unsafe fn create_instance() -> std::result::Result<Vulkan, String> {
+    unsafe {
+        let entry = ash::Entry::load().map_err(|error| format!("加载 Vulkan：{error}"))?;
+        let available = entry
+            .enumerate_instance_extension_properties(None)
+            .map_err(|e| format!("列出实例扩展：{e}"))?;
+        let has = |name: &CStr| {
+            available
+                .iter()
+                .any(|property| property.extension_name_as_c_str() == Ok(name))
+        };
+        // MoltenVK 等“可移植”实现只在请求了 portability enumeration 后才会被列出。
+        let mut extensions = Vec::new();
+        let mut flags = vk::InstanceCreateFlags::empty();
+        if has(ash::khr::portability_enumeration::NAME) {
+            extensions.push(ash::khr::portability_enumeration::NAME.as_ptr());
+            flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+        }
+        // MoltenVK 默认按需打开 Metal 的快速数学，除法与开方不再正确舍入；经 VK_EXT_layer_settings
+        // 关掉它（与环境变量 MVK_CONFIG_FAST_MATH_ENABLED=0 相同）。
+        let never = 0u32.to_le_bytes();
+        let mut fast_math = vk::LayerSettingEXT::default()
+            .layer_name(c"MoltenVK")
+            .setting_name(c"MVK_CONFIG_FAST_MATH_ENABLED")
+            .ty(vk::LayerSettingTypeEXT::UINT32)
+            .values(&never);
+        // ash 的 values 按字节数设置个数，这里是一个 u32。
+        fast_math.value_count = 1;
+        let settings = [fast_math];
+        let mut layer_settings = vk::LayerSettingsCreateInfoEXT::default().settings(&settings);
+        let has_settings = has(ash::ext::layer_settings::NAME);
+        if has_settings {
+            extensions.push(ash::ext::layer_settings::NAME.as_ptr());
+        }
+        let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let mut create = vk::InstanceCreateInfo::default()
+            .application_info(&application)
+            .enabled_extension_names(&extensions)
+            .flags(flags);
+        if has_settings {
+            create = create.push_next(&mut layer_settings);
+        }
+        let instance = entry
+            .create_instance(&create, None)
+            .map_err(|e| format!("创建 Vulkan 实例：{e}"))?;
+        Ok(Vulkan {
+            _entry: entry,
+            instance,
+        })
     }
 }
 
@@ -306,50 +373,7 @@ impl Gpu {
     /// 加载 Vulkan 并打开一块 GPU。macOS 上需要 MoltenVK 与 Vulkan loader（见 docs/gpu.md）。
     pub fn new(preference: Preference) -> Result<Gpu> {
         unsafe {
-            let entry =
-                ash::Entry::load().map_err(|error| Error(format!("加载 Vulkan：{error}")))?;
-            let available = entry
-                .enumerate_instance_extension_properties(None)
-                .map_err(|e| error("列出实例扩展", e))?;
-            let has = |name: &CStr| {
-                available
-                    .iter()
-                    .any(|property| property.extension_name_as_c_str() == Ok(name))
-            };
-            // MoltenVK 等“可移植”实现只在请求了 portability enumeration 后才会被列出。
-            let mut extensions = Vec::new();
-            let mut flags = vk::InstanceCreateFlags::empty();
-            if has(ash::khr::portability_enumeration::NAME) {
-                extensions.push(ash::khr::portability_enumeration::NAME.as_ptr());
-                flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
-            }
-            // MoltenVK 默认按需打开 Metal 的快速数学，除法与开方不再正确舍入；经 VK_EXT_layer_settings
-            // 关掉它（与环境变量 MVK_CONFIG_FAST_MATH_ENABLED=0 相同）。
-            let never = 0u32.to_le_bytes();
-            let mut fast_math = vk::LayerSettingEXT::default()
-                .layer_name(c"MoltenVK")
-                .setting_name(c"MVK_CONFIG_FAST_MATH_ENABLED")
-                .ty(vk::LayerSettingTypeEXT::UINT32)
-                .values(&never);
-            // ash 的 values 按字节数设置个数，这里是一个 u32。
-            fast_math.value_count = 1;
-            let settings = [fast_math];
-            let mut layer_settings = vk::LayerSettingsCreateInfoEXT::default().settings(&settings);
-            let has_settings = has(ash::ext::layer_settings::NAME);
-            if has_settings {
-                extensions.push(ash::ext::layer_settings::NAME.as_ptr());
-            }
-            let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-            let mut create = vk::InstanceCreateInfo::default()
-                .application_info(&application)
-                .enabled_extension_names(&extensions)
-                .flags(flags);
-            if has_settings {
-                create = create.push_next(&mut layer_settings);
-            }
-            let instance = entry
-                .create_instance(&create, None)
-                .map_err(|e| error("创建 Vulkan 实例", e))?;
+            let instance = &vulkan()?.instance;
             let devices = instance
                 .enumerate_physical_devices()
                 .map_err(|e| error("列出 GPU", e))?;
@@ -365,7 +389,6 @@ impl Gpu {
                 })
                 .or_else(|| devices.first().copied())
             else {
-                instance.destroy_instance(None);
                 return Err(Error("没有可用的 GPU".into()));
             };
             let properties = instance.get_physical_device_properties(physical);
@@ -377,7 +400,6 @@ impl Gpu {
                 .iter()
                 .position(|family| family.queue_flags.contains(vk::QueueFlags::COMPUTE))
             else {
-                instance.destroy_instance(None);
                 return Err(Error(format!("{name} 没有计算队列")));
             };
             let family = family as u32;
@@ -414,7 +436,6 @@ impl Gpu {
             let queue = device.get_device_queue(family, 0);
             let mut gpu = Gpu {
                 device: Arc::new(Device {
-                    _entry: entry,
                     instance,
                     physical,
                     device,

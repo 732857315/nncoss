@@ -25,8 +25,11 @@ nncoss-gpu = { path = "../nncoss-gpu" }
 nncoss-llm = { path = "../nncoss-llm" }
 ratatui = "0.29"
 rustyline = "17"
+serde_json = "1"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }
 unicode-width = "0.2"
+ureq = "3"
 
 [dev-dependencies]
 nncoss-llm = { path = "../nncoss-llm", features = ["synthetic"] }

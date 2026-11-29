@@ -17,6 +17,8 @@ pub enum Command {
     Info,
     /// None 为切换。
     Think(Option<bool>),
+    /// 联网搜索；None 为切换。
+    Search(Option<bool>),
     Stats(Option<bool>),
     /// None 为去掉系统提示。
     System(Option<String>),
@@ -35,6 +37,7 @@ pub const HELP: &str = "\
   /models               列出本地的模型          /model <名字>      换模型，对话接着用
   /retry                重新生成上一轮的回复    /reset             清空对话
   /think [on|off]       切换思考模式            /system [文本]     换系统提示并清空对话
+  /search [on|off]      联网搜索：提问前先用搜索引擎找资料，回答后列出来源
   /set [项 值]          查看或修改采样设置（temperature、top-k、top-p、decode、seed）
   /save [文件]          保存对话为 Markdown     /info              当前的模型、上下文与设置
   /stats [on|off]       每轮后的统计            /help              显示命令
@@ -61,6 +64,7 @@ pub fn parse(line: &str) -> Option<Result<Command, String>> {
         "retry" | "regenerate" => Ok(Command::Retry),
         "info" => Ok(Command::Info),
         "think" => switch(argument).map(Command::Think),
+        "search" | "web" => switch(argument).map(Command::Search),
         "stats" => switch(argument).map(Command::Stats),
         "system" => Ok(Command::System(optional(argument))),
         "models" => Ok(Command::Models),
@@ -173,6 +177,8 @@ mod tests {
         );
         assert_eq!(parse("/think"), Some(Ok(Command::Think(None))));
         assert_eq!(parse("/think off"), Some(Ok(Command::Think(Some(false)))));
+        assert_eq!(parse("/search on"), Some(Ok(Command::Search(Some(true)))));
+        assert_eq!(parse("/web"), Some(Ok(Command::Search(None))));
         assert!(matches!(parse("/think maybe"), Some(Err(_))));
         assert_eq!(parse("/system"), Some(Ok(Command::System(None))));
         assert_eq!(

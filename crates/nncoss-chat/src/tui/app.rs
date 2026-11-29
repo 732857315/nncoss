@@ -35,6 +35,8 @@ pub struct Message {
     pub text: String,
     pub thinking: String,
     pub stats: Option<String>,
+    /// 联网搜索的来源（每条一行）。
+    pub sources: Vec<String>,
     pub streaming: bool,
 }
 
@@ -45,6 +47,7 @@ impl Message {
             text: text.into(),
             thinking: String::new(),
             stats: None,
+            sources: Vec::new(),
             streaming: false,
         }
     }
@@ -67,6 +70,8 @@ pub struct App {
     pub editor: Editor,
     pub state: State,
     pub options: GenerationOptions,
+    /// 每次提问前先联网搜索。
+    pub search: bool,
     pub quit: bool,
     description: String,
     /// 当前模型的文件。
@@ -98,6 +103,7 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+R", "重新生成上一轮的回复"),
     ("Ctrl+L", "清空对话"),
     ("Ctrl+T", "切换思考模式"),
+    ("Ctrl+S", "切换联网搜索"),
     ("Ctrl+O", "展开／收起思考过程"),
     ("Ctrl+U", "删除光标前的内容"),
     ("Ctrl+C / Ctrl+D", "空闲且输入为空时退出"),
@@ -119,6 +125,7 @@ impl App {
             editor: Editor::default(),
             state: State::Loading,
             options,
+            search: false,
             quit: false,
             description: "正在加载模型…".into(),
             model: String::new(),
@@ -142,12 +149,27 @@ impl App {
     }
 
     fn notice(&mut self, text: impl Into<String>) {
-        self.messages.push(Message::new(Role::Notice, text));
-        self.scroll = None;
+        self.push(Message::new(Role::Notice, text));
     }
 
     fn error(&mut self, text: impl Into<String>) {
-        self.messages.push(Message::new(Role::Error, text));
+        self.push(Message::new(Role::Error, text));
+    }
+
+    /// 加一条提示；还没开始输出的回复（例如正在联网搜索）保持在最后。
+    fn push(&mut self, message: Message) {
+        let waiting = self.messages.last().is_some_and(|last| {
+            last.role == Role::Assistant
+                && last.streaming
+                && last.text.is_empty()
+                && last.thinking.is_empty()
+        });
+        if waiting {
+            let at = self.messages.len() - 1;
+            self.messages.insert(at, message);
+        } else {
+            self.messages.push(message);
+        }
         self.scroll = None;
     }
 
@@ -238,6 +260,15 @@ impl App {
                     message.text = turn.reply.clone();
                     message.thinking = turn.thinking.clone();
                     message.stats = Some(summary(&turn));
+                    message.sources = turn
+                        .grounding
+                        .sources
+                        .iter()
+                        .enumerate()
+                        .map(|(index, source)| {
+                            format!("[{}] {}  {}", index + 1, source.title, source.url)
+                        })
+                        .collect();
                 }
             }
             Event::Failed(error) => {
@@ -321,6 +352,7 @@ impl App {
             KeyCode::Char('r') if control => self.retry(),
             KeyCode::Char('l') if control => self.reset(),
             KeyCode::Char('t') if control => self.toggle_thinking(),
+            KeyCode::Char('s') if control => self.toggle_search(),
             KeyCode::Char('o') if control => self.show_thinking = !self.show_thinking,
             KeyCode::Char('u') if control => self.editor.kill_to_start(),
             KeyCode::Char('a') if control => self.editor.home(),
@@ -433,6 +465,11 @@ impl App {
             Slash::Reset => self.reset(),
             Slash::Retry => self.retry(),
             Slash::Info => self.info(),
+            Slash::Search(state) => {
+                if state.is_none_or(|state| state != self.search) {
+                    self.toggle_search();
+                }
+            }
             Slash::Think(state) => {
                 if state.is_none_or(|state| state != self.options.thinking) {
                     self.toggle_thinking();
@@ -479,6 +516,16 @@ impl App {
         let _ = self.commands.send(Command::Send {
             text: text.to_string(),
             options: self.options,
+            search: self.search,
+        });
+    }
+
+    fn toggle_search(&mut self) {
+        self.search = !self.search;
+        self.notice(if self.search {
+            "联网搜索：开（提问前先用搜索引擎找资料，回答后列出来源）"
+        } else {
+            "联网搜索：关"
         });
     }
 
@@ -548,6 +595,9 @@ impl App {
                         }
                         lines.extend(wrap(&row, width, &indent));
                     }
+                    for source in &message.sources {
+                        lines.extend(wrap(&cells(source, dim), width, &indent));
+                    }
                     if let Some(stats) = message.stats.as_ref().filter(|_| self.show_stats) {
                         lines.extend(wrap(&cells(stats, dim), width, &indent));
                     }
@@ -608,6 +658,7 @@ impl App {
         .areas(area);
 
         let thinking = if self.options.thinking { "开" } else { "关" };
+        let search = if self.search { "开" } else { "关" };
         let context = if self.capacity > 0 {
             format!(" · 上下文 {}/{}", self.used, self.capacity)
         } else {
@@ -615,7 +666,7 @@ impl App {
         };
         frame.render_widget(
             Paragraph::new(format!(
-                " nncoss · {}{context} · 思考：{thinking}",
+                " nncoss · {}{context} · 思考：{thinking} · 联网：{search}",
                 self.description
             ))
             .style(Style::default().add_modifier(Modifier::REVERSED)),
@@ -891,6 +942,7 @@ mod tests {
                 total: Duration::from_millis(200),
             },
             finish: Finish::Done,
+            grounding: Default::default(),
         };
         app.handle_event(Event::Done {
             turn: Box::new(turn),

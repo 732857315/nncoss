@@ -87,6 +87,7 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
     let stop = Arc::new(AtomicBool::new(false));
     let (commands, events) = worker::spawn(args.engine, args.system, Arc::clone(&stop));
     let mut app = App::new(args.generation, commands, Arc::clone(&stop));
+    app.search = args.search;
     let mut terminal = ratatui::init();
     let _ = execute!(io::stdout(), EnableBracketedPaste);
     let result = run(&mut terminal, &mut app, &events);

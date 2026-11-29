@@ -21,6 +21,7 @@ use rustyline::{Context, Editor, Helper};
 
 use crate::commands::{self, Command, HELP};
 use crate::options::{Args, COMMON_OPTIONS, parse};
+use crate::search::{Grounding, Searcher};
 use crate::workbench::{MODEL_ROOT, ModelInfo, Workbench};
 use crate::{ChatError, Conversation, Delta, Finish, GenerationOptions, Turn};
 
@@ -118,10 +119,43 @@ pub fn model_table(models: &[ModelInfo], current: Option<&Path>) -> String {
         .join("\n")
 }
 
-/// 这一轮做什么：发送新消息，或重新生成上一轮。
+/// 这一轮做什么：发送新消息（可带参考资料），或重新生成上一轮。
 enum Action<'a> {
-    Send(&'a str),
+    Send(&'a str, Grounding),
     Retry,
+}
+
+/// 联网搜索；失败时说明原因，这一轮不带资料回答。
+fn ground(searcher: &Searcher, query: &str, note: &Style) -> Grounding {
+    eprintln!("{}正在联网搜索：{query} …{}", note.dim, note.reset);
+    match searcher.ground(query) {
+        Ok(grounding) => {
+            eprintln!(
+                "{}找到 {} 条资料。{}",
+                note.dim,
+                grounding.sources.len(),
+                note.reset
+            );
+            grounding
+        }
+        Err(error) => {
+            eprintln!("{}{error}；这一轮不带资料回答。{}", note.error, note.reset);
+            Grounding::default()
+        }
+    }
+}
+
+/// 这一轮的来源（编号与回答中的 [1]、[2] 对应）。
+fn sources(turn: &Turn) -> Option<String> {
+    let sources = &turn.grounding.sources;
+    (!sources.is_empty()).then(|| {
+        let lines: Vec<String> = sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| format!("[{}] {}  {}", index + 1, source.title, source.url))
+            .collect();
+        format!("来源：\n{}", lines.join("\n"))
+    })
 }
 
 /// 生成一轮：回答写到 `out`，思考写到 `thinking_out`（交互模式下两者都是终端）。
@@ -164,7 +198,9 @@ fn reply(
         !STOP.load(Ordering::SeqCst)
     };
     let result = match action {
-        Action::Send(prompt) => conversation.send(prompt, options, on_delta).cloned(),
+        Action::Send(prompt, grounding) => conversation
+            .send_grounded(prompt, grounding, options, on_delta)
+            .cloned(),
         Action::Retry => conversation.retry(options, on_delta).cloned(),
     };
     GENERATING.store(false, Ordering::SeqCst);
@@ -241,6 +277,8 @@ fn run(args: Args) -> Result<(), String> {
             options: args.generation,
             style,
             show_stats: true,
+            search: args.search,
+            searcher: Searcher::new(),
         }
         .run();
     }
@@ -254,14 +292,20 @@ fn run(args: Args) -> Result<(), String> {
         args.prompts
     };
     let (mut stdout, mut stderr) = (io::stdout(), io::stderr());
+    let searcher = Searcher::new();
     for prompt in prompts {
         let prompt = prompt.trim();
         if prompt.is_empty() {
             continue;
         }
+        let grounding = if args.search {
+            ground(&searcher, prompt, &note)
+        } else {
+            Grounding::default()
+        };
         let turn = reply(
             &mut conversation,
-            Action::Send(prompt),
+            Action::Send(prompt, grounding),
             &args.generation,
             &mut stdout,
             &mut stderr,
@@ -269,6 +313,9 @@ fn run(args: Args) -> Result<(), String> {
         )
         .map_err(|error| error.to_string())?;
         println!();
+        if let Some(sources) = sources(&turn) {
+            eprintln!("{}{sources}{}", note.dim, note.reset);
+        }
         if args.stats {
             eprintln!("{}（{}）{}", note.dim, summary(&turn), note.reset);
         }
@@ -287,8 +334,8 @@ struct ChatHelper {
 }
 
 const COMMAND_NAMES: &[&str] = &[
-    "/models", "/model ", "/retry", "/reset", "/think", "/system ", "/set ", "/save", "/info",
-    "/stats", "/help", "/exit",
+    "/models", "/model ", "/retry", "/reset", "/think", "/search", "/system ", "/set ", "/save",
+    "/info", "/stats", "/help", "/exit",
 ];
 
 impl Completer for ChatHelper {
@@ -359,6 +406,8 @@ struct Interactive {
     options: GenerationOptions,
     style: Style,
     show_stats: bool,
+    search: bool,
+    searcher: Searcher,
 }
 
 impl Interactive {
@@ -406,7 +455,14 @@ impl Interactive {
                 Some(Ok(Command::Exit)) => break,
                 Some(Ok(command)) => self.command(command),
                 Some(Err(error)) => self.error(&error),
-                None => self.turn(Action::Send(message)),
+                None => {
+                    let grounding = if self.search {
+                        ground(&self.searcher, message, &self.style)
+                    } else {
+                        Grounding::default()
+                    };
+                    self.turn(Action::Send(message, grounding))
+                }
             }
         }
         if Path::new("tmp").is_dir() {
@@ -451,6 +507,9 @@ impl Interactive {
         ) {
             Ok(turn) => {
                 println!();
+                if let Some(sources) = sources(&turn) {
+                    self.notice(&sources);
+                }
                 if self.show_stats {
                     let (used, capacity) = self.conversation.context();
                     self.notice(&format!(
@@ -478,10 +537,11 @@ impl Interactive {
             Command::Info => {
                 let (used, capacity) = self.conversation.context();
                 self.notice(&format!(
-                    "模型：{}\n上下文：{used}/{capacity}，{} 轮\n设置：{}{}",
+                    "模型：{}\n上下文：{used}/{capacity}，{} 轮\n设置：{} · 联网 {}{}",
                     self.conversation.engine().description(),
                     self.conversation.turns().len(),
                     commands::settings(&self.options),
+                    if self.search { "开" } else { "关" },
                     self.conversation
                         .system()
                         .map(|system| format!("\n系统提示：{system}"))
@@ -497,6 +557,14 @@ impl Interactive {
                 });
             }
             Command::Stats(state) => self.show_stats = state.unwrap_or(!self.show_stats),
+            Command::Search(state) => {
+                self.search = state.unwrap_or(!self.search);
+                self.notice(if self.search {
+                    "联网搜索：开（提问前先用搜索引擎找资料）"
+                } else {
+                    "联网搜索：关"
+                });
+            }
             Command::System(system) => match self.conversation.set_system(system.as_deref()) {
                 Ok(()) => self.notice(if system.is_some() {
                     "已更换系统提示，对话已清空。"

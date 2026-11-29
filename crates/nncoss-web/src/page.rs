@@ -54,6 +54,8 @@ body { display: flex; flex-direction: column; background: Canvas; color: CanvasT
 .thinking summary { cursor: pointer; font-size: 0.85rem; }
 .thought { white-space: pre-wrap; font-size: 0.92rem; }
 .meta { margin: 0; font-size: 0.78rem; opacity: 0.6; }
+.sources { margin: 0.25rem 0 0; padding-left: 1.5rem; font-size: 0.8rem; opacity: 0.8; }
+.sources a { color: inherit; }
 .error { color: #c0392b; }
 .empty { opacity: 0.65; text-align: center; padding: 2rem 0; }
 pre { background: var(--soft); padding: 0.75rem; border-radius: 0.5rem; overflow-x: auto; }
@@ -133,9 +135,10 @@ pub fn head(
     )
 }
 
-/// 输入框与按钮。`serial` 防止刷新页面时重复发送；`thinking` 是思考选项的当前状态。
-pub fn composer(serial: u64, thinking: bool, streaming: bool) -> String {
+/// 输入框与按钮。`serial` 防止刷新页面时重复发送；`thinking`、`search` 是两个选项的当前状态。
+pub fn composer(serial: u64, thinking: bool, search: bool, streaming: bool) -> String {
     let checked = if thinking { " checked" } else { "" };
+    let searching = if search { " checked" } else { "" };
     let stop = if streaming {
         "<form class=\"stop\" method=\"post\" action=\"/stop\"><button type=\"submit\">停止</button></form>"
     } else {
@@ -148,6 +151,7 @@ pub fn composer(serial: u64, thinking: bool, streaming: bool) -> String {
          <input type=\"text\" id=\"prompt\" name=\"prompt\" required autofocus autocomplete=\"off\" \
          maxlength=\"4096\" placeholder=\"输入消息，按 Enter 发送\" aria-label=\"输入消息\">\
          <label class=\"think\"><input type=\"checkbox\" name=\"think\"{checked}>思考</label>\
+         <label class=\"think\"><input type=\"checkbox\" name=\"search\"{searching}>联网</label>\
          <button type=\"submit\">发送</button></form>{stop}\
          <form class=\"reset\" method=\"post\" action=\"/reset\"><button type=\"submit\">清空</button></form>\
          </footer>\n"
@@ -202,11 +206,47 @@ pub fn turn(turn: &Turn) -> String {
         ));
     }
     html.push_str(&format!(
-        "<div class=\"body\">{}</div><p class=\"meta\">{}</p></section>\n",
+        "<div class=\"body\">{}</div>{}<p class=\"meta\">{}</p></section>\n",
         render(&turn.reply),
+        sources(turn),
         escape_html(&summary(turn))
     ));
     html
+}
+
+/// 联网搜索的来源：编号与回答中的 [1]、[2] 对应，链接在新标签页打开。
+pub fn sources(turn: &Turn) -> String {
+    let sources = &turn.grounding.sources;
+    if sources.is_empty() {
+        return String::new();
+    }
+    let items: String = sources
+        .iter()
+        .map(|source| {
+            let safe = source.url.starts_with("https://") || source.url.starts_with("http://");
+            if safe {
+                format!(
+                    "<li><a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">{}</a></li>",
+                    escape_html(&source.url),
+                    escape_html(&source.title)
+                )
+            } else {
+                format!("<li>{}</li>", escape_html(&source.title))
+            }
+        })
+        .collect();
+    format!("<ol class=\"sources\">{items}</ol>")
+}
+
+/// 生成前联网搜索的结果（在回答之前显示）。
+pub fn searched(result: &Result<usize, String>) -> String {
+    match result {
+        Ok(count) => format!("<p class=\"meta\">已联网搜索，找到 {count} 条资料。</p>"),
+        Err(error) => format!(
+            "<p class=\"meta error\">{}；这一轮不带资料回答。</p>",
+            escape_html(error)
+        ),
+    }
 }
 
 /// 生成中的一轮按片段输出：开头、思考与回答的原文、结尾。
@@ -257,9 +297,10 @@ impl Streaming {
             self.in_answer = true;
         }
         html.push_str(&format!(
-            "</div><div class=\"rendered\">{}</div></div><p class=\"meta\">{}</p></section>\n\
+            "</div><div class=\"rendered\">{}</div></div>{}<p class=\"meta\">{}</p></section>\n\
              <div id=\"done\"></div>\n",
             render(&turn.reply),
+            sources(turn),
             escape_html(&summary(turn))
         ));
         html

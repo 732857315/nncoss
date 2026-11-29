@@ -215,6 +215,7 @@ fn restored_conversations_continue_like_the_original() {
         reply: String::new(),
         stats: Stats::default(),
         finish: Finish::Done,
+        grounding: Default::default(),
     }];
     assert!(restored.restore(too_long).is_err());
     assert!(restored.turns().is_empty());

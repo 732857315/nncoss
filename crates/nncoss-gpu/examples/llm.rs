@@ -131,6 +131,24 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         println!("  {:<18} {total:7.3} ms", "合计");
+        let mut session = GpuSession::new(&gpu_model, context)?;
+        let batch: Vec<u32> = options
+            .prompt
+            .iter()
+            .copied()
+            .take(nncoss_gpu::PREFILL_BATCH)
+            .collect();
+        let stages = session.profile_prefill(&batch, 3)?;
+        let total: f64 = stages.iter().map(|(_, ms)| ms).sum();
+        println!("prefill profile（一批 {} 个 token）：", batch.len());
+        for (stage, ms) in &stages {
+            println!(
+                "  {:<18} {ms:8.3} ms  {:5.1}%",
+                stage.name(),
+                ms / total * 100.0
+            );
+        }
+        println!("  {:<18} {total:8.3} ms", "合计");
     }
     let mut prefill_rates = Vec::new();
     let mut decode_rates = Vec::new();
@@ -146,12 +164,10 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         };
         let mut mismatches = 0usize;
         let started = Instant::now();
-        for token in &options.prompt {
-            session.decode(*token)?;
-            if let Some(cpu) = &mut cpu {
-                cpu.decode(*token)?;
-                mismatches += usize::from(!same(cpu.last_logits()?, session.last_logits()?));
-            }
+        session.prefill(&options.prompt)?;
+        if let Some(cpu) = &mut cpu {
+            cpu.prefill(&options.prompt)?;
+            mismatches += usize::from(!same(cpu.last_logits()?, session.last_logits()?));
         }
         let prefill = started.elapsed().as_secs_f64();
         let mut tokens = Vec::with_capacity(options.decode);
@@ -170,8 +186,8 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         let decode = started.elapsed().as_secs_f64();
         if cpu.is_some() {
             println!(
-                "compare: {} 步中 logits 与 CPU 逐位不同的有 {mismatches} 步",
-                options.prompt.len() + options.decode
+                "compare: prefill 与之后 {} 步 decode，logits 与 CPU 逐位不同的有 {mismatches} 次",
+                options.decode
             );
         }
         if iteration > 0 {
@@ -194,10 +210,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let checksum = generated.iter().fold(0_u64, |acc, token| {
         acc.wrapping_mul(31).wrapping_add(u64::from(*token))
     });
-    println!(
-        "prefill_tokens_per_s: {:.1}（逐个 token）",
-        median(&mut prefill_rates)
-    );
+    println!("prefill_tokens_per_s: {:.1}", median(&mut prefill_rates));
     println!(
         "decode_tokens_per_s: {:.1}，GPU 每个 token {:.2} ms",
         median(&mut decode_rates),

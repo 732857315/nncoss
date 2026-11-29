@@ -333,6 +333,7 @@ name = "nncoss-gpu"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "nncoss-gpuc",
  "nncoss-llm",
 ]
 

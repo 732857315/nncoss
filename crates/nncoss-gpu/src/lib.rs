@@ -16,7 +16,7 @@ mod matvec;
 mod tests;
 
 pub use device::{Buffer, Gpu, Pipeline, Preference, Recorder, Recording, bytes_of, floats, words};
-pub use llm::{GpuModel, GpuSession, Stage};
+pub use llm::{GpuModel, GpuSession, PREFILL_BATCH, Stage};
 pub use matvec::{Q8Matvec, q8_matvec_reference};
 
 /// 嵌入的内核：入口名、SPIR-V、每组线程数与绑定数。
@@ -49,13 +49,27 @@ kernels! {
     EMBED_BF16 = "embed_bf16", 256, 4;
     EMBED_F32 = "embed_f32", 256, 4;
     EMBED_Q8 = "embed_q8", 256, 5;
-    RMS_NORM = "rms_norm", 256, 6;
-    SWIGLU_QUANTIZE = "swiglu_quantize", 64, 6;
-    Q8_MATVEC = "q8_matvec", 64, 7;
+    RMS_NORM = "rms_norm", 256, 4;
+    MATVEC_NORM = "matvec_norm", 256, 8;
+    MATVEC_NORM32 = "matvec_norm32", 256, 8;
+    MATVEC_NORM_SWIGLU = "matvec_norm_swiglu", 256, 8;
+    MATVEC_NORM_SWIGLU32 = "matvec_norm_swiglu32", 256, 8;
+    MATVEC_QUANTIZE_ADD = "matvec_quantize_add", 256, 8;
+    MATVEC_QUANTIZE_ADD32 = "matvec_quantize_add32", 256, 8;
+    MATVEC_MERGE_ADD = "matvec_merge_add", 256, 8;
+    MATVEC_MERGE_ADD32 = "matvec_merge_add32", 256, 8;
+    MATVEC_LOADED = "matvec_loaded", 256, 8;
+    MATVEC_LOADED32 = "matvec_loaded32", 256, 8;
     BF16_MATVEC = "bf16_matvec", 64, 4;
     QK_ROPE_CACHE = "qk_rope_cache", 128, 6;
     ATTENTION = "attention", 128, 6;
-    ATTENTION_FINISH = "attention_finish", 128, 7;
+    NORM_ROWS = "norm_rows", 256, 6;
+    SWIGLU_ROWS = "swiglu_rows", 64, 6;
+    FINISH_ROWS = "finish_rows", 128, 6;
+    GEMM64 = "gemm64", 64, 8;
+    GEMM64_ADD = "gemm64_add", 64, 8;
+    GEMM32 = "gemm32", 64, 8;
+    GEMM32_ADD = "gemm32_add", 64, 8;
 }
 
 #[derive(Debug)]

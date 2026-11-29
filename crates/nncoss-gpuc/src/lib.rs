@@ -572,6 +572,68 @@ pub fn fix_merges(words: &[u32]) -> Result<Vec<u32>, String> {
     Ok(output)
 }
 
+const OP_DECORATE: u32 = 71;
+const OP_MEMBER_DECORATE: u32 = 72;
+const OP_DECORATE_STRING: u32 = 5632;
+const OP_FADD: u32 = 129;
+const OP_FSUB: u32 = 131;
+const OP_FMUL: u32 = 133;
+const DECORATION_NO_CONTRACTION: u32 = 42;
+
+/// 给每个 OpFMul、OpFAdd、OpFSub 的结果加上 NoContraction：Vulkan 允许实现把乘与加合并成
+/// 一次舍入的乘加，加上这个修饰后不能合并，结果与 CPU 上逐次舍入的运算相同。
+/// 修饰指令插在已有的修饰之后（没有时插在第一条类型声明之前）。
+pub fn forbid_contraction(words: &[u32]) -> Result<Vec<u32>, String> {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return Err("不是 SPIR-V 模块".into());
+    }
+    let mut instructions = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        if count == 0 || at + count > words.len() {
+            return Err(format!("第 {at} 个字处的指令长度无效"));
+        }
+        instructions.push(&words[at..at + count]);
+        at += count;
+    }
+    let mut targets = Vec::new();
+    for instruction in &instructions {
+        let opcode = instruction[0] & 0xffff;
+        if matches!(opcode, OP_FADD | OP_FSUB | OP_FMUL) && instruction.len() >= 3 {
+            targets.push(instruction[2]);
+        }
+    }
+    // 修饰段：最后一条修饰之后；没有修饰时放在第一条类型声明（操作码 19..=39）之前。
+    let last_decoration = instructions.iter().rposition(|instruction| {
+        matches!(
+            instruction[0] & 0xffff,
+            OP_DECORATE | OP_MEMBER_DECORATE | OP_DECORATE_STRING
+        )
+    });
+    let insert_at = match last_decoration {
+        Some(index) => index + 1,
+        None => instructions
+            .iter()
+            .position(|instruction| (19..=39).contains(&(instruction[0] & 0xffff)))
+            .ok_or("找不到类型声明")?,
+    };
+    let mut output = words[..5].to_vec();
+    for (index, instruction) in instructions.iter().enumerate() {
+        if index == insert_at {
+            for target in &targets {
+                output.extend_from_slice(&[
+                    (3 << 16) | OP_DECORATE,
+                    *target,
+                    DECORATION_NO_CONTRACTION,
+                ]);
+            }
+        }
+        output.extend_from_slice(instruction);
+    }
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,6 +746,28 @@ attributes #1 = { nounwind }
         assert_eq!(fix_merges(&fixed).unwrap(), fixed);
         let broken = [&header[..], &merge, &label].concat();
         assert!(fix_merges(&broken).is_err());
+    }
+
+    #[test]
+    fn float_arithmetic_is_marked_no_contraction() {
+        let header = [0x0723_0203, 0x0001_0300, 0, 100, 0];
+        let decorate = [(3 << 16) | OP_DECORATE, 5, 11];
+        let float_type = [(3 << 16) | 22, 2, 32];
+        let multiply = [(5 << 16) | OP_FMUL, 2, 7, 3, 4];
+        let add = [(5 << 16) | OP_FADD, 2, 8, 7, 4];
+        let input = [&header[..], &decorate, &float_type, &multiply, &add].concat();
+        let output = forbid_contraction(&input).unwrap();
+        let expected = [
+            &header[..],
+            &decorate,
+            &[(3 << 16) | OP_DECORATE, 7, 42],
+            &[(3 << 16) | OP_DECORATE, 8, 42],
+            &float_type,
+            &multiply,
+            &add,
+        ]
+        .concat();
+        assert_eq!(output, expected);
     }
 
     #[test]

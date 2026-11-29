@@ -32,8 +32,12 @@ TRIPLE = "spirv-unknown-vulkan1.3-compute"
 KERNELS = [
     ("vector_add", 64), ("q8_matvec_f32", 64), ("probe_math", 64), ("probe_subgroup", 64),
     ("embed_bf16", 256), ("embed_f32", 256), ("embed_q8", 256), ("rms_norm", 256),
-    ("swiglu_quantize", 64), ("q8_matvec", 64), ("bf16_matvec", 64), ("qk_rope_cache", 128),
-    ("attention", 128), ("attention_finish", 128),
+    ("matvec_norm", 256), ("matvec_norm32", 256), ("matvec_norm_swiglu", 256),
+    ("matvec_norm_swiglu32", 256), ("matvec_quantize_add", 256), ("matvec_quantize_add32", 256),
+    ("matvec_merge_add", 256), ("matvec_merge_add32", 256), ("matvec_loaded", 256),
+    ("matvec_loaded32", 256), ("bf16_matvec", 64),
+    ("qk_rope_cache", 128), ("attention", 128), ("norm_rows", 256), ("swiglu_rows", 64),
+    ("finish_rows", 128), ("gemm64", 64), ("gemm64_add", 64), ("gemm32", 64), ("gemm32_add", 64),
 ]
 MANIFEST = OUTPUT / "manifest.json"
 # 决定 SPIR-V 内容的源码。

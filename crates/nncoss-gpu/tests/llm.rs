@@ -129,3 +129,59 @@ fn unsupported_models_are_rejected() {
     let model = BASE.model(SyntheticWeights::F32);
     assert!(GpuModel::new(&gpu, &model).is_err());
 }
+
+/// 批量 prefill（多个 64 个 token 的批与一个不满的批，跨过一个注意力段）与 CPU 的 prefill
+/// 逐位相同，之后的 decode 也相同。
+fn compare_prefill(gpu: &Gpu, spec: SyntheticSpec, weights: SyntheticWeights, prompt: usize) {
+    let model = Arc::new(spec.model(weights));
+    let gpu_model = GpuModel::new(gpu, &model).unwrap();
+    let mut on_gpu = GpuSession::new(&gpu_model, spec.max_context).unwrap();
+    let mut on_cpu = Session::new(model.clone(), spec.max_context).unwrap();
+    let tokens: Vec<u32> = (0..prompt)
+        .map(|i| ((i * 7919 + 13) % spec.vocab) as u32)
+        .collect();
+    on_cpu.prefill(&tokens).unwrap();
+    on_gpu.prefill(&tokens).unwrap();
+    let same =
+        |cpu: &[f32], gpu: &[f32]| cpu.iter().zip(gpu).all(|(a, b)| a.to_bits() == b.to_bits());
+    assert!(
+        same(on_cpu.last_logits().unwrap(), on_gpu.last_logits().unwrap()),
+        "{weights:?} prefill 之后的 logits 不同"
+    );
+    for step in 0..5u32 {
+        let token = (step * 31 + 7) % spec.vocab as u32;
+        on_cpu.decode(token).unwrap();
+        on_gpu.decode(token).unwrap();
+        assert!(
+            same(on_cpu.last_logits().unwrap(), on_gpu.last_logits().unwrap()),
+            "{weights:?} prefill 之后第 {step} 步 decode 的 logits 不同"
+        );
+    }
+}
+
+#[test]
+fn batched_prefill_matches_the_cpu_bit_for_bit() {
+    let Some(gpu) = gpu() else { return };
+    let weights = SyntheticWeights::Int8 {
+        block: 64,
+        embeddings: SyntheticEmbeddings::Bf16,
+    };
+    compare_prefill(&gpu, BASE, weights, 290);
+    let spec = SyntheticSpec {
+        heads: 8,
+        kv_heads: 2,
+        head_dim: 32,
+        tied: true,
+        qkv_bias: true,
+        qk_norm: false,
+        rope_mode: RopeMode::Interleaved,
+        max_context: 160,
+        seed: 0xabcd,
+        ..BASE
+    };
+    let weights = SyntheticWeights::Int8 {
+        block: 32,
+        embeddings: SyntheticEmbeddings::Int8,
+    };
+    compare_prefill(&gpu, spec, weights, 150);
+}

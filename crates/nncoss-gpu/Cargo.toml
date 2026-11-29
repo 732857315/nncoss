@@ -8,6 +8,7 @@ description = "在 Vulkan 上运行 nncoss-gpu-kernels 编译出的 SPIR-V 内�
 [dependencies]
 ash = "0.38"
 nncoss-llm = { path = "../nncoss-llm" }
+nncoss-gpuc = { path = "../nncoss-gpuc" }
 
 [dev-dependencies]
 nncoss-llm = { path = "../nncoss-llm", features = ["synthetic"] }

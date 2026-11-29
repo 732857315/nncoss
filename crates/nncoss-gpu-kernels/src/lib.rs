@@ -24,6 +24,7 @@
 pub mod gpu;
 mod llm;
 pub mod math;
+mod prefill;
 mod probe;
 
 use gpu::{F32Buffer, SharedF32, U32Buffer, barrier, group_id, local_id, thread_id};

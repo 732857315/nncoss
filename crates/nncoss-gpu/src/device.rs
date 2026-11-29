@@ -45,6 +45,8 @@ impl Drop for Device {
 pub struct Gpu {
     device: Arc<Device>,
     name: String,
+    /// 设备会把乘与加合并成一次舍入的乘加：创建管线前给内核加上 NoContraction。
+    exact: bool,
 }
 
 /// GPU 可以访问的缓冲区：显存中的，或主机可见并常驻映射的（[`Gpu::host_buffer`]）。
@@ -243,12 +245,28 @@ impl Recorder<'_> {
 
     /// 复制 `bytes` 字节。
     pub fn copy(&mut self, source: &Buffer, target: &Buffer, bytes: usize) {
+        self.copy_region(source, 0, target, 0, bytes);
+    }
+
+    /// 从 source 的第 source_offset 字节起复制 `bytes` 字节到 target 的第 target_offset 字节。
+    pub fn copy_region(
+        &mut self,
+        source: &Buffer,
+        source_offset: usize,
+        target: &Buffer,
+        target_offset: usize,
+        bytes: usize,
+    ) {
+        assert!(source_offset + bytes <= source.bytes && target_offset + bytes <= target.bytes);
         unsafe {
             self.device.cmd_copy_buffer(
                 self.command,
                 source.buffer,
                 target.buffer,
-                &[vk::BufferCopy::default().size(bytes as u64)],
+                &[vk::BufferCopy::default()
+                    .src_offset(source_offset as u64)
+                    .dst_offset(target_offset as u64)
+                    .size(bytes as u64)],
             );
             self.barrier();
         }
@@ -303,15 +321,32 @@ impl Gpu {
                 extensions.push(ash::khr::portability_enumeration::NAME.as_ptr());
                 flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
             }
+            // MoltenVK 默认按需打开 Metal 的快速数学，除法与开方不再正确舍入；经 VK_EXT_layer_settings
+            // 关掉它（与环境变量 MVK_CONFIG_FAST_MATH_ENABLED=0 相同）。
+            let never = 0u32.to_le_bytes();
+            let mut fast_math = vk::LayerSettingEXT::default()
+                .layer_name(c"MoltenVK")
+                .setting_name(c"MVK_CONFIG_FAST_MATH_ENABLED")
+                .ty(vk::LayerSettingTypeEXT::UINT32)
+                .values(&never);
+            // ash 的 values 按字节数设置个数，这里是一个 u32。
+            fast_math.value_count = 1;
+            let settings = [fast_math];
+            let mut layer_settings = vk::LayerSettingsCreateInfoEXT::default().settings(&settings);
+            let has_settings = has(ash::ext::layer_settings::NAME);
+            if has_settings {
+                extensions.push(ash::ext::layer_settings::NAME.as_ptr());
+            }
             let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+            let mut create = vk::InstanceCreateInfo::default()
+                .application_info(&application)
+                .enabled_extension_names(&extensions)
+                .flags(flags);
+            if has_settings {
+                create = create.push_next(&mut layer_settings);
+            }
             let instance = entry
-                .create_instance(
-                    &vk::InstanceCreateInfo::default()
-                        .application_info(&application)
-                        .enabled_extension_names(&extensions)
-                        .flags(flags),
-                    None,
-                )
+                .create_instance(&create, None)
                 .map_err(|e| error("创建 Vulkan 实例", e))?;
             let devices = instance
                 .enumerate_physical_devices()
@@ -375,7 +410,7 @@ impl Gpu {
                 )
                 .map_err(|e| error("创建逻辑设备", e))?;
             let queue = device.get_device_queue(family, 0);
-            Ok(Gpu {
+            let mut gpu = Gpu {
                 device: Arc::new(Device {
                     _entry: entry,
                     instance,
@@ -385,8 +420,59 @@ impl Gpu {
                     family,
                 }),
                 name,
-            })
+                exact: false,
+            };
+            gpu.exact = gpu.contracts()?;
+            Ok(gpu)
         }
+    }
+
+    /// 在设备上核对浮点运算：除法与开方必须正确舍入（否则无法与 CPU 逐位相同，返回错误）；
+    /// 返回设备是否会把 a × b + c 合并成一次舍入的乘加。
+    fn contracts(&self) -> Result<bool> {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 8.0
+        };
+        let count = 4096usize;
+        let a: Vec<f32> = (0..count).map(|_| next()).collect();
+        let b: Vec<f32> = (0..count).map(|_| next() + 9.0).collect();
+        let buffers = [
+            self.upload(bytes_of(&a))?,
+            self.upload(bytes_of(&b))?,
+            self.buffer(count * 12 * 4)?,
+            self.upload(bytes_of(&[count as u32]))?,
+        ];
+        let pipeline = self.pipeline(crate::PROBE_MATH)?;
+        let references: Vec<&Buffer> = buffers.iter().collect();
+        self.dispatch(
+            &pipeline,
+            &references,
+            [(count as u32).div_ceil(64), 1, 1],
+            1,
+        )?;
+        let out = floats(&self.download(&buffers[2])?);
+        let mut fused = false;
+        for index in 0..count {
+            let (x, y) = (a[index], b[index]);
+            let at = |slot: usize| out[index * 12 + slot].to_bits();
+            if at(0) != (x / y).to_bits() || at(1) != x.abs().sqrt().to_bits() {
+                return Err(Error(format!(
+                    "{} 的除法或开方不是正确舍入，无法与 CPU 逐位相同（macOS 上需关闭 MoltenVK 的快速数学）",
+                    self.name
+                )));
+            }
+            fused |= at(10) != (x * y + x).to_bits();
+        }
+        Ok(fused)
+    }
+
+    /// 是否给内核加了 NoContraction（设备会合并乘加时）。
+    pub fn exact(&self) -> bool {
+        self.exact
     }
 
     pub fn name(&self) -> &str {
@@ -560,13 +646,16 @@ impl Gpu {
     pub fn pipeline(&self, kernel: Kernel) -> Result<Pipeline> {
         unsafe {
             let device = &self.device.device;
-            let words: Vec<u32> = kernel
+            let mut words: Vec<u32> = kernel
                 .spirv
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .map(|chunk| u32::from_le_bytes(*chunk))
                 .collect();
+            if self.exact {
+                words = nncoss_gpuc::forbid_contraction(&words).map_err(Error)?;
+            }
             let module = device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
                 .map_err(|e| error("创建着色器模块", e))?;

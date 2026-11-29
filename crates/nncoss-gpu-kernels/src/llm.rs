@@ -11,21 +11,21 @@
 //! - f16 KV Cache：每个 KV 头 [容量][head_dim] 个 f16，两个打包成一个 u32。
 
 use crate::gpu::{
-    F32Buffer, SharedF32, U32Buffer, U32x4Buffer, barrier, from_bits, group_id, local_id, sqrt,
-    thread_id, to_i32, unpack_half,
+    F32Buffer, SharedF32, SharedU32, U32Buffer, U32x4Buffer, barrier, from_bits, group_id,
+    local_id, sqrt, thread_id, to_i32, unpack_half,
 };
 use crate::math::{abs, exp, f32_to_f16, max, min, round_away, silu};
 
 /// 小于它的块视为全零，与 CPU 的 MIN_PEAK 相同。
-const MIN_PEAK: f32 = 1.0e-30;
+pub(crate) const MIN_PEAK: f32 = 1.0e-30;
 /// CPU 注意力中可以忽略的指数（`attention_weight`）。
 const NEGLIGIBLE_EXPONENT: f32 = -41.0;
 /// CPU 注意力一段的位置数。
-const CHUNK: u32 = 256;
+pub(crate) const CHUNK: u32 = 256;
 
 /// `attention_weight`：指数小于 -41 时取 0。
 #[inline(always)]
-fn attention_weight(value: f32) -> f32 {
+pub(crate) fn attention_weight(value: f32) -> f32 {
     if value < NEGLIGIBLE_EXPONENT {
         0.0
     } else {
@@ -35,7 +35,7 @@ fn attention_weight(value: f32) -> f32 {
 
 /// 有限值相减得 0，无穷大与 NaN 得 NaN。
 #[inline(always)]
-fn not_finite(value: f32) -> bool {
+pub(crate) fn not_finite(value: f32) -> bool {
     let difference = value - value;
     difference != 0.0
 }
@@ -57,7 +57,16 @@ fn dot4(left: u32, right: u32) -> i32 {
 /// CPU 的 `sum_lanes`：((l0 + l4) + (l2 + l6)) + ((l1 + l5) + (l3 + l7))。
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn sum_lanes(l0: f32, l1: f32, l2: f32, l3: f32, l4: f32, l5: f32, l6: f32, l7: f32) -> f32 {
+pub(crate) fn sum_lanes(
+    l0: f32,
+    l1: f32,
+    l2: f32,
+    l3: f32,
+    l4: f32,
+    l5: f32,
+    l6: f32,
+    l7: f32,
+) -> f32 {
     ((l0 + l4) + (l2 + l6)) + ((l1 + l5) + (l3 + l7))
 }
 
@@ -93,10 +102,12 @@ pub extern "C" fn embed_bf16() {
     );
     let pair = thread_id(0);
     let hidden = params.get(0);
+    // 第 t 个 token（prefill 时一次处理多个）：step[1 + t]，写到 state 的第 t 行。
+    let token = group_id(1);
     if pair * 2 < hidden {
-        let word = table.get(tiled_bf16_word(step.get(1), pair * 2, hidden / 16));
-        state.set(pair * 2, from_bits(word << 16));
-        state.set(pair * 2 + 1, from_bits(word & 0xffff_0000));
+        let word = table.get(tiled_bf16_word(step.get(1 + token), pair * 2, hidden / 16));
+        state.set(token * hidden + pair * 2, from_bits(word << 16));
+        state.set(token * hidden + pair * 2 + 1, from_bits(word & 0xffff_0000));
     }
 }
 
@@ -112,8 +123,12 @@ pub extern "C" fn embed_f32() {
     );
     let index = thread_id(0);
     let hidden = params.get(0);
+    let token = group_id(1);
     if index < hidden {
-        state.set(index, table.get(step.get(1) * hidden + index));
+        state.set(
+            token * hidden + index,
+            table.get(step.get(1 + token) * hidden + index),
+        );
     }
 }
 
@@ -132,8 +147,9 @@ pub extern "C" fn embed_q8() {
     let index = thread_id(0);
     let (hidden, row_shift, blocks, block_shift) =
         (params.get(0), params.get(1), params.get(2), params.get(3));
+    let token = group_id(1);
     if index < hidden {
-        let row = step.get(1);
+        let row = step.get(1 + token);
         let (word, byte) = tiled_int8_word(row, index, row_shift, blocks, block_shift);
         let code = ((codes.get(word) << (24 - byte * 8)) as i32) >> 24;
         let descale = descales.get(tiled_int8_descale(
@@ -142,121 +158,83 @@ pub extern "C" fn embed_q8() {
             row_shift,
             blocks,
         ));
-        state.set(index, code as f32 * descale);
+        state.set(token * hidden + index, code as f32 * descale);
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// RMSNorm 与激活量化
+// RMSNorm（LM Head 前，输出 f32）
 
-type Values<const SIZE: u32> = SharedF32<0, SIZE>;
-type Lanes = SharedF32<1, 64>;
-type Scales = SharedF32<2, 256>;
-
-/// 把共享内存 Values[0..n] 按块量化（CPU `Activation8::quantize`），写出码与还原系数。
-/// `offset` 是这一段在整个向量中的元素位置（必须是块长的倍数），`threads` 为组内线程数。
-/// 调用前 Values 已写好并同步；组内所有线程都要调用。
+/// 共享内存中暂存激活时的下标：每 16 个元素后空一个。量化时每个线程读连续的 16 个元素，
+/// 相邻线程相隔 16 个 f32，不空位时几乎都落在同一个存储体上（32 个存储体），严重冲突。
 #[inline(always)]
-fn quantize_shared<const SIZE: u32>(
-    n: u32,
-    offset: u32,
-    shift: u32,
-    threads: u32,
-    codes: U32Buffer<3>,
-    descales: F32Buffer<4>,
-) {
-    let values = Values::<SIZE> {};
-    let scales = Scales {};
-    let local = local_id(0);
-    let block = 1u32 << shift;
-    let blocks = (n + block - 1) >> shift;
-    let mut index = local;
-    while index < blocks {
-        let start = index << shift;
-        let end = if start + block < n { start + block } else { n };
-        let mut peak = 0.0f32;
-        let mut invalid = false;
-        let mut k = start;
-        while k < end {
-            let value = values.get(k);
-            peak = max(peak, abs(value));
-            invalid |= not_finite(value);
-            k += 1;
-        }
-        // 写成选择而不是分支：LLVM 23 的 SPIR-V 后端对循环里的三路分支生成不合法的结构化控制流。
-        let (descale, scale) = (peak / 127.0, 127.0 / peak);
-        let empty = invalid | (peak < MIN_PEAK);
-        let descale = if invalid {
-            f32::NAN
-        } else if empty {
-            0.0
-        } else {
-            descale
-        };
-        descales.set((offset >> shift) + index, descale);
-        scales.set(index, if empty { 0.0 } else { scale });
-        index += threads;
-    }
-    barrier();
-    // 码按 4 个一组打包；超出 n 的部分（补齐到整块）为零。
-    let words = (blocks << shift) / 4;
-    let mut word = local;
-    while word < words {
-        let first = word * 4;
-        let scale = scales.get(first >> shift);
-        let mut packed = 0u32;
-        let mut k = 0u32;
-        while k < 4 {
-            let element = first + k;
-            let inside = element < n;
-            // 超出 n 的位置读 Values[0]（不越界），结果不用。
-            let byte = code_byte(values.get(if inside { element } else { 0 }), scale);
-            packed |= if inside & (scale != 0.0) {
-                byte << (k * 8)
-            } else {
-                0
-            };
-            k += 1;
-        }
-        codes.set(offset / 4 + word, packed);
-        word += threads;
-    }
+pub(crate) fn padded(index: u32) -> u32 {
+    index + (index >> 4)
 }
 
-/// RMSNorm（CPU `rms_norm_into`），mode 0 写出 f32，mode 1 量化成 INT8 激活。一个工作组，256 个线程。
-///
-/// 平方和按 CPU 的 8 路：第 l 路依次累加 x[8c + l]²，再按 `sum_lanes` 合并，余下的元素依次累加；
-/// scale = 1 / sqrt(均值 + eps)，输出 (x × scale) × weight。n ≤ 8192。
-/// 缓冲区：0 输入，1 权重，2 输出（f32），3 码（u32），4 还原系数，5 参数 [n, eps 的位, mode, block_shift]。
-#[unsafe(no_mangle)]
-pub extern "C" fn rms_norm() {
-    let (input, weight, output, params) = (
-        F32Buffer::<0>,
-        F32Buffer::<1>,
-        F32Buffer::<2>,
-        U32Buffer::<5>,
-    );
-    let values = Values::<8192> {};
-    let lanes = Lanes {};
+type Staging = SharedF32<0, 8704>;
+pub(crate) type Lanes = SharedF32<1, 8>;
+
+/// 8 路平方和（CPU `sum_squares`）：第 l 路依次累加 x[8c + l]²，再按 `sum_lanes` 合并，余下的元素
+/// 依次累加。values[0..n] 已在共享内存中；组内所有线程都要调用，返回值在所有线程上相同。
+#[inline(always)]
+pub(crate) fn sum_squares<const SIZE: u32>(
+    values: SharedF32<0, SIZE>,
+    lanes: Lanes,
+    n: u32,
+) -> f32 {
     let local = local_id(0);
-    let (n, epsilon, mode, shift) = (
-        params.get(0),
-        from_bits(params.get(1)),
-        params.get(2),
-        params.get(3),
-    );
-    let mut index = local;
-    while index < n {
-        values.set(index, input.get(index));
-        index += 256;
-    }
-    barrier();
     let full = n / 8;
     if local < 8 {
         let mut lane = 0.0f32;
         let mut chunk = 0u32;
+        // 先读 16 个再依次累加：累加的顺序不变，读取可以重叠。
+        while chunk + 16 <= full {
+            let base = chunk * 8 + local;
+            let (a0, a1, a2, a3) = (
+                values.get(padded(base)),
+                values.get(padded(base + 8)),
+                values.get(padded(base + 16)),
+                values.get(padded(base + 24)),
+            );
+            let (a4, a5, a6, a7) = (
+                values.get(padded(base + 32)),
+                values.get(padded(base + 40)),
+                values.get(padded(base + 48)),
+                values.get(padded(base + 56)),
+            );
+            let (b0, b1, b2, b3) = (
+                values.get(padded(base + 64)),
+                values.get(padded(base + 72)),
+                values.get(padded(base + 80)),
+                values.get(padded(base + 88)),
+            );
+            let (b4, b5, b6, b7) = (
+                values.get(padded(base + 96)),
+                values.get(padded(base + 104)),
+                values.get(padded(base + 112)),
+                values.get(padded(base + 120)),
+            );
+            lane += a0 * a0;
+            lane += a1 * a1;
+            lane += a2 * a2;
+            lane += a3 * a3;
+            lane += a4 * a4;
+            lane += a5 * a5;
+            lane += a6 * a6;
+            lane += a7 * a7;
+            lane += b0 * b0;
+            lane += b1 * b1;
+            lane += b2 * b2;
+            lane += b3 * b3;
+            lane += b4 * b4;
+            lane += b5 * b5;
+            lane += b6 * b6;
+            lane += b7 * b7;
+            chunk += 16;
+        }
         while chunk < full {
-            let value = values.get(chunk * 8 + local);
+            let value = values.get(padded(chunk * 8 + local));
             lane += value * value;
             chunk += 1;
         }
@@ -275,63 +253,52 @@ pub extern "C" fn rms_norm() {
     );
     let mut rest = full * 8;
     while rest < n {
-        let value = values.get(rest);
+        let value = values.get(padded(rest));
         total += value * value;
         rest += 1;
     }
-    let scale = 1.0 / sqrt(total / n as f32 + epsilon);
-    // 先全部读完再覆盖 Values（量化时要用归一化后的值）。
-    barrier();
+    total
+}
+
+/// RMSNorm（CPU `rms_norm_into`）：scale = 1 / sqrt(平方和 / n + eps)，输出 (x × scale) × weight。
+/// 一个工作组，256 个线程，n ≤ 8192。缓冲区：0 输入，1 权重，2 输出，3 参数 [n, eps 的位]。
+#[unsafe(no_mangle)]
+pub extern "C" fn rms_norm() {
+    let (input, weight, output, params) = (
+        F32Buffer::<0>,
+        F32Buffer::<1>,
+        F32Buffer::<2>,
+        U32Buffer::<3>,
+    );
+    let values = Staging {};
+    let local = local_id(0);
+    let (n, epsilon) = (params.get(0), from_bits(params.get(1)));
     let mut index = local;
     while index < n {
-        let normalized = values.get(index) * scale * weight.get(index);
-        if mode == 0 {
-            output.set(index, normalized);
-        } else {
-            values.set(index, normalized);
-        }
+        values.set(padded(index), input.get(index));
         index += 256;
     }
     barrier();
-    if mode != 0 {
-        quantize_shared::<8192>(n, 0, shift, 256, U32Buffer::<3>, F32Buffer::<4>);
+    let scale = 1.0 / sqrt(sum_squares(values, Lanes {}, n) / n as f32 + epsilon);
+    let mut index = local;
+    while index < n {
+        output.set(index, values.get(padded(index)) * scale * weight.get(index));
+        index += 256;
     }
 }
 
-/// SwiGLU（CPU `swiglu`：silu(gate) × up）后量化成 INT8 激活。每组 64 个线程，处理 64 个元素。
-/// 缓冲区：0 gate_up（前 n 个为 gate，后 n 个为 up），1 未用，2 未用，3 码，4 还原系数，
-/// 5 参数 [n, block_shift]。
-#[unsafe(no_mangle)]
-pub extern "C" fn swiglu_quantize() {
-    let (gate_up, params) = (F32Buffer::<0>, U32Buffer::<5>);
-    let values = Values::<64> {};
-    let local = local_id(0);
-    let (n, shift) = (params.get(0), params.get(1));
-    let first = group_id(0) * 64;
-    let element = first + local;
-    let value = if element < n {
-        silu(gate_up.get(element)) * gate_up.get(n + element)
-    } else {
-        0.0
-    };
-    values.set(local, value);
-    barrier();
-    let count = if first + 64 < n { 64 } else { n - first };
-    // quantize_shared 以 Values[0..] 为这一段，offset 为段的起点。
-    quantize_shared::<64>(count, first, shift, 64, U32Buffer::<3>, F32Buffer::<4>);
-}
-
 // ---------------------------------------------------------------------------------------------
-// INT8 矩阵乘向量
+// INT8 矩阵乘向量（融合激活的计算与量化）
 
-type Terms = SharedF32<4, 1088>;
+/// 矩阵乘向量的线程数，也是分块布局中一段的项数。
+const MATVEC: u32 = 256;
 
-/// INT8 矩阵的分块布局（[`q8_matvec`] 与 [`embed_q8`] 读它，主机端上传时改排）：
+/// INT8 矩阵的分块布局（[`matvec`] 与 [`embed_q8`] 读它，主机端上传时改排）：
 ///
 /// 每 R 行（2 的幂）一组，组内有 R × B 个“项”（B 为每行的块数），第 i 项是第 i / R 块、
-/// 组内第 i % R 行（先按块、再按行）。项按 64 个一段（最后一段可以不满）；一段里各项第 k 个
-/// 16 字节连续存放，于是 64 个线程一次读 1 KB 连续的数据。还原系数也按项的顺序存放。
-/// 第 row 行第 column 个码所在的 u32 的位置，以及它在 u32 中的字节序号。
+/// 组内第 i % R 行（先按块、再按行）。项按 256 个一段（最后一段可以不满）；一段里各项第 k 个
+/// 16 字节连续存放，于是 256 个线程一次读 4 KB 连续的数据。还原系数也按项的顺序存放。
+/// 返回第 row 行第 column 个码所在的 u32 的位置，以及它在 u32 中的字节序号。
 #[inline(always)]
 fn tiled_int8_word(
     row: u32,
@@ -347,7 +314,8 @@ fn tiled_int8_word(
     let within = column & ((1u32 << block_shift) - 1);
     let item = (block << row_shift) + slot;
     let vectors = 1u32 << (block_shift - 4);
-    let unit = ((group * ((items + 63) / 64) + item / 64) * vectors + within / 16) * 64 + item % 64;
+    let chunks = (items + MATVEC - 1) / MATVEC;
+    let unit = ((group * chunks + item / MATVEC) * vectors + within / 16) * MATVEC + item % MATVEC;
     (unit * 4 + (within % 16) / 4, within % 4)
 }
 
@@ -359,73 +327,470 @@ fn tiled_int8_descale(row: u32, block: u32, row_shift: u32, blocks: u32) -> u32 
     group * rows_per_group * blocks + (block << row_shift) + slot
 }
 
+/// 共享内存中的 INT8 激活：码（每 4 个一个 u32）与每块的还原系数。
+type Codes = SharedU32<5, 1536>;
+type CodeScales = SharedF32<6, 192>;
+/// 量化时每 16 个元素的绝对值最大值（含非有限值时为 +∞），以及每块的 127 / 峰值。
+type Peaks = SharedF32<2, 384>;
+type BlockScales = SharedF32<3, 192>;
+/// 每项的 点积 × 系数；RMSNorm 的输入也暂存在这里（两者不同时使用）。
+type Terms = SharedF32<0, 2176>;
+type RowTotals = SharedF32<7, 128>;
+
+/// 量化前的激活值从哪里来。
+trait Source {
+    fn value(&self, index: u32) -> f32;
+}
+
+/// 已经算好、暂存在共享内存 Terms 中的激活（RMSNorm 的输出、合并后的注意力输出）。
+#[derive(Clone, Copy)]
+struct Staged;
+
+impl Source for Staged {
+    #[inline(always)]
+    fn value(&self, index: u32) -> f32 {
+        Terms {}.get(padded(index))
+    }
+}
+
+/// 缓冲区 2 中的 f32（SwiGLU 的输出）。
+#[derive(Clone, Copy)]
+struct Plain;
+
+impl Source for Plain {
+    #[inline(always)]
+    fn value(&self, index: u32) -> f32 {
+        F32Buffer::<2>.get(index)
+    }
+}
+
+/// 把 source[0..n] 按块量化（CPU `Activation8::quantize`）写入共享内存的 Codes 与 CodeScales。
+/// 每块的峰值、码与 CPU 相同：峰值与顺序无关，分给多个线程（每个线程 16 个元素）后再合并。
+/// width 为补齐到整块的长度，超出 n 的码为零。组内所有线程都要调用。
+#[inline(always)]
+fn quantize<S: Source>(source: S, n: u32, width: u32, shift: u32) {
+    let (codes, code_scales) = (Codes {}, CodeScales {});
+    let (peaks, block_scales) = (Peaks {}, BlockScales {});
+    let local = local_id(0);
+    let groups = width / 16;
+    let blocks = width >> shift;
+    let mut group = local;
+    while group < groups {
+        let mut peak = 0.0f32;
+        let mut k = 0u32;
+        while k < 16 {
+            let element = group * 16 + k;
+            let inside = element < n;
+            let value = source.value(if inside { element } else { 0 });
+            let magnitude = if not_finite(value) {
+                f32::INFINITY
+            } else {
+                abs(value)
+            };
+            peak = if inside { max(peak, magnitude) } else { peak };
+            k += 1;
+        }
+        peaks.set(group, peak);
+        group += MATVEC;
+    }
+    barrier();
+    let per_block = 1u32 << (shift - 4);
+    let mut block = local;
+    while block < blocks {
+        let mut peak = peaks.get(block * per_block);
+        let mut k = 1u32;
+        while k < per_block {
+            peak = max(peak, peaks.get(block * per_block + k));
+            k += 1;
+        }
+        let invalid = peak == f32::INFINITY;
+        let empty = invalid | (peak < MIN_PEAK);
+        let (descale, scale) = (peak / 127.0, 127.0 / peak);
+        code_scales.set(
+            block,
+            if invalid {
+                f32::NAN
+            } else if empty {
+                0.0
+            } else {
+                descale
+            },
+        );
+        block_scales.set(block, if empty { 0.0 } else { scale });
+        block += MATVEC;
+    }
+    barrier();
+    let mut group = local;
+    while group < groups {
+        let scale = block_scales.get((group * 16) >> shift);
+        let mut word = 0u32;
+        while word < 4 {
+            let mut packed = 0u32;
+            let mut k = 0u32;
+            while k < 4 {
+                let element = group * 16 + word * 4 + k;
+                let inside = element < n;
+                let byte = code_byte(source.value(if inside { element } else { 0 }), scale);
+                packed |= if inside & (scale != 0.0) {
+                    byte << (k * 8)
+                } else {
+                    0
+                };
+                k += 1;
+            }
+            codes.set(group * 4 + word, packed);
+            word += 1;
+        }
+        group += MATVEC;
+    }
+    barrier();
+}
+
+/// 一项（一行的一块）的精确整数点积：块内 VECTORS 个 16 字节，激活在共享内存中。
+#[inline(always)]
+fn block_dot<const VECTORS: u32>(weights: U32x4Buffer<0>, first_unit: u32, block: u32) -> i32 {
+    let codes = Codes {};
+    let mut dot = 0i32;
+    let mut part = 0u32;
+    while part < VECTORS {
+        let unit = first_unit + part * MATVEC;
+        let activation = (block * VECTORS + part) * 4;
+        dot += dot4(weights.get::<0>(unit), codes.get(activation))
+            + dot4(weights.get::<1>(unit), codes.get(activation + 1))
+            + dot4(weights.get::<2>(unit), codes.get(activation + 2))
+            + dot4(weights.get::<3>(unit), codes.get(activation + 3));
+        part += 1;
+    }
+    dot
+}
+
+/// 一组矩阵乘向量中各线程的位置（内核不能用闭包：rustc -O0 不内联它们）。
+#[derive(Clone, Copy)]
+struct Shape {
+    group: u32,
+    local: u32,
+    row_shift: u32,
+    blocks: u32,
+    items: u32,
+    chunks: u32,
+}
+
+impl Shape {
+    /// 第 chunk 段中本线程那一项所在的块；最后一段不满时多出的线程取最后一块（结果不用）。
+    #[inline(always)]
+    fn block(self, chunk: u32) -> u32 {
+        min_u32(
+            (chunk * MATVEC + self.local) >> self.row_shift,
+            self.blocks - 1,
+        )
+    }
+
+    /// 第 chunk 段中本线程那一项的第一个 16 字节。
+    #[inline(always)]
+    fn unit<const VECTORS: u32>(self, chunk: u32) -> u32 {
+        (self.group * self.chunks + chunk) * VECTORS * MATVEC + self.local
+    }
+
+    /// 写出 点积 × (权重系数 × 激活系数)（CPU：`dot as f32 * (descale_w * descale_a)`）。
+    #[inline(always)]
+    fn term(self, chunk: u32, dot: i32) {
+        let item = chunk * MATVEC + self.local;
+        let descale = F32Buffer::<1>.get(self.group * self.items + min_u32(item, self.items - 1));
+        let scale = CodeScales {}.get(self.block(chunk));
+        Terms {}.set(item, dot as f32 * (descale * scale));
+    }
+
+    #[inline(always)]
+    fn dot<const VECTORS: u32>(self, chunk: u32) -> i32 {
+        block_dot::<VECTORS>(
+            U32x4Buffer::<0>,
+            self.unit::<VECTORS>(chunk),
+            self.block(chunk),
+        )
+    }
+}
+
+/// 每块点积 × 系数之后、按行求和之前的处理方式。
+trait Prologue {
+    /// 计算并量化激活，写入共享内存。
+    fn run(params: U32Buffer<6>);
+}
+
+/// RMSNorm：缓冲区 2 为 state，3 为范数权重。参数 5 为 n，6 为 eps 的位。
+struct Norm;
+
+impl Prologue for Norm {
+    #[inline(always)]
+    fn run(params: U32Buffer<6>) {
+        let (n, epsilon, shift) = (params.get(5), from_bits(params.get(6)), params.get(3));
+        let width = params.get(2) << shift;
+        let staging = Terms {};
+        let mut index = local_id(0);
+        while index < n {
+            staging.set(padded(index), F32Buffer::<2>.get(index));
+            index += MATVEC;
+        }
+        barrier();
+        let scale = 1.0 / sqrt(sum_squares(staging, Lanes {}, n) / n as f32 + epsilon);
+        // 每个线程只改自己读进来的元素，之后同步再量化。
+        let mut index = local_id(0);
+        while index < n {
+            let at = padded(index);
+            staging.set(at, staging.get(at) * scale * F32Buffer::<3>.get(index));
+            index += MATVEC;
+        }
+        barrier();
+        quantize(Staged, n, width, shift);
+    }
+}
+
+/// 缓冲区 2 中的 f32 直接量化。参数 5 为 n。
+struct Quantize;
+
+impl Prologue for Quantize {
+    #[inline(always)]
+    fn run(params: U32Buffer<6>) {
+        let (n, shift) = (params.get(5), params.get(3));
+        quantize(Plain, n, params.get(2) << shift, shift);
+    }
+}
+
+/// 合并注意力各段（CPU `merge_partial` 按段的顺序，再 `finish_partial`）后量化。
+/// 缓冲区 2 为 partials：[段][Q 头][最大值, 权重之和, head_dim 维]；缓冲区 7 为 step。
+/// 参数 5 为 n（q_dim），7 为 heads，8 为 log2(head_dim)。
+///
+/// 每段的 old、new 系数与最后的权重之和只取决于头，先由每个头的一个线程按段的顺序算好放进共享内存；
+/// 每个输出维度再按同样的顺序 value = value × old + u × new，最后除以权重之和。
+struct Merge;
+
+/// 每个头每段的 (old, new) 与权重之和：[头][段] 两个 f32，之后是每个头的权重之和。
+type Factors = SharedF32<8, 1056>;
+/// Factors 中每个头最多的段数（上下文 ≤ 16 × 256）。
+const MAX_CHUNKS: u32 = 16;
+
+impl Prologue for Merge {
+    #[inline(always)]
+    fn run(params: U32Buffer<6>) {
+        let partials = F32Buffer::<2>;
+        let factors = Factors {};
+        let staging = Terms {};
+        let (n, shift) = (params.get(5), params.get(3));
+        let (heads, head_shift) = (params.get(7), params.get(8));
+        let head_dim = 1u32 << head_shift;
+        let width = head_dim + 2;
+        let used = (U32Buffer::<7>.get(0) + 1 + CHUNK - 1) / CHUNK;
+        let local = local_id(0);
+        if local < heads {
+            let mut state_max = partials.get(local * width);
+            let mut state_total = partials.get(local * width + 1);
+            let mut chunk = 1u32;
+            while chunk < used {
+                let slot = (chunk * heads + local) * width;
+                let partial_max = partials.get(slot);
+                let maximum = max(state_max, partial_max);
+                let old = attention_weight(state_max - maximum);
+                let new = attention_weight(partial_max - maximum);
+                state_max = maximum;
+                state_total = state_total * old + partials.get(slot + 1) * new;
+                factors.set((local * MAX_CHUNKS + chunk) * 2, old);
+                factors.set((local * MAX_CHUNKS + chunk) * 2 + 1, new);
+                chunk += 1;
+            }
+            factors.set(heads * MAX_CHUNKS * 2 + local, state_total);
+        }
+        barrier();
+        let mut index = local;
+        while index < n {
+            let (head, d) = (index >> head_shift, index & (head_dim - 1));
+            let mut value = partials.get(head * width + 2 + d);
+            let mut chunk = 1u32;
+            while chunk < used {
+                let old = factors.get((head * MAX_CHUNKS + chunk) * 2);
+                let new = factors.get((head * MAX_CHUNKS + chunk) * 2 + 1);
+                value = value * old + partials.get((chunk * heads + head) * width + 2 + d) * new;
+                chunk += 1;
+            }
+            staging.set(
+                padded(index),
+                value / factors.get(heads * MAX_CHUNKS * 2 + head),
+            );
+            index += MATVEC;
+        }
+        barrier();
+        quantize(Staged, n, params.get(2) << shift, shift);
+    }
+}
+
+/// 已经量化好的激活（prefill 的 `norm_rows` 的输出：码为 f32）：缓冲区 2 为码，3 为每块还原系数。
+/// 只把码打包进共享内存（LM Head 有几千组，每组各算一遍 RMSNorm 太慢）。
+struct Loaded;
+
+impl Prologue for Loaded {
+    #[inline(always)]
+    fn run(params: U32Buffer<6>) {
+        let (codes, code_scales) = (Codes {}, CodeScales {});
+        let (blocks, shift) = (params.get(2), params.get(3));
+        let words = (blocks << shift) / 4;
+        let values = F32Buffer::<2>;
+        let local = local_id(0);
+        let mut word = local;
+        while word < words {
+            let packed = ((to_i32(values.get(word * 4)) as u32) & 0xff)
+                | (((to_i32(values.get(word * 4 + 1)) as u32) & 0xff) << 8)
+                | (((to_i32(values.get(word * 4 + 2)) as u32) & 0xff) << 16)
+                | (((to_i32(values.get(word * 4 + 3)) as u32) & 0xff) << 24);
+            codes.set(word, packed);
+            word += MATVEC;
+        }
+        let mut block = local;
+        while block < blocks {
+            code_scales.set(block, F32Buffer::<3>.get(block));
+            block += MATVEC;
+        }
+        barrier();
+    }
+}
+
 /// INT8 权重 × INT8 激活（CPU `Q8Matrix::row_scalar`）：每块先算精确的整数点积，
 /// 再按块的顺序累加 `点积 × (权重系数 × 激活系数)`。
 ///
-/// 权重为分块布局（见 [`tiled_int8_word`]）。每组 64 个线程算 R 行：每个线程独自算若干整块的点积
-/// （读 16 字节，相邻线程读相邻地址），乘上系数后写入共享内存；最后每行一个线程按块的顺序求和。
-/// mode：0 写出，1 加到输出上（残差），2 加上偏置。
-/// 缓冲区：0 码（u32x4），1 还原系数，2 激活码（u32x4），3 激活还原系数，4 输出，5 偏置，
-/// 6 参数 [rows, row_shift, blocks, block_shift, mode]。R × blocks ≤ 1024。补齐的项不写出。
-#[unsafe(no_mangle)]
-pub extern "C" fn q8_matvec() {
-    let (weights, descales, codes, scales) = (
-        U32x4Buffer::<0>,
-        F32Buffer::<1>,
-        U32x4Buffer::<2>,
-        F32Buffer::<3>,
-    );
-    let (output, bias, params) = (F32Buffer::<4>, F32Buffer::<5>, U32Buffer::<6>);
-    let terms = Terms {};
+/// 先由 P 计算并量化激活（写入共享内存，每组各算一遍，省去单独的调度）。权重为分块布局
+/// （见 [`tiled_int8_word`]）：每组 256 个线程算 R 行，每个线程独自算若干整块的点积（读 16 字节，
+/// 相邻线程读相邻地址；块长是常量，一块的读取全部展开，每次处理两段），乘上系数后写入共享内存；
+/// 最后每行一个线程按块的顺序求和，由 EPILOGUE 写出：0 写出（参数 4 非零时加偏置），1 加到输出上
+/// （残差），2 SwiGLU（组内前 R/2 行为 gate、后 R/2 行为对应的 up，输出 silu(gate) × up）。
+///
+/// 缓冲区：0 码（u32x4），1 还原系数，2 输入，3 范数权重，4 输出，5 偏置，6 参数，7 step。
+/// 参数：[rows（SwiGLU 时为输出个数）, row_shift, blocks, block_shift, 偏置, n, eps 的位, heads,
+/// log2(head_dim)]。R × blocks ≤ 2048，补齐到整块的激活长度 ≤ 6144。
+#[inline(always)]
+fn matvec<const VECTORS: u32, P: Prologue, const EPILOGUE: u32>() {
+    let params = U32Buffer::<6>;
+    P::run(params);
     let local = local_id(0);
     let (rows, row_shift, blocks) = (params.get(0), params.get(1), params.get(2));
-    let (block_shift, mode) = (params.get(3), params.get(4));
     let group = group_id(0);
     let rows_per_group = 1u32 << row_shift;
     let items = rows_per_group * blocks;
-    let chunks = (items + 63) / 64;
-    let vectors = 1u32 << (block_shift - 4);
+    let chunks = (items + MATVEC - 1) / MATVEC;
+    let shape = Shape {
+        group,
+        local,
+        row_shift,
+        blocks,
+        items,
+        chunks,
+    };
     let mut chunk = 0u32;
-    while chunk < chunks {
-        // 最后一段不满时，多出的线程算补齐的零（结果不用）。
-        let item = chunk * 64 + local;
-        let block = min_u32(item >> row_shift, blocks - 1);
-        let mut dot = 0i32;
-        let mut part = 0u32;
-        while part < vectors {
-            let unit = ((group * chunks + chunk) * vectors + part) * 64 + local;
-            let activation = block * vectors + part;
-            dot += dot4(weights.get::<0>(unit), codes.get::<0>(activation))
-                + dot4(weights.get::<1>(unit), codes.get::<1>(activation))
-                + dot4(weights.get::<2>(unit), codes.get::<2>(activation))
-                + dot4(weights.get::<3>(unit), codes.get::<3>(activation));
-            part += 1;
-        }
-        let scale = descales.get(group * items + min_u32(item, items - 1)) * scales.get(block);
-        terms.set(item, dot as f32 * scale);
-        chunk += 1;
+    while chunk + 2 <= chunks {
+        let first = shape.dot::<VECTORS>(chunk);
+        let second = shape.dot::<VECTORS>(chunk + 1);
+        shape.term(chunk, first);
+        shape.term(chunk + 1, second);
+        chunk += 2;
+    }
+    if chunk < chunks {
+        let dot = shape.dot::<VECTORS>(chunk);
+        shape.term(chunk, dot);
     }
     barrier();
-    let target = group * rows_per_group + local;
-    if local < rows_per_group && target < rows {
-        let mut total = 0.0f32;
+    let terms = Terms {};
+    let mut total = 0.0f32;
+    if local < rows_per_group {
         let mut block = 0u32;
         while block < blocks {
             total += terms.get((block << row_shift) + local);
             block += 1;
         }
-        if mode == 1 {
-            output.set(target, output.get(target) + total);
-        } else if mode == 2 {
-            output.set(target, total + bias.get(target));
-        } else {
-            output.set(target, total);
+    }
+    let output = F32Buffer::<4>;
+    if EPILOGUE == 2 {
+        let totals = RowTotals {};
+        if local < rows_per_group {
+            totals.set(local, total);
+        }
+        barrier();
+        let half = rows_per_group / 2;
+        let target = group * half + local;
+        if local < half && target < rows {
+            output.set(target, silu(totals.get(local)) * totals.get(half + local));
+        }
+    } else {
+        let target = group * rows_per_group + local;
+        if local < rows_per_group && target < rows {
+            if EPILOGUE == 1 {
+                output.set(target, output.get(target) + total);
+            } else if params.get(4) != 0 {
+                output.set(target, total + F32Buffer::<5>.get(target));
+            } else {
+                output.set(target, total);
+            }
         }
     }
 }
 
+/// Q/K/V（与 INT8 的 LM Head）：RMSNorm，写出（可加偏置）。块长 64。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_norm() {
+    matvec::<4, Norm, 0>();
+}
+
+/// 块长 32 的 [`matvec_norm`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_norm32() {
+    matvec::<2, Norm, 0>();
+}
+
+/// gate/up：RMSNorm，SwiGLU。块长 64。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_norm_swiglu() {
+    matvec::<4, Norm, 2>();
+}
+
+/// 块长 32 的 [`matvec_norm_swiglu`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_norm_swiglu32() {
+    matvec::<2, Norm, 2>();
+}
+
+/// down_proj：量化 SwiGLU 的输出，加到残差上。块长 64。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_quantize_add() {
+    matvec::<4, Quantize, 1>();
+}
+
+/// 块长 32 的 [`matvec_quantize_add`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_quantize_add32() {
+    matvec::<2, Quantize, 1>();
+}
+
+/// o_proj：合并注意力各段并量化，加到残差上。块长 64。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_merge_add() {
+    matvec::<4, Merge, 1>();
+}
+
+/// 块长 32 的 [`matvec_merge_add`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_merge_add32() {
+    matvec::<2, Merge, 1>();
+}
+
+/// INT8 的 LM Head：激活已由 `norm_rows` 量化好。块长 64。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_loaded() {
+    matvec::<4, Loaded, 0>();
+}
+
+/// 块长 32 的 [`matvec_loaded`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_loaded32() {
+    matvec::<2, Loaded, 0>();
+}
+
 #[inline(always)]
-fn min_u32(left: u32, right: u32) -> u32 {
+pub(crate) fn min_u32(left: u32, right: u32) -> u32 {
     if left < right { left } else { right }
 }
 
@@ -545,13 +910,15 @@ pub extern "C" fn qk_rope_cache() {
         (params.get(0), params.get(1), params.get(2), params.get(3));
     let (normalize, mode, epsilon) = (params.get(4), params.get(5), from_bits(params.get(6)));
     let v_offset = params.get(7);
-    let position = step.get(0);
+    // 组 (头, token)：第 t 个 token 在位置 step[0] + t，qkv 每个 token 一行。
+    let token = group_id(1);
+    let position = step.get(0) + token;
     let head = group_id(0);
     let half = head_dim / 2;
     let is_query = head < heads;
     let is_key = !is_query && head < heads + kv_heads;
     let rotate = is_query | is_key;
-    let start = head * head_dim;
+    let start = token * (heads + 2 * kv_heads) * head_dim + head * head_dim;
     // K／V 头的编号与它在缓存中的起点（V 在 v_offset 之后）。
     let kv_head = if is_key {
         head - heads
@@ -749,8 +1116,8 @@ fn value_at(values: U32Buffer<2>, base: u32, position: u32, half: u32, d: u32) -
 /// 再按顺序累加，让读取重叠。写出 partial = [最大值, 权重之和, 输出 head_dim 维]，由
 /// [`attention_finish`] 合并。
 /// 缓冲区：0 qkv（Q 部分），1 KV 缓存（按 16 字节读 K），2 同一个 KV 缓存（按 u32 读 V），3 partials，
-/// 4 step，5 参数 [heads, kv_heads, head_dim, 容量, group_shift, 未用, scale 的位, v_offset]。
-/// head_dim 为 16 的倍数且不超过 256；每个 KV 头对应 2^group_shift 个 Q 头。
+/// 4 step，5 参数 [heads, kv_heads, head_dim, 容量, ⌈2^16 / group⌉, 未用, scale 的位, v_offset]。
+/// head_dim 为 16 的倍数且不超过 256；每个 KV 头对应 group 个 Q 头。
 #[unsafe(no_mangle)]
 pub extern "C" fn attention() {
     let (qkv, keys, values, partials) = (
@@ -766,10 +1133,14 @@ pub extern "C" fn attention() {
     let small = Small {};
     let local = local_id(0);
     let (heads, head_dim, capacity) = (params.get(0), params.get(2), params.get(3));
-    let (group_shift, scale, v_offset) = (params.get(4), from_bits(params.get(6)), params.get(7));
-    let (chunk, head) = (group_id(0), group_id(1));
-    let kv_head = head >> group_shift;
-    let count = step.get(0) + 1;
+    let (group_magic, scale, v_offset) = (params.get(4), from_bits(params.get(6)), params.get(7));
+    // 组 (段, Q 头, token)：第 t 个 token 看到位置 0..=step[0] + t。
+    let (chunk, head, token) = (group_id(0), group_id(1), group_id(2));
+    // head / group：group_magic = ⌈2^16 / group⌉，head × (group − 1) < 2^16 时精确。
+    let kv_head = (head * group_magic) >> 16;
+    let count = step.get(0) + token + 1;
+    let kv_heads = params.get(1);
+    let chunks = (capacity + CHUNK - 1) / CHUNK;
     let begin = chunk * CHUNK;
     let length = if count <= begin {
         0
@@ -778,9 +1149,10 @@ pub extern "C" fn attention() {
     } else {
         CHUNK
     };
+    let row = token * (heads + 2 * kv_heads) * head_dim;
     let mut d = local;
     while d < head_dim {
-        query.set(d, qkv.get(head * head_dim + d));
+        query.set(d, qkv.get(row + head * head_dim + d));
         d += 128;
     }
     barrier();
@@ -854,7 +1226,7 @@ pub extern "C" fn attention() {
     let half = head_dim / 2;
     let base = v_offset + (kv_head * capacity + begin) * half;
     let width = head_dim + 2;
-    let slot = (chunk * heads + head) * width;
+    let slot = ((token * chunks + chunk) * heads + head) * width;
     let mut d = local;
     while d < head_dim {
         let mut sum = 0.0f32;
@@ -894,58 +1266,4 @@ pub extern "C" fn attention() {
         partials.set(slot, maximum);
         partials.set(slot + 1, total);
     }
-}
-
-/// 合并各段（CPU `merge_partial`，按段的顺序）并除以权重之和（`finish_partial`），
-/// 输出写成 f32，同时量化成 INT8 激活供 o_proj 使用。每组一个 Q 头，128 个线程。
-/// 缓冲区：0 partials，1 输出（f32），2 未用，3 码，4 还原系数，5 step，
-/// 6 参数 [heads, head_dim, block_shift]。head_dim ≤ 256，且是块长的倍数。
-#[unsafe(no_mangle)]
-pub extern "C" fn attention_finish() {
-    let (partials, output, step, params) = (
-        F32Buffer::<0>,
-        F32Buffer::<1>,
-        U32Buffer::<5>,
-        U32Buffer::<6>,
-    );
-    let values = Values::<256> {};
-    let local = local_id(0);
-    let (heads, head_dim, shift) = (params.get(0), params.get(1), params.get(2));
-    let head = group_id(0);
-    let count = step.get(0) + 1;
-    let used = (count + CHUNK - 1) / CHUNK;
-    let width = head_dim + 2;
-    let mut d = local;
-    while d < head_dim {
-        let slot = head * width;
-        let mut state_max = partials.get(slot);
-        let mut state_total = partials.get(slot + 1);
-        let mut value = partials.get(slot + 2 + d);
-        let mut chunk = 1u32;
-        while chunk < used {
-            let slot = (chunk * heads + head) * width;
-            let partial_max = partials.get(slot);
-            let maximum = max(state_max, partial_max);
-            let old = attention_weight(state_max - maximum);
-            let new = attention_weight(partial_max - maximum);
-            state_max = maximum;
-            state_total = state_total * old + partials.get(slot + 1) * new;
-            value = value * old + partials.get(slot + 2 + d) * new;
-            chunk += 1;
-        }
-        let finished = value / state_total;
-        output.set(head * head_dim + d, finished);
-        values.set(d, finished);
-        d += 128;
-    }
-    barrier();
-    // 总是量化（多出的工作可以忽略）：放在 `if` 里时 LLVM 23 的 SPIR-V 后端生成不合法的结构化控制流。
-    quantize_shared::<256>(
-        head_dim,
-        head * head_dim,
-        shift,
-        128,
-        U32Buffer::<3>,
-        F32Buffer::<4>,
-    );
 }

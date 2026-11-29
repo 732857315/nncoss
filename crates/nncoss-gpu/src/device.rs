@@ -476,7 +476,7 @@ impl Gpu {
     }
 
     /// 结果是否与 CPU 逐位相同：除法、开方正确舍入（`Gpu::new` 已核对），加上必要的 NoContraction
-    /// 之后乘加与 exp 也相同。不相同的设备（例如 exp 有 1 ulp 差别的 lavapipe）上结果只是接近。
+    /// 之后乘加与 exp 也相同。不相同的设备上结果只是接近。
     pub fn bit_exact(&self) -> bool {
         self.bit_exact
     }

@@ -111,7 +111,7 @@ CPU 的运算顺序都是确定的（AVX2 与标量路径逐位相同，批量 p
 
 - 除法与开方正确舍入。MoltenVK 默认打开 Metal 的快速数学，`Gpu::new` 经 `VK_EXT_layer_settings` 把它关掉（等同于环境变量 `MVK_CONFIG_FAST_MATH_ENABLED=0`）；仍不满足时返回错误。
 - 乘与加不合并。设备会把 `a × b + c` 合并成一次舍入的乘加时，每个内核在创建管线前由 `nncoss_gpuc::forbid_contraction` 给浮点乘、加、减加上 NoContraction。MoltenVK 关掉快速数学后不合并，用未修改的内核：加上 NoContraction 后 SPIRV-Cross 生成的 Metal 代码慢约 40%。
-- 之后再核对乘加与 exp：都与 CPU 相同时 `Gpu::bit_exact()` 为真。lavapipe（llvmpipe 21）不满足：加上 NoContraction 后 `a × b + a` 相同，但 exp 与 SiLU 仍有 1 ulp 的差别，exp(NaN) 也不是 NaN（`x × 0` 被当作 0）；原因可能是它自己的 LLVM 后端仍会合并乘加、化简运算，未确认。这类设备上结果只是接近。
+- 之后再核对乘加与 exp：都与 CPU 相同时 `Gpu::bit_exact()` 为真，否则结果只是接近。lavapipe（llvmpipe 21）不加 NoContraction 时会合并乘加，加上之后除 exp(NaN) 外都相同（它把 `x × 0` 当作 0，exp(NaN) 不是 NaN；推理中不会出现）。lavapipe 在调用线程上用 LLVM 编译着色器，需要较大的栈（CI 中 `RUST_MIN_STACK=33554432`）。
 - GPU 把次正规数当作零（输入、中间结果与输出都是）。推理中的激活远大于 1.2e-38，实际不受影响；涉及次正规数时可能与 CPU 不同。
 
 ## 实现
@@ -140,7 +140,7 @@ prefill 每批最多 256 个 token：每个 token 的 RMSNorm、RoPE、注意力
 | Qwen3-0.6B INT8（ncnn，64 元素一块，bf16 嵌入与 LM Head） | 256 个 token 的 prefill 与之后 64 步 decode | logits 逐位相同，生成的 token 与 CPU `bench` 相同 |
 | Qwen3-0.6B Q8_0（32 元素一块，INT8 嵌入） | 同上 | 同上 |
 | MNN-Pocket-0.3B Q8_0（14 个 Q 头对 2 个 KV 头） | 同上 | 同上 |
-| 合成模型（CI 中在 lavapipe 上） | 块长 32／64；bf16／f32／INT8 嵌入；共享与不共享的 LM Head；Q/K/V 偏置；QK 归一化；两种 RoPE；每个 KV 头 2／4／8 个 Q 头；补齐的列；跨段的注意力；多批 prefill | 每一步逐位相同 |
+| 合成模型（CI 中在 lavapipe 上，加上 NoContraction） | 块长 32／64；bf16／f32／INT8 嵌入；共享与不共享的 LM Head；Q/K/V 偏置；QK 归一化；两种 RoPE；每个 KV 头 2／4／8 个 Q 头；补齐的列；跨段的注意力；多批 prefill | 每一步逐位相同 |
 
 速度（同一时段测量，机器负载 4–6.5；prefill 256 个 token，decode 64 个 token，贪心；CPU 为 nncoss-llm 的 `bench`，6 线程）：
 

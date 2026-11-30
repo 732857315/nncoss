@@ -6,6 +6,7 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use crate::commands::{self, Command as Slash};
+use crate::tools::truncate;
 use crate::workbench::ModelInfo;
 use crate::{Finish, GenerationOptions, Turn};
 use ratatui::Frame;
@@ -32,8 +33,12 @@ pub enum Role {
 
 pub struct Message {
     pub role: Role,
+    /// 回复的署名（默认“助手”；/ask 时为被问的模型）。
+    pub label: Option<String>,
     pub text: String,
     pub thinking: String,
+    /// 回答之前的工具调用。
+    pub tools: Vec<ToolView>,
     pub stats: Option<String>,
     /// 联网搜索的来源（每条一行）。
     pub sources: Vec<String>,
@@ -44,12 +49,46 @@ impl Message {
     fn new(role: Role, text: impl Into<String>) -> Self {
         Self {
             role,
+            label: None,
             text: text.into(),
             thinking: String::new(),
+            tools: Vec::new(),
             stats: None,
             sources: Vec::new(),
             streaming: false,
         }
+    }
+}
+
+/// 一次工具调用的显示。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolView {
+    /// 调用之前模型说的话。
+    pub note: String,
+    /// 一行说明，例如 `web_search(query="…")`。
+    pub call: String,
+    /// 运行中的输出（例如被调用的模型的回答）。
+    pub output: String,
+    /// None：还在运行。
+    pub result: Option<Result<String, String>>,
+}
+
+impl ToolView {
+    /// 一轮结束后，按记下的各步显示。
+    fn from_turn(turn: &Turn) -> Vec<Self> {
+        let mut views = Vec::new();
+        for step in &turn.steps {
+            let mut note = step.visible_text();
+            for item in &step.uses {
+                views.push(Self {
+                    note: std::mem::take(&mut note),
+                    call: item.call.summary(),
+                    output: String::new(),
+                    result: Some(item.result.clone()),
+                });
+            }
+        }
+        views
     }
 }
 
@@ -72,6 +111,8 @@ pub struct App {
     pub options: GenerationOptions,
     /// 每次提问前先联网搜索。
     pub search: bool,
+    /// 模型可以调用工具。
+    pub tools: bool,
     pub quit: bool,
     description: String,
     /// 当前模型的文件。
@@ -104,11 +145,15 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+L", "清空对话"),
     ("Ctrl+T", "切换思考模式"),
     ("Ctrl+S", "切换联网搜索"),
+    (
+        "F3",
+        "切换工具（模型可以调用其他模型、搜索、打开网页与计算）",
+    ),
     ("Ctrl+O", "展开／收起思考过程"),
     ("Ctrl+U", "删除光标前的内容"),
     ("Ctrl+C / Ctrl+D", "空闲且输入为空时退出"),
     (
-        "/model /retry /set /save",
+        "/model /ask /tools /save",
         "也可以输入命令（/help 列出全部）；/exit 退出",
     ),
     ("F1", "显示／关闭本帮助"),
@@ -126,6 +171,7 @@ impl App {
             state: State::Loading,
             options,
             search: false,
+            tools: false,
             quit: false,
             description: "正在加载模型…".into(),
             model: String::new(),
@@ -163,6 +209,7 @@ impl App {
                 && last.streaming
                 && last.text.is_empty()
                 && last.thinking.is_empty()
+                && last.tools.is_empty()
         });
         if waiting {
             let at = self.messages.len() - 1;
@@ -188,10 +235,12 @@ impl App {
                 used,
                 capacity,
                 models,
+                tools,
             } => {
                 self.description = description;
                 self.model = path;
                 self.models = models;
+                self.tools = tools;
                 (self.used, self.capacity) = (used, capacity);
                 self.state = State::Ready;
                 self.notice("模型已加载。输入消息后按 Enter 发送，F2 换模型，F1 查看按键。");
@@ -258,7 +307,15 @@ impl App {
                 if let Some(message) = self.streaming_reply() {
                     message.streaming = false;
                     message.text = turn.reply.clone();
-                    message.thinking = turn.thinking.clone();
+                    message.thinking = turn
+                        .steps
+                        .iter()
+                        .map(|step| step.thinking.as_str())
+                        .chain([turn.thinking.as_str()])
+                        .filter(|thinking| !thinking.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    message.tools = ToolView::from_turn(&turn);
                     message.stats = Some(summary(&turn));
                     message.sources = turn
                         .grounding
@@ -277,6 +334,55 @@ impl App {
                     message.streaming = false;
                 }
                 self.error(error);
+            }
+            Event::ToolCall(call) => {
+                if let Some(message) = self.streaming_reply() {
+                    let mut note = std::mem::take(&mut message.text).trim().to_string();
+                    if crate::tools::bare_call(&note).is_some() {
+                        note.clear();
+                    }
+                    message.tools.push(ToolView {
+                        note,
+                        call,
+                        output: String::new(),
+                        result: None,
+                    });
+                }
+            }
+            Event::ToolOutput(text) => {
+                if let Some(view) = self
+                    .streaming_reply()
+                    .and_then(|message| message.tools.last_mut())
+                {
+                    view.output.push_str(&text);
+                }
+            }
+            Event::ToolResult(result) => {
+                if let Some(view) = self
+                    .streaming_reply()
+                    .and_then(|message| message.tools.last_mut())
+                {
+                    view.result = Some(result);
+                }
+            }
+            Event::Asked(result) => {
+                self.state = State::Ready;
+                if let Some(message) = self.streaming_reply() {
+                    message.streaming = false;
+                }
+                if let Err(error) = result {
+                    self.error(error);
+                }
+            }
+            Event::Tools {
+                on,
+                used,
+                capacity,
+                message,
+            } => {
+                self.tools = on;
+                (self.used, self.capacity) = (used, capacity);
+                self.notice(message);
             }
             Event::Cleared {
                 used,
@@ -349,6 +455,7 @@ impl App {
             }
             KeyCode::F(1) => self.help = !self.help,
             KeyCode::F(2) => self.open_picker(),
+            KeyCode::F(3) => self.set_tools(!self.tools),
             KeyCode::Char('r') if control => self.retry(),
             KeyCode::Char('l') if control => self.reset(),
             KeyCode::Char('t') if control => self.toggle_thinking(),
@@ -435,7 +542,12 @@ impl App {
 
     /// 加入一条正在生成的回复，进入生成状态。
     fn start_reply(&mut self) {
+        self.start_labelled(None);
+    }
+
+    fn start_labelled(&mut self, label: Option<String>) {
         let mut reply = Message::new(Role::Assistant, "");
+        reply.label = label;
         reply.streaming = true;
         self.messages.push(reply);
         self.scroll = None;
@@ -452,9 +564,11 @@ impl App {
             "—".into()
         };
         self.notice(format!(
-            "模型：{}\n上下文：{context}\n设置：{}",
+            "模型：{}\n上下文：{context}\n设置：{} · 联网 {} · 工具 {}",
             self.description,
-            commands::settings(&self.options)
+            commands::settings(&self.options),
+            if self.search { "开" } else { "关" },
+            if self.tools { "开" } else { "关" }
         ));
     }
 
@@ -470,6 +584,8 @@ impl App {
                     self.toggle_search();
                 }
             }
+            Slash::Tools(state) => self.set_tools(state.unwrap_or(!self.tools)),
+            Slash::Ask(model, question) => self.ask(model, question),
             Slash::Think(state) => {
                 if state.is_none_or(|state| state != self.options.thinking) {
                     self.toggle_thinking();
@@ -492,6 +608,37 @@ impl App {
                 }
             }
         }
+    }
+
+    /// 打开或关闭工具（后台线程重放对话后回报结果）。
+    fn set_tools(&mut self, on: bool) {
+        if self.state != State::Ready {
+            return;
+        }
+        if on == self.tools {
+            self.notice(if on {
+                "工具已经打开。"
+            } else {
+                "工具已经关闭。"
+            });
+            return;
+        }
+        let _ = self.commands.send(Command::Tools(on));
+    }
+
+    /// 直接问另一个模型：回答显示在对话中，但不进入当前模型的上下文。
+    fn ask(&mut self, model: String, question: String) {
+        if self.state != State::Ready {
+            return;
+        }
+        self.messages
+            .push(Message::new(Role::User, format!("/ask {model} {question}")));
+        self.start_labelled(Some(format!("{model}（/ask，不进入对话）")));
+        let _ = self.commands.send(Command::Ask {
+            model,
+            prompt: question,
+            options: self.options,
+        });
     }
 
     fn toggle_thinking(&mut self) {
@@ -548,12 +695,18 @@ impl App {
                 }
                 Role::Assistant => {
                     let mut label = vec![Span::styled(
-                        "助手",
+                        message.label.clone().unwrap_or_else(|| "助手".into()),
                         base.fg(Color::Green).add_modifier(Modifier::BOLD),
                     )];
                     if message.streaming && message.text.is_empty() {
+                        let running = message
+                            .tools
+                            .last()
+                            .is_some_and(|view| view.result.is_none());
                         label.push(Span::styled(
-                            if message.thinking.is_empty() {
+                            if running {
+                                "  调用工具…"
+                            } else if message.thinking.is_empty() {
                                 "  …"
                             } else {
                                 "  思考中…"
@@ -576,6 +729,9 @@ impl App {
                                 dim,
                             )));
                         }
+                    }
+                    for view in &message.tools {
+                        tool_lines(view, width, &mut lines);
                     }
                     let mut markdown = Markdown::default();
                     let rows: Vec<&str> = message.text.split('\n').collect();
@@ -619,11 +775,30 @@ impl App {
         lines
     }
 
+    /// 正在运行的工具调用（一行说明）。
+    fn running_tool(&self) -> Option<&str> {
+        let message = self
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant && message.streaming)?;
+        message
+            .tools
+            .last()
+            .filter(|view| view.result.is_none())
+            .map(|view| view.call.as_str())
+    }
+
     fn status(&self) -> Line<'static> {
         let dim = Style::default().add_modifier(Modifier::DIM);
         let text = match self.state {
             State::Loading => "正在加载模型…".to_string(),
             State::Broken => "模型没有加载成功 · Ctrl+C 退出".to_string(),
+            State::Generating { .. } if self.running_tool().is_some() => {
+                let call = self.running_tool().unwrap_or_default();
+                let name = call.split('(').next().unwrap_or(call);
+                format!("正在调用工具 {name} · Esc 停止")
+            }
             State::Generating { started, tokens } => {
                 let seconds = started.elapsed().as_secs_f64();
                 let rate = if seconds > 0.0 {
@@ -637,7 +812,7 @@ impl App {
                 "正在翻看之前的对话 · PgDn 回到最新".to_string()
             }
             State::Ready => {
-                "Enter 发送 · F2 换模型 · Ctrl+R 重新生成 · Ctrl+L 清空 · Ctrl+T 思考 · F1 帮助 · Ctrl+C 退出"
+                "Enter 发送 · F2 换模型 · F3 工具 · Ctrl+R 重新生成 · Ctrl+L 清空 · Ctrl+T 思考 · F1 帮助 · Ctrl+C 退出"
                     .to_string()
             }
         };
@@ -659,6 +834,7 @@ impl App {
 
         let thinking = if self.options.thinking { "开" } else { "关" };
         let search = if self.search { "开" } else { "关" };
+        let tools = if self.tools { "开" } else { "关" };
         let context = if self.capacity > 0 {
             format!(" · 上下文 {}/{}", self.used, self.capacity)
         } else {
@@ -666,7 +842,7 @@ impl App {
         };
         frame.render_widget(
             Paragraph::new(format!(
-                " nncoss · {}{context} · 思考：{thinking} · 联网：{search}",
+                " nncoss · {}{context} · 思考：{thinking} · 联网：{search} · 工具：{tools}",
                 self.description
             ))
             .style(Style::default().add_modifier(Modifier::REVERSED)),
@@ -834,9 +1010,72 @@ impl App {
 }
 
 /// 例如“48 个 token · 52.3 tokens/s · 首个 token 0.11 s”。
+/// 一次工具调用的几行：调用前的话、调用、运行中的输出（最后几行）或结果（开头几行）。
+fn tool_lines(view: &ToolView, width: usize, lines: &mut Vec<Line<'static>>) {
+    let base = Style::default();
+    let dim = base.add_modifier(Modifier::DIM);
+    let indent = cells("  ", base);
+    let bar = cells("  │ ", dim);
+    for raw in view.note.lines() {
+        lines.extend(wrap(&cells(raw, base), width, &indent));
+    }
+    lines.extend(wrap(
+        &cells(&format!("⚙ {}", view.call), base.fg(Color::Yellow)),
+        width,
+        &indent,
+    ));
+    let shown: Vec<String> = match &view.result {
+        Some(Err(error)) => {
+            lines.extend(wrap(
+                &cells(&format!("✗ {error}"), base.fg(Color::Red)),
+                width,
+                &bar,
+            ));
+            return;
+        }
+        Some(Ok(result)) => {
+            let text = if view.output.is_empty() {
+                result
+            } else {
+                &view.output
+            };
+            let rows: Vec<&str> = text.lines().filter(|row| !row.trim().is_empty()).collect();
+            let mut shown: Vec<String> = rows
+                .iter()
+                .take(3)
+                .map(|row| truncate(row.trim(), 160))
+                .collect();
+            if rows.len() > 3 {
+                shown.push(format!("…（共 {} 字）", text.chars().count()));
+            }
+            shown
+        }
+        None => {
+            let rows: Vec<&str> = view.output.lines().collect();
+            let start = rows.len().saturating_sub(4);
+            let mut shown: Vec<String> =
+                rows[start..].iter().map(|row| truncate(row, 160)).collect();
+            if shown.is_empty() {
+                shown.push("…".into());
+            }
+            shown
+        }
+    };
+    for row in shown {
+        lines.extend(wrap(&cells(&row, dim), width, &bar));
+    }
+}
+
 pub fn summary(turn: &Turn) -> String {
     let stats = &turn.stats;
     let mut parts = vec![format!("{} 个 token", stats.generated_tokens)];
+    if turn.tool_calls() > 0 {
+        parts.push(format!(
+            "调用工具 {} 次（{:.1} s）",
+            turn.tool_calls(),
+            stats.tool_time.as_secs_f64()
+        ));
+    }
     if let Some(rate) = stats.decode_rate() {
         parts.push(format!("{rate:.1} tokens/s"));
     }
@@ -914,6 +1153,7 @@ mod tests {
             used: 0,
             capacity: 100,
             models: Vec::new(),
+            tools: false,
         });
         app.editor.clear();
         typed(&mut app, "你好");
@@ -940,9 +1180,12 @@ mod tests {
                 generated_tokens: 2,
                 first_token: Duration::from_millis(100),
                 total: Duration::from_millis(200),
+                tool_time: Duration::ZERO,
+                prefill_time: Duration::ZERO,
             },
             finish: Finish::Done,
             grounding: Default::default(),
+            steps: Vec::new(),
         };
         app.handle_event(Event::Done {
             turn: Box::new(turn),
@@ -964,6 +1207,7 @@ mod tests {
             used: 0,
             capacity: 10,
             models: Vec::new(),
+            tools: false,
         });
         typed(&mut app, "问题");
         app.handle_key(key(KeyCode::Enter));
@@ -1020,6 +1264,7 @@ mod tests {
             used: 0,
             capacity: 10,
             models: vec![model("甲"), model("乙")],
+            tools: false,
         });
         app.handle_key(key(KeyCode::F(2)));
         assert!(matches!(inbox.try_recv(), Ok(Command::Models)));
@@ -1069,6 +1314,7 @@ mod tests {
             used: 0,
             capacity: 10,
             models: Vec::new(),
+            tools: false,
         });
         for index in 0..30 {
             app.notice(format!("第 {index} 行"));
@@ -1082,5 +1328,73 @@ mod tests {
         app.handle_key(key(KeyCode::PageDown));
         app.handle_key(key(KeyCode::PageDown));
         assert!(screen(&mut app, 40, 12).contains("第 29 行"));
+    }
+
+    #[test]
+    fn tool_calls_show_between_the_question_and_the_answer() {
+        let (mut app, inbox) = app();
+        app.handle_event(Event::Loaded {
+            description: "测试模型 · CPU".into(),
+            path: "model/甲.nncossllm".into(),
+            used: 0,
+            capacity: 100,
+            models: Vec::new(),
+            tools: false,
+        });
+        // F3 请后台线程打开工具；回报之后标题栏显示“工具：开”。
+        app.handle_key(key(KeyCode::F(3)));
+        assert!(matches!(inbox.try_recv(), Ok(Command::Tools(true))));
+        app.handle_event(Event::Tools {
+            on: true,
+            used: 50,
+            capacity: 100,
+            message: "工具：开".into(),
+        });
+        assert!(screen(&mut app, 100, 12).contains("工具：开"));
+        typed(&mut app, "算一下");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(inbox.try_recv(), Ok(Command::Send { .. })));
+        app.handle_event(Event::Delta {
+            thinking: false,
+            text: "我来算。".into(),
+            tokens: 3,
+        });
+        app.handle_event(Event::ToolCall("calculate(expression=\"6*7\")".into()));
+        let running = screen(&mut app, 60, 20);
+        assert!(running.contains("调用工具…"), "{running}");
+        assert!(running.contains("正在调用工具 calculate"), "{running}");
+        assert!(running.contains("我来算。"), "{running}");
+        app.handle_event(Event::ToolResult(Ok("6*7 = 42".into())));
+        app.handle_event(Event::Delta {
+            thinking: false,
+            text: "答案是 42".into(),
+            tokens: 9,
+        });
+        let answered = screen(&mut app, 60, 20);
+        let call = answered.find("⚙ calculate(expression=\"6*7\")").unwrap();
+        assert!(answered.find("我来算。").unwrap() < call, "{answered}");
+        assert!(call < answered.find("│ 6*7 = 42").unwrap(), "{answered}");
+        assert!(answered.find("│ 6*7 = 42").unwrap() < answered.find("答案是 42").unwrap());
+
+        // /ask：回答以被问的模型署名，结束后回到就绪。
+        app.handle_event(Event::Failed("x".into()));
+        typed(&mut app, "/ask 乙 你好");
+        app.handle_key(key(KeyCode::Enter));
+        match inbox.try_recv() {
+            Ok(Command::Ask { model, prompt, .. }) => {
+                assert_eq!((model.as_str(), prompt.as_str()), ("乙", "你好"))
+            }
+            _ => panic!("应当发送 /ask"),
+        }
+        app.handle_event(Event::Delta {
+            thinking: false,
+            text: "乙的回答".into(),
+            tokens: 1,
+        });
+        app.handle_event(Event::Asked(Ok(())));
+        assert!(!app.generating());
+        let asked = screen(&mut app, 60, 20);
+        assert!(asked.contains("乙（/ask，不进入对话）"), "{asked}");
+        assert!(asked.contains("乙的回答"), "{asked}");
     }
 }

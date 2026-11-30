@@ -14,6 +14,7 @@ pub const COMMON_OPTIONS: &str = "  --model <路径>         模型文件；默�
   --system <文本>        系统提示
   --think                允许模型先思考（显示思考过程）
   --search               联网搜索：每次提问先用搜索引擎找资料，连同来源一起交给模型
+  --tools                打开工具：模型可以调用其他模型、联网搜索、打开网页与计算
   --decode <数量>        每次回复最多生成的 token 数；默认不限（直到模型结束或上下文用满）
   --temperature <值>     采样温度，默认 0.6；0 为贪心
   --top-k <数量>         默认 20
@@ -34,6 +35,8 @@ pub struct Args {
     pub stats: bool,
     /// `--search`：每次提问先联网搜索。
     pub search: bool,
+    /// `--tools`：模型可以调用工具。
+    pub tools: bool,
 }
 
 fn number<T: std::str::FromStr>(text: String, name: &str) -> Result<T, String> {
@@ -46,7 +49,7 @@ pub fn parse(arguments: Vec<String>, batch: bool) -> Result<Option<Args>, String
     let mut engine = EngineOptions::default();
     let mut generation = GenerationOptions::default();
     let (mut prompts, mut system, mut threads, mut stats) = (Vec::new(), None, None, false);
-    let mut search = false;
+    let (mut search, mut tools) = (false, false);
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         let mut value = || {
@@ -63,6 +66,7 @@ pub fn parse(arguments: Vec<String>, batch: bool) -> Result<Option<Args>, String
             "--system" => system = Some(value()?),
             "--think" => generation.thinking = true,
             "--search" => search = true,
+            "--tools" => tools = true,
             "--decode" => generation.max_new_tokens = number(value()?, "--decode")?,
             "--temperature" => generation.sampling.temperature = number(value()?, "--temperature")?,
             "--top-k" => generation.sampling.top_k = number(value()?, "--top-k")?,
@@ -93,6 +97,7 @@ pub fn parse(arguments: Vec<String>, batch: bool) -> Result<Option<Args>, String
         prompts,
         stats,
         search,
+        tools,
     }))
 }
 
@@ -120,6 +125,7 @@ mod tests {
                 "16",
                 "--temperature",
                 "0",
+                "--tools",
             ]),
             true,
         )
@@ -129,6 +135,7 @@ mod tests {
         assert_eq!(parsed.engine.device, Device::Gpu);
         assert_eq!(parsed.prompts, ["一", "二"]);
         assert!(parsed.generation.thinking);
+        assert!(parsed.tools && !parsed.search);
         assert_eq!(parsed.generation.max_new_tokens, 16);
         assert_eq!(parsed.generation.sampling.temperature, 0.0);
         assert!(parse(args(&["--help"]), true).unwrap().is_none());

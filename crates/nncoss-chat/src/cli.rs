@@ -2,7 +2,8 @@
 //!
 //! 交互模式用 rustyline 编辑输入：方向键移动与翻历史，Tab 补全命令与模型名，历史存在
 //! `tmp/nncoss-chat-history.txt`。回复流式输出；`--prompt` 或从管道读入时只回答后退出，
-//! 标准输出只有回答（思考与统计写到标准错误）。生成时 Ctrl-C 停止。
+//! 标准输出只有回答（思考、工具调用与统计写到标准错误）。生成时 Ctrl-C 停止。
+//! `/tools on`（或 `--tools`）后模型可以调用工具，调用与结果显示在回答之间。
 
 use std::borrow::Cow;
 use std::io::{self, IsTerminal, Read, Write};
@@ -19,11 +20,14 @@ use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{Context, Editor, Helper};
 
+use serde_json::json;
+
 use crate::commands::{self, Command, HELP};
 use crate::options::{Args, COMMON_OPTIONS, parse};
 use crate::search::{Grounding, Searcher};
+use crate::tools::{self, Agent, Event, ToolCall, Toolbox};
 use crate::workbench::{MODEL_ROOT, ModelInfo, Workbench};
-use crate::{ChatError, Conversation, Delta, Finish, GenerationOptions, Turn};
+use crate::{ChatError, Conversation, Finish, GenerationOptions, Turn};
 
 /// 正在生成时 Ctrl-C 只停止生成；否则退出。
 static GENERATING: AtomicBool = AtomicBool::new(false);
@@ -49,6 +53,7 @@ struct Style {
     dim: &'static str,
     user: &'static str,
     assistant: &'static str,
+    tool: &'static str,
     error: &'static str,
     reset: &'static str,
 }
@@ -60,6 +65,7 @@ impl Style {
                 dim: "\x1b[2m",
                 user: "\x1b[1;36m",
                 assistant: "\x1b[1;32m",
+                tool: "\x1b[33m",
                 error: "\x1b[31m",
                 reset: "\x1b[0m",
             }
@@ -68,6 +74,7 @@ impl Style {
                 dim: "",
                 user: "",
                 assistant: "",
+                tool: "",
                 error: "",
                 reset: "",
             }
@@ -78,6 +85,13 @@ impl Style {
 fn summary(turn: &Turn) -> String {
     let stats = &turn.stats;
     let mut parts = vec![format!("{} 个 token", stats.generated_tokens)];
+    let calls = turn.tool_calls();
+    if calls > 0 {
+        parts.push(format!(
+            "调用工具 {calls} 次（{:.1} s）",
+            stats.tool_time.as_secs_f64()
+        ));
+    }
     if let Some(rate) = stats.decode_rate() {
         parts.push(format!("{rate:.1} tokens/s"));
     }
@@ -158,53 +172,130 @@ fn sources(turn: &Turn) -> Option<String> {
     })
 }
 
-/// 生成一轮：回答写到 `out`，思考写到 `thinking_out`（交互模式下两者都是终端）。
+/// 执行工具需要的东西。
+struct Tools<'a> {
+    toolbox: &'a Toolbox,
+    workbench: &'a mut Workbench,
+    searcher: &'a Searcher,
+}
+
+/// 生成一轮：回答写到 `out`，思考与工具调用写到 `side`（交互模式下两者都是终端）。
+#[allow(clippy::too_many_arguments)]
 fn reply(
     conversation: &mut Conversation,
     action: Action<'_>,
     options: &GenerationOptions,
+    tools: Tools<'_>,
     out: &mut dyn Write,
-    thinking_out: &mut dyn Write,
+    side: &mut dyn Write,
     style: &Style,
 ) -> Result<Turn, ChatError> {
     STOP.store(false, Ordering::SeqCst);
     GENERATING.store(true, Ordering::SeqCst);
     let mut in_thinking = false;
     let mut wrote_thinking = false;
-    let on_delta = |delta: Delta<'_>| {
-        if !delta.text.is_empty() {
-            if delta.thinking {
-                if !in_thinking {
-                    let _ = write!(thinking_out, "{}", style.dim);
-                    in_thinking = true;
+    // 当前行已经有文字（写工具调用之前先换行）。
+    let mut mid_line = false;
+    // 工具输出写到了行中间。
+    let mut output_line = false;
+    let on_event = |event: Event<'_>| {
+        match event {
+            Event::Delta(delta) if delta.call || delta.text.is_empty() => {}
+            Event::Delta(delta) => {
+                if delta.thinking {
+                    if !in_thinking {
+                        let _ = write!(side, "{}", style.dim);
+                        in_thinking = true;
+                    }
+                    let _ = write!(side, "{}", delta.text);
+                    let _ = side.flush();
+                    wrote_thinking = true;
+                } else {
+                    if in_thinking {
+                        let _ = write!(side, "{}", style.reset);
+                        in_thinking = false;
+                    }
+                    if wrote_thinking {
+                        let _ = writeln!(side);
+                        let _ = side.flush();
+                        wrote_thinking = false;
+                    }
+                    let _ = write!(out, "{}", delta.text);
+                    let _ = out.flush();
                 }
-                let _ = write!(thinking_out, "{}", delta.text);
-                let _ = thinking_out.flush();
-                wrote_thinking = true;
-            } else {
+                mid_line = !delta.text.ends_with('\n');
+            }
+            Event::Call(call) => {
                 if in_thinking {
-                    let _ = write!(thinking_out, "{}", style.reset);
+                    let _ = write!(side, "{}", style.reset);
                     in_thinking = false;
                 }
-                if wrote_thinking {
-                    let _ = writeln!(thinking_out);
-                    let _ = thinking_out.flush();
+                if mid_line || wrote_thinking {
+                    let _ = writeln!(side);
                     wrote_thinking = false;
                 }
-                let _ = write!(out, "{}", delta.text);
-                let _ = out.flush();
+                let _ = writeln!(side, "{}⚙ {}{}", style.tool, call.summary(), style.reset);
+                let _ = side.flush();
+                mid_line = false;
+                output_line = false;
+            }
+            Event::Output(text) if !text.is_empty() => {
+                if !output_line {
+                    let _ = write!(side, "{}  │ ", style.dim);
+                    output_line = true;
+                }
+                let _ = write!(
+                    side,
+                    "{}{}",
+                    style.dim,
+                    text.replace('\n', &format!("\n{}  │ ", style.dim))
+                );
+                let _ = side.flush();
+            }
+            Event::Output(_) => {}
+            Event::Result(_, result) => {
+                if output_line {
+                    let _ = writeln!(side, "{}", style.reset);
+                }
+                match result {
+                    Ok(text) if !output_line => {
+                        for line in text.lines().filter(|line| !line.trim().is_empty()).take(3) {
+                            let _ = writeln!(
+                                side,
+                                "{}  → {}{}",
+                                style.dim,
+                                tools::truncate(line.trim(), 100),
+                                style.reset
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = writeln!(side, "{}  ✗ {error}{}", style.error, style.reset);
+                    }
+                }
+                let _ = side.flush();
+                output_line = false;
+                mid_line = false;
             }
         }
         !STOP.load(Ordering::SeqCst)
     };
+    let mut agent = Agent::new(
+        tools.toolbox,
+        tools.workbench,
+        tools.searcher,
+        *options,
+        on_event,
+    );
     let result = match action {
         Action::Send(prompt, grounding) => conversation
-            .send_grounded(prompt, grounding, options, on_delta)
+            .send_with(prompt, grounding, options, &mut agent)
             .cloned(),
-        Action::Retry => conversation.retry(options, on_delta).cloned(),
+        Action::Retry => conversation.retry_with(options, &mut agent).cloned(),
     };
     GENERATING.store(false, Ordering::SeqCst);
-    let _ = write!(thinking_out, "{}", style.reset);
+    let _ = write!(side, "{}", style.reset);
     result
 }
 
@@ -270,6 +361,12 @@ fn run(args: Args) -> Result<(), String> {
     let mut conversation = engine
         .conversation(args.system.as_deref())
         .map_err(|error| error.to_string())?;
+    let toolbox = Toolbox::standard(&workbench);
+    if args.tools {
+        conversation
+            .set_tools(Some(&toolbox))
+            .map_err(|error| error.to_string())?;
+    }
     if interactive {
         return Interactive {
             workbench,
@@ -279,6 +376,7 @@ fn run(args: Args) -> Result<(), String> {
             show_stats: true,
             search: args.search,
             searcher: Searcher::new(),
+            toolbox,
         }
         .run();
     }
@@ -303,10 +401,16 @@ fn run(args: Args) -> Result<(), String> {
         } else {
             Grounding::default()
         };
+        let tools = Tools {
+            toolbox: &toolbox,
+            workbench: &mut workbench,
+            searcher: &searcher,
+        };
         let turn = reply(
             &mut conversation,
             Action::Send(prompt, grounding),
             &args.generation,
+            tools,
             &mut stdout,
             &mut stderr,
             &note,
@@ -334,8 +438,8 @@ struct ChatHelper {
 }
 
 const COMMAND_NAMES: &[&str] = &[
-    "/models", "/model ", "/retry", "/reset", "/think", "/search", "/system ", "/set ", "/save",
-    "/info", "/stats", "/help", "/exit",
+    "/models", "/model ", "/ask ", "/retry", "/reset", "/think", "/search", "/tools", "/system ",
+    "/set ", "/save", "/info", "/stats", "/help", "/exit",
 ];
 
 impl Completer for ChatHelper {
@@ -352,15 +456,22 @@ impl Completer for ChatHelper {
             display: text.trim_end().to_string(),
             replacement: text.to_string(),
         };
-        if let Some(name) = before.strip_prefix("/model ") {
+        for command in ["/model ", "/ask "] {
+            let Some(name) = before.strip_prefix(command) else {
+                continue;
+            };
+            if name.contains(char::is_whitespace) {
+                break;
+            }
             let lower = name.to_lowercase();
+            let suffix = if command == "/ask " { " " } else { "" };
             let found = self
                 .models
                 .iter()
                 .filter(|model| model.to_lowercase().starts_with(&lower))
-                .map(|model| pair(model))
+                .map(|model| pair(&format!("{model}{suffix}")))
                 .collect();
-            return Ok(("/model ".len(), found));
+            return Ok((command.len(), found));
         }
         if before.starts_with('/') && !before.contains(' ') {
             let found = COMMAND_NAMES
@@ -408,6 +519,7 @@ struct Interactive {
     show_stats: bool,
     search: bool,
     searcher: Searcher,
+    toolbox: Toolbox,
 }
 
 impl Interactive {
@@ -497,10 +609,16 @@ impl Interactive {
         print!("{}助手>{} ", self.style.assistant, self.style.reset);
         let _ = io::stdout().flush();
         let (mut stdout, mut thinking) = (io::stdout(), io::stdout());
+        let tools = Tools {
+            toolbox: &self.toolbox,
+            workbench: &mut self.workbench,
+            searcher: &self.searcher,
+        };
         match reply(
             &mut self.conversation,
             action,
             &self.options,
+            tools,
             &mut stdout,
             &mut thinking,
             &self.style,
@@ -537,11 +655,16 @@ impl Interactive {
             Command::Info => {
                 let (used, capacity) = self.conversation.context();
                 self.notice(&format!(
-                    "模型：{}\n上下文：{used}/{capacity}，{} 轮\n设置：{} · 联网 {}{}",
+                    "模型：{}\n上下文：{used}/{capacity}，{} 轮\n设置：{} · 联网 {} · 工具 {}{}",
                     self.conversation.engine().description(),
                     self.conversation.turns().len(),
                     commands::settings(&self.options),
                     if self.search { "开" } else { "关" },
+                    if self.conversation.tools_enabled() {
+                        "开"
+                    } else {
+                        "关"
+                    },
                     self.conversation
                         .system()
                         .map(|system| format!("\n系统提示：{system}"))
@@ -565,6 +688,8 @@ impl Interactive {
                     "联网搜索：关"
                 });
             }
+            Command::Tools(state) => self.tools(state),
+            Command::Ask(model, question) => self.ask(&model, &question),
             Command::System(system) => match self.conversation.set_system(system.as_deref()) {
                 Ok(()) => self.notice(if system.is_some() {
                     "已更换系统提示，对话已清空。"
@@ -596,6 +721,67 @@ impl Interactive {
                     Err(error) => self.error(&error),
                 }
             }
+        }
+    }
+
+    fn tools(&mut self, state: Option<bool>) {
+        let on = state.unwrap_or(!self.conversation.tools_enabled());
+        let result = if on {
+            // 模型列表可能变了：按当前的列表重建。
+            self.toolbox = Toolbox::standard(&self.workbench);
+            self.conversation.set_tools(Some(&self.toolbox))
+        } else {
+            self.conversation.set_tools(None)
+        };
+        match result {
+            Ok(()) if on => self.notice(&format!(
+                "工具：开（模型可以调用 {}），对话接着用。",
+                self.toolbox.names().join("、")
+            )),
+            Ok(()) => self.notice("工具：关"),
+            Err(error) => self.error(&format!("没有改变工具的设置：{error}")),
+        }
+    }
+
+    /// 直接问另一个模型；回答流式显示，不进入当前对话。
+    fn ask(&mut self, model: &str, question: &str) {
+        let style = &self.style;
+        STOP.store(false, Ordering::SeqCst);
+        GENERATING.store(true, Ordering::SeqCst);
+        let mut stdout = io::stdout();
+        let on_event = |event: Event<'_>| {
+            match event {
+                Event::Call(_) => {
+                    let _ = write!(stdout, "{}{model}>{} ", style.assistant, style.reset);
+                }
+                Event::Output(text) => {
+                    let _ = write!(stdout, "{text}");
+                }
+                Event::Result(_, Err(error)) => {
+                    let _ = write!(stdout, "\n{}{error}{}", style.error, style.reset);
+                }
+                _ => {}
+            }
+            let _ = stdout.flush();
+            !STOP.load(Ordering::SeqCst)
+        };
+        let mut agent = Agent::new(
+            &self.toolbox,
+            &mut self.workbench,
+            &self.searcher,
+            self.options,
+            on_event,
+        );
+        let started = Instant::now();
+        let call = ToolCall::new("ask_model", json!({"model": model, "prompt": question}));
+        let result = crate::Host::call(&mut agent, &call);
+        GENERATING.store(false, Ordering::SeqCst);
+        println!();
+        if result.is_ok() && self.show_stats {
+            self.notice(&format!(
+                "（{:.1} s · 回答不进入当前对话）",
+                started.elapsed().as_secs_f64()
+            ));
         }
     }
 

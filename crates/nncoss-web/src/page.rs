@@ -4,9 +4,10 @@
 //! - 对话区是 `flex-direction: column-reverse` 的滚动容器，新内容出现时停在底部；
 //! - 输入框在文档中排在对话之前（生成时就能看到），用 `order` 显示在底部；
 //! - 生成时先显示原文，结束后输出排好版的 Markdown，再由 `:has()` 隐藏原文；
-//! - 停止按钮只在生成中的页面上显示（结束时页面末尾出现 `#done`）。
+//! - 停止按钮只在生成中的页面上显示（结束时页面末尾出现 `#done`）；
+//! - 工具调用是可以展开的一块（生成中展开，历史中收起），在它之前模型说的话照样排版。
 
-use nncoss_chat::{Finish, Turn};
+use nncoss_chat::{Finish, ToolUse, Turn};
 
 use crate::ModelChoice;
 use crate::markdown::{escape_html, render};
@@ -53,6 +54,11 @@ body { display: flex; flex-direction: column; background: Canvas; color: CanvasT
 .thinking { border-left: 3px solid var(--line); padding: 0 0 0 0.75rem; opacity: 0.75; }
 .thinking summary { cursor: pointer; font-size: 0.85rem; }
 .thought { white-space: pre-wrap; font-size: 0.92rem; }
+.tool { border-left: 3px solid #c9a227; padding: 0 0 0 0.75rem; }
+.tool summary { cursor: pointer; font-size: 0.85rem; overflow-wrap: anywhere;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+.tool-output { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.85rem; opacity: 0.8;
+  max-height: 18rem; overflow-y: auto; }
 .meta { margin: 0; font-size: 0.78rem; opacity: 0.6; }
 .sources { margin: 0.25rem 0 0; padding-left: 1.5rem; font-size: 0.8rem; opacity: 0.8; }
 .sources a { color: inherit; }
@@ -135,10 +141,12 @@ pub fn head(
     )
 }
 
-/// 输入框与按钮。`serial` 防止刷新页面时重复发送；`thinking`、`search` 是两个选项的当前状态。
-pub fn composer(serial: u64, thinking: bool, search: bool, streaming: bool) -> String {
+/// 输入框与按钮。`serial` 防止刷新页面时重复发送；`thinking`、`search`、`tools` 是三个选项的
+/// 当前状态。
+pub fn composer(serial: u64, thinking: bool, search: bool, tools: bool, streaming: bool) -> String {
     let checked = if thinking { " checked" } else { "" };
     let searching = if search { " checked" } else { "" };
+    let tooling = if tools { " checked" } else { "" };
     let stop = if streaming {
         "<form class=\"stop\" method=\"post\" action=\"/stop\"><button type=\"submit\">停止</button></form>"
     } else {
@@ -152,6 +160,8 @@ pub fn composer(serial: u64, thinking: bool, search: bool, streaming: bool) -> S
          maxlength=\"4096\" placeholder=\"输入消息，按 Enter 发送\" aria-label=\"输入消息\">\
          <label class=\"think\"><input type=\"checkbox\" name=\"think\"{checked}>思考</label>\
          <label class=\"think\"><input type=\"checkbox\" name=\"search\"{searching}>联网</label>\
+         <label class=\"think\" title=\"模型可以调用其他模型、联网搜索、打开网页与计算\">\
+         <input type=\"checkbox\" name=\"tools\"{tooling}>工具</label>\
          <button type=\"submit\">发送</button></form>{stop}\
          <form class=\"reset\" method=\"post\" action=\"/reset\"><button type=\"submit\">清空</button></form>\
          </footer>\n"
@@ -180,6 +190,13 @@ pub fn user(text: &str) -> String {
 pub fn summary(turn: &Turn) -> String {
     let stats = &turn.stats;
     let mut parts = vec![format!("{} 个 token", stats.generated_tokens)];
+    if turn.tool_calls() > 0 {
+        parts.push(format!(
+            "调用工具 {} 次（{:.1} s）",
+            turn.tool_calls(),
+            stats.tool_time.as_secs_f64()
+        ));
+    }
     if let Some(rate) = stats.decode_rate() {
         parts.push(format!("{rate:.1} tokens/s"));
     }
@@ -195,15 +212,46 @@ pub fn summary(turn: &Turn) -> String {
     parts.join(" · ")
 }
 
-/// 已完成的一轮（历史中）：思考过程收起。
+fn thinking(text: &str) -> String {
+    format!(
+        "<details class=\"thinking\"><summary>思考过程</summary><div class=\"thought\">{}</div></details>",
+        escape_html(text)
+    )
+}
+
+/// 一次工具调用（历史中收起）。
+fn tool_use(item: &ToolUse) -> String {
+    let result = match &item.result {
+        Ok(text) => escape_html(text),
+        Err(error) => format!(
+            "<span class=\"error\">{}</span>",
+            escape_html(&format!("出错：{error}"))
+        ),
+    };
+    format!(
+        "<details class=\"tool\"><summary>⚙ {}</summary><div class=\"tool-output\">{result}</div></details>",
+        escape_html(&item.call.summary())
+    )
+}
+
+/// 已完成的一轮（历史中）：思考过程与工具调用收起。
 pub fn turn(turn: &Turn) -> String {
     let mut html = user(&turn.user);
     html.push_str("<section class=\"message assistant\"><div class=\"who\">助手</div>");
+    for step in &turn.steps {
+        if !step.thinking.is_empty() {
+            html.push_str(&thinking(&step.thinking));
+        }
+        let visible = step.visible_text();
+        if !visible.is_empty() {
+            html.push_str(&format!("<div class=\"body\">{}</div>", render(&visible)));
+        }
+        for item in &step.uses {
+            html.push_str(&tool_use(item));
+        }
+    }
     if !turn.thinking.is_empty() {
-        html.push_str(&format!(
-            "<details class=\"thinking\"><summary>思考过程</summary><div class=\"thought\">{}</div></details>",
-            escape_html(&turn.thinking)
-        ));
+        html.push_str(&thinking(&turn.thinking));
     }
     html.push_str(&format!(
         "<div class=\"body\">{}</div>{}<p class=\"meta\">{}</p></section>\n",
@@ -249,10 +297,15 @@ pub fn searched(result: &Result<usize, String>) -> String {
     }
 }
 
-/// 生成中的一轮按片段输出：开头、思考与回答的原文、结尾。
+/// 生成中的一轮按片段输出：开头、思考与回答的原文、工具调用、结尾。
 pub struct Streaming {
     in_thinking: bool,
     in_answer: bool,
+    /// 这一段回答的原文（调用工具前结束这一段时排版）。
+    answer: String,
+    in_tool: bool,
+    /// 工具已经输出过内容（结果不再重复显示）。
+    tool_output: bool,
 }
 
 impl Streaming {
@@ -261,6 +314,9 @@ impl Streaming {
             Self {
                 in_thinking: false,
                 in_answer: false,
+                answer: String::new(),
+                in_tool: false,
+                tool_output: false,
             },
             "<section class=\"message assistant\"><div class=\"who\">助手</div>".to_string(),
         )
@@ -282,13 +338,82 @@ impl Streaming {
             html.push_str("<div class=\"body\"><div class=\"live\">");
             self.in_answer = true;
         }
+        if self.in_answer {
+            self.answer.push_str(text);
+        }
         html.push_str(&escape_html(text));
+        html
+    }
+
+    /// 关掉这一段的思考与回答（回答换成排好版的）。
+    fn close_step(&mut self, html: &mut String) {
+        if self.in_thinking {
+            html.push_str("</div></details>");
+            self.in_thinking = false;
+        }
+        if self.in_answer {
+            // 只是一个漏写了标记的调用时，不显示这段原文（调用显示在下面的块里）。
+            let answer = std::mem::take(&mut self.answer);
+            let rendered = if nncoss_chat::tools::bare_call(&answer).is_some() {
+                String::new()
+            } else {
+                render(&answer)
+            };
+            html.push_str(&format!(
+                "</div><div class=\"rendered\">{rendered}</div></div>"
+            ));
+            self.in_answer = false;
+        }
+    }
+
+    /// 开始调用工具：之后的输出（[`Self::tool_output`]）显示在这一块里。
+    pub fn tool_call(&mut self, summary: &str) -> String {
+        let mut html = String::new();
+        self.close_step(&mut html);
+        if self.in_tool {
+            html.push_str("</div></details>");
+        }
+        html.push_str(&format!(
+            "<details class=\"tool\" open><summary>⚙ {}</summary><div class=\"tool-output\">",
+            escape_html(summary)
+        ));
+        self.in_tool = true;
+        self.tool_output = false;
+        html
+    }
+
+    pub fn tool_output(&mut self, text: &str) -> String {
+        if !self.in_tool {
+            return String::new();
+        }
+        self.tool_output = true;
+        escape_html(text)
+    }
+
+    /// 调用结束：没有输出过内容时显示结果；出错时显示原因。
+    pub fn tool_result(&mut self, result: &Result<String, String>) -> String {
+        if !self.in_tool {
+            return String::new();
+        }
+        let mut html = match result {
+            Ok(text) if !self.tool_output => escape_html(text),
+            Ok(_) => String::new(),
+            Err(error) => format!(
+                "<span class=\"error\">{}</span>",
+                escape_html(&format!("出错：{error}"))
+            ),
+        };
+        html.push_str("</div></details>");
+        self.in_tool = false;
         html
     }
 
     /// 结束：排好版的回答、统计与 `#done`。
     pub fn finish(mut self, turn: &Turn) -> String {
         let mut html = String::new();
+        if self.in_tool {
+            html.push_str("</div></details>");
+        }
         if self.in_thinking {
             html.push_str("</div></details>");
         }
@@ -309,6 +434,9 @@ impl Streaming {
     /// 出错：关掉已打开的部分，显示错误。
     pub fn fail(self, error: &str) -> String {
         let mut html = String::new();
+        if self.in_tool {
+            html.push_str("</div></details>");
+        }
         if self.in_thinking {
             html.push_str("</div></details>");
         }

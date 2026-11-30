@@ -9,10 +9,13 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::Instant;
 
+use serde_json::json;
+
 use crate::commands;
 use crate::search::{Grounding, Searcher};
+use crate::tools::{self, Agent, Host, ToolCall, Toolbox};
 use crate::workbench::{MODEL_ROOT, ModelInfo, Workbench};
-use crate::{Conversation, Delta, EngineOptions, GenerationOptions, Turn};
+use crate::{Conversation, EngineOptions, GenerationOptions, Turn};
 
 pub enum Command {
     Send {
@@ -25,6 +28,14 @@ pub enum Command {
     Retry {
         options: GenerationOptions,
     },
+    /// 直接问另一个模型（回答不进入当前对话）。
+    Ask {
+        model: String,
+        prompt: String,
+        options: GenerationOptions,
+    },
+    /// 打开或关闭工具。
+    Tools(bool),
     Reset,
     System(Option<String>),
     /// 换模型（名字、路径或部分名字）。
@@ -41,6 +52,8 @@ pub enum Event {
         used: usize,
         capacity: usize,
         models: Vec<ModelInfo>,
+        /// 工具已打开。
+        tools: bool,
     },
     LoadFailed(String),
     /// 一段新的文字；tokens 为这一轮到目前为止生成的 token 数。
@@ -56,6 +69,21 @@ pub enum Event {
     },
     /// 这一轮没有完成（对话保持在这一轮之前）。
     Failed(String),
+    /// 开始调用工具（一行说明）。
+    ToolCall(String),
+    /// 工具运行中的输出（例如被调用的模型的回答）。
+    ToolOutput(String),
+    /// 调用的结果。
+    ToolResult(Result<String, String>),
+    /// `/ask` 结束；出错时为原因。
+    Asked(Result<(), String>),
+    /// 工具已打开或关闭。
+    Tools {
+        on: bool,
+        used: usize,
+        capacity: usize,
+        message: String,
+    },
     Cleared {
         used: usize,
         capacity: usize,
@@ -75,17 +103,18 @@ pub enum Event {
     Error(String),
 }
 
-/// 启动后台线程。`stop` 为真时停止当前的生成。
+/// 启动后台线程。`tools` 为真时一开始就打开工具；`stop` 为真时停止当前的生成。
 pub fn spawn(
     options: EngineOptions,
     system: Option<String>,
+    tools: bool,
     stop: Arc<AtomicBool>,
 ) -> (Sender<Command>, Receiver<Event>) {
     let (commands, inbox) = channel::<Command>();
     let (outbox, events) = channel::<Event>();
     thread::Builder::new()
         .name("nncoss-chat".into())
-        .spawn(move || run(options, system, &inbox, &outbox, &stop))
+        .spawn(move || run(options, system, tools, &inbox, &outbox, &stop))
         .expect("无法创建后台线程");
     (commands, events)
 }
@@ -93,6 +122,7 @@ pub fn spawn(
 fn run(
     options: EngineOptions,
     system: Option<String>,
+    tools: bool,
     inbox: &Receiver<Command>,
     outbox: &Sender<Event>,
     stop: &AtomicBool,
@@ -117,6 +147,12 @@ fn run(
             return;
         }
     };
+    let mut toolbox = Toolbox::standard(&workbench);
+    if tools {
+        if let Err(error) = conversation.set_tools(Some(&toolbox)) {
+            let _ = outbox.send(Event::Error(format!("没有打开工具：{error}")));
+        }
+    }
     let (used, capacity) = conversation.context();
     let _ = outbox.send(Event::Loaded {
         description: engine.description(),
@@ -124,6 +160,7 @@ fn run(
         used,
         capacity,
         models: workbench.models().to_vec(),
+        tools: conversation.tools_enabled(),
     });
     let searcher = Searcher::new();
     for command in inbox {
@@ -152,16 +189,82 @@ fn run(
                 } else {
                     Grounding::default()
                 };
-                generate(&mut conversation, outbox, stop, |conversation, on_delta| {
-                    conversation
-                        .send_grounded(&text, grounding, &options, on_delta)
-                        .cloned()
-                })
+                let helpers = (&toolbox, &mut workbench, &searcher);
+                generate(
+                    &mut conversation,
+                    helpers,
+                    options,
+                    outbox,
+                    stop,
+                    |conversation, host| {
+                        conversation
+                            .send_with(&text, grounding, &options, host)
+                            .cloned()
+                    },
+                )
             }
             Command::Retry { options } => {
-                generate(&mut conversation, outbox, stop, |conversation, on_delta| {
-                    conversation.retry(&options, on_delta).cloned()
-                })
+                let helpers = (&toolbox, &mut workbench, &searcher);
+                generate(
+                    &mut conversation,
+                    helpers,
+                    options,
+                    outbox,
+                    stop,
+                    |conversation, host| conversation.retry_with(&options, host).cloned(),
+                )
+            }
+            Command::Ask {
+                model,
+                prompt,
+                options,
+            } => {
+                stop.store(false, Ordering::SeqCst);
+                let mut tokens = 0;
+                let on_event = |event: tools::Event<'_>| {
+                    if let tools::Event::Output(text) = event {
+                        tokens += 1;
+                        if !text.is_empty() {
+                            let _ = outbox.send(Event::Delta {
+                                thinking: false,
+                                text: text.to_string(),
+                                tokens,
+                            });
+                        }
+                    }
+                    !stop.load(Ordering::SeqCst)
+                };
+                let mut agent = Agent::new(&toolbox, &mut workbench, &searcher, options, on_event);
+                let call = ToolCall::new("ask_model", json!({"model": model, "prompt": prompt}));
+                Event::Asked(agent.call(&call).map(|_| ()))
+            }
+            Command::Tools(on) => {
+                let result = if on {
+                    // 模型列表可能变了：按当前的列表重建。
+                    toolbox = Toolbox::standard(&workbench);
+                    conversation.set_tools(Some(&toolbox))
+                } else {
+                    conversation.set_tools(None)
+                };
+                match result {
+                    Ok(()) => {
+                        let (used, capacity) = conversation.context();
+                        Event::Tools {
+                            on,
+                            used,
+                            capacity,
+                            message: if on {
+                                format!(
+                                    "工具：开（模型可以调用 {}），对话接着用。",
+                                    toolbox.names().join("、")
+                                )
+                            } else {
+                                "工具：关".into()
+                            },
+                        }
+                    }
+                    Err(error) => Event::Error(format!("没有改变工具的设置：{error}")),
+                }
             }
             Command::Reset => match conversation.reset() {
                 Ok(()) => cleared(&conversation, "已清空对话。"),
@@ -196,30 +299,42 @@ fn run(
     }
 }
 
-/// 生成一轮，逐段发出文字，最后返回 Done 或 Failed。
+/// 生成一轮，逐段发出文字与工具调用，最后返回 Done 或 Failed。
 fn generate(
     conversation: &mut Conversation,
+    (toolbox, workbench, searcher): (&Toolbox, &mut Workbench, &Searcher),
+    options: GenerationOptions,
     outbox: &Sender<Event>,
     stop: &AtomicBool,
-    run: impl FnOnce(
-        &mut Conversation,
-        &mut dyn FnMut(Delta<'_>) -> bool,
-    ) -> Result<Turn, crate::ChatError>,
+    run: impl FnOnce(&mut Conversation, &mut dyn Host) -> Result<Turn, crate::ChatError>,
 ) -> Event {
     stop.store(false, Ordering::SeqCst);
     let mut tokens = 0;
-    let mut on_delta = |delta: Delta<'_>| {
-        tokens += 1;
-        if !delta.text.is_empty() {
-            let _ = outbox.send(Event::Delta {
-                thinking: delta.thinking,
-                text: delta.text.to_string(),
-                tokens,
-            });
-        }
+    let on_event = |event: tools::Event<'_>| {
+        let _ = match event {
+            tools::Event::Delta(delta) => {
+                tokens += 1;
+                if delta.call || delta.text.is_empty() {
+                    Ok(())
+                } else {
+                    outbox.send(Event::Delta {
+                        thinking: delta.thinking,
+                        text: delta.text.to_string(),
+                        tokens,
+                    })
+                }
+            }
+            tools::Event::Call(call) => outbox.send(Event::ToolCall(call.summary())),
+            tools::Event::Output(text) if !text.is_empty() => {
+                outbox.send(Event::ToolOutput(text.to_string()))
+            }
+            tools::Event::Output(_) => Ok(()),
+            tools::Event::Result(_, result) => outbox.send(Event::ToolResult(result.clone())),
+        };
         !stop.load(Ordering::SeqCst)
     };
-    match run(conversation, &mut on_delta) {
+    let mut agent = Agent::new(toolbox, workbench, searcher, options, on_event);
+    match run(conversation, &mut agent) {
         Ok(turn) => {
             let (used, capacity) = conversation.context();
             Event::Done {

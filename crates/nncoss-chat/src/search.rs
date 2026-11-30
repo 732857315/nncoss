@@ -307,10 +307,9 @@ fn prefix(text: &str, limit: usize) -> &str {
         .map_or(text, |(index, _)| &text[..index])
 }
 
-/// 整理成放进提问的资料：每个来源一段（标题、网址、摘要或正文摘录），总长不超过 `budget` 个字符。
-pub fn build_context(query: &str, sources: &[Source], pages: &[String], budget: usize) -> String {
-    let mut context =
-        format!("以下是联网搜索“{query}”得到的资料（来自搜索引擎，可能不完整或有误）：\n");
+/// 各个来源的编号列表：每个来源一段（标题、网址、摘要或正文摘录），总长约 `budget` 个字符。
+pub fn listing(sources: &[Source], pages: &[String], budget: usize) -> String {
+    let mut text = String::new();
     let per_source = budget / sources.len().max(1);
     for (index, source) in sources.iter().enumerate() {
         let body = pages
@@ -319,7 +318,7 @@ pub fn build_context(query: &str, sources: &[Source], pages: &[String], budget: 
             .map(String::as_str)
             .unwrap_or(&source.snippet);
         let limit = per_source.saturating_sub(source.title.chars().count());
-        context.push_str(&format!(
+        text.push_str(&format!(
             "\n[{}] {}（{}）\n{}\n",
             index + 1,
             source.title,
@@ -327,8 +326,65 @@ pub fn build_context(query: &str, sources: &[Source], pages: &[String], budget: 
             prefix(body, limit.max(40))
         ));
     }
-    context.push_str("\n请参考这些资料回答下面的问题，用到资料时标出来源编号，如 [1]；资料与问题无关时照常回答。\n\n问题：");
-    context
+    text
+}
+
+/// 整理成放进提问的资料：来源列表在前，回答的要求在后，总长不超过 `budget` 个字符。
+pub fn build_context(query: &str, sources: &[Source], pages: &[String], budget: usize) -> String {
+    format!(
+        "以下是联网搜索“{query}”得到的资料（来自搜索引擎，可能不完整或有误）：\n{}\n\
+         请参考这些资料回答下面的问题，用到资料时标出来源编号，如 [1]；资料与问题无关时照常回答。\n\n问题：",
+        listing(sources, pages, budget)
+    )
+}
+
+/// 网址是否可以交给工具打开：只接受 http／https，不接受本机与局域网的地址
+/// （网页内容可能诱导模型去访问路由器等本地服务）。
+pub fn is_public_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(bracketed) = host.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || !host.contains(['.', ':'])
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                !(v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+            }
+            std::net::IpAddr::V6(v6) => {
+                let first = v6.segments()[0];
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (first & 0xfe00) == 0xfc00
+                    || (first & 0xffc0) == 0xfe80
+                    || v6.to_ipv4_mapped().is_some())
+            }
+        };
+    }
+    true
 }
 
 /// 怎样取网页。
@@ -493,25 +549,58 @@ impl Searcher {
         Err(format!("搜索失败（{}）", failures.join("；")))
     }
 
-    /// 搜索并取前 [`PAGES`] 个网页的正文，整理成资料。
-    pub fn ground(&self, query: &str) -> Result<Grounding, String> {
+    /// 搜索并取前 [`PAGES`] 个网页的正文：(截短的搜索词, 来源, 正文)。
+    pub fn gather(&self, query: &str) -> Result<(String, Vec<Source>, Vec<String>), String> {
         let query = prefix(query.trim(), 100).to_string();
         let sources = self.search(&query)?;
         let pages: Vec<String> = sources
             .iter()
             .take(PAGES)
             .map(|source| {
+                // 编号与来源一一对应：不打开的网页留空，用摘要。
+                if !is_public_url(&source.url) {
+                    return String::new();
+                }
                 self.get(&source.url)
                     .map(|html| page_text(&html))
                     .unwrap_or_default()
             })
             .collect();
+        Ok((query, sources, pages))
+    }
+
+    /// 搜索并取前 [`PAGES`] 个网页的正文，整理成资料。
+    pub fn ground(&self, query: &str) -> Result<Grounding, String> {
+        let (query, sources, pages) = self.gather(query)?;
         let context = build_context(&query, &sources, &pages, CONTEXT_CHARS);
         Ok(Grounding {
             query,
             sources,
             context,
         })
+    }
+
+    /// 打开一个网页，返回标题与正文（只接受公网的 http／https 网址）。
+    pub fn read(&self, url: &str) -> Result<(String, String), String> {
+        if !is_public_url(url) {
+            return Err("只能打开公网上的 http／https 网址".into());
+        }
+        let html = self.get(url)?;
+        let title = elements(&html, "<title", "</title>")
+            .first()
+            .map(|title| html_to_text(title))
+            .unwrap_or_default();
+        let mut text = page_text(&html);
+        if text.is_empty() {
+            // 没有像样的段落：取整页的文字。
+            let body = remove_blocks(
+                &remove_blocks(&html, "<script", "</script>"),
+                "<style",
+                "</style>",
+            );
+            text = html_to_text(&body);
+        }
+        Ok((title, text))
     }
 }
 
@@ -571,6 +660,36 @@ mod tests {
             page_text(page),
             "长城是中国古代的军事防御工程，修筑的历史可上溯到西周时期。\n明长城西起嘉峪关，东至虎山，全长约 8851.8 千米。"
         );
+    }
+
+    #[test]
+    fn only_public_web_addresses_can_be_opened() {
+        for url in [
+            "https://zh.wikipedia.org/wiki/长城",
+            "http://example.com:8080/a?b",
+            "https://8.8.8.8/",
+            "https://[2001:4860::8888]/",
+        ] {
+            assert!(is_public_url(url), "{url}");
+        }
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://localhost:8765/",
+            "http://127.0.0.1/",
+            "http://192.168.1.1/admin",
+            "http://10.0.0.8/",
+            "http://172.20.1.1/",
+            "http://169.254.169.254/latest",
+            "http://[::1]/",
+            "http://[fd00::1]/",
+            "http://router/",
+            "http://nas.local/",
+            "http://user@127.0.0.1/",
+            "https://",
+        ] {
+            assert!(!is_public_url(url), "{url}");
+        }
     }
 
     #[test]

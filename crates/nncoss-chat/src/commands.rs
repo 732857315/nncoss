@@ -19,6 +19,10 @@ pub enum Command {
     Think(Option<bool>),
     /// 联网搜索；None 为切换。
     Search(Option<bool>),
+    /// 工具（模型可以调用其他模型、搜索、打开网页、计算）；None 为切换。
+    Tools(Option<bool>),
+    /// 直接问另一个模型（不进入当前对话）：(模型, 问题)。
+    Ask(String, String),
     Stats(Option<bool>),
     /// None 为去掉系统提示。
     System(Option<String>),
@@ -38,6 +42,8 @@ pub const HELP: &str = "\
   /retry                重新生成上一轮的回复    /reset             清空对话
   /think [on|off]       切换思考模式            /system [文本]     换系统提示并清空对话
   /search [on|off]      联网搜索：提问前先用搜索引擎找资料，回答后列出来源
+  /tools [on|off]       工具：模型可以调用其他模型、联网搜索、打开网页与计算
+  /ask <模型> <问题>    直接问另一个模型（回答不进入当前对话）
   /set [项 值]          查看或修改采样设置（temperature、top-k、top-p、decode、seed）
   /save [文件]          保存对话为 Markdown     /info              当前的模型、上下文与设置
   /stats [on|off]       每轮后的统计            /help              显示命令
@@ -65,6 +71,13 @@ pub fn parse(line: &str) -> Option<Result<Command, String>> {
         "info" => Ok(Command::Info),
         "think" => switch(argument).map(Command::Think),
         "search" | "web" => switch(argument).map(Command::Search),
+        "tools" | "tool" => switch(argument).map(Command::Tools),
+        "ask" => match argument.split_once(char::is_whitespace) {
+            Some((model, question)) if !question.trim().is_empty() => {
+                Ok(Command::Ask(model.to_string(), question.trim().to_string()))
+            }
+            _ => Err("用法：/ask <模型> <问题>，例如 /ask qwen3-1.7b 写一首关于秋天的诗".into()),
+        },
         "stats" => switch(argument).map(Command::Stats),
         "system" => Ok(Command::System(optional(argument))),
         "models" => Ok(Command::Models),
@@ -179,6 +192,12 @@ mod tests {
         assert_eq!(parse("/think off"), Some(Ok(Command::Think(Some(false)))));
         assert_eq!(parse("/search on"), Some(Ok(Command::Search(Some(true)))));
         assert_eq!(parse("/web"), Some(Ok(Command::Search(None))));
+        assert_eq!(parse("/tools off"), Some(Ok(Command::Tools(Some(false)))));
+        assert_eq!(
+            parse("/ask qwen3-1.7b 写一首 诗"),
+            Some(Ok(Command::Ask("qwen3-1.7b".into(), "写一首 诗".into())))
+        );
+        assert!(matches!(parse("/ask qwen3-1.7b"), Some(Err(_))));
         assert!(matches!(parse("/think maybe"), Some(Err(_))));
         assert_eq!(parse("/system"), Some(Ok(Command::System(None))));
         assert_eq!(

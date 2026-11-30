@@ -85,7 +85,7 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
         unsafe { std::env::set_var("NNCOSS_THREADS", threads.to_string()) };
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let (commands, events) = worker::spawn(args.engine, args.system, Arc::clone(&stop));
+    let (commands, events) = worker::spawn(args.engine, args.system, args.tools, Arc::clone(&stop));
     let mut app = App::new(args.generation, commands, Arc::clone(&stop));
     app.search = args.search;
     let mut terminal = ratatui::init();

@@ -606,6 +606,8 @@ target/release/nncoss chat --gpu --think                     # GPU 上的 INT8 �
 | `/reset`、`/system [文本]` | 清空对话；换系统提示并清空对话 |
 | `/think [on\|off]` | 切换思考模式 |
 | `/search [on\|off]` | 联网搜索：提问前先找资料，回答后列出来源 |
+| `/tools [on\|off]` | 工具：模型可以调用其他模型、联网搜索、打开网页与计算（见[工具](#工具模型互相调用)） |
+| `/ask <模型> <问题>` | 直接问另一个模型，回答不进入当前对话 |
 | `/set [项 值]` | 查看或修改 temperature、top-k、top-p、decode、seed |
 | `/save [文件]` | 保存对话为 Markdown（默认 `tmp/conversations/`） |
 | `/info`、`/stats [on\|off]` | 当前的模型、上下文与设置；每轮后的统计 |
@@ -624,7 +626,7 @@ target/release/nncoss tui --gpu --think
 
 - 发送与输入：Enter 发送；Alt+Enter 或 Ctrl+J 换行；↑↓ 在输入中移动，在首行或末行时翻看输入历史。
 - 模型：F2 打开模型列表，↑↓ 选择、Enter 换模型，对话接着用；也可以输入上表的命令。
-- 联网：Ctrl+S 切换联网搜索，来源列在回答下方。
+- 联网与工具：Ctrl+S 切换联网搜索，来源列在回答下方；F3 切换工具，工具调用与结果显示在回答之前。
 - 生成与对话：Esc 停止生成；Ctrl+R 重新生成上一轮；Ctrl+L 清空对话；Ctrl+T 切换思考模式；Ctrl+O 展开或收起思考过程。
 - 翻看与退出：PgUp、PgDn 翻看对话；Ctrl+C 停止生成，空闲且输入为空时退出。
 
@@ -655,6 +657,46 @@ F1 显示全部按键。标题栏显示模型、设备与已用的上下文，�
 target/release/nncoss chat --search --prompt "2025年诺贝尔物理学奖颁给了谁？"
 ```
 
+#### 工具：模型互相调用
+
+打开工具后（`--tools`、`/tools on`、终端界面按 F3、网页勾选“工具”），模型在回答中可以调用工具，结果交回模型接着回答；一轮之内可以调用多次。
+
+- **内置工具**（`nncoss_chat::tools`）：
+
+  | 工具 | 作用 |
+  |---|---|
+  | `ask_model` | 把问题交给另一个本地模型（由工作台加载，与当前模型同在 CPU 或 GPU 上），返回它的回答；被调用的模型看不到当前对话 |
+  | `list_models` | 列出可以调用的本地模型 |
+  | `web_search` | 用搜索引擎搜索，返回前几条结果与网页摘录（同[联网搜索](#联网搜索)） |
+  | `open_page` | 打开公网上的 http／https 网页，返回标题与正文；不打开本机与局域网的地址 |
+  | `calculate` | 计算数学表达式：整数的加减乘、整除、取余、乘方与阶乘精确计算 |
+
+- **格式**：沿用 Qwen3 的聊天模板。工具的 JSON Schema 写在系统提示的 `# Tools` 一节，模型输出 `<tool_call>`，结果以 `<tool_response>` 交回。
+  - 调用与结果记在这一轮里，重新生成、换模型与重放历史时照样带上。
+  - 打开或关闭工具时按文字重放已有的对话，对话接着用。
+- **显示**：
+  - 命令行把调用写成 `⚙ 工具(参数)`，下面是结果的开头几行，或被调用模型的流式回答。
+  - 终端界面与网页把调用显示在回答之前，网页上可以展开查看完整结果。
+  - 统计中有调用次数与用时；生成速度不计 prefill 与执行工具的时间。
+- **稳健性**：
+  - 小模型漏写 `<tool_call>`、整个回答只是一个调用时照样执行。
+  - 同一轮里重复的调用不再执行。
+  - 一轮最多调用 5 次，之后让模型直接回答。
+  - 停止生成时，正在运行的工具（例如被调用的模型）也停下。
+- **扩展**：实现 `Tool`（名字、说明、参数的 JSON Schema 与执行）并加入 `Toolbox`；界面用 `Agent` 执行调用并接收事件。
+
+```bash
+target/release/nncoss chat --tools --prompt "帮我算一下 123456789 乘以 987654321"
+target/release/nncoss chat --tools --prompt "请调用 qwen3-1.7b-q4-ls 模型写一首关于秋天的四行短诗"
+target/release/nncoss chat --gpu --tools          # GPU 上被调用的模型也在 GPU 上运行
+```
+
+实测（Qwen3-0.6B Q4，CPU）：
+
+- 乘法题调用 `calculate`，得到精确的 121932631112635269。
+- 写诗交给 1.7B 模型：0.6B 调用 `ask_model`，转述 1.7B 写的诗，用时约 15 s。
+- “2025年诺贝尔物理学奖颁给了谁？”先调用 `web_search`，再答出三位获奖者。
+
 `tools/run_qwen3.py` 是直接输入文字的 Python 辅助宿主，复用 `nncoss-llm` 的原生动态库或 WASM 流式 ABI，不是独立语言绑定。`--target` 默认为 `wasm`，`--tokenizer` 默认为模型同目录的 `tokenizer.json`；不传 `--model` 时默认读取本地导出的 Qwen3-0.6B f32，因此使用已发布 Q4 应显式传入模型路径。
 
 ```bash
@@ -682,6 +724,7 @@ target/release/nncoss-web
 - **刷新不重发**：页面带序号，刷新后重新提交表单不会再发一次。
 - **换模型**：标题栏可以选本地的模型（`--gpu` 时只列 GPU 能运行的），每个会话可以用不同的模型，换模型后对话接着用。
 - **联网**：勾选“联网”时先搜索（见[联网搜索](#联网搜索)），回答下方列出来源链接。
+- **工具**：勾选“工具”时模型可以调用工具（见[工具](#工具模型互相调用)），每次调用是回答之前可以展开的一块，生成中展开、之后收起。
 
 模型在一个推理线程中运行，一次生成一个回复，其他会话排队。默认模型与 `nncoss-chat` 相同，Q4 优先、没有时用 f32；`--gpu` 在独立显卡上运行 INT8 或 f32 模型，GPU 上同时保留的对话不超过 3 个（每个对话占一份 KV Cache 显存），被释放的对话再发消息时按历史重放。其余参数与 `nncoss-chat` 相同，另有 `--host`、`--port`、`--mock`：
 
@@ -961,7 +1004,7 @@ nncoss/
 ├── crates/
 │   ├── nncoss-llm/         # f32／Q4 decoder-only 推理原型，WASM 与原生，C ABI
 │   ├── nncoss-cli/         # 统一命令 nncoss：chat、tui、web、models
-│   ├── nncoss-chat/        # 命令行、终端界面、对话引擎与模型工作台（CPU／GPU，流式输出）
+│   ├── nncoss-chat/        # 命令行、终端界面、对话引擎、模型工作台与工具（CPU／GPU，流式输出）
 │   ├── nncoss-web/         # 本地浏览器对话界面，原生后端
 │   ├── nncoss-knowledge/   # 外部知识库、检索与笔记，命令行 nncoss-know
 │   ├── nncoss-edit/        # 直接改写 .nncossllm 的权重与删层，命令行 nncoss-edit

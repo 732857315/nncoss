@@ -6,6 +6,9 @@
 //!
 //! 对话的 KV Cache 一直保留：每一轮只 prefill 新的部分（上一轮回复的结尾与这一轮的提问）。
 //! 生成出错时按文字重放整个对话，恢复到出错前的状态。
+//!
+//! 打开工具（[`Conversation::set_tools`]）后，[`Conversation::send_with`] 在一轮之内让模型调用
+//! 工具（其他模型、联网搜索、打开网页、计算，见 [`tools`]），结果交回模型接着回答。
 
 use std::fmt;
 use std::fs::File;
@@ -23,10 +26,12 @@ pub mod cli;
 pub mod commands;
 pub mod options;
 pub mod search;
+pub mod tools;
 pub mod tui;
 pub mod workbench;
 
 pub use search::{Grounding, Searcher, Source};
+pub use tools::{Agent, Host, Step, ToolCall, ToolUse, Toolbox};
 pub use workbench::{ModelInfo, Workbench};
 
 /// 默认模型：已导出的 Q4，否则 f32（CPU）；GPU 默认用 INT8，否则 f32。
@@ -177,6 +182,8 @@ struct Special {
     eos: Vec<u32>,
     think_start: Option<u32>,
     think_end: Option<u32>,
+    call_start: Option<u32>,
+    call_end: Option<u32>,
 }
 
 enum Backend {
@@ -258,6 +265,8 @@ impl Engine {
             eos,
             think_start: id("<think>"),
             think_end: id("</think>"),
+            call_start: id("<tool_call>"),
+            call_end: id("</tool_call>"),
         };
         let (backend, device_name) = match options.device {
             Device::Cpu => (Backend::Cpu(Arc::new(model)), "CPU".to_string()),
@@ -322,8 +331,12 @@ impl Engine {
             engine: Arc::clone(self),
             session: self.new_session()?,
             system: system.map(str::to_string),
+            tools: None,
+            tool_names: Vec::new(),
             turns: Vec::new(),
-            open: false,
+            pending: String::new(),
+            #[cfg(test)]
+            script: Default::default(),
         })
     }
 
@@ -379,14 +392,22 @@ pub struct Stats {
     pub generated_tokens: usize,
     /// 从发送到第一个 token。
     pub first_token: Duration,
-    /// 从发送到生成结束。
+    /// 从发送到生成结束（含执行工具的时间）。
     pub total: Duration,
+    /// 执行工具用的时间。
+    pub tool_time: Duration,
+    /// 各段 prefill 到第一个 token 的时间之和（调用工具后，结果也要 prefill）。
+    pub prefill_time: Duration,
 }
 
 impl Stats {
-    /// 第一个 token 之后的生成速度（tokens/s）；不到两个 token 时为 None。
+    /// 生成速度（tokens/s）：不计 prefill 与执行工具的时间；不到两个 token 时为 None。
     pub fn decode_rate(&self) -> Option<f64> {
-        let seconds = (self.total - self.first_token).as_secs_f64();
+        let seconds = self
+            .total
+            .saturating_sub(self.prefill_time.max(self.first_token))
+            .saturating_sub(self.tool_time)
+            .as_secs_f64();
         (self.generated_tokens > 1 && seconds > 0.0)
             .then(|| (self.generated_tokens - 1) as f64 / seconds)
     }
@@ -406,19 +427,27 @@ pub enum Finish {
 #[derive(Clone, Debug)]
 pub struct Turn {
     pub user: String,
-    /// 思考的内容（没有思考时为空）。
+    /// 最后的思考（没有思考时为空）；调用工具之前的思考在 `steps` 里。
     pub thinking: String,
+    /// 最后的回答。
     pub reply: String,
     pub stats: Stats,
     pub finish: Finish,
     /// 这一轮放进提问的参考资料（联网搜索；没有时为默认值）。
     pub grounding: Grounding,
+    /// 回答之前调用工具的各步（没有调用时为空）。
+    pub steps: Vec<Step>,
 }
 
 impl Turn {
     /// 实际发给模型的提问：参考资料在前，问题在后。
     pub fn prompt(&self) -> String {
         format!("{}{}", self.grounding.context, self.user)
+    }
+
+    /// 这一轮调用工具的次数。
+    pub fn tool_calls(&self) -> usize {
+        self.steps.iter().map(|step| step.uses.len()).sum()
     }
 }
 
@@ -427,16 +456,48 @@ impl Turn {
 pub struct Delta<'a> {
     /// 属于思考还是回答。
     pub thinking: bool,
+    /// 工具调用的原文（`<tool_call>…</tool_call>`；只在打开工具时标出），界面通常不显示。
+    pub call: bool,
     pub text: &'a str,
+}
+
+/// 只处理文字的回调（不执行工具）。
+struct Plain<F>(F);
+
+impl<F: FnMut(Delta<'_>) -> bool> Host for Plain<F> {
+    fn delta(&mut self, delta: Delta<'_>) -> bool {
+        (self.0)(delta)
+    }
+
+    fn call(&mut self, _call: &ToolCall) -> Result<String, String> {
+        Err("tools are not available here".into())
+    }
+}
+
+/// 生成的一段（一轮中调用工具前后各是一段）。
+struct Output {
+    thinking: String,
+    reply: String,
+    prompt_tokens: usize,
+    generated: usize,
+    first_token: Option<Duration>,
+    finish: Finish,
 }
 
 pub struct Conversation {
     engine: Arc<Engine>,
     session: Backed,
     system: Option<String>,
+    /// 系统提示中工具的一节（打开工具时）与各个工具的名字。
+    tools: Option<String>,
+    tool_names: Vec<String>,
     turns: Vec<Turn>,
-    /// 上一轮的回复还没以 <|im_end|> 结束（下一轮开头补上）。
-    open: bool,
+    /// 已经算在各轮里、还没写进 KV Cache 的文字（下一轮开头先 prefill）：通常是上一轮回复
+    /// 结尾的 <|im_end|>。
+    pending: String,
+    /// 测试用：依次代替模型生成的回答。
+    #[cfg(test)]
+    script: std::collections::VecDeque<String>,
 }
 
 impl Conversation {
@@ -468,13 +529,22 @@ impl Conversation {
         options: &GenerationOptions,
         on_delta: impl FnMut(Delta<'_>) -> bool,
     ) -> Result<&Turn, ChatError> {
+        self.retry_with(options, &mut Plain(on_delta))
+    }
+
+    /// 同 [`Self::retry`]，打开工具时可以调用工具（见 [`Self::send_with`]）。
+    pub fn retry_with(
+        &mut self,
+        options: &GenerationOptions,
+        host: &mut dyn Host,
+    ) -> Result<&Turn, ChatError> {
         let last = self.turns.pop().ok_or(ChatError::NoTurns)?;
         if let Err(error) = self.rebuild() {
             self.turns.push(last);
             return Err(error);
         }
         let grounding = last.grounding.clone();
-        self.send_grounded(&last.user, grounding, options, on_delta)
+        self.send_with(&last.user, grounding, options, host)
     }
 
     /// 对话的 Markdown 文本（保存用）。
@@ -485,6 +555,22 @@ impl Conversation {
         }
         for turn in &self.turns {
             text.push_str(&format!("\n## 你\n\n{}\n\n## 助手\n\n", turn.user));
+            for step in &turn.steps {
+                let visible = step.visible_text();
+                if !visible.is_empty() {
+                    text.push_str(&format!("{visible}\n\n"));
+                }
+                for item in &step.uses {
+                    text.push_str(&format!(
+                        "调用工具 `{}`：\n\n",
+                        item.call.summary().replace('`', "'")
+                    ));
+                    for line in tools::truncate(&item.response(), 800).lines() {
+                        text.push_str(&format!("> {line}\n"));
+                    }
+                    text.push('\n');
+                }
+            }
             if !turn.thinking.is_empty() {
                 for line in turn.thinking.lines() {
                     text.push_str(&format!("> {line}\n"));
@@ -521,12 +607,44 @@ impl Conversation {
         (self.session.position(), capacity)
     }
 
-    /// 清空对话（保留系统提示）。
+    /// 清空对话（保留系统提示与工具）。
     pub fn reset(&mut self) -> Result<(), ChatError> {
         self.session = self.engine.new_session()?;
         self.turns.clear();
-        self.open = false;
+        self.pending.clear();
         Ok(())
+    }
+
+    /// 打开（给出工具箱）或关闭工具。工具写在系统提示里，所以按文字重放已有的各轮；
+    /// 重放失败（例如超出上下文）时保持原样并返回错误。
+    pub fn set_tools(&mut self, toolbox: Option<&Toolbox>) -> Result<(), ChatError> {
+        let toolbox = toolbox.filter(|toolbox| !toolbox.is_empty());
+        self.tool_names = toolbox.map(Toolbox::names).unwrap_or_default();
+        let tools = toolbox.map(Toolbox::prompt);
+        if tools == self.tools {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut self.tools, tools);
+        if let Err(error) = self.rebuild() {
+            self.tools = previous;
+            self.rebuild()?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn tools_enabled(&self) -> bool {
+        self.tools.is_some()
+    }
+
+    /// 系统消息的内容：系统提示与工具一节。
+    fn system_block(&self) -> Option<String> {
+        match (&self.system, &self.tools) {
+            (None, None) => None,
+            (Some(system), None) => Some(system.clone()),
+            (None, Some(tools)) => Some(tools.clone()),
+            (Some(system), Some(tools)) => Some(format!("{system}\n\n{tools}")),
+        }
     }
 
     /// 换成给定的各轮（例如之前为省内存释放的对话）：新建会话，按文字重放系统提示与这些轮。
@@ -565,16 +683,26 @@ impl Conversation {
         options: &GenerationOptions,
         on_delta: impl FnMut(Delta<'_>) -> bool,
     ) -> Result<&Turn, ChatError> {
-        let engine = Arc::clone(&self.engine);
+        self.send_with(user, grounding, options, &mut Plain(on_delta))
+    }
+
+    /// 发送并生成回复；打开工具时，模型每输出一次工具调用就由 `host` 执行，结果交回模型
+    /// 接着生成，直到模型不再调用工具（最多 [`tools::MAX_STEPS`] 次）。文字经 `host.delta`
+    /// 流式输出，返回 false 时停止。
+    pub fn send_with(
+        &mut self,
+        user: &str,
+        grounding: Grounding,
+        options: &GenerationOptions,
+        host: &mut dyn Host,
+    ) -> Result<&Turn, ChatError> {
         let mut text = String::new();
         if self.session.position() == 0 {
-            if let Some(system) = &self.system {
+            if let Some(system) = self.system_block() {
                 text.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
             }
         }
-        if self.open {
-            text.push_str("<|im_end|>\n");
-        }
+        text.push_str(&self.pending);
         text.push_str(&format!(
             "<|im_start|>user\n{}{user}<|im_end|>\n<|im_start|>assistant\n",
             grounding.context
@@ -582,20 +710,162 @@ impl Conversation {
         if !options.thinking {
             text.push_str(NO_THINKING);
         }
-        let prompt = engine.encode(&text)?;
+        let started = Instant::now();
+        let mut steps: Vec<Step> = Vec::new();
+        let mut stats = Stats::default();
+        let mut first_token = None;
+        // 下一轮开头补上的文字：回复结尾的 <|im_end|>；调用工具后被打断时，还有没写进 KV Cache
+        // 的工具结果与空的回答（与按文字重放的一样）。
+        let mut pending = "<|im_end|>\n".to_string();
+        let interrupted = |text: &str| {
+            let mut pending = text.to_string();
+            if options.thinking {
+                pending.push_str(NO_THINKING);
+            }
+            pending.push_str("<|im_end|>\n");
+            pending
+        };
+        let (thinking, reply, finish) = loop {
+            let budget = match options.max_new_tokens {
+                0 => 0,
+                cap if stats.generated_tokens >= cap => {
+                    pending = interrupted(&text);
+                    break (String::new(), String::new(), Finish::Length);
+                }
+                cap => cap - stats.generated_tokens,
+            };
+            let seed = options
+                .seed
+                .wrapping_add(self.turns.len() as u64)
+                .wrapping_add((steps.len() as u64) << 32);
+            let step_started = started.elapsed();
+            let output = match self.generate(&text, options, budget, seed, host, started) {
+                Ok(output) => output,
+                // 调用工具后上下文用满：这一轮到此为止。
+                Err(ChatError::ContextFull { .. }) if !steps.is_empty() => {
+                    pending = interrupted(&text);
+                    break (String::new(), String::new(), Finish::Length);
+                }
+                Err(error) => return Err(error),
+            };
+            stats.prompt_tokens += output.prompt_tokens;
+            stats.generated_tokens += output.generated;
+            if let Some(first) = output.first_token {
+                stats.prefill_time += first.saturating_sub(step_started);
+            }
+            first_token = first_token.or(output.first_token);
+            let calls = if self.tools.is_some()
+                && output.finish == Finish::Done
+                && steps.len() <= tools::MAX_STEPS
+            {
+                let mut calls = tools::parse_calls(&output.reply);
+                if calls.is_empty() {
+                    // 漏写了 <tool_call>：整个回答只是对某个工具的调用时也执行。
+                    calls.extend(
+                        tools::bare_call(&output.reply)
+                            .filter(|call| self.tool_names.contains(&call.name)),
+                    );
+                }
+                calls
+            } else {
+                Vec::new()
+            };
+            if calls.is_empty() {
+                break (output.thinking, output.reply, output.finish);
+            }
+            let tools_started = Instant::now();
+            let mut uses: Vec<ToolUse> = Vec::new();
+            for call in calls {
+                let repeated = steps
+                    .iter()
+                    .flat_map(|step| &step.uses)
+                    .chain(&uses)
+                    .any(|done| {
+                        done.call.name == call.name && done.call.arguments == call.arguments
+                    });
+                let result = if steps.len() == tools::MAX_STEPS || repeated {
+                    let result = Err(if steps.len() == tools::MAX_STEPS {
+                        tools::LIMIT.to_string()
+                    } else {
+                        tools::REPEATED.to_string()
+                    });
+                    host.skipped(&call, &result);
+                    result
+                } else {
+                    host.call(&call)
+                };
+                uses.push(ToolUse { call, result });
+                if host.stopped() {
+                    break;
+                }
+            }
+            stats.tool_time += tools_started.elapsed();
+            text = format!(
+                "<|im_end|>\n{}<|im_start|>assistant\n",
+                tools::responses_text(&uses)
+            );
+            if !options.thinking {
+                text.push_str(NO_THINKING);
+            }
+            steps.push(Step {
+                thinking: output.thinking,
+                text: output.reply,
+                uses,
+            });
+            if host.stopped() {
+                pending = interrupted(&text);
+                break (String::new(), String::new(), Finish::Stopped);
+            }
+        };
+        let total = started.elapsed();
+        self.pending = pending;
+        self.turns.push(Turn {
+            user: user.to_string(),
+            thinking,
+            reply,
+            stats: Stats {
+                first_token: first_token.unwrap_or(total),
+                total,
+                ..stats
+            },
+            finish,
+            grounding,
+            steps,
+        });
+        Ok(self.turns.last().expect("刚加入"))
+    }
+
+    /// prefill `text` 并生成一段，最多 `budget` 个 token（0 为不限）。
+    fn generate(
+        &mut self,
+        text: &str,
+        options: &GenerationOptions,
+        budget: usize,
+        seed: u64,
+        host: &mut dyn Host,
+        started: Instant,
+    ) -> Result<Output, ChatError> {
+        let engine = Arc::clone(&self.engine);
+        let prompt = engine.encode(text)?;
         let (used, capacity) = self.context();
         // 给回复结尾的 <|im_end|> 与换行留两个位置。
         let room = capacity.saturating_sub(used + prompt.len() + 2);
         if room == 0 {
             return Err(ChatError::ContextFull { used, capacity });
         }
-        let limit = match options.max_new_tokens {
+        let limit = match budget {
             0 => room,
             cap => cap.min(room),
         };
-        let seed = options.seed.wrapping_add(self.turns.len() as u64);
-        let mut stream = Stream::new(&engine, on_delta);
-        let started = Instant::now();
+        #[cfg(test)]
+        if let Some(reply) = self.script.pop_front() {
+            return self.scripted(&prompt, &reply, host, started);
+        }
+        let mut stream = Stream::new(
+            &engine,
+            |delta: Delta<'_>| host.delta(delta),
+            self.tools.is_some(),
+        );
         let generated = match &mut self.session {
             Backed::Cpu(session) => session
                 .set_sampler(options.sampling, seed)
@@ -618,16 +888,23 @@ impl Conversation {
                     )
                 }),
         };
-        let generated = match generated {
-            Ok(generated) => generated,
+        let finished = generated
+            .map_err(ChatError::Generation)
+            .and_then(|generated| {
+                stream
+                    .finish()
+                    .map(|(thinking, reply, first_token, stopped)| {
+                        (generated, thinking, reply, first_token, stopped)
+                    })
+            });
+        let (generated, thinking, reply, first_token, stopped) = match finished {
+            Ok(finished) => finished,
             Err(error) => {
                 // 会话里可能留下了这一轮的一部分：按文字重放到这一轮之前。
                 self.rebuild()?;
-                return Err(ChatError::Generation(error));
+                return Err(error);
             }
         };
-        let total = started.elapsed();
-        let (thinking, reply, first_token, stopped) = stream.finish()?;
         let finish = if stopped {
             Finish::Stopped
         } else if generated.len() == limit {
@@ -635,28 +912,57 @@ impl Conversation {
         } else {
             Finish::Done
         };
-        self.open = true;
-        self.turns.push(Turn {
-            user: user.to_string(),
+        Ok(Output {
             thinking,
             reply,
-            stats: Stats {
-                prompt_tokens: prompt.len(),
-                generated_tokens: generated.len(),
-                first_token: first_token.unwrap_or(total),
-                total,
-            },
+            prompt_tokens: prompt.len(),
+            generated: generated.len(),
+            first_token,
             finish,
-            grounding,
+        })
+    }
+
+    /// 测试用：把给定的回答当作模型生成的（写进 KV Cache，经 `host` 输出）。
+    #[cfg(test)]
+    fn scripted(
+        &mut self,
+        prompt: &[u32],
+        reply: &str,
+        host: &mut dyn Host,
+        started: Instant,
+    ) -> Result<Output, ChatError> {
+        let tokens = self.engine.encode(reply)?;
+        let mut all = prompt.to_vec();
+        all.extend_from_slice(&tokens);
+        match &mut self.session {
+            Backed::Cpu(session) => session.prefill(&all).map_err(|error| error.to_string()),
+            Backed::Gpu(session, _) => session.prefill(&all).map_err(|error| error.to_string()),
+        }
+        .map_err(ChatError::Generation)?;
+        let stopped = !host.delta(Delta {
+            thinking: false,
+            call: reply.contains("<tool_call>"),
+            text: reply,
         });
-        Ok(self.turns.last().expect("刚加入"))
+        Ok(Output {
+            thinking: String::new(),
+            reply: reply.to_string(),
+            prompt_tokens: prompt.len(),
+            generated: tokens.len(),
+            first_token: Some(started.elapsed()),
+            finish: if stopped {
+                Finish::Stopped
+            } else {
+                Finish::Done
+            },
+        })
     }
 
     /// 新建会话，按文字重放系统提示与已有的各轮。
     fn rebuild(&mut self) -> Result<(), ChatError> {
         self.session = self.engine.new_session()?;
-        self.open = false;
-        let text = history_text(self.system.as_deref(), &self.turns);
+        self.pending.clear();
+        let text = history_text(self.system_block().as_deref(), &self.turns);
         if text.is_empty() {
             return Ok(());
         }
@@ -669,26 +975,32 @@ impl Conversation {
     }
 }
 
-/// 对话的完整文字（每一轮都以 <|im_end|> 结束）。
+/// 对话的完整文字（每一轮都以 <|im_end|> 结束）：调用工具的各步是 assistant 消息加上
+/// 交回结果的 user 消息，与 Qwen3 的聊天模板相同。
 fn history_text(system: Option<&str>, turns: &[Turn]) -> String {
     let mut text = String::new();
     if let Some(system) = system {
         text.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
     }
     for turn in turns {
-        text.push_str(&format!(
-            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-            turn.prompt()
-        ));
-        if turn.thinking.is_empty() {
-            text.push_str(NO_THINKING);
-        } else {
-            text.push_str(&format!("<think>\n{}\n</think>\n\n", turn.thinking));
+        text.push_str(&format!("<|im_start|>user\n{}<|im_end|>\n", turn.prompt()));
+        for step in &turn.steps {
+            text.push_str(&assistant_text(&step.thinking, &step.text));
+            text.push_str(&tools::responses_text(&step.uses));
         }
-        text.push_str(&turn.reply);
-        text.push_str("<|im_end|>\n");
+        text.push_str(&assistant_text(&turn.thinking, &turn.reply));
     }
     text
+}
+
+/// 一条 assistant 消息（没有思考时是空的思考块，同不思考时的开头）。
+fn assistant_text(thinking: &str, text: &str) -> String {
+    let think = if thinking.is_empty() {
+        NO_THINKING.to_string()
+    } else {
+        format!("<think>\n{thinking}\n</think>\n\n")
+    };
+    format!("<|im_start|>assistant\n{think}{text}<|im_end|>\n")
 }
 
 /// GPU 上的生成：每个 token 先回调再写入 KV Cache；停止时这个 token 也已写入。
@@ -721,6 +1033,9 @@ fn generate_gpu(
 /// 把生成的 token 分成思考与回答两段，各自增量解码成文字。
 struct Stream<'e, F> {
     engine: &'e Engine,
+    /// 标出工具调用的原文（打开工具时）。
+    tools: bool,
+    in_call: bool,
     thinking: bool,
     think: Detokenizer,
     answer: Detokenizer,
@@ -731,9 +1046,11 @@ struct Stream<'e, F> {
 }
 
 impl<'e, F: FnMut(Delta<'_>) -> bool> Stream<'e, F> {
-    fn new(engine: &'e Engine, on_delta: F) -> Self {
+    fn new(engine: &'e Engine, on_delta: F, tools: bool) -> Self {
         Self {
             engine,
+            tools,
+            in_call: false,
             thinking: false,
             think: Detokenizer::default(),
             answer: Detokenizer::default(),
@@ -767,8 +1084,16 @@ impl<'e, F: FnMut(Delta<'_>) -> bool> Stream<'e, F> {
             }
         };
         let thinking = self.thinking || Some(token) == special.think_end;
+        if self.tools && !thinking && Some(token) == special.call_start {
+            self.in_call = true;
+        }
+        let call = self.in_call;
+        if Some(token) == special.call_end {
+            self.in_call = false;
+        }
         if !(self.on_delta)(Delta {
             thinking,
+            call,
             text: &text,
         }) {
             self.stopped = true;
@@ -790,6 +1115,7 @@ impl<'e, F: FnMut(Delta<'_>) -> bool> Stream<'e, F> {
             if !rest.is_empty() {
                 (self.on_delta)(Delta {
                     thinking,
+                    call: !thinking && self.in_call,
                     text: &rest,
                 });
             }

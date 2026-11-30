@@ -404,6 +404,7 @@ fn search_sources_are_listed_as_safe_links() {
             ],
             context: "资料：".into(),
         },
+        steps: Vec::new(),
     };
     let html = page::turn(&turn);
     assert!(html.contains(
@@ -415,4 +416,64 @@ fn search_sources_are_listed_as_safe_links() {
     assert!(!html.contains("资料："));
     assert!(page::searched(&Ok(3)).contains("找到 3 条资料"));
     assert!(page::searched(&Err("<失败>".into())).contains("&lt;失败&gt;"));
+}
+
+#[test]
+fn tool_calls_stream_as_blocks_and_stay_in_the_history() {
+    let app = app();
+    let reply = call(
+        &app,
+        "POST",
+        "/chat",
+        None,
+        "serial=0&prompt=6%E4%B9%987&tools=on",
+    );
+    let body = &reply.body;
+    // 模拟后端调用一次计算：生成中展开，结果在块里，之后是回答。
+    let block = "<details class=\"tool\" open><summary>⚙ calculate(expression=&quot;6*7&quot;)</summary>\
+                 <div class=\"tool-output\">6*7 = 42</div></details>";
+    assert!(body.contains(block), "{body}");
+    assert!(body.find(block).unwrap() < body.find("MOCK_REPLY:6乘7").unwrap());
+    assert!(body.contains("name=\"tools\" checked"));
+    assert!(body.contains("调用工具 1 次"));
+    // 历史中收起，选项保持勾选。
+    let page = call(&app, "GET", "/", reply.session().as_deref(), "");
+    assert!(page.body.contains(
+        "<details class=\"tool\"><summary>⚙ calculate(expression=&quot;6*7&quot;)</summary>"
+    ));
+    assert!(page.body.contains("name=\"tools\" checked"));
+    // 不勾选时没有工具调用。
+    let plain = call(&app, "POST", "/chat", None, "serial=0&prompt=hi");
+    assert!(!plain.body.contains("class=\"tool\""));
+    assert!(plain.body.contains("name=\"tools\">工具"));
+}
+
+#[test]
+fn streaming_closes_steps_and_tool_blocks_in_order() {
+    let (mut streaming, start) = Streaming::start();
+    let mut html = start;
+    html.push_str(&streaming.delta(true, "想"));
+    html.push_str(&streaming.delta(false, "我来**算**一下"));
+    html.push_str(&streaming.tool_call("ask_model(model=\"<m>\")"));
+    html.push_str(&streaming.tool_output("回答"));
+    html.push_str(&streaming.tool_result(&Ok("回答".into())));
+    html.push_str(&streaming.tool_call("open_page(url=\"x\")"));
+    html.push_str(&streaming.tool_result(&Err("<坏>".into())));
+    html.push_str(&streaming.delta(false, "最后"));
+    assert_eq!(
+        html,
+        "<section class=\"message assistant\"><div class=\"who\">助手</div>\
+         <details class=\"thinking\" open><summary>思考过程</summary><div class=\"thought\">想</div></details>\
+         <div class=\"body\"><div class=\"live\">我来**算**一下</div><div class=\"rendered\"><p>我来<strong>算</strong>一下</p></div></div>\
+         <details class=\"tool\" open><summary>⚙ ask_model(model=&quot;&lt;m&gt;&quot;)</summary><div class=\"tool-output\">回答</div></details>\
+         <details class=\"tool\" open><summary>⚙ open_page(url=&quot;x&quot;)</summary><div class=\"tool-output\">\
+         <span class=\"error\">出错：&lt;坏&gt;</span></div></details>\
+         <div class=\"body\"><div class=\"live\">最后"
+    );
+    // 停在工具运行中时也关好各个元素。
+    let (mut streaming, _) = Streaming::start();
+    let partial = streaming.tool_call("echo()") + &streaming.fail("已停止");
+    assert!(partial.ends_with(
+        "</div></details><p class=\"error\">已停止</p></section>\n<div id=\"done\"></div>\n"
+    ));
 }

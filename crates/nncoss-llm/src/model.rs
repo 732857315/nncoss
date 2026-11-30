@@ -796,10 +796,307 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// 一个解码层的 f32 权重（行主序），供 [`write_f32_model`] 写出。
+pub struct F32Layer<'a> {
+    pub attn_norm: &'a [f32],
+    pub q: &'a [f32],
+    pub k: &'a [f32],
+    pub v: &'a [f32],
+    pub q_bias: Option<&'a [f32]>,
+    pub k_bias: Option<&'a [f32]>,
+    pub v_bias: Option<&'a [f32]>,
+    pub q_norm: Option<&'a [f32]>,
+    pub k_norm: Option<&'a [f32]>,
+    pub o: &'a [f32],
+    pub ffn_norm: &'a [f32],
+    pub gate: &'a [f32],
+    pub up: &'a [f32],
+    pub down: &'a [f32],
+}
+
+/// 写出模型时矩阵的存储方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritePrecision {
+    F32,
+    /// 全部矩阵（投影、嵌入与 LM Head）为 INT8，32 个元素一块，与 GGUF 的 Q8_0 相同；
+    /// 文件约为 f32 的 28%，CPU 与 GPU 都能运行。
+    Int8,
+}
+
+/// 写出 f32 的 `.nncossllm` 模型，见 [`write_model`]。
+pub fn write_f32_model(
+    config: &Config,
+    embedding: &[f32],
+    layers: &[F32Layer<'_>],
+    final_norm: &[f32],
+    lm_head: Option<&[f32]>,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    write_model(
+        config,
+        embedding,
+        layers,
+        final_norm,
+        lm_head,
+        WritePrecision::F32,
+        out,
+    )
+}
+
+/// 写出 `.nncossllm` 模型（例如训练后的权重）：给的是 f32 权重，按 `precision` 存储。`config`
+/// 中的量化标志不使用；`lm_head` 为 None 时与嵌入共享。各个张量的长度须与 `config` 一致。
+pub fn write_model(
+    config: &Config,
+    embedding: &[f32],
+    layers: &[F32Layer<'_>],
+    final_norm: &[f32],
+    lm_head: Option<&[f32]>,
+    precision: WritePrecision,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    let invalid =
+        |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, message.to_string());
+    let (vocab, hidden, inner) = (
+        config.vocab_size,
+        config.hidden_size,
+        config.intermediate_size,
+    );
+    let (q_dim, kv_dim, head_dim) = (config.q_dim(), config.kv_dim(), config.head_dim);
+    config
+        .validate()
+        .map_err(|error| invalid(&error.to_string()))?;
+    if layers.len() != config.layer_count {
+        return Err(invalid("层数与 config 不一致"));
+    }
+    let check = |values: &[f32], length: usize, name: &str| {
+        if values.len() == length {
+            Ok(())
+        } else {
+            Err(invalid(&format!(
+                "{name} 有 {} 个值，应为 {length}",
+                values.len()
+            )))
+        }
+    };
+    let optional = |values: Option<&[f32]>, wanted: bool, length: usize, name: &str| match values {
+        Some(values) if wanted => check(values, length, name),
+        None if !wanted => Ok(()),
+        _ => Err(invalid(&format!("{name} 与 config 的标志不一致"))),
+    };
+    check(embedding, vocab * hidden, "嵌入")?;
+    check(final_norm, hidden, "最后的归一化")?;
+    optional(lm_head, !config.tied_embeddings, vocab * hidden, "LM Head")?;
+    for layer in layers {
+        check(layer.attn_norm, hidden, "attn_norm")?;
+        check(layer.q, q_dim * hidden, "q")?;
+        check(layer.k, kv_dim * hidden, "k")?;
+        check(layer.v, kv_dim * hidden, "v")?;
+        optional(layer.q_bias, config.qkv_bias, q_dim, "q_bias")?;
+        optional(layer.k_bias, config.qkv_bias, kv_dim, "k_bias")?;
+        optional(layer.v_bias, config.qkv_bias, kv_dim, "v_bias")?;
+        optional(layer.q_norm, config.qk_norm, head_dim, "q_norm")?;
+        optional(layer.k_norm, config.qk_norm, head_dim, "k_norm")?;
+        check(layer.o, hidden * q_dim, "o")?;
+        check(layer.ffn_norm, hidden, "ffn_norm")?;
+        check(layer.gate, inner * hidden, "gate")?;
+        check(layer.up, inner * hidden, "up")?;
+        check(layer.down, hidden * inner, "down")?;
+    }
+    let int8 = precision == WritePrecision::Int8;
+    let flags = if config.tied_embeddings {
+        FLAG_TIED_EMBEDDINGS
+    } else {
+        0
+    } | if config.qkv_bias { FLAG_QKV_BIAS } else { 0 }
+        | if config.qk_norm { FLAG_QK_NORM } else { 0 }
+        | if int8 {
+            FLAG_INT8_WEIGHTS | FLAG_INT8_BLOCK32 | FLAG_INT8_EMBEDDINGS
+        } else {
+            0
+        };
+    let mut header = Vec::with_capacity(HEADER_LENGTH);
+    header.extend_from_slice(MODEL_MAGIC);
+    for value in [
+        MODEL_FORMAT_VERSION,
+        MODEL_ARCHITECTURE,
+        vocab as u32,
+        hidden as u32,
+        inner as u32,
+        config.layer_count as u32,
+        config.head_count as u32,
+        config.kv_head_count as u32,
+        head_dim as u32,
+        config.max_context as u32,
+        flags,
+        config.rope_mode as u32,
+    ] {
+        header.extend_from_slice(&value.to_le_bytes());
+    }
+    header.extend_from_slice(&config.norm_eps.to_le_bytes());
+    header.extend_from_slice(&config.rope_theta.to_le_bytes());
+    debug_assert_eq!(header.len(), HEADER_LENGTH);
+    out.write_all(&header)?;
+    // 矩阵：INT8 时按块量化后写出。
+    let matrix = |out: &mut dyn std::io::Write,
+                  values: &[f32],
+                  rows: usize,
+                  columns: usize|
+     -> std::io::Result<()> {
+        if int8 {
+            out.write_all(&crate::q8::encode(values, rows, columns, 32))
+        } else {
+            write_vector(out, values)
+        }
+    };
+    matrix(out, embedding, vocab, hidden)?;
+    for layer in layers {
+        write_vector(out, layer.attn_norm)?;
+        matrix(out, layer.q, q_dim, hidden)?;
+        matrix(out, layer.k, kv_dim, hidden)?;
+        matrix(out, layer.v, kv_dim, hidden)?;
+        for bias in [layer.q_bias, layer.k_bias, layer.v_bias]
+            .into_iter()
+            .flatten()
+        {
+            write_vector(out, bias)?;
+        }
+        for norm in [layer.q_norm, layer.k_norm].into_iter().flatten() {
+            write_vector(out, norm)?;
+        }
+        matrix(out, layer.o, hidden, q_dim)?;
+        write_vector(out, layer.ffn_norm)?;
+        matrix(out, layer.gate, inner, hidden)?;
+        matrix(out, layer.up, inner, hidden)?;
+        matrix(out, layer.down, hidden, inner)?;
+    }
+    write_vector(out, final_norm)?;
+    if let Some(head) = lm_head {
+        matrix(out, head, vocab, hidden)?;
+    }
+    Ok(())
+}
+
+/// 写出 f32 值（小端），按块转换，不另占一份整个张量大小的内存。
+fn write_vector(out: &mut dyn std::io::Write, values: &[f32]) -> std::io::Result<()> {
+    let mut buffer = Vec::with_capacity(values.len().min(1 << 18) * VALUE_LENGTH);
+    for chunk in values.chunks(1 << 18) {
+        buffer.clear();
+        for value in chunk {
+            buffer.extend_from_slice(&value.to_le_bytes());
+        }
+        out.write_all(&buffer)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_utils::{tiny_model, tiny_model_bytes};
+
+    #[test]
+    fn f32_models_are_written_back_byte_for_byte() {
+        let bytes = tiny_model_bytes();
+        let model = Model::from_bytes(&bytes).unwrap();
+        let config = model.config().clone();
+        let embedding = model.embedding().to_f32();
+        let head = (!config.tied_embeddings).then(|| model.lm_head().to_f32());
+        let layers: Vec<_> = (0..config.layer_count)
+            .map(|index| {
+                let layer = model.layer(index);
+                (
+                    layer.attn_norm.to_vec(),
+                    [
+                        layer.q, layer.k, layer.v, layer.o, layer.gate, layer.up, layer.down,
+                    ]
+                    .map(|view| view.to_f32()),
+                    [
+                        layer.q_bias,
+                        layer.k_bias,
+                        layer.v_bias,
+                        layer.q_norm,
+                        layer.k_norm,
+                    ]
+                    .map(|values| values.map(<[f32]>::to_vec)),
+                    layer.ffn_norm.to_vec(),
+                )
+            })
+            .collect();
+        let views: Vec<F32Layer<'_>> = layers
+            .iter()
+            .map(
+                |(attn_norm, [q, k, v, o, gate, up, down], extra, ffn_norm)| F32Layer {
+                    attn_norm,
+                    q,
+                    k,
+                    v,
+                    q_bias: extra[0].as_deref(),
+                    k_bias: extra[1].as_deref(),
+                    v_bias: extra[2].as_deref(),
+                    q_norm: extra[3].as_deref(),
+                    k_norm: extra[4].as_deref(),
+                    o,
+                    ffn_norm,
+                    gate,
+                    up,
+                    down,
+                },
+            )
+            .collect();
+        let mut written = Vec::new();
+        write_f32_model(
+            &config,
+            &embedding,
+            &views,
+            model.final_norm(),
+            head.as_deref(),
+            &mut written,
+        )
+        .unwrap();
+        assert_eq!(written, bytes);
+        // INT8：读回的值与原值相差不超过每块最大值的 1/254。
+        let mut int8 = Vec::new();
+        write_model(
+            &config,
+            &embedding,
+            &views,
+            model.final_norm(),
+            head.as_deref(),
+            WritePrecision::Int8,
+            &mut int8,
+        )
+        .unwrap();
+        let quantized = Model::from_bytes(&int8).unwrap();
+        assert!(quantized.config().int8 && quantized.config().int8_embeddings);
+        assert_eq!(quantized.config().int8_block, 32);
+        let (original, restored) = (
+            model.layer(0).gate.to_f32(),
+            quantized.layer(0).gate.to_f32(),
+        );
+        let peak = original
+            .iter()
+            .fold(0.0f32, |peak, value| peak.max(value.abs()));
+        let error = original
+            .iter()
+            .zip(&restored)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(error <= peak / 254.0 + 1e-7, "{error} {peak}");
+        assert_eq!(quantized.final_norm(), model.final_norm());
+        // 长度不对时报错。
+        let mut sink = Vec::new();
+        assert!(
+            write_f32_model(
+                &config,
+                &embedding[1..],
+                &views,
+                model.final_norm(),
+                head.as_deref(),
+                &mut sink
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn loads_valid_model() {

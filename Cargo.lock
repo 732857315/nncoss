@@ -816,6 +816,7 @@ name = "nncoss-cli"
 version = "0.1.0"
 dependencies = [
  "nncoss-chat",
+ "nncoss-train",
  "nncoss-web",
 ]
 
@@ -858,6 +859,17 @@ dependencies = [
 [[package]]
 name = "nncoss-llm"
 version = "0.1.0"
+
+[[package]]
+name = "nncoss-train"
+version = "0.1.0"
+dependencies = [
+ "ctrlc",
+ "nncoss-llm",
+ "rayon",
+ "serde_json",
+ "tokenizers",
+]
 
 [[package]]
 name = "nncoss-web"

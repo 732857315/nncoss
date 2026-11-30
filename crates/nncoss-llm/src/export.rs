@@ -1,4 +1,4 @@
-//! 只读访问已加载模型的权重，供 GPU 等其他后端使用。
+//! 只读访问已加载模型的权重，供 GPU、训练等其他后端使用；[`write_f32_model`] 写出 f32 模型。
 //!
 //! 后端拿到的数值与 CPU 推理使用的完全相同：INT8 矩阵按文件中的行主序布局还原（CPU 内部把它
 //! 改排成 8 行一组的面板），bf16 与 f32 直接借用。RoPE 表与 CPU 用同一函数计算。
@@ -7,6 +7,7 @@
 use crate::cache::KvPrecision;
 use crate::math::Bf16;
 use crate::model::{Config, LayerWeights, Model};
+pub use crate::model::{F32Layer, WritePrecision, write_f32_model, write_model};
 use crate::ops::{rope_frequencies, rope_table as cpu_rope_table};
 use crate::q4::Weight;
 use crate::q8::Q8Matrix;
@@ -17,6 +18,20 @@ pub struct TensorView<'a> {
     pub rows: usize,
     pub columns: usize,
     pub data: Tensor<'a>,
+    weight: &'a Weight,
+}
+
+impl TensorView<'_> {
+    /// 还原成 f32（行主序）：f32 照抄，bf16 精确扩展，INT8 与 Q4 按块还原，与 CPU 推理用的值相同。
+    pub fn to_f32(&self) -> Vec<f32> {
+        let mut output = vec![0.0; self.rows * self.columns];
+        if self.columns > 0 {
+            for (row, values) in output.chunks_exact_mut(self.columns).enumerate() {
+                self.weight.row_into(row, values);
+            }
+        }
+        output
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +78,7 @@ fn view(weight: &Weight, rows: usize, columns: usize) -> TensorView<'_> {
         rows,
         columns,
         data,
+        weight,
     }
 }
 

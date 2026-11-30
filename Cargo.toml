@@ -9,6 +9,7 @@ members = [
     "crates/nncoss-gpu",
     "crates/nncoss-chat",
     "crates/nncoss-cli",
+    "crates/nncoss-train",
 ]
 resolver = "3"
 

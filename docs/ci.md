@@ -1,6 +1,6 @@
 # CI/CD 验收
 
-当前仓库包含设计文档、`nncoss-llm` 早期原型，以及基于它的 `nncoss-chat`（对话引擎、命令行与终端界面）、`nncoss-cli`（统一命令 `nncoss`）、`nncoss-web`、`nncoss-knowledge` 与 `nncoss-edit`，验收由 [CI 工作流](../.github/workflows/ci.yml)中的 `docs-acceptance`、`llm-acceptance` 与 `gpu-acceptance` 检查完成。工作流在推送和 PR 更新时运行，不按修改路径跳过检查。
+当前仓库包含设计文档、`nncoss-llm` 早期原型，以及基于它的 `nncoss-chat`（对话引擎、命令行与终端界面）、`nncoss-cli`（统一命令 `nncoss`）、`nncoss-train`（训练）、`nncoss-web`、`nncoss-knowledge` 与 `nncoss-edit`，验收由 [CI 工作流](../.github/workflows/ci.yml)中的 `docs-acceptance`、`llm-acceptance` 与 `gpu-acceptance` 检查完成。工作流在推送和 PR 更新时运行，不按修改路径跳过检查。
 
 ## 文档检查
 
@@ -20,11 +20,18 @@
 `llm-acceptance` 执行以下检查：
 
 - `cargo fmt --all --check`。
-- `cargo clippy -p nncoss-llm -p nncoss-web -p nncoss-knowledge -p nncoss-edit -p nncoss-chat -p nncoss-cli --all-targets -- -D warnings`。
+- `cargo clippy -p nncoss-llm -p nncoss-web -p nncoss-knowledge -p nncoss-edit -p nncoss-chat -p nncoss-cli -p nncoss-train --all-targets -- -D warnings`。
 - 在 debug 与 release 下执行 `cargo test -p nncoss-llm`，覆盖模型解析与非法头字段、分块加载在各特性组合、每个二分切点、每个截断长度与各错误路径上同整块加载的一致性、手算 RoPE 与 GQA 头映射、采样、KV Cache 扩容失败与回退、prefill／decode 失败后的状态保持，以及多层 GQA 模型各特性组合上的增量解码与无缓存参考前向对拍；int8 KV Cache 的按行缩放与扩容、注意力在 f32／f16／int8 三种缓存上与标量参考逐位一致、Hadamard 旋转的正交性，以及 int8 缓存下的 logits 与参考前向的偏差；输入通道稀疏化的按列副本在全保留时与稠密 Q4 内核一致、丢弃通道时等于把这些输入置零后的稠密结果，标量与 AVX2 路径一致，拼接矩阵与多任务分行正确，会话中全保留时与稠密 decode 一致、各部分可单独启用，非 Q4 模型与非法比例被拒绝，并验证 release 的原生 ABI panic 映射、分配错误回归和测试模型与已提交夹具逐字节一致。
 - 执行 `cargo test -p nncoss-web`，覆盖表单解码、HTML 转义、Cookie、mock 对话历史和重置。
 - 执行 `cargo test -p nncoss-knowledge`，覆盖中英文检索分词与 BM25 排序、段落导入与笔记持久化、笔记去重与依据检查、工具调用解析（含 LaTeX 反斜杠的容错）、Qwen 工具模板、资料写进提问的提示格式、追问把握的选项概率归一化和网页正文提取，不加载模型、不访问网络。
 - 执行 `cargo test -p nncoss-chat` 与 `cargo test -p nncoss-cli`：对话引擎的流式输出、停止、多轮的 KV Cache、上下文上限、换模型与重放、重新生成；模型列表与查找；共用的命令与参数；终端界面的输入框、排版、按键与选模型（在 `TestBackend` 上绘制）。GPU 的对比在没有 Vulkan 时跳过，在 `gpu-acceptance` 中运行。
+- 执行 `cargo test -p nncoss-train`（用合成模型，不需要下载）：
+  - 矩阵乘的各种转置与形状与朴素乘法一致；
+  - 训练的前向与推理的 logits 逐位置一致；
+  - 全参数与 LoRA 的每个张量的梯度与数值差分一致，LoRA 并入前后输出相同；
+  - 小模型能记住训练的序列，LoRA 训练降低损失且不改原模型；
+  - 写出的模型能被加载器读回，量化模型能还原成 f32；
+  - 对话数据只学助手的回答；分批不超过行数上限；AdamW、裁剪与学习率计划；命令行参数检查。
 - 执行 `cargo test -p nncoss-edit`，覆盖 f32 与 Q4 模型上按神经元、KV 头和 Norm 元素的缩放、删除整层后其余张量逐字节保留、越界与非法改动的拒绝，以及改动后模型仍能被加载器正确加载。
 - 使用 `python3 -m unittest discover -s tools -p "test_*.py"` 验证导出器拒绝不支持的 bias，并检查 QKV bias 与 QK norm 的跨层一致性。
 - 分别构建原生与 `wasm32-unknown-unknown` 发布产物，并构建 `nncoss-web` 原生发布产物。

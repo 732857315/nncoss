@@ -740,6 +740,53 @@ target/release/nncoss-web --model /path/to/model.nncossllm --tokenizer /path/to/
 python3 tools/check_web_ui.py
 ```
 
+### 训练与微调（nncoss-train）
+
+`crates/nncoss-train` 在 CPU 上训练 nncoss-llm 能运行的模型，前向与反向都用 Rust 实现；`nncoss train` 是它的命令。
+
+- **训练方式**：
+  - 从头训练：`--init tiny|small|base`。Qwen3 结构，随机初始化，训练全部参数；词表取自分词器。
+  - 全参数微调：`--model … --method full`，在已有模型上继续训练或做后训练。
+  - LoRA：`--model …`（默认方式）。冻结原模型，只训练加在 q、k、v、o、gate、up、down 上的低秩适配器，保存时并入权重。
+- **原模型**：f32、bf16、INT8 与 Q4 都可以，统一还原成 f32 训练。`--model` 可以写名字的一部分，分词器的找法与对话相同。
+- **数据**：
+  - `.txt` 纯文本：每个 token 都学，切成 `--length` 个 token 的片段。
+  - `.jsonl` 对话：每行 `{"messages": [...]}`、`{"prompt": …, "response": …}`（也认 Alpaca 的 instruction／input／output）或 `{"text": …}`。
+  - 对话数据按 `nncoss chat` 用的 Qwen3 模板拼好，只学助手的回答。
+- **计算**：
+  - 前向与推理是同一套计算：RMSNorm、Q/K 归一化、同一张 RoPE 表、分组查询注意力、SwiGLU。
+  - 反向逐个算子手写，注意力的概率在反向时重新计算。
+  - 矩阵乘打包成面板后用 AVX2/FMA 的 6×16 微内核，在 i7-9750H 上约 200 GFLOPS。
+  - 优化器是 AdamW，加梯度裁剪；学习率先升温，再余弦下降。
+  - 一批样本按 `--rows` 分成几次前向，梯度累加，以控制内存。
+- **输出**：
+  - 默认写到 `model/<名字>/<名字>.nncossllm`，旁边放分词器与 `train.json`（设置与每步的损失）。`nncoss models` 与对话中的 `/model` 直接可用。
+  - `--save int8` 写成全部矩阵 Q8_0 的 INT8 模型，约为 f32 的 28%，CPU 与 GPU 都能运行；原模型是量化的时默认如此。
+  - 训练中按 Ctrl-C，做完这一步后保存。
+- **验证**（`cargo test -p nncoss-train`，用合成模型，不需要下载）：
+  - 训练的前向与推理的 logits 逐位置相差小于 2×10⁻⁴。
+  - 全参数与 LoRA 的梯度与数值差分一致：105 个随机方向，中位相对误差 1×10⁻⁴。
+  - LoRA 并入前后输出相同；小模型能记住训练的序列；写出的模型能读回。
+
+```bash
+cargo build --release -p nncoss-cli
+# LoRA 微调：让 Qwen3-0.6B 记住新的身份（示例数据在 crates/nncoss-train/examples/）
+target/release/nncoss train --model qwen3-0.6b-q4 --data crates/nncoss-train/examples/identity.jsonl \
+    --eval crates/nncoss-train/examples/identity.jsonl --steps 40 --lr 5e-4
+target/release/nncoss chat --model qwen3-0.6b-q4-lora --prompt "你是谁？"
+# 从头训练一个小模型（纯文本）
+target/release/nncoss train --init tiny --data corpus.txt --length 256 --steps 1000
+```
+
+实测（i7-9750H，12 线程）：
+
+- **LoRA 微调**：
+  - 上面的 LoRA 例子：Qwen3-0.6B Q4，32 条对话（含一般问答），40 步，用时 4 分 17 秒，约 60 token/s；训练数据上的损失从 4.06 降到 0.004。
+  - 输出 671 MB 的 INT8 模型，CPU 与 GPU 上都回答“我是吻灵枢（nncoss）助手……”，没见过的问法也一样；一般问题照常回答。
+- **从头训练**：tiny（42M 参数，大部分是 15 万词的嵌入）在 README 文本上约 450 token/s，40 步后损失从 12.0 降到 6.4。
+
+GPU 训练、断点续训与更快的反向是后续工作。
+
 ### 基准
 
 `bench` 示例生成确定性的合成 decoder（tiny、small 两档，绑定 LM Head、带 QKV bias），测量模型加载、prefill 与贪心 decode 的中位耗时；WASM 脚本复用同一模型文件与 token 序列，两端输出的 `greedy_checksum` 应一致：
@@ -1003,7 +1050,8 @@ nncoss/
 ├── Cargo.toml              # workspace
 ├── crates/
 │   ├── nncoss-llm/         # f32／Q4 decoder-only 推理原型，WASM 与原生，C ABI
-│   ├── nncoss-cli/         # 统一命令 nncoss：chat、tui、web、models
+│   ├── nncoss-cli/         # 统一命令 nncoss：chat、tui、web、train、models
+│   ├── nncoss-train/       # 训练：从头训练、全参数微调与 LoRA（CPU，Rust 实现的前向与反向）
 │   ├── nncoss-chat/        # 命令行、终端界面、对话引擎、模型工作台与工具（CPU／GPU，流式输出）
 │   ├── nncoss-web/         # 本地浏览器对话界面，原生后端
 │   ├── nncoss-knowledge/   # 外部知识库、检索与笔记，命令行 nncoss-know

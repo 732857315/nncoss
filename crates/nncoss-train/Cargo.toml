@@ -1,0 +1,21 @@
+[package]
+name = "nncoss-train"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "在 CPU 上训练 nncoss-llm 的模型：从头训练、全参数微调与 LoRA（Rust 实现的前向与反向）"
+
+[lib]
+name = "nncoss_train"
+path = "src/lib.rs"
+
+[dependencies]
+ctrlc = "3.4"
+nncoss-llm = { path = "../nncoss-llm" }
+rayon = "1"
+serde_json = "1"
+tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }
+
+[dev-dependencies]
+nncoss-llm = { path = "../nncoss-llm", features = ["synthetic"] }

@@ -485,35 +485,35 @@ impl Activation8 {
 
 #[cfg(any(test, feature = "synthetic"))]
 pub(crate) mod test_support {
-    use super::*;
+    pub(crate) use super::encode;
+}
 
-    /// 与 ncnn 的 minmax 分块量化和 llama.cpp 的 Q8_0 相同：每块 absmax / 127 为还原系数，
-    /// 码四舍五入并限制在 ±127。
-    pub(crate) fn encode(values: &[f32], rows: usize, columns: usize, block: usize) -> Vec<u8> {
-        let blocks = blocks(columns, block);
-        let mut descales = Vec::with_capacity(rows * blocks * SCALE_BYTES);
-        let mut codes = vec![0_u8; rows * blocks * block];
-        for row in 0..rows {
-            let row_values = &values[row * columns..(row + 1) * columns];
-            for index in 0..blocks {
-                let end = ((index + 1) * block).min(columns);
-                let part = &row_values[index * block..end];
-                let peak = part
-                    .iter()
-                    .fold(0.0_f32, |peak, value| peak.max(value.abs()));
-                let descale = peak / 127.0;
-                descales.extend_from_slice(&descale.to_le_bytes());
-                if peak > 0.0 {
-                    for (offset, value) in part.iter().enumerate() {
-                        let code = (value / descale).round().clamp(-127.0, 127.0) as i8;
-                        codes[(row * blocks + index) * block + offset] = code as u8;
-                    }
+/// 量化成文件中的字节布局（见 [`matrix_bytes`]）。与 ncnn 的 minmax 分块量化和 llama.cpp 的
+/// Q8_0 相同：每块 absmax / 127 为还原系数，码四舍五入并限制在 ±127。
+pub(crate) fn encode(values: &[f32], rows: usize, columns: usize, block: usize) -> Vec<u8> {
+    let blocks = blocks(columns, block);
+    let mut descales = Vec::with_capacity(rows * blocks * SCALE_BYTES);
+    let mut codes = vec![0_u8; rows * blocks * block];
+    for row in 0..rows {
+        let row_values = &values[row * columns..(row + 1) * columns];
+        for index in 0..blocks {
+            let end = ((index + 1) * block).min(columns);
+            let part = &row_values[index * block..end];
+            let peak = part
+                .iter()
+                .fold(0.0_f32, |peak, value| peak.max(value.abs()));
+            let descale = peak / 127.0;
+            descales.extend_from_slice(&descale.to_le_bytes());
+            if peak > 0.0 {
+                for (offset, value) in part.iter().enumerate() {
+                    let code = (value / descale).round().clamp(-127.0, 127.0) as i8;
+                    codes[(row * blocks + index) * block + offset] = code as u8;
                 }
             }
         }
-        descales.extend_from_slice(&codes);
-        descales
     }
+    descales.extend_from_slice(&codes);
+    descales
 }
 
 #[cfg(test)]

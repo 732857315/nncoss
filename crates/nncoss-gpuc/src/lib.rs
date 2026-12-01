@@ -14,6 +14,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+mod rounding;
+
+pub use rounding::correct_rounding;
+
 /// SPIR-V 目标三元组：Vulkan 1.3 计算着色器。
 pub const TRIPLE: &str = "spirv-unknown-vulkan1.3-compute";
 

@@ -156,6 +156,31 @@ fn cpu_f32_to_f16(value: f32) -> u16 {
 #[test]
 fn device_math_matches_the_cpu_bit_for_bit() {
     let Some(gpu) = gpu() else { return };
+    check_device_math(&gpu);
+}
+
+/// 设备的除法或开方不是正确舍入时用的整数修正：在任何设备上都强制启用，并让设备的近似值再偏
+/// 几个 ULP，结果都必须与 CPU 相同。
+#[test]
+fn corrected_division_and_square_root_match_the_cpu_bit_for_bit() {
+    let Some(mut gpu) = gpu() else { return };
+    for offset in [0, 2, -2] {
+        eprintln!("近似值偏移 {offset} ULP");
+        gpu.force_corrected_rounding(offset);
+        check_device_math(&gpu);
+    }
+}
+
+#[test]
+fn approximate_precision_changes_no_kernel() {
+    if gpu().is_none() {
+        return;
+    }
+    let gpu = Gpu::with_precision(Preference::Discrete, Precision::Approximate).unwrap();
+    assert!(!gpu.exact() && !gpu.corrects_rounding());
+}
+
+fn check_device_math(gpu: &Gpu) {
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut next = || {
         state ^= state << 13;

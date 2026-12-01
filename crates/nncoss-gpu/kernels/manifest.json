@@ -158,7 +158,7 @@
     "crates/nncoss-gpu-kernels/src/math.rs": "1f90f30c2148a2a113c713c08ab8bea0e0c4753c7b9c0d122ce2386493831024",
     "crates/nncoss-gpu-kernels/src/prefill.rs": "c0d0a8daff46da38feff930eb2a0d98bcbfbd1a1a186ba2688a21274d8530d5d",
     "crates/nncoss-gpu-kernels/src/probe.rs": "95f930025988279bdf0f7f8070148a5d259de72a99bb8ae54e74576e13892efb",
-    "crates/nncoss-gpuc/src/lib.rs": "437e27f5bbe36eb4851d9d378b3a19deb822214cab596d555613bc801a5a36e1",
+    "crates/nncoss-gpuc/src/lib.rs": "e0a2b8946325316d9fb274419c54b67b1ac4eb9b578db1d63a9b90c1c1f4fd7d",
     "crates/nncoss-gpu/kernels/vector_add.spv": "64f51fe07a262b586f7bdf2d347e0e4ed2ddc0f808c26aa2ee7a15b23ffcfbae",
     "crates/nncoss-gpu/kernels/q8_matvec_f32.spv": "34c0e6d9ed324aff97d87224b28623a3f01870f983244f989595b38c10deee96",
     "crates/nncoss-gpu/kernels/probe_math.spv": "7eb19ad802da2a6ad13bcc5220895474cc3dfe67b697867e9062502e6eb22d34",

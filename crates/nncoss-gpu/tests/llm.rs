@@ -140,6 +140,27 @@ fn wide_heads_with_f32_embeddings_and_bf16_head() {
     compare(&gpu, spec, weights, 30);
 }
 
+/// 除法与开方换成整数修正的实现之后，整个模型仍与 CPU 相同：NVIDIA、Intel 等设备走这条路，
+/// 这里在任何设备上都强制启用。INT8 与 f32、decode 与 prefill 覆盖全部有除法或开方的内核。
+#[test]
+fn corrected_rounding_matches_the_cpu_bit_for_bit() {
+    let Some(mut gpu) = gpu() else { return };
+    gpu.force_corrected_rounding(0);
+    let spec = SyntheticSpec {
+        max_context: 80,
+        ..BASE
+    };
+    let int8 = |block, embeddings| SyntheticWeights::Int8 { block, embeddings };
+    for weights in [
+        int8(64, SyntheticEmbeddings::Bf16),
+        int8(32, SyntheticEmbeddings::Int8),
+        SyntheticWeights::F32,
+    ] {
+        compare(&gpu, spec, weights, 20);
+        compare_prefill(&gpu, spec, weights, 70);
+    }
+}
+
 #[test]
 fn unsupported_models_are_rejected() {
     let Some(gpu) = gpu() else { return };

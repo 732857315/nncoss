@@ -2,7 +2,7 @@
 
 nncoss 的 GPU 推理原型。内核用普通 Rust 编写，经 rustc、`nncoss-gpuc` 与 LLVM 23 的 SPIR-V 后端编译成 Vulkan 计算着色器，由 `nncoss-gpu` 通过 Vulkan 调度；macOS 上经 MoltenVK 转成 Metal 运行。
 
-`GpuModel`／`GpuSession` 在 GPU 上运行 nncoss-llm 的 INT8 与 f32 模型（prefill 与 decode），**logits 与 CPU 推理逐位相同**。只针对 AMD Radeon Pro 555X 优化与验证，其他 GPU、驱动与平台见[已验证的范围](#已验证的范围)。
+`GpuModel`／`GpuSession` 在 GPU 上运行 nncoss-llm 的 INT8 与 f32 模型（prefill 与 decode），**logits 与 CPU 推理逐位相同**。只针对 AMD Radeon Pro 555X 优化；在 555X 与 Windows 上的 RTX 4060 Laptop、Iris Xe 上验证，范围见[已验证的范围](#已验证的范围)。
 
 ## 组成
 
@@ -186,7 +186,18 @@ f32 模型（2026-11-29，交替运行两轮，第二轮倒序，机器负载 2.
 
 f32 模型上 555X 的 prefill 约为 6 核 CPU 的 1.8 倍，decode 约 2 倍；相对单核 CPU，prefill 6–7 倍，decode 3–4 倍。Qwen3-0.6B f32 每个 token 读约 2.4 GB 权重，GPU decode 约 63 GB/s（显存带宽约 81 GB/s），CPU 约 30 GB/s。与 INT8 模型不同，这里每个矩阵有 8–25 MB，调度的固定开销与读不满带宽的影响都小得多，接近两者带宽之比。
 
-Windows 上的 NVIDIA 与 Intel 显卡（#21 中的 RTX 4060 Laptop 与 Iris Xe）：除法与开方的修正只在上面的模拟条件下验证过，尚未在这些设备上实测。Windows 默认在一次提交超过 2 秒时重置显卡（TDR），集成显卡的大批 prefill 可能触发。
+Windows 上的 NVIDIA 与 Intel 显卡（#21 中的机器，i7-13700H，提交 92330b4；两块显卡都启用了 NoContraction 与除法、开方的修正，MNN-Pocket-0.3B，3 轮取中位数，CPU 为此前另测的 8 线程 `bench`，单位 tokens/s）：
+
+| 设备（驱动） | 模型 | prefill（256） | decode（64） | 与 CPU 逐位不同 |
+|---|---|---:|---:|---:|
+| RTX 4060 Laptop（32.0.16.1078） | Q8_0 | 2769.9 | 274.2 | 0 / 65 |
+| RTX 4060 Laptop | f32 | 1640.6 | 132.7 | 0 / 65 |
+| Iris Xe（31.0.101.4255） | Q8_0 | 450.4 | 65.7 | 0 / 65 |
+| Iris Xe | f32 | 434.6 | 39.1 | 0 / 65 |
+| CPU，8 线程 | Q8_0 | 281.2 | 40.8 | — |
+| CPU，8 线程 | f32 | 255.0 | 21.3 | — |
+
+两块显卡与 macOS 上的 555X 生成的 token 相同（`greedy_checksum` 一致，另核对了 16 个 token 的 prompt 与 16 步 decode）。`nncoss-gpu` 的 16 个测试在 RTX 4060 上全部通过；测试只选独显，Iris Xe 只核对了上面两个真实模型，没有测 64 元素一块的 INT8 与 bf16 嵌入。Windows 默认在一次提交超过 2 秒时重置显卡（TDR），这次没有发生，更大的模型或更慢的集成显卡仍可能触发。
 
 Intel UHD Graphics 630：256 个 token 的一批 prefill 触发 macOS 的 GPU 超时（`kIOAccelCommandBufferCallbackErrorTimeout`），不在支持范围内。
 

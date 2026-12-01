@@ -161,6 +161,31 @@ fn corrected_rounding_matches_the_cpu_bit_for_bit() {
     }
 }
 
+/// 用整数点积指令的 INT8 内核与 CPU 相同：设备没有硬件加速时默认不用，这里在任何支持的设备上都打开。
+#[test]
+fn integer_dot_kernels_match_the_cpu_bit_for_bit() {
+    let Some(mut gpu) = gpu() else { return };
+    if !gpu.set_integer_dot(true) {
+        eprintln!("跳过：设备不支持整数点积");
+        return;
+    }
+    let int8 = |block, embeddings| SyntheticWeights::Int8 { block, embeddings };
+    // 共享的 INT8 嵌入用作 LM Head（matvec_loaded）；块长 64 的 bf16 嵌入跨过一个注意力段。
+    let spec = SyntheticSpec {
+        tied: true,
+        qkv_bias: true,
+        ..BASE
+    };
+    for block in [64, 32] {
+        compare(&gpu, spec, int8(block, SyntheticEmbeddings::Int8), 20);
+        compare_prefill(&gpu, spec, int8(block, SyntheticEmbeddings::Int8), 70);
+        compare_prefill(&gpu, BASE, int8(block, SyntheticEmbeddings::Bf16), 290);
+    }
+    // 与除法、开方的修正同时使用。
+    gpu.force_corrected_rounding(0);
+    compare_prefill(&gpu, BASE, int8(32, SyntheticEmbeddings::Int8), 70);
+}
+
 #[test]
 fn unsupported_models_are_rejected() {
     let Some(gpu) = gpu() else { return };

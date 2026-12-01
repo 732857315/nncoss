@@ -1028,7 +1028,7 @@ nncoss migrate resnet50.safetensors --model resnet50 \
 | 嵌入式及其他平台 | 兼容的 WASM 运行环境，或 LLVM 目标与平台适配 | 按内存、操作系统服务与指令集裁剪能力 | 设备端计算 |
 | 支持的原生 GPU | 宿主程序 + 编译后的设备内核 + 驱动适配 | Vulkan 设备（SPIR-V，已有内核原型）、OpenCL 设备（SPIR-V）、NVIDIA（NVPTX）、AMD（AMDGPU） | 加速训练与推理 |
 
-> 浏览器共享内存多线程路径依赖 `SharedArrayBuffer` 与跨源隔离（COOP / COEP），并需相应 WASM 线程构建；另提供单线程产物。INT8 模型的 Vulkan 推理已在 macOS（MoltenVK）的 AMD Radeon Pro 555X 上验证，见 [GPU](docs/gpu.md)；Apple 芯片的 GPU 与浏览器 WebGPU 尚未验证，初期使用 CPU 路径。
+> 浏览器共享内存多线程路径依赖 `SharedArrayBuffer` 与跨源隔离（COOP / COEP），并需相应 WASM 线程构建；另提供单线程产物。INT8 与 f32 模型的 Vulkan 推理已在 macOS（MoltenVK）的 AMD Radeon Pro 555X 与 Windows 的 RTX 4060 Laptop、Iris Xe 上验证，见 [GPU](docs/gpu.md)；Apple 芯片的 GPU 与浏览器 WebGPU 尚未验证，初期使用 CPU 路径。
 
 ## 设计原则
 

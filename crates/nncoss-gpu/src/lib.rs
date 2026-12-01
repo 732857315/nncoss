@@ -82,6 +82,20 @@ kernels! {
     DENSE_GEMM = "dense_gemm", 256, 5;
     DENSE_GEMM_ADD = "dense_gemm_add", 256, 5;
     DENSE_GEMM_SWIGLU = "dense_gemm_swiglu", 256, 5;
+    MATVEC_NORM_DOT = "matvec_norm_dot", 256, 8;
+    MATVEC_NORM32_DOT = "matvec_norm32_dot", 256, 8;
+    MATVEC_NORM_SWIGLU_DOT = "matvec_norm_swiglu_dot", 256, 8;
+    MATVEC_NORM_SWIGLU32_DOT = "matvec_norm_swiglu32_dot", 256, 8;
+    MATVEC_QUANTIZE_ADD_DOT = "matvec_quantize_add_dot", 256, 8;
+    MATVEC_QUANTIZE_ADD32_DOT = "matvec_quantize_add32_dot", 256, 8;
+    MATVEC_MERGE_ADD_DOT = "matvec_merge_add_dot", 256, 8;
+    MATVEC_MERGE_ADD32_DOT = "matvec_merge_add32_dot", 256, 8;
+    MATVEC_LOADED_DOT = "matvec_loaded_dot", 256, 8;
+    MATVEC_LOADED32_DOT = "matvec_loaded32_dot", 256, 8;
+    GEMM64_DOT = "gemm64_dot", 64, 8;
+    GEMM64_ADD_DOT = "gemm64_add_dot", 64, 8;
+    GEMM32_DOT = "gemm32_dot", 64, 8;
+    GEMM32_ADD_DOT = "gemm32_add_dot", 64, 8;
 }
 
 #[derive(Debug)]

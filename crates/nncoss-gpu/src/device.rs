@@ -129,6 +129,22 @@ pub struct Gpu {
     rounding: Option<i32>,
     /// 作了上面的改写之后，各种运算与 CPU 逐位相同。
     bit_exact: bool,
+    /// 设备支持打包的 4×8 位整数点积（创建设备时已打开）。
+    dot_supported: bool,
+    /// INT8 内核用整数点积指令的版本：默认在设备有硬件加速时使用，Intel 的设备支持就使用。
+    dot: bool,
+}
+
+/// 缓冲区放在哪种内存里。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    /// 显存。
+    Device,
+    /// 主机写、GPU 读。
+    Upload,
+    /// GPU 写、主机读：尽量用带 CPU 缓存的内存，没有时与 Upload 相同。独立显卡上不带缓存的
+    /// 主机可见内存写得快，但 CPU 逐字读很慢。
+    Readback,
 }
 
 /// [`Gpu::probe`] 的结果：各类运算是否与 CPU 逐位相同。
@@ -313,7 +329,7 @@ impl Recorder<'_> {
             self.device
                 .cmd_dispatch(self.command, groups[0], groups[1], groups[2]);
             if self.barriers {
-                self.barrier();
+                self.barrier(Access::COMPUTE, Access::COMPUTE);
             }
         }
         self.dispatches += 1;
@@ -348,6 +364,7 @@ impl Recorder<'_> {
         bytes: usize,
     ) {
         assert!(source_offset + bytes <= source.bytes && target_offset + bytes <= target.bytes);
+        self.barrier(Access::COMPUTE, Access::TRANSFER);
         unsafe {
             self.device.cmd_copy_buffer(
                 self.command,
@@ -358,34 +375,78 @@ impl Recorder<'_> {
                     .dst_offset(target_offset as u64)
                     .size(bytes as u64)],
             );
-            self.barrier();
         }
+        self.barrier(Access::TRANSFER, Access::COMPUTE.and(Access::TRANSFER));
     }
 
-    fn barrier(&self) {
-        let barrier = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(
-                vk::AccessFlags::SHADER_READ
-                    | vk::AccessFlags::SHADER_WRITE
-                    | vk::AccessFlags::TRANSFER_READ
-                    | vk::AccessFlags::HOST_READ,
-            );
-        unsafe {
-            self.device.cmd_pipeline_barrier(
-                self.command,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER
-                    | vk::PipelineStageFlags::TRANSFER
-                    | vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &[barrier],
-                &[],
-                &[],
-            );
+    fn barrier(&self, before: Access, after: Access) {
+        barrier(self.device, self.command, before, after);
+    }
+}
+
+/// 内存屏障：`before` 的写入对 `after` 的读写可见。调度之间只同步计算阶段，复制与主机访问
+/// 只在用到的地方同步，驱动不必每次都刷新主机可见的缓存。
+fn barrier(device: &ash::Device, command: vk::CommandBuffer, before: Access, after: Access) {
+    let barrier = vk::MemoryBarrier::default()
+        .src_access_mask(before.writes)
+        .dst_access_mask(after.reads | after.writes);
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command,
+            before.stages,
+            after.stages,
+            vk::DependencyFlags::empty(),
+            &[barrier],
+            &[],
+            &[],
+        );
+    }
+}
+
+/// 命令缓冲的末尾：所有写入对主机与之后提交的命令可见。
+fn release(device: &ash::Device, command: vk::CommandBuffer) {
+    let written = Access::COMPUTE.and(Access::TRANSFER);
+    barrier(device, command, written, written.and(Access::HOST));
+}
+
+/// 屏障一侧的阶段与访问方式。
+#[derive(Clone, Copy)]
+struct Access {
+    stages: vk::PipelineStageFlags,
+    reads: vk::AccessFlags,
+    writes: vk::AccessFlags,
+}
+
+impl Access {
+    const COMPUTE: Access = Access {
+        stages: vk::PipelineStageFlags::COMPUTE_SHADER,
+        reads: vk::AccessFlags::SHADER_READ,
+        writes: vk::AccessFlags::SHADER_WRITE,
+    };
+    const TRANSFER: Access = Access {
+        stages: vk::PipelineStageFlags::TRANSFER,
+        reads: vk::AccessFlags::TRANSFER_READ,
+        writes: vk::AccessFlags::TRANSFER_WRITE,
+    };
+    /// 主机只读结果；主机的写入在提交时自动对设备可见。
+    const HOST: Access = Access {
+        stages: vk::PipelineStageFlags::HOST,
+        reads: vk::AccessFlags::HOST_READ,
+        writes: vk::AccessFlags::empty(),
+    };
+
+    fn and(self, other: Access) -> Access {
+        Access {
+            stages: self.stages | other.stages,
+            reads: self.reads | other.reads,
+            writes: self.writes | other.writes,
         }
     }
 }
+
+/// Intel 的 PCI 厂商编号。UHD 630 没有报告硬件加速，但用浮点乘加的 GEMM 极慢（256 个 token 的 prefill
+/// 触发 GPU 超时），用整数点积的版本可以正常运行，所以 Intel 的设备只要支持就使用。
+const INTEL: u32 = 0x8086;
 
 /// 每个描述符集最多的绑定数。
 const MAX_BINDINGS: u32 = 8;
@@ -443,26 +504,43 @@ impl Gpu {
             let mut supported = vk::PhysicalDeviceVulkan12Features::default();
             let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported);
             instance.get_physical_device_features2(physical, &mut query);
-            // attention 内核的下标计算用到 64 位整数（Int64 能力）。
+            // attention 内核的下标计算用到 64 位整数（Int64 能力）；整数点积是 Vulkan 1.3 的特性，
+            // 有没有硬件加速另由属性报告。
+            let (mut dot_supported, mut dot_accelerated) = (false, false);
+            if properties.api_version >= vk::API_VERSION_1_3 {
+                let mut features = vk::PhysicalDeviceVulkan13Features::default();
+                let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut features);
+                instance.get_physical_device_features2(physical, &mut query);
+                dot_supported = features.shader_integer_dot_product == vk::TRUE;
+                let mut limits = vk::PhysicalDeviceVulkan13Properties::default();
+                let mut query = vk::PhysicalDeviceProperties2::default().push_next(&mut limits);
+                instance.get_physical_device_properties2(physical, &mut query);
+                dot_accelerated = dot_supported
+                    && (limits.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE
+                        || properties.vendor_id == INTEL);
+            }
             let core = vk::PhysicalDeviceFeatures::default()
                 .shader_int64(query.features.shader_int64 == vk::TRUE);
             let mut features = vk::PhysicalDeviceVulkan12Features::default()
                 .shader_int8(supported.shader_int8 == vk::TRUE)
                 .storage_buffer8_bit_access(supported.storage_buffer8_bit_access == vk::TRUE);
+            let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
+                .shader_integer_dot_product(dot_supported);
             let priorities = [1.0];
             let queues = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(family)
                 .queue_priorities(&priorities)];
+            let mut create = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .enabled_extension_names(&enabled)
+                .enabled_features(&core)
+                .push_next(&mut features);
+            // 不支持 Vulkan 1.3 的设备不认识这个结构。
+            if dot_supported {
+                create = create.push_next(&mut features13);
+            }
             let device = instance
-                .create_device(
-                    physical,
-                    &vk::DeviceCreateInfo::default()
-                        .queue_create_infos(&queues)
-                        .enabled_extension_names(&enabled)
-                        .enabled_features(&core)
-                        .push_next(&mut features),
-                    None,
-                )
+                .create_device(physical, &create, None)
                 .map_err(|e| error("创建逻辑设备", e))?;
             let queue = device.get_device_queue(family, 0);
             let mut gpu = Gpu {
@@ -477,6 +555,8 @@ impl Gpu {
                 exact: false,
                 rounding: None,
                 bit_exact: false,
+                dot_supported,
+                dot: dot_accelerated,
             };
             let mut probe = gpu.probe()?;
             if precision == Precision::Exact && !(probe.rounded && probe.arithmetic) {
@@ -557,6 +637,19 @@ impl Gpu {
         self.rounding.is_some()
     }
 
+    /// INT8 内核是否用整数点积指令。默认在设备报告有硬件加速时使用（Intel 的设备支持就使用），
+    /// 结果与不用时逐位相同。
+    pub fn integer_dot(&self) -> bool {
+        self.dot
+    }
+
+    /// 打开或关闭整数点积指令，影响之后创建的 [`crate::GpuModel`]。设备不支持时不能打开；
+    /// 返回设置之后的状态。
+    pub fn set_integer_dot(&mut self, enabled: bool) -> bool {
+        self.dot = enabled && self.dot_supported;
+        self.dot
+    }
+
     /// 测试用：不论设备是否需要都修正除法与开方，并给设备的近似值加上 `estimate_offset` 个 ULP，
     /// 模拟误差更大的设备。
     #[doc(hidden)]
@@ -568,7 +661,7 @@ impl Gpu {
         &self.name
     }
 
-    fn allocate(&self, bytes: usize, host: bool) -> Result<Buffer> {
+    fn allocate(&self, bytes: usize, placement: Placement) -> Result<Buffer> {
         unsafe {
             let device = &self.device.device;
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER
@@ -587,17 +680,24 @@ impl Gpu {
                 .device
                 .instance
                 .get_physical_device_memory_properties(self.device.physical);
-            let wanted = if host {
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
-            } else {
-                vk::MemoryPropertyFlags::DEVICE_LOCAL
+            let coherent =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let find = |wanted: vk::MemoryPropertyFlags| {
+                (0..memory_properties.memory_type_count).find(|index| {
+                    requirements.memory_type_bits & (1 << index) != 0
+                        && memory_properties.memory_types[*index as usize]
+                            .property_flags
+                            .contains(wanted)
+                })
             };
-            let Some(index) = (0..memory_properties.memory_type_count).find(|index| {
-                requirements.memory_type_bits & (1 << index) != 0
-                    && memory_properties.memory_types[*index as usize]
-                        .property_flags
-                        .contains(wanted)
-            }) else {
+            let index = match placement {
+                Placement::Device => find(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+                Placement::Upload => find(coherent),
+                Placement::Readback => {
+                    find(coherent | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| find(coherent))
+                }
+            };
+            let Some(index) = index else {
                 device.destroy_buffer(buffer, None);
                 return Err(Error("没有合适的内存类型".into()));
             };
@@ -623,7 +723,7 @@ impl Gpu {
             device
                 .bind_buffer_memory(buffer, memory, 0)
                 .map_err(|e| error("绑定显存", e))?;
-            if host {
+            if placement != Placement::Device {
                 result.mapped = device
                     .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
                     .map_err(|e| error("映射内存", e))?
@@ -635,12 +735,17 @@ impl Gpu {
 
     /// 在显存中分配 `bytes` 字节（内容未定义）。
     pub fn buffer(&self, bytes: usize) -> Result<Buffer> {
-        self.allocate(bytes, false)
+        self.allocate(bytes, Placement::Device)
     }
 
     /// 分配主机可见、常驻映射的缓冲区，用 [`Buffer::write`]／[`Buffer::read`] 访问。
     pub fn host_buffer(&self, bytes: usize) -> Result<Buffer> {
-        self.allocate(bytes, true)
+        self.allocate(bytes, Placement::Upload)
+    }
+
+    /// 与 [`Gpu::host_buffer`] 相同，但用于主机读取 GPU 的结果：尽量用带 CPU 缓存的内存。
+    pub fn readback_buffer(&self, bytes: usize) -> Result<Buffer> {
+        self.allocate(bytes, Placement::Readback)
     }
 
     /// 在显存中分配 `bytes` 字节并清零。
@@ -665,7 +770,7 @@ impl Gpu {
 
     /// 经暂存区把显存中的数据读回主机。
     pub fn download(&self, source: &Buffer) -> Result<Vec<u8>> {
-        let staging = self.host_buffer(source.bytes)?;
+        let staging = self.readback_buffer(source.bytes)?;
         self.copy(source, &staging, source.bytes)?;
         let mut data = vec![0; source.bytes];
         staging.read(0, &mut data);
@@ -694,6 +799,7 @@ impl Gpu {
                     .begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())
                     .map_err(|e| error("开始录制", e))?;
                 record(command);
+                release(device, command);
                 device
                     .end_command_buffer(command)
                     .map_err(|e| error("结束录制", e))?;
@@ -867,6 +973,7 @@ impl Gpu {
                 barriers: true,
             };
             record(&mut recorder)?;
+            release(device, recording.command);
             recording.dispatches = recorder.dispatches;
             device
                 .end_command_buffer(recording.command)

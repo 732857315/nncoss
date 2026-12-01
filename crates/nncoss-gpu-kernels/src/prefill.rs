@@ -7,7 +7,8 @@
 //! 减去 128 × Σa 就是 CPU 的整数点积，之后的缩放与按块累加的顺序与 CPU 相同。
 
 use crate::gpu::{
-    F32Buffer, SharedF32, U32Buffer, U32x4Buffer, barrier, from_bits, group_id, local_id, sqrt,
+    F32Buffer, SharedF32, SharedU32, U32Buffer, U32x4Buffer, barrier, dot4_i8, from_bits, group_id,
+    local_id, sqrt, to_i32,
 };
 use crate::llm::{
     CHUNK, Lanes, MIN_PEAK, attention_weight, min_u32, not_finite, padded, sum_squares,
@@ -630,4 +631,227 @@ pub extern "C" fn gemm32() {
 #[unsafe(no_mangle)]
 pub extern "C" fn gemm32_add() {
     gemm::<2, 1>();
+}
+
+/// 整数点积指令的 GEMM 中暂存的激活：16 个 token × 一块的码，每 4 个码一个 u32（[token][字]）。
+type TilePacked = SharedU32<8, 256>;
+
+/// 4 个 u32（16 个有符号字节）与共享内存中 4 个 u32 的整数点积。
+#[inline(always)]
+fn dot16_packed(w: (u32, u32, u32, u32), first: u32) -> i32 {
+    let tile = TilePacked {};
+    dot4_i8(w.0, tile.get(first))
+        + dot4_i8(w.1, tile.get(first + 1))
+        + dot4_i8(w.2, tile.get(first + 2))
+        + dot4_i8(w.3, tile.get(first + 3))
+}
+
+/// 激活码（f32 的整数）的低 8 位。
+#[inline(always)]
+fn packed_code(value: f32) -> u32 {
+    (to_i32(value) as u32) & 0xff
+}
+
+/// GEMM 的一个线程写出结果的位置。
+#[derive(Clone, Copy)]
+struct Output {
+    target: u32,
+    rows: u32,
+    first_token: u32,
+    tokens: u32,
+    stride: u32,
+    spare: u32,
+    bias: u32,
+    bias_value: f32,
+}
+
+impl Output {
+    /// 不按条件写：超出 rows 或 tokens 的结果写到输出末尾的一个空位。
+    #[inline(always)]
+    fn store<const MODE: u32>(self, offset: u32, total: f32) {
+        let output = F32Buffer::<5>;
+        let token = self.first_token + offset;
+        let at = if (token < self.tokens) & (self.target < self.rows) {
+            token * self.stride + self.target
+        } else {
+            self.spare
+        };
+        let value = if MODE == 1 {
+            output.get(at) + total
+        } else if self.bias != 0 {
+            total + self.bias_value
+        } else {
+            total
+        };
+        output.set(at, value);
+    }
+}
+
+/// 用整数点积指令的 [`gemm`]：缓冲区、参数与权重布局相同（不读每块码之和）。激活读进共享内存时
+/// 每 4 个码打包成一个 u32；权重码减去 128（最高位取反）还原成有符号字节，点积是精确的整数，
+/// 之后的缩放与按块累加的顺序与 [`gemm`] 相同。
+#[inline(always)]
+fn gemm_dot<const VECTORS: u32, const MODE: u32>() {
+    const SIGN: u32 = 0x8080_8080;
+    let (weights, params) = (U32x4Buffer::<0>, U32Buffer::<7>);
+    let (descales, values, scales) = (F32Buffer::<1>, F32Buffer::<2>, F32Buffer::<4>);
+    let (tile, tile_scales) = (TilePacked {}, TileScales {});
+    let (rows, blocks, bias) = (params.get(0), params.get(1), params.get(2));
+    let (tokens, width, stride) = (params.get(3), params.get(4), params.get(5));
+    let (group, row) = (group_id(0), local_id(0));
+    let first_token = group_id(1) * TOKENS;
+    let last_token = tokens - 1;
+    let block_length = VECTORS * 16;
+    let words = VECTORS * 4;
+    let mut t0 = 0.0f32;
+    let mut t1 = 0.0f32;
+    let mut t2 = 0.0f32;
+    let mut t3 = 0.0f32;
+    let mut t4 = 0.0f32;
+    let mut t5 = 0.0f32;
+    let mut t6 = 0.0f32;
+    let mut t7 = 0.0f32;
+    let mut t8 = 0.0f32;
+    let mut t9 = 0.0f32;
+    let mut t10 = 0.0f32;
+    let mut t11 = 0.0f32;
+    let mut t12 = 0.0f32;
+    let mut t13 = 0.0f32;
+    let mut t14 = 0.0f32;
+    let mut t15 = 0.0f32;
+    let mut block = 0u32;
+    while block < blocks {
+        let mut index = row;
+        while index < TOKENS * words {
+            let (i, word) = (index / words, index % words);
+            let token = min_u32(first_token + i, last_token);
+            let at = token * width + block * block_length + word * 4;
+            tile.set(
+                i * 16 + word,
+                packed_code(values.get(at))
+                    | (packed_code(values.get(at + 1)) << 8)
+                    | (packed_code(values.get(at + 2)) << 16)
+                    | (packed_code(values.get(at + 3)) << 24),
+            );
+            index += 64;
+        }
+        if row < TOKENS {
+            let at = min_u32(first_token + row, last_token) * blocks + block;
+            tile_scales.set(row, scales.get(at));
+        }
+        barrier();
+        let mut d0 = 0i32;
+        let mut d1 = 0i32;
+        let mut d2 = 0i32;
+        let mut d3 = 0i32;
+        let mut d4 = 0i32;
+        let mut d5 = 0i32;
+        let mut d6 = 0i32;
+        let mut d7 = 0i32;
+        let mut d8 = 0i32;
+        let mut d9 = 0i32;
+        let mut d10 = 0i32;
+        let mut d11 = 0i32;
+        let mut d12 = 0i32;
+        let mut d13 = 0i32;
+        let mut d14 = 0i32;
+        let mut d15 = 0i32;
+        let mut part = 0u32;
+        while part < VECTORS {
+            let unit = ((group * blocks + block) * VECTORS + part) * 64 + row;
+            let w = (
+                weights.get::<0>(unit) ^ SIGN,
+                weights.get::<1>(unit) ^ SIGN,
+                weights.get::<2>(unit) ^ SIGN,
+                weights.get::<3>(unit) ^ SIGN,
+            );
+            d0 += dot16_packed(w, part * 4);
+            d1 += dot16_packed(w, 16 + part * 4);
+            d2 += dot16_packed(w, 32 + part * 4);
+            d3 += dot16_packed(w, 48 + part * 4);
+            d4 += dot16_packed(w, 64 + part * 4);
+            d5 += dot16_packed(w, 80 + part * 4);
+            d6 += dot16_packed(w, 96 + part * 4);
+            d7 += dot16_packed(w, 112 + part * 4);
+            d8 += dot16_packed(w, 128 + part * 4);
+            d9 += dot16_packed(w, 144 + part * 4);
+            d10 += dot16_packed(w, 160 + part * 4);
+            d11 += dot16_packed(w, 176 + part * 4);
+            d12 += dot16_packed(w, 192 + part * 4);
+            d13 += dot16_packed(w, 208 + part * 4);
+            d14 += dot16_packed(w, 224 + part * 4);
+            d15 += dot16_packed(w, 240 + part * 4);
+            part += 1;
+        }
+        let descale = descales.get((group * blocks + block) * 64 + row);
+        t0 += d0 as f32 * (descale * tile_scales.get(0));
+        t1 += d1 as f32 * (descale * tile_scales.get(1));
+        t2 += d2 as f32 * (descale * tile_scales.get(2));
+        t3 += d3 as f32 * (descale * tile_scales.get(3));
+        t4 += d4 as f32 * (descale * tile_scales.get(4));
+        t5 += d5 as f32 * (descale * tile_scales.get(5));
+        t6 += d6 as f32 * (descale * tile_scales.get(6));
+        t7 += d7 as f32 * (descale * tile_scales.get(7));
+        t8 += d8 as f32 * (descale * tile_scales.get(8));
+        t9 += d9 as f32 * (descale * tile_scales.get(9));
+        t10 += d10 as f32 * (descale * tile_scales.get(10));
+        t11 += d11 as f32 * (descale * tile_scales.get(11));
+        t12 += d12 as f32 * (descale * tile_scales.get(12));
+        t13 += d13 as f32 * (descale * tile_scales.get(13));
+        t14 += d14 as f32 * (descale * tile_scales.get(14));
+        t15 += d15 as f32 * (descale * tile_scales.get(15));
+        barrier();
+        block += 1;
+    }
+    let target = group * 64 + row;
+    let out = Output {
+        target,
+        rows,
+        first_token,
+        tokens,
+        stride,
+        spare: params.get(6),
+        bias,
+        bias_value: F32Buffer::<6>.get(min_u32(target, rows - 1)),
+    };
+    out.store::<MODE>(0, t0);
+    out.store::<MODE>(1, t1);
+    out.store::<MODE>(2, t2);
+    out.store::<MODE>(3, t3);
+    out.store::<MODE>(4, t4);
+    out.store::<MODE>(5, t5);
+    out.store::<MODE>(6, t6);
+    out.store::<MODE>(7, t7);
+    out.store::<MODE>(8, t8);
+    out.store::<MODE>(9, t9);
+    out.store::<MODE>(10, t10);
+    out.store::<MODE>(11, t11);
+    out.store::<MODE>(12, t12);
+    out.store::<MODE>(13, t13);
+    out.store::<MODE>(14, t14);
+    out.store::<MODE>(15, t15);
+}
+
+/// 用整数点积指令的 [`gemm64`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn gemm64_dot() {
+    gemm_dot::<4, 0>();
+}
+
+/// 用整数点积指令的 [`gemm64_add`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn gemm64_add_dot() {
+    gemm_dot::<4, 1>();
+}
+
+/// 用整数点积指令的 [`gemm32`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn gemm32_dot() {
+    gemm_dot::<2, 0>();
+}
+
+/// 用整数点积指令的 [`gemm32_add`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn gemm32_add_dot() {
+    gemm_dot::<2, 1>();
 }

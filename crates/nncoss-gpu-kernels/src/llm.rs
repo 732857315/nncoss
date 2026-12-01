@@ -11,7 +11,7 @@
 //! - f16 KV Cache：每个 KV 头 [容量][head_dim] 个 f16，两个打包成一个 u32。
 
 use crate::gpu::{
-    F32Buffer, SharedF32, SharedU32, U32Buffer, U32x4Buffer, barrier, from_bits, group_id,
+    F32Buffer, SharedF32, SharedU32, U32Buffer, U32x4Buffer, barrier, dot4_i8, from_bits, group_id,
     local_id, sqrt, thread_id, to_bits, to_i32, unpack_half,
 };
 use crate::math::{abs, exp, f32_to_f16, max, min, round_away, silu};
@@ -40,18 +40,37 @@ pub(crate) fn not_finite(value: f32) -> bool {
     difference != 0.0
 }
 
-/// 4 对有符号字节的整数点积。
-#[inline(always)]
-fn dot4(left: u32, right: u32) -> i32 {
-    let a0 = ((left << 24) as i32) >> 24;
-    let a1 = ((left << 16) as i32) >> 24;
-    let a2 = ((left << 8) as i32) >> 24;
-    let a3 = (left as i32) >> 24;
-    let b0 = ((right << 24) as i32) >> 24;
-    let b1 = ((right << 16) as i32) >> 24;
-    let b2 = ((right << 8) as i32) >> 24;
-    let b3 = (right as i32) >> 24;
-    a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3
+/// 4 对有符号字节的整数点积的算法。用 trait 静态分派而不是常量分支：rustc -O0 的 IR 中不留分支。
+trait Dot4 {
+    fn dot4(left: u32, right: u32) -> i32;
+}
+
+/// 逐字节展开，任何设备都能用。
+struct Expanded;
+
+impl Dot4 for Expanded {
+    #[inline(always)]
+    fn dot4(left: u32, right: u32) -> i32 {
+        let a0 = ((left << 24) as i32) >> 24;
+        let a1 = ((left << 16) as i32) >> 24;
+        let a2 = ((left << 8) as i32) >> 24;
+        let a3 = (left as i32) >> 24;
+        let b0 = ((right << 24) as i32) >> 24;
+        let b1 = ((right << 16) as i32) >> 24;
+        let b2 = ((right << 8) as i32) >> 24;
+        let b3 = (right as i32) >> 24;
+        a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3
+    }
+}
+
+/// 整数点积指令（名字以 `_dot` 结尾的内核）。
+struct Packed;
+
+impl Dot4 for Packed {
+    #[inline(always)]
+    fn dot4(left: u32, right: u32) -> i32 {
+        dot4_i8(left, right)
+    }
 }
 
 /// CPU 的 `sum_lanes`：((l0 + l4) + (l2 + l6)) + ((l1 + l5) + (l3 + l7))。
@@ -453,17 +472,21 @@ fn quantize<S: Source>(source: S, n: u32, width: u32, shift: u32) {
 
 /// 一项（一行的一块）的精确整数点积：块内 VECTORS 个 16 字节，激活在共享内存中。
 #[inline(always)]
-fn block_dot<const VECTORS: u32>(weights: U32x4Buffer<0>, first_unit: u32, block: u32) -> i32 {
+fn block_dot<const VECTORS: u32, D: Dot4>(
+    weights: U32x4Buffer<0>,
+    first_unit: u32,
+    block: u32,
+) -> i32 {
     let codes = Codes {};
     let mut dot = 0i32;
     let mut part = 0u32;
     while part < VECTORS {
         let unit = first_unit + part * MATVEC;
         let activation = (block * VECTORS + part) * 4;
-        dot += dot4(weights.get::<0>(unit), codes.get(activation))
-            + dot4(weights.get::<1>(unit), codes.get(activation + 1))
-            + dot4(weights.get::<2>(unit), codes.get(activation + 2))
-            + dot4(weights.get::<3>(unit), codes.get(activation + 3));
+        dot += D::dot4(weights.get::<0>(unit), codes.get(activation))
+            + D::dot4(weights.get::<1>(unit), codes.get(activation + 1))
+            + D::dot4(weights.get::<2>(unit), codes.get(activation + 2))
+            + D::dot4(weights.get::<3>(unit), codes.get(activation + 3));
         part += 1;
     }
     dot
@@ -506,8 +529,8 @@ impl Shape {
     }
 
     #[inline(always)]
-    fn dot<const VECTORS: u32>(self, chunk: u32) -> i32 {
-        block_dot::<VECTORS>(
+    fn dot<const VECTORS: u32, D: Dot4>(self, chunk: u32) -> i32 {
+        block_dot::<VECTORS, D>(
             U32x4Buffer::<0>,
             self.unit::<VECTORS>(chunk),
             self.block(chunk),
@@ -669,7 +692,7 @@ impl Prologue for Loaded {
 /// 参数：[rows（SwiGLU 时为输出个数）, row_shift, blocks, block_shift, 偏置, n, eps 的位, heads,
 /// log2(head_dim)]。R × blocks ≤ 2048，补齐到整块的激活长度 ≤ 6144。
 #[inline(always)]
-fn matvec<const VECTORS: u32, P: Prologue, const EPILOGUE: u32>() {
+fn matvec<const VECTORS: u32, D: Dot4, P: Prologue, const EPILOGUE: u32>() {
     let params = U32Buffer::<6>;
     P::run(params);
     let local = local_id(0);
@@ -688,14 +711,14 @@ fn matvec<const VECTORS: u32, P: Prologue, const EPILOGUE: u32>() {
     };
     let mut chunk = 0u32;
     while chunk + 2 <= chunks {
-        let first = shape.dot::<VECTORS>(chunk);
-        let second = shape.dot::<VECTORS>(chunk + 1);
+        let first = shape.dot::<VECTORS, D>(chunk);
+        let second = shape.dot::<VECTORS, D>(chunk + 1);
         shape.term(chunk, first);
         shape.term(chunk + 1, second);
         chunk += 2;
     }
     if chunk < chunks {
-        let dot = shape.dot::<VECTORS>(chunk);
+        let dot = shape.dot::<VECTORS, D>(chunk);
         shape.term(chunk, dot);
     }
     barrier();
@@ -737,61 +760,121 @@ fn matvec<const VECTORS: u32, P: Prologue, const EPILOGUE: u32>() {
 /// Q/K/V（与 INT8 的 LM Head）：RMSNorm，写出（可加偏置）。块长 64。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_norm() {
-    matvec::<4, Norm, 0>();
+    matvec::<4, Expanded, Norm, 0>();
 }
 
 /// 块长 32 的 [`matvec_norm`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_norm32() {
-    matvec::<2, Norm, 0>();
+    matvec::<2, Expanded, Norm, 0>();
 }
 
 /// gate/up：RMSNorm，SwiGLU。块长 64。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_norm_swiglu() {
-    matvec::<4, Norm, 2>();
+    matvec::<4, Expanded, Norm, 2>();
 }
 
 /// 块长 32 的 [`matvec_norm_swiglu`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_norm_swiglu32() {
-    matvec::<2, Norm, 2>();
+    matvec::<2, Expanded, Norm, 2>();
 }
 
 /// down_proj：量化 SwiGLU 的输出，加到残差上。块长 64。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_quantize_add() {
-    matvec::<4, Quantize, 1>();
+    matvec::<4, Expanded, Quantize, 1>();
 }
 
 /// 块长 32 的 [`matvec_quantize_add`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_quantize_add32() {
-    matvec::<2, Quantize, 1>();
+    matvec::<2, Expanded, Quantize, 1>();
 }
 
 /// o_proj：合并注意力各段并量化，加到残差上。块长 64。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_merge_add() {
-    matvec::<4, Merge, 1>();
+    matvec::<4, Expanded, Merge, 1>();
 }
 
 /// 块长 32 的 [`matvec_merge_add`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_merge_add32() {
-    matvec::<2, Merge, 1>();
+    matvec::<2, Expanded, Merge, 1>();
 }
 
 /// INT8 的 LM Head：激活已由 `norm_rows` 量化好。块长 64。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_loaded() {
-    matvec::<4, Loaded, 0>();
+    matvec::<4, Expanded, Loaded, 0>();
 }
 
 /// 块长 32 的 [`matvec_loaded`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_loaded32() {
-    matvec::<2, Loaded, 0>();
+    matvec::<2, Expanded, Loaded, 0>();
+}
+
+/// 用整数点积指令的 [`matvec_norm`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_norm_dot() {
+    matvec::<4, Packed, Norm, 0>();
+}
+
+/// 用整数点积指令的 [`matvec_norm32`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_norm32_dot() {
+    matvec::<2, Packed, Norm, 0>();
+}
+
+/// 用整数点积指令的 [`matvec_norm_swiglu`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_norm_swiglu_dot() {
+    matvec::<4, Packed, Norm, 2>();
+}
+
+/// 用整数点积指令的 [`matvec_norm_swiglu32`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_norm_swiglu32_dot() {
+    matvec::<2, Packed, Norm, 2>();
+}
+
+/// 用整数点积指令的 [`matvec_quantize_add`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_quantize_add_dot() {
+    matvec::<4, Packed, Quantize, 1>();
+}
+
+/// 用整数点积指令的 [`matvec_quantize_add32`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_quantize_add32_dot() {
+    matvec::<2, Packed, Quantize, 1>();
+}
+
+/// 用整数点积指令的 [`matvec_merge_add`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_merge_add_dot() {
+    matvec::<4, Packed, Merge, 1>();
+}
+
+/// 用整数点积指令的 [`matvec_merge_add32`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_merge_add32_dot() {
+    matvec::<2, Packed, Merge, 1>();
+}
+
+/// 用整数点积指令的 [`matvec_loaded`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_loaded_dot() {
+    matvec::<4, Packed, Loaded, 0>();
+}
+
+/// 用整数点积指令的 [`matvec_loaded32`]。
+#[unsafe(no_mangle)]
+pub extern "C" fn matvec_loaded32_dot() {
+    matvec::<2, Packed, Loaded, 0>();
 }
 
 #[inline(always)]

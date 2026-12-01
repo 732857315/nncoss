@@ -41,7 +41,7 @@ cargo run --release -p nncoss-gpu --example llm -- --model model.nncossllm \
   --tokens prompt.txt --decode 64 --compare --profile
 ```
 
-`--compare` 同时在 CPU 上计算，比较 prefill 之后与每一步 decode 的全部 logits；`--profile` 分别计时 decode 与一批 prefill 中的每类调度。输出的 `greedy_checksum` 与 nncoss-llm 的 `bench` 算法相同。
+`--compare` 同时在 CPU 上计算，比较 prefill 之后与每一步 decode 的全部 logits（不同时给出最大误差与贪心 token 不同的次数）；`--profile` 分别计时 decode 与一批 prefill 中的每类调度。输出的 `greedy_checksum` 与 nncoss-llm 的 `bench` 算法相同。
 
 ## 编译流程
 
@@ -111,10 +111,25 @@ CPU 的运算顺序都是确定的（AVX2 与标量路径逐位相同，批量 p
 
 设备上的前提由 `Gpu::new` 核对：
 
-- 除法与开方正确舍入。MoltenVK 默认打开 Metal 的快速数学，`Gpu::new` 经 `VK_EXT_layer_settings` 把它关掉（等同于环境变量 `MVK_CONFIG_FAST_MATH_ENABLED=0`）；仍不满足时返回错误。
+- 除法与开方正确舍入。MoltenVK 默认打开 Metal 的快速数学，`Gpu::new` 经 `VK_EXT_layer_settings` 把它关掉（等同于环境变量 `MVK_CONFIG_FAST_MATH_ENABLED=0`）。Vulkan 本身只要求除法误差不超过 2.5 ULP、开方的误差由 `1 / inversesqrt` 推出，NVIDIA 与 Intel 的 Windows 驱动的除法或开方不是正确舍入（[#21](https://github.com/732857315/nncoss/issues/21)），这符合规范，也没有选项可以关闭。遇到这样的设备，每个内核在创建管线前由 `nncoss_gpuc::correct_rounding` 把除法与开方换成函数调用：先用设备的运算得到近似值，再用 32 位整数算出余数，修正并就近舍入。近似值的误差在 ±7 ULP 以内时结果就是正确舍入的，与设备的浮点实现无关。操作数或结果为零、次正规数、无穷大或 NaN 时仍用设备的结果。设备合格时（MoltenVK 关掉快速数学后的 555X）内核不变。修正之后仍不满足时返回错误。
 - 乘与加不合并。设备会把 `a × b + c` 合并成一次舍入的乘加时，每个内核在创建管线前由 `nncoss_gpuc::forbid_contraction` 给浮点乘、加、减加上 NoContraction。MoltenVK 关掉快速数学后不合并，用未修改的内核：加上 NoContraction 后 SPIRV-Cross 生成的 Metal 代码慢约 40%。
-- 之后再核对乘加与 exp：都与 CPU 相同时 `Gpu::bit_exact()` 为真，否则结果只是接近。lavapipe（llvmpipe 21）不加 NoContraction 时会合并乘加，加上之后除 exp(NaN) 外都相同（它把 `x × 0` 当作 0，exp(NaN) 不是 NaN；推理中不会出现）。lavapipe 在调用线程上用 LLVM 编译着色器，需要较大的栈（CI 中 `RUST_MIN_STACK=33554432`）。
+- 之后再核对一遍：除法、开方、乘加与 exp 都与 CPU 相同时 `Gpu::bit_exact()` 为真，否则结果只是接近。lavapipe（llvmpipe 21）不加 NoContraction 时会合并乘加，加上之后除 exp(NaN) 外都相同（它把 `x × 0` 当作 0，exp(NaN) 不是 NaN；推理中不会出现）。lavapipe 在调用线程上用 LLVM 编译着色器，需要较大的栈（CI 中 `RUST_MIN_STACK=33554432`）。
 - GPU 把次正规数当作零（输入、中间结果与输出都是）。推理中的激活远大于 1.2e-38，实际不受影响；涉及次正规数时可能与 CPU 不同。
+
+### 近似模式
+
+`Gpu::with_precision(preference, Precision::Approximate)`（`llm` 示例的 `--approximate`）直接用设备的除法、开方与乘加，不改写内核，也不因浮点核对不合格而拒绝设备。结果只与 CPU 接近：INT8 激活的取整会放大细小的差别，生成的 token 可能与 CPU 不同，`Gpu::bit_exact()` 为假。`Gpu::new` 等同于默认的 `Precision::Exact`，不会自动退到近似模式。
+
+在 555X 上打开 MoltenVK 的快速数学（除法与开方变成近似，`Gpu::new` 原来会拒绝，与 #21 的现象相同），MNN-Pocket-0.3B Q8_0 的结果（256 个 token 的 prefill，64 步贪心 decode）：
+
+| 模式 | 与 CPU 逐位不同 | 贪心 token 不同 | 最大相对误差 | prefill | decode |
+|---|---:|---:|---:|---:|---:|
+| 默认（NoContraction，修正除法与开方） | 0 / 65 | 0 | 0 | 374.6 | 55.5 |
+| 近似 | 65 / 65 | 1 | 9.7% | 400.3 | 58.8 |
+
+速度单位为 tokens/s，各测一次（3 轮取中位数）。之后重测默认模式（1 轮）为 368.1／51.7，波动与两种模式的差距相当，不能据此判断近似模式更快；它主要用于默认模式下仍被拒绝的设备。
+
+改写的代价（MNN-Pocket-0.3B-qat f32，交替运行两轮）：打开快速数学并改写（NoContraction，修正除法与开方）时 prefill 293.5／252.6、decode 39.3／37.7，关掉快速数学、不改写的正常路径 prefill 369.0／347.0、decode 38.7／39.3。decode 没有可见的差别，prefill 慢 20%–27%；没有分别测量 NoContraction 与除法、开方修正各占多少。
 
 ## 实现
 
@@ -146,7 +161,9 @@ f32 模型每层 9 次调度：RMSNorm、Q/K/V、RoPE、注意力、各段合并
 | MNN-Pocket-0.3B Q8_0（14 个 Q 头对 2 个 KV 头） | 同上 | 同上 |
 | Qwen3-0.6B f32（共享的 f32 嵌入，f32 KV Cache） | 256 个 token 的 prefill 与之后 32 步 decode 与 CPU 逐步比较；64 步 decode 生成的 token | logits 逐位相同，生成的 token 与 CPU `bench` 相同 |
 | MNN-Pocket-0.3B-qat f32 | 同上 | 同上 |
-| 合成模型（CI 中在 lavapipe 上，加上 NoContraction） | INT8 模型：块长 32／64；bf16／f32／INT8 嵌入；f32 模型；共享与不共享的 LM Head（bf16、f32、INT8）；Q/K/V 偏置；QK 归一化；两种 RoPE；每个 KV 头 2／4／8 个 Q 头；补齐的列；跨段的注意力；多批 prefill | 每一步逐位相同 |
+| MNN-Pocket-0.3B Q8_0 与 MNN-Pocket-0.3B-qat f32，555X 打开快速数学（模拟除法与开方不合格的设备） | 256 个 token 的 prefill 与之后 64 步 decode | logits 逐位相同 |
+| MNN-Pocket-0.3B Q8_0，Intel UHD 630 打开快速数学 | 4 个 token 的 prefill 与之后 16 步 decode | logits 逐位相同 |
+| 合成模型（CI 中在 lavapipe 上，加上 NoContraction；另强制修正除法与开方再跑一遍） | INT8 模型：块长 32／64；bf16／f32／INT8 嵌入；f32 模型；共享与不共享的 LM Head（bf16、f32、INT8）；Q/K/V 偏置；QK 归一化；两种 RoPE；每个 KV 头 2／4／8 个 Q 头；补齐的列；跨段的注意力；多批 prefill | 每一步逐位相同 |
 
 速度（同一时段测量，机器负载 4–6.5；prefill 256 个 token，decode 64 个 token，贪心；CPU 为 nncoss-llm 的 `bench`，6 线程）：
 
@@ -168,6 +185,8 @@ f32 模型（2026-11-29，交替运行两轮，第二轮倒序，机器负载 2.
 | MNN-Pocket-0.3B-qat f32 | GPU | **354.1 / 362.0** | **47.4 / 47.1** | **356.8 / 362.2** | **47.1 / 47.0** |
 
 f32 模型上 555X 的 prefill 约为 6 核 CPU 的 1.8 倍，decode 约 2 倍；相对单核 CPU，prefill 6–7 倍，decode 3–4 倍。Qwen3-0.6B f32 每个 token 读约 2.4 GB 权重，GPU decode 约 63 GB/s（显存带宽约 81 GB/s），CPU 约 30 GB/s。与 INT8 模型不同，这里每个矩阵有 8–25 MB，调度的固定开销与读不满带宽的影响都小得多，接近两者带宽之比。
+
+Windows 上的 NVIDIA 与 Intel 显卡（#21 中的 RTX 4060 Laptop 与 Iris Xe）：除法与开方的修正只在上面的模拟条件下验证过，尚未在这些设备上实测。Windows 默认在一次提交超过 2 秒时重置显卡（TDR），集成显卡的大批 prefill 可能触发。
 
 Intel UHD Graphics 630：256 个 token 的一批 prefill 触发 macOS 的 GPU 超时（`kIOAccelCommandBufferCallbackErrorTimeout`），不在支持范围内。
 

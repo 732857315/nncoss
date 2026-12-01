@@ -21,6 +21,16 @@ pub enum Preference {
     Integrated,
 }
 
+/// 对浮点结果的要求。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Precision {
+    /// 除法与开方必须正确舍入：设备自己的运算不满足时用整数运算修正，修正后仍不满足则返回错误。
+    #[default]
+    Exact,
+    /// 接受设备自己的除法、开方与乘加，不作任何修正：结果只保证与 CPU 接近，生成的 token 可能不同。
+    Approximate,
+}
+
 pub(crate) struct Device {
     instance: &'static ash::Instance,
     physical: vk::PhysicalDevice,
@@ -114,8 +124,19 @@ pub struct Gpu {
     name: String,
     /// 设备会把乘与加合并成一次舍入的乘加：创建管线前给内核加上 NoContraction。
     exact: bool,
-    /// 加上 NoContraction 之后，乘加与 exp 等运算与 CPU 逐位相同。
+    /// 设备的除法或开方不是正确舍入：创建管线前换成用整数修正的实现。值是加在设备近似值上的
+    /// 偏移，除测试外都是 0。
+    rounding: Option<i32>,
+    /// 作了上面的改写之后，各种运算与 CPU 逐位相同。
     bit_exact: bool,
+}
+
+/// [`Gpu::probe`] 的结果：各类运算是否与 CPU 逐位相同。
+struct Probe {
+    /// 除法与开方。
+    rounded: bool,
+    /// 乘加与 exp。
+    arithmetic: bool,
 }
 
 /// GPU 可以访问的缓冲区：显存中的，或主机可见并常驻映射的（[`Gpu::host_buffer`]）。
@@ -371,7 +392,13 @@ const MAX_BINDINGS: u32 = 8;
 
 impl Gpu {
     /// 加载 Vulkan 并打开一块 GPU。macOS 上需要 MoltenVK 与 Vulkan loader（见 docs/gpu.md）。
+    /// 等同于 [`Precision::Exact`] 的 [`Gpu::with_precision`]。
     pub fn new(preference: Preference) -> Result<Gpu> {
+        Gpu::with_precision(preference, Precision::Exact)
+    }
+
+    /// 打开一块 GPU，并指定对浮点结果的要求。
+    pub fn with_precision(preference: Preference, precision: Precision) -> Result<Gpu> {
         unsafe {
             let instance = &vulkan()?.instance;
             let devices = instance
@@ -416,6 +443,9 @@ impl Gpu {
             let mut supported = vk::PhysicalDeviceVulkan12Features::default();
             let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported);
             instance.get_physical_device_features2(physical, &mut query);
+            // attention 内核的下标计算用到 64 位整数（Int64 能力）。
+            let core = vk::PhysicalDeviceFeatures::default()
+                .shader_int64(query.features.shader_int64 == vk::TRUE);
             let mut features = vk::PhysicalDeviceVulkan12Features::default()
                 .shader_int8(supported.shader_int8 == vk::TRUE)
                 .storage_buffer8_bit_access(supported.storage_buffer8_bit_access == vk::TRUE);
@@ -429,6 +459,7 @@ impl Gpu {
                     &vk::DeviceCreateInfo::default()
                         .queue_create_infos(&queues)
                         .enabled_extension_names(&enabled)
+                        .enabled_features(&core)
                         .push_next(&mut features),
                     None,
                 )
@@ -444,17 +475,31 @@ impl Gpu {
                 }),
                 name,
                 exact: false,
+                rounding: None,
                 bit_exact: false,
             };
-            gpu.exact = !gpu.probe()?;
-            gpu.bit_exact = gpu.probe()?;
+            let mut probe = gpu.probe()?;
+            if precision == Precision::Exact && !(probe.rounded && probe.arithmetic) {
+                gpu.exact = !probe.arithmetic;
+                gpu.rounding = (!probe.rounded).then_some(0);
+                probe = gpu.probe()?;
+                if !probe.rounded {
+                    return Err(Error(format!(
+                        "{} 的除法或开方用整数修正后仍不是正确舍入，无法与 CPU 逐位相同。已验证的平台见 \
+                         docs/gpu.md；可以接受近似结果时用 Gpu::with_precision 的 Precision::Approximate\
+                         （llm 示例的 --approximate）",
+                        gpu.name
+                    )));
+                }
+            }
+            gpu.bit_exact = probe.rounded && probe.arithmetic;
             Ok(gpu)
         }
     }
 
-    /// 在设备上核对浮点运算（用当前是否加 NoContraction 的设置）：除法与开方必须正确舍入，否则无法
-    /// 与 CPU 逐位相同，返回错误；返回乘加（a × b + a）与 nncoss-llm 的 exp 是否都与 CPU 逐位相同。
-    fn probe(&self) -> Result<bool> {
+    /// 在设备上核对浮点运算（用当前的改写设置）：除法与开方是否正确舍入，乘加（a × b + a）与
+    /// nncoss-llm 的 exp 是否与 CPU 逐位相同。
+    fn probe(&self) -> Result<Probe> {
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut next = || {
             state ^= state << 13;
@@ -480,24 +525,24 @@ impl Gpu {
             1,
         )?;
         let out = floats(&self.download(&buffers[2])?);
-        let mut same = true;
+        let (mut rounded, mut arithmetic) = (true, true);
         for index in 0..count {
             let (x, y) = (a[index], b[index]);
             let at = |slot: usize| out[index * 12 + slot].to_bits();
-            if at(0) != (x / y).to_bits() || at(1) != x.abs().sqrt().to_bits() {
-                return Err(Error(format!(
-                    "{} 的除法或开方不是正确舍入，无法与 CPU 逐位相同（macOS 上需关闭 MoltenVK 的快速数学）",
-                    self.name
-                )));
-            }
-            same &= at(10) == (x * y + x).to_bits();
-            same &= at(3) == nncoss_llm::export::exp(x).to_bits();
+            rounded &= at(0) == (x / y).to_bits() && at(1) == x.abs().sqrt().to_bits();
+            // 分子是常量的除法，驱动可能另外优化。
+            rounded &= at(2) == (1.0 / x).to_bits() && at(9) == (127.0 / x).to_bits();
+            arithmetic &= at(10) == (x * y + x).to_bits();
+            arithmetic &= at(3) == nncoss_llm::export::exp(x).to_bits();
         }
-        Ok(same)
+        Ok(Probe {
+            rounded,
+            arithmetic,
+        })
     }
 
-    /// 结果是否与 CPU 逐位相同：除法、开方正确舍入（`Gpu::new` 已核对），加上必要的 NoContraction
-    /// 之后乘加与 exp 也相同。不相同的设备上结果只是接近。
+    /// 结果是否与 CPU 逐位相同：除法、开方正确舍入，乘加与 exp 也相同（必要时作了改写）。
+    /// 不相同的设备上，以及 [`Precision::Approximate`] 下，结果只是接近。
     pub fn bit_exact(&self) -> bool {
         self.bit_exact
     }
@@ -505,6 +550,18 @@ impl Gpu {
     /// 是否给内核加了 NoContraction（设备会合并乘加时）。
     pub fn exact(&self) -> bool {
         self.exact
+    }
+
+    /// 是否把内核中的除法与开方换成了用整数修正的实现（设备自己的不是正确舍入时）。
+    pub fn corrects_rounding(&self) -> bool {
+        self.rounding.is_some()
+    }
+
+    /// 测试用：不论设备是否需要都修正除法与开方，并给设备的近似值加上 `estimate_offset` 个 ULP，
+    /// 模拟误差更大的设备。
+    #[doc(hidden)]
+    pub fn force_corrected_rounding(&mut self, estimate_offset: i32) {
+        self.rounding = Some(estimate_offset);
     }
 
     pub fn name(&self) -> &str {
@@ -685,6 +742,9 @@ impl Gpu {
                 .iter()
                 .map(|chunk| u32::from_le_bytes(*chunk))
                 .collect();
+            if let Some(offset) = self.rounding {
+                words = nncoss_gpuc::correct_rounding(&words, offset).map_err(Error)?;
+            }
             if self.exact {
                 words = nncoss_gpuc::forbid_contraction(&words).map_err(Error)?;
             }

@@ -2,10 +2,12 @@
 //!
 //! 用法：cargo run --release -p nncoss-gpu --example llm -- --model PATH
 //!       [--tokens FILE | --prompt N] [--decode N] [--iterations N] [--compare] [--profile] [--integrated]
+//!       [--approximate]
 //!
 //! --tokens 读逗号分隔的 token（与 nncoss-llm 的 bench 相同），--prompt N 用 N 个固定的 token。
 //! --compare 同时在 CPU 上逐个 token 计算，比较每一步的全部 logits。
 //! --profile 在 prompt 之后的位置分别计时每一类调度。
+//! --approximate 直接用设备的除法、开方与乘加，不作修正：结果只保证与 CPU 接近。
 //! 输出的 greedy_checksum 与 nncoss-llm 的 bench 算法相同，可以直接比较生成的 token。
 //! macOS 上的环境变量见 docs/gpu.md。
 
@@ -13,7 +15,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use nncoss_gpu::{Gpu, GpuModel, GpuSession, Preference};
+use nncoss_gpu::{Gpu, GpuModel, GpuSession, Precision, Preference};
 use nncoss_llm::{Model, Session};
 
 struct Options {
@@ -24,6 +26,7 @@ struct Options {
     compare: bool,
     profile: bool,
     preference: Preference,
+    precision: Precision,
 }
 
 fn parse() -> Result<Options, String> {
@@ -31,6 +34,7 @@ fn parse() -> Result<Options, String> {
     let (mut model, mut tokens, mut prompt) = (None, None, None);
     let (mut decode, mut iterations, mut compare, mut profile) = (64, 3, false, false);
     let mut preference = Preference::Discrete;
+    let mut precision = Precision::Exact;
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} 需要一个值"));
         match argument.as_str() {
@@ -50,6 +54,7 @@ fn parse() -> Result<Options, String> {
             "--compare" => compare = true,
             "--profile" => profile = true,
             "--integrated" => preference = Preference::Integrated,
+            "--approximate" => precision = Precision::Approximate,
             _ => return Err(format!("未知参数 {argument}")),
         }
     }
@@ -76,6 +81,7 @@ fn parse() -> Result<Options, String> {
         compare,
         profile,
         preference,
+        precision,
     })
 }
 
@@ -90,23 +96,50 @@ fn argmax(logits: &[f32]) -> u32 {
     best as u32
 }
 
-fn same(left: &[f32], right: &[f32]) -> bool {
-    left.len() == right.len()
-        && left
+/// 与 CPU 的 logits 的比较结果。
+#[derive(Default)]
+struct Comparison {
+    /// 有 logits 与 CPU 逐位不同的次数。
+    mismatches: usize,
+    /// 贪心选出的 token 与 CPU 不同的次数。
+    tokens: usize,
+    /// 最大误差与 CPU 的最大 |logit| 之比。
+    error: f32,
+}
+
+impl Comparison {
+    fn add(&mut self, cpu: &[f32], gpu: &[f32]) {
+        assert_eq!(cpu.len(), gpu.len());
+        let same = cpu.iter().zip(gpu).all(|(a, b)| a.to_bits() == b.to_bits());
+        if same {
+            return;
+        }
+        self.mismatches += 1;
+        self.tokens += usize::from(argmax(cpu) != argmax(gpu));
+        let peak = cpu.iter().fold(0.0f32, |peak, value| peak.max(value.abs()));
+        let error = cpu
             .iter()
-            .zip(right)
-            .all(|(a, b)| a.to_bits() == b.to_bits())
+            .zip(gpu)
+            .fold(0.0f32, |error, (a, b)| error.max((a - b).abs()));
+        self.error = self.error.max(error / peak);
+    }
 }
 
 fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let model = Arc::new(Model::from_bytes(&std::fs::read(&options.model)?)?);
     let load = started.elapsed().as_secs_f64();
-    let gpu = Gpu::new(options.preference)?;
+    let gpu = Gpu::with_precision(options.preference, options.precision)?;
     let started = Instant::now();
     let gpu_model = GpuModel::new(&gpu, &model)?;
     let upload = started.elapsed().as_secs_f64();
-    println!("GPU：{}", gpu.name());
+    println!(
+        "GPU：{}，与 CPU 逐位相同：{}（NoContraction：{}，修正除法与开方：{}）",
+        gpu.name(),
+        gpu.bit_exact(),
+        gpu.exact(),
+        gpu.corrects_rounding()
+    );
     println!(
         "model: {} prompt={} decode={} 读取 {load:.2} s，上传 {upload:.2} s",
         options.model,
@@ -162,12 +195,12 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         };
-        let mut mismatches = 0usize;
+        let mut comparison = Comparison::default();
         let started = Instant::now();
         session.prefill(&options.prompt)?;
         if let Some(cpu) = &mut cpu {
             cpu.prefill(&options.prompt)?;
-            mismatches += usize::from(!same(cpu.last_logits()?, session.last_logits()?));
+            comparison.add(cpu.last_logits()?, session.last_logits()?);
         }
         let prefill = started.elapsed().as_secs_f64();
         let mut tokens = Vec::with_capacity(options.decode);
@@ -180,14 +213,15 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             tokens.push(token);
             if let Some(cpu) = &mut cpu {
                 cpu.decode(token)?;
-                mismatches += usize::from(!same(cpu.last_logits()?, session.last_logits()?));
+                comparison.add(cpu.last_logits()?, session.last_logits()?);
             }
         }
         let decode = started.elapsed().as_secs_f64();
         if cpu.is_some() {
             println!(
-                "compare: prefill 与之后 {} 步 decode，logits 与 CPU 逐位不同的有 {mismatches} 次",
-                options.decode
+                "compare: prefill 与之后 {} 步 decode，logits 与 CPU 逐位不同的有 {} 次，\
+                 其中贪心 token 不同 {} 次，最大相对误差 {:.2e}",
+                options.decode, comparison.mismatches, comparison.tokens, comparison.error
             );
         }
         if iteration > 0 {

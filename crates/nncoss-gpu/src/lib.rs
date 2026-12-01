@@ -16,7 +16,9 @@ mod matvec;
 #[cfg(test)]
 mod tests;
 
-pub use device::{Buffer, Gpu, Pipeline, Preference, Recorder, Recording, bytes_of, floats, words};
+pub use device::{
+    Buffer, Gpu, Pipeline, Precision, Preference, Recorder, Recording, bytes_of, floats, words,
+};
 pub use llm::{GpuModel, GpuSession, PREFILL_BATCH, Stage};
 pub use matvec::{Q8Matvec, q8_matvec_reference};
 

@@ -4,8 +4,8 @@
 //! - `nncoss-gpuc shared <opt 之后的 .ll> <输出.ll>`：opt 之后改写共享内存访问；
 //! - `nncoss-gpuc merges <llc 输出的 .spv> <输出.spv>`：把合并指令移到分支之前。
 //!
-//! `nncoss_gpuc::forbid_contraction` 给浮点乘、加、减加上 NoContraction，由 nncoss-gpu 在运行时按设备决定
-//! 是否使用（见 docs/gpu.md）。
+//! `nncoss_gpuc::forbid_contraction` 给浮点乘、加、减加上 NoContraction，`nncoss_gpuc::correct_rounding` 把
+//! 除法与开方换成正确舍入的实现；两者都由 nncoss-gpu 在运行时按设备决定是否使用（见 docs/gpu.md）。
 //!
 //! 完整流程见 tools/build_gpu_kernels.py。
 

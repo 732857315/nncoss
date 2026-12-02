@@ -27,11 +27,14 @@ use std::collections::HashMap;
 use crate::{
     ATTENTION, ATTENTION_F32, BF16_MATVEC, Buffer, DENSE_GEMM, DENSE_GEMM_ADD, DENSE_GEMM_SWIGLU,
     DENSE_MATVEC, DENSE_MATVEC_ADD, DENSE_MATVEC_SWIGLU, EMBED_BF16, EMBED_F32, EMBED_Q8, Error,
-    FINISH_ROWS, GEMM32, GEMM32_ADD, GEMM64, GEMM64_ADD, Gpu, Kernel, MATVEC_LOADED,
-    MATVEC_LOADED32, MATVEC_MERGE_ADD, MATVEC_MERGE_ADD32, MATVEC_NORM, MATVEC_NORM_SWIGLU,
-    MATVEC_NORM_SWIGLU32, MATVEC_NORM32, MATVEC_QUANTIZE_ADD, MATVEC_QUANTIZE_ADD32, MERGE_ROWS,
-    NORM_ROWS, Pipeline, QK_ROPE_CACHE, QK_ROPE_CACHE_F32, RMS_NORM, Recording, Result,
-    SWIGLU_ROWS, bytes_of, floats,
+    FINISH_ROWS, GEMM32, GEMM32_ADD, GEMM32_ADD_DOT, GEMM32_DOT, GEMM64, GEMM64_ADD,
+    GEMM64_ADD_DOT, GEMM64_DOT, Gpu, Kernel, MATVEC_LOADED, MATVEC_LOADED_DOT, MATVEC_LOADED32,
+    MATVEC_LOADED32_DOT, MATVEC_MERGE_ADD, MATVEC_MERGE_ADD_DOT, MATVEC_MERGE_ADD32,
+    MATVEC_MERGE_ADD32_DOT, MATVEC_NORM, MATVEC_NORM_DOT, MATVEC_NORM_SWIGLU,
+    MATVEC_NORM_SWIGLU_DOT, MATVEC_NORM_SWIGLU32, MATVEC_NORM_SWIGLU32_DOT, MATVEC_NORM32,
+    MATVEC_NORM32_DOT, MATVEC_QUANTIZE_ADD, MATVEC_QUANTIZE_ADD_DOT, MATVEC_QUANTIZE_ADD32,
+    MATVEC_QUANTIZE_ADD32_DOT, MERGE_ROWS, NORM_ROWS, Pipeline, QK_ROPE_CACHE, QK_ROPE_CACHE_F32,
+    RMS_NORM, Recording, Result, SWIGLU_ROWS, bytes_of, floats,
 };
 
 /// 矩阵乘向量内核的线程数，也是分块布局中一段的项数。
@@ -592,20 +595,37 @@ impl GpuModel {
         }
         let head_table = head.as_ref().unwrap_or(&embedding);
         let int8 = if kind == Kind::Int8 || matches!(head_table, Table::Int8(_)) {
-            let pick = |wide: Kernel, narrow: Kernel| {
-                gpu.pipeline(if block == 64 { wide } else { narrow })
+            // 每个内核：块长 64、块长 32，各有不用与用整数点积指令的两个版本。
+            let pick = |plain: [Kernel; 2], dot: [Kernel; 2]| {
+                let kernels = if gpu.integer_dot() { dot } else { plain };
+                gpu.pipeline(kernels[usize::from(block != 64)])
             };
             Some(Int8Pipelines {
-                norm: pick(MATVEC_NORM, MATVEC_NORM32)?,
-                norm_swiglu: pick(MATVEC_NORM_SWIGLU, MATVEC_NORM_SWIGLU32)?,
-                quantize_add: pick(MATVEC_QUANTIZE_ADD, MATVEC_QUANTIZE_ADD32)?,
-                merge_add: pick(MATVEC_MERGE_ADD, MATVEC_MERGE_ADD32)?,
-                loaded: pick(MATVEC_LOADED, MATVEC_LOADED32)?,
+                norm: pick(
+                    [MATVEC_NORM, MATVEC_NORM32],
+                    [MATVEC_NORM_DOT, MATVEC_NORM32_DOT],
+                )?,
+                norm_swiglu: pick(
+                    [MATVEC_NORM_SWIGLU, MATVEC_NORM_SWIGLU32],
+                    [MATVEC_NORM_SWIGLU_DOT, MATVEC_NORM_SWIGLU32_DOT],
+                )?,
+                quantize_add: pick(
+                    [MATVEC_QUANTIZE_ADD, MATVEC_QUANTIZE_ADD32],
+                    [MATVEC_QUANTIZE_ADD_DOT, MATVEC_QUANTIZE_ADD32_DOT],
+                )?,
+                merge_add: pick(
+                    [MATVEC_MERGE_ADD, MATVEC_MERGE_ADD32],
+                    [MATVEC_MERGE_ADD_DOT, MATVEC_MERGE_ADD32_DOT],
+                )?,
+                loaded: pick(
+                    [MATVEC_LOADED, MATVEC_LOADED32],
+                    [MATVEC_LOADED_DOT, MATVEC_LOADED32_DOT],
+                )?,
                 norm_rows: gpu.pipeline(NORM_ROWS)?,
                 swiglu_rows: gpu.pipeline(SWIGLU_ROWS)?,
                 finish_rows: gpu.pipeline(FINISH_ROWS)?,
-                gemm: pick(GEMM64, GEMM32)?,
-                gemm_add: pick(GEMM64_ADD, GEMM32_ADD)?,
+                gemm: pick([GEMM64, GEMM32], [GEMM64_DOT, GEMM32_DOT])?,
+                gemm_add: pick([GEMM64_ADD, GEMM32_ADD], [GEMM64_ADD_DOT, GEMM32_ADD_DOT])?,
             })
         } else {
             None
@@ -1167,7 +1187,7 @@ impl Scratch {
                 head,
             },
             step: gpu.host_buffer(8)?,
-            logits_host: gpu.host_buffer(config.vocab_size * 4)?,
+            logits_host: gpu.readback_buffer(config.vocab_size * 4)?,
             chunks,
         })
     }

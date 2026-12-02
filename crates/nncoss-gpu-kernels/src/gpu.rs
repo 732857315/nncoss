@@ -53,6 +53,7 @@ declare! {
     fn nncoss_gpu_bits_to_f32(bits: u32) -> f32;
     fn nncoss_gpu_f32_to_bits(value: f32) -> u32;
     fn nncoss_gpu_unpack_half(word: u32, part: u32) -> f32;
+    fn nncoss_gpu_dot4_i8(left: u32, right: u32) -> i32;
     fn nncoss_gpu_lane() -> u32;
     fn nncoss_gpu_subgroup_size() -> u32;
     fn nncoss_gpu_subgroup_sum_u32(value: u32) -> u32;
@@ -207,6 +208,13 @@ pub fn to_bits(value: f32) -> u32 {
 #[inline(always)]
 pub fn unpack_half<const P: u32>(word: u32) -> f32 {
     unsafe { nncoss_gpu_unpack_half(word, P) }
+}
+
+/// 4 对有符号字节的整数点积，编译成 OpSDot（打包的 4×8 位）。只有声明了整数点积能力的设备能用，
+/// 用到它的内核名字以 `_dot` 结尾，另有不用它的版本。
+#[inline(always)]
+pub fn dot4_i8(left: u32, right: u32) -> i32 {
+    unsafe { nncoss_gpu_dot4_i8(left, right) }
 }
 
 /// 子组内的线程编号。

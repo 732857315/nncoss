@@ -41,6 +41,11 @@ KERNELS = [
     ("qk_rope_cache_f32", 128), ("attention_f32", 128), ("merge_rows", 128),
     ("dense_matvec", 256), ("dense_matvec_add", 256), ("dense_matvec_swiglu", 256),
     ("dense_gemm", 256), ("dense_gemm_add", 256), ("dense_gemm_swiglu", 256),
+    ("matvec_norm_dot", 256), ("matvec_norm32_dot", 256), ("matvec_norm_swiglu_dot", 256),
+    ("matvec_norm_swiglu32_dot", 256), ("matvec_quantize_add_dot", 256),
+    ("matvec_quantize_add32_dot", 256), ("matvec_merge_add_dot", 256),
+    ("matvec_merge_add32_dot", 256), ("matvec_loaded_dot", 256), ("matvec_loaded32_dot", 256),
+    ("gemm64_dot", 64), ("gemm64_add_dot", 64), ("gemm32_dot", 64), ("gemm32_add_dot", 64),
 ]
 MANIFEST = OUTPUT / "manifest.json"
 # 决定 SPIR-V 内容的源码。
@@ -119,7 +124,9 @@ def main():
         run(opt, "-O3", f"-mtriple={TRIPLE}", "-S", lowered, "-o", optimized)
         run(gpuc, "shared", optimized, final)
         raw = WORK / f"{kernel}.llc.spv"
-        run(llc, "-O3", "-disable-lsr", f"-mtriple={TRIPLE}", "-filetype=obj", final, "-o", raw)
+        # 整数点积扩展只影响用到它的内核（名字以 _dot 结尾）。
+        run(llc, "-O3", "-disable-lsr", "--spirv-ext=+SPV_KHR_integer_dot_product", f"-mtriple={TRIPLE}",
+            "-filetype=obj", final, "-o", raw)
         run(gpuc, "merges", raw, spirv)
         try:
             run(validator, "--target-env", "vulkan1.2", spirv)

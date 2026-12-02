@@ -127,6 +127,10 @@ fn value_builtin(name: &str) -> Option<(&'static str, &'static str)> {
             "{r}.pair = call <2 x float> @llvm.spv.unpackhalf2x16.v2f32(i32 {0})\n  {r} = extractelement <2 x float> {r}.pair, i32 {1}",
             "declare <2 x float> @llvm.spv.unpackhalf2x16.v2f32(i32)",
         ),
+        "nncoss_gpu_dot4_i8" => (
+            "{r} = call i32 @llvm.spv.dot4add.i8packed(i32 0, i32 {0}, i32 {1})",
+            "declare i32 @llvm.spv.dot4add.i8packed(i32, i32, i32)",
+        ),
         "nncoss_gpu_lane" => (
             "{r} = call i32 @llvm.spv.subgroup.local.invocation.id()",
             "declare i32 @llvm.spv.subgroup.local.invocation.id()",

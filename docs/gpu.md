@@ -109,6 +109,8 @@ CPU 的运算顺序都是确定的（AVX2 与标量路径逐位相同，批量 p
 - **注意力**：按 CPU 的 256 个位置一段、`dot_rows` 的 16 路点积、自写的 `exp` 多项式、8 路求和、依次累加 V，再按段的顺序在线合并。
 - **f16 KV Cache**：照抄 CPU 的就近取偶转换；读取用硬件的 f16 → f32（精确）。
 
+- **INT8 的两套内核**：名字以 `_dot` 结尾的内核用打包的 4×8 位整数点积指令（SPIR-V `OpSDot`，Vulkan 1.3 的 `shaderIntegerDotProduct`），点积是精确的整数，结果与另一套逐位相同。设备报告 `integerDotProduct4x8BitPackedSignedAccelerated` 时使用，Intel 的设备支持就使用；`Gpu::set_integer_dot`（`llm` 示例的 `--dot`／`--no-dot`）可以改。555X 没有硬件加速，强制打开时 prefill 慢约 30%，默认不用。
+
 设备上的前提由 `Gpu::new` 核对：
 
 - 除法与开方正确舍入。MoltenVK 默认打开 Metal 的快速数学，`Gpu::new` 经 `VK_EXT_layer_settings` 把它关掉（等同于环境变量 `MVK_CONFIG_FAST_MATH_ENABLED=0`）。Vulkan 本身只要求除法误差不超过 2.5 ULP、开方的误差由 `1 / inversesqrt` 推出，NVIDIA 与 Intel 的 Windows 驱动的除法或开方不是正确舍入（[#21](https://github.com/732857315/nncoss/issues/21)），这符合规范，也没有选项可以关闭。遇到这样的设备，每个内核在创建管线前由 `nncoss_gpuc::correct_rounding` 把除法与开方换成函数调用：先用设备的运算得到近似值，再用 32 位整数算出余数，修正并就近舍入。近似值的误差在 ±7 ULP 以内时结果就是正确舍入的，与设备的浮点实现无关。操作数或结果为零、次正规数、无穷大或 NaN 时仍用设备的结果。设备合格时（MoltenVK 关掉快速数学后的 555X）内核不变。修正之后仍不满足时返回错误。
@@ -199,7 +201,16 @@ Windows 上的 NVIDIA 与 Intel 显卡（#21 中的机器，i7-13700H，提交 9
 
 两块显卡与 macOS 上的 555X 生成的 token 相同（`greedy_checksum` 一致，另核对了 16 个 token 的 prompt 与 16 步 decode）。`nncoss-gpu` 的 16 个测试在 RTX 4060 上全部通过；测试只选独显，Iris Xe 只核对了上面两个真实模型，没有测 64 元素一块的 INT8 与 bf16 嵌入。Windows 默认在一次提交超过 2 秒时重置显卡（TDR），这次没有发生，更大的模型或更慢的集成显卡仍可能触发。
 
-Intel UHD Graphics 630：256 个 token 的一批 prefill 触发 macOS 的 GPU 超时（`kIOAccelCommandBufferCallbackErrorTimeout`），不在支持范围内。
+Intel UHD Graphics 630：用浮点乘加的 GEMM 时，256 个 token 的一批 prefill 触发 macOS 的 GPU 超时（`kIOAccelCommandBufferCallbackErrorTimeout`）；改用整数点积的内核后可以运行，MNN-Pocket-0.3B Q8_0 的 logits 与 CPU 逐位相同，但很慢（prefill 19–22、decode 约 3 tokens/s），f32 模型没有测。
+
+屏障与读回内存（12-02，555X，与之前的版本交替运行三轮，256 个 token 的 prefill 与 64 步 decode，单位 tokens/s）：调度之间的内存屏障只同步计算阶段，复制与主机访问只在用到的地方同步；读回 logits 的缓冲区放在带 CPU 缓存的内存里。两项没有分开测。
+
+| 模型 | 之前 prefill | 现在 prefill | 之前 decode | 现在 decode |
+|---|---|---|---|---|
+| MNN-Pocket-0.3B Q8_0 | 334.1 / 337.9 / 325.4 | 333.9 / 334.3 / 332.7 | 54.4 / 53.6 / 53.7 | **58.3 / 59.6 / 59.1** |
+| MNN-Pocket-0.3B-qat f32 | 366.6 / 375.1 / 358.4 | 374.8 / 363.6 / 355.5 | 41.2 / 41.9 / 41.4 | **43.4 / 43.5 / 43.2** |
+
+整数点积与这两项在 Windows 的 NVIDIA、Intel 显卡上的速度尚未测量。
 
 ## 为什么不更快
 

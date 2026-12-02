@@ -229,13 +229,22 @@ Intel UHD Graphics 630：用浮点乘加的 GEMM 时，256 个 token 的一批 p
 - decode 的提升主要在 GPU 时间之外：每个 token 的墙钟时间减去 GPU 时间，旧版为 0.6–1.3 ms，新版为 0.1–0.2 ms。这部分应来自读回内存（每个 token 读 256 KB 的 logits 求 argmax），没有单独测量。RTX 4060 上屏障的改动另使 GPU 时间少 8%–12%；Iris Xe 上 `--no-dot` 与 f32 的 GPU 时间比旧版多约 1%，墙钟时间仍更短。
 - 所有运行与 CPU 逐位相同，`greedy_checksum` 与 555X 相同；`nncoss-gpu` 的 17 个测试（含强制使用整数点积的测试）在 RTX 4060 上全部通过，没有跳过。没有发生 TDR。
 
+prefill 量化内核的共享内存（12-02，555X，与之前的版本交替运行，256 个 token 的 prefill 与 64 步贪心 decode，单位 tokens/s；原因见[为什么不更快](#为什么不更快)）：
+
+| 模型 | 之前 prefill | 现在 prefill |
+|---|---|---|
+| MNN-Pocket-0.3B Q8_0 | 338.2 / 335.2 / 332.4 | **394.0 / 383.2 / 380.5** |
+| Qwen3-0.6B INT8 | 237.5 / 237.4 | **285.2 / 287.7** |
+
+decode 不变，`greedy_checksum` 不变。UHD 630（整数点积）上 MNN-Pocket-0.3B Q8_0 的 prefill 从 19.5 提高到 22.0，logits 与 CPU 逐位相同。只改了 `swiglu_rows` 与 `finish_rows`，f32 模型不受影响；Windows 上尚未测量。
+
 ## 为什么不更快
 
 - **每次调度的固定开销**：Metal 在 555X 上顺序执行各次调度，极小的调度每次约 8–25 µs（随 GPU 频率变化，`examples/overhead.rs`），去掉调度之间的内存屏障也一样。decode 每个 token 约 170 次调度。
 - **小矩阵读不满带宽**：每个线程一行的 INT8 矩阵乘向量在 4096 × 1024（4 MB）上只有 36 GB/s，16384 × 1024 为 57 GB/s，65536 × 1024 为 76 GB/s。decode 的矩阵大多是 2–6 MB，一次调度里约有 60–70 µs 无法和读取重叠；bf16 LM Head（311 MB）达到约 72 GB/s。把整数点积换成 f32 乘加、改变访存方式都没有明显变化，瓶颈不在计算。
 - **串行的小步骤**：为了逐位相同，RMSNorm 的 8 路平方和、量化时的峰值等必须按 CPU 的顺序串行执行，每次几十微秒；融合进矩阵乘向量省掉了调度，但仍在每组的开头串行执行。
 - **prefill 的 GEMM 只达到 FMA 峰值的 10%–25%**：试过 4 × 4 的寄存器分块（更慢）、按存储体错开共享内存（几乎无变化）；没有 GPU 指令级的分析工具，原因未确定。
-- **prefill 中加到残差上的两步偏慢**（Windows，Q8_0，用整数点积）：down_proj（含 SwiGLU 输出的量化）在 Iris Xe 上占一批 256 个 token 的 46%（91.6 ms），是乘加次数多一倍的 gate/up（34.0 ms）的 2.7 倍；合并 + o_proj 占 16%（31.9 ms），乘加次数比 Q/K/V 少，用时却是它的 2.5 倍。RTX 4060 上 down_proj 占 27%（6.8 ms，gate/up 为 7.6 ms）。这两步的输出只有 896 行（每批 224 组），并各先单独调度一次量化；是 GEMM 的组数、加到残差的写法还是量化调度慢，尚未定位。
+- **共享内存占得多，同时驻留的组就少**：prefill 的两个量化内核原来都按整行（最多 2048 个数）声明共享内存，每组约 17 KB，而 `swiglu_rows` 每组只处理 64 个数，`finish_rows` 每组只处理一个头。Windows 的 profile 中 down_proj（含 SwiGLU 输出的量化）在 Iris Xe 上占一批 256 个 token 的 46%（91.6 ms），是乘加次数多一倍的 gate/up（34.0 ms）的 2.7 倍；在 555X 上把量化单独计时，`swiglu_rows` 约 105 ms、`finish_rows` 约 40 ms，去掉它们后 down_proj、o_proj 与 Q/K/V 的 GEMM 每次乘加的用时相近。改为按各内核最多处理的元素个数声明（`swiglu_rows` 552 字节，`finish_rows` 2208 字节）后，结果不变，prefill 在 555X 上快 13%–21%（见[已验证的范围](#已验证的范围)）。decode 的矩阵乘向量每组要暂存整个输入，仍占 15–22 KB；它们每次调度只有几十个组，这次没有改，影响也没有测量。
 
 ## 其他接口与路线
 

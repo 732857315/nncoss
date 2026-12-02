@@ -15,18 +15,27 @@ use crate::llm::{
 };
 use crate::math::{abs, max, min, round_away, silu};
 
-/// 暂存一个 token 的激活（下标经 [`padded`]）。hidden ≤ 2048（与 decode 的限制相同）。
-type Values = SharedF32<0, 2176>;
-type Peaks = SharedF32<2, 128>;
-type BlockScales = SharedF32<3, 64>;
-type Codes = SharedF32<4, 2048>;
+/// 量化时用的共享内存：暂存的激活（下标经 [`padded`]）、每 16 个元素的峰值、每块的系数与码。
+/// 各内核按自己最多处理的元素个数声明长度：共享内存占得越多，同时驻留的组越少。
+/// 组 (64 个元素, token) 的 swiglu_rows 若按整行声明（约 17 KB），量化反而比之后的 GEMM 还慢。
+type Values<const SIZE: u32> = SharedF32<0, SIZE>;
+type Peaks<const SIZE: u32> = SharedF32<2, SIZE>;
+type BlockScales<const SIZE: u32> = SharedF32<3, SIZE>;
+type Codes<const SIZE: u32> = SharedF32<4, SIZE>;
+
+/// 每个 token 一行（norm_rows）：n ≤ 2048（与 decode 的限制相同）。
+const ROW: (u32, u32, u32, u32) = (2176, 128, 64, 2048);
+/// swiglu_rows 的一组：64 个元素，块长 32 或 64。
+const SWIGLU: (u32, u32, u32, u32) = (68, 4, 2, 64);
+/// finish_rows 的一组：一个头，head_dim ≤ 256。
+const HEAD: (u32, u32, u32, u32) = (272, 16, 8, 256);
 
 /// 把共享内存 Values 中的 count 个值（元素位置 offset..offset + count，offset 是块长的倍数）按块
 /// 量化（CPU `Activation8::quantize`），写出第 token 个 token 的码（f32）、每块码之和与还原系数。
 /// width 为整个激活补齐到整块的长度；这一段补齐到整块，超出 count 的码为零。组内所有线程都要调用。
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn quantize_rows(
+fn quantize_rows<const VALUES: u32, const PEAKS: u32, const SCALES: u32, const CODES: u32>(
     threads: u32,
     token: u32,
     offset: u32,
@@ -36,7 +45,8 @@ fn quantize_rows(
     outputs: (F32Buffer<2>, F32Buffer<3>, F32Buffer<4>),
 ) {
     let (values_out, sums_out, scales_out) = outputs;
-    let (values, peaks, block_scales, codes) = (Values {}, Peaks {}, BlockScales {}, Codes {});
+    let (values, peaks) = (Values::<VALUES> {}, Peaks::<PEAKS> {});
+    let (block_scales, codes) = (BlockScales::<SCALES> {}, Codes::<CODES> {});
     let local = local_id(0);
     let block = 1u32 << shift;
     let span = ((count + block - 1) >> shift) << shift;
@@ -123,7 +133,7 @@ fn quantize_rows(
 #[unsafe(no_mangle)]
 pub extern "C" fn norm_rows() {
     let (state, weight, params) = (F32Buffer::<0>, F32Buffer::<1>, U32Buffer::<5>);
-    let values = Values {};
+    let values = Values::<{ ROW.0 }> {};
     let local = local_id(0);
     let token = group_id(1);
     let (n, epsilon, shift, width) = (
@@ -147,7 +157,9 @@ pub extern "C" fn norm_rows() {
     }
     barrier();
     let outputs = (F32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
-    quantize_rows(256, token, 0, n, width, shift, outputs);
+    quantize_rows::<{ ROW.0 }, { ROW.1 }, { ROW.2 }, { ROW.3 }>(
+        256, token, 0, n, width, shift, outputs,
+    );
 }
 
 /// 组 (64 个元素, token)：SwiGLU（silu(gate) × up）后量化。64 个线程。
@@ -156,7 +168,7 @@ pub extern "C" fn norm_rows() {
 #[unsafe(no_mangle)]
 pub extern "C" fn swiglu_rows() {
     let (gate_up, params) = (F32Buffer::<0>, U32Buffer::<5>);
-    let values = Values {};
+    let values = Values::<{ SWIGLU.0 }> {};
     let local = local_id(0);
     let (first, token) = (group_id(0) * 64, group_id(1));
     let (n, shift, width) = (params.get(0), params.get(2), params.get(3));
@@ -171,7 +183,9 @@ pub extern "C" fn swiglu_rows() {
     barrier();
     let count = if first + 64 < n { 64 } else { n - first };
     let outputs = (F32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
-    quantize_rows(64, token, first, count, width, shift, outputs);
+    quantize_rows::<{ SWIGLU.0 }, { SWIGLU.1 }, { SWIGLU.2 }, { SWIGLU.3 }>(
+        64, token, first, count, width, shift, outputs,
+    );
 }
 
 /// 组 (Q 头, token)：合并注意力各段（CPU `merge_partial` 按段的顺序，再 `finish_partial`）后量化。
@@ -181,7 +195,7 @@ pub extern "C" fn swiglu_rows() {
 #[unsafe(no_mangle)]
 pub extern "C" fn finish_rows() {
     let (partials, step, params) = (F32Buffer::<0>, U32Buffer::<1>, U32Buffer::<5>);
-    let values = Values {};
+    let values = Values::<{ HEAD.0 }> {};
     let local = local_id(0);
     let (head, token) = (group_id(0), group_id(1));
     let (heads, head_dim, shift) = (params.get(0), params.get(1), params.get(2));
@@ -213,7 +227,10 @@ pub extern "C" fn finish_rows() {
     }
     barrier();
     let outputs = (F32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
-    quantize_rows(128, token, head * head_dim, head_dim, width, shift, outputs);
+    let offset = head * head_dim;
+    quantize_rows::<{ HEAD.0 }, { HEAD.1 }, { HEAD.2 }, { HEAD.3 }>(
+        128, token, offset, head_dim, width, shift, outputs,
+    );
 }
 
 /// 一次处理的 token 数。

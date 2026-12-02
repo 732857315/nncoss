@@ -19,7 +19,7 @@ mod tests;
 pub use device::{
     Buffer, Gpu, Pipeline, Precision, Preference, Recorder, Recording, bytes_of, floats, words,
 };
-pub use llm::{GpuModel, GpuSession, PREFILL_BATCH, Stage};
+pub use llm::{GpuModel, GpuSession, PREFILL_BATCH, Stage, supports};
 pub use matvec::{Q8Matvec, q8_matvec_reference};
 
 /// 嵌入的内核：入口名、SPIR-V、每组线程数与绑定数。
@@ -96,6 +96,24 @@ kernels! {
     GEMM64_ADD_DOT = "gemm64_add_dot", 64, 8;
     GEMM32_DOT = "gemm32_dot", 64, 8;
     GEMM32_ADD_DOT = "gemm32_add_dot", 64, 8;
+    MATVEC_Q4_NORM = "matvec_q4_norm", 256, 8;
+    MATVEC_Q4_NORM_SWIGLU = "matvec_q4_norm_swiglu", 256, 8;
+    MATVEC_Q4_QUANTIZE_ADD = "matvec_q4_quantize_add", 256, 8;
+    MATVEC_Q4_MERGE_ADD = "matvec_q4_merge_add", 256, 8;
+    MATVEC_Q4_LOADED = "matvec_q4_loaded", 256, 8;
+    MATVEC_Q4_NORM_DOT = "matvec_q4_norm_dot", 256, 8;
+    MATVEC_Q4_NORM_SWIGLU_DOT = "matvec_q4_norm_swiglu_dot", 256, 8;
+    MATVEC_Q4_QUANTIZE_ADD_DOT = "matvec_q4_quantize_add_dot", 256, 8;
+    MATVEC_Q4_MERGE_ADD_DOT = "matvec_q4_merge_add_dot", 256, 8;
+    MATVEC_Q4_LOADED_DOT = "matvec_q4_loaded_dot", 256, 8;
+    QUANTIZE_ROWS_Q4 = "quantize_rows_q4", 64, 4;
+    EMBED_Q4 = "embed_q4", 256, 5;
+    GEMM_Q4 = "gemm_q4", 64, 7;
+    GEMM_Q4_ADD = "gemm_q4_add", 64, 7;
+    GEMM_Q4_SWIGLU = "gemm_q4_swiglu", 64, 7;
+    GEMM_Q4_DOT = "gemm_q4_dot", 64, 7;
+    GEMM_Q4_ADD_DOT = "gemm_q4_add_dot", 64, 7;
+    GEMM_Q4_SWIGLU_DOT = "gemm_q4_swiglu_dot", 64, 7;
 }
 
 #[derive(Debug)]

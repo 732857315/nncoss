@@ -2,18 +2,18 @@
 
 nncoss 的 GPU 推理原型。内核用普通 Rust 编写，经 rustc、`nncoss-gpuc` 与 LLVM 23 的 SPIR-V 后端编译成 Vulkan 计算着色器，由 `nncoss-gpu` 通过 Vulkan 调度；macOS 上经 MoltenVK 转成 Metal 运行。
 
-`GpuModel`／`GpuSession` 在 GPU 上运行 nncoss-llm 的 INT8 与 f32 模型（prefill 与 decode），**logits 与 CPU 推理逐位相同**。只针对 AMD Radeon Pro 555X 优化；在 555X 与 Windows 上的 RTX 4060 Laptop、Iris Xe 上验证，范围见[已验证的范围](#已验证的范围)。
+`GpuModel`／`GpuSession` 在 GPU 上运行 nncoss-llm 的 INT8、Q4 与 f32 模型（prefill 与 decode），**logits 与 CPU 推理逐位相同**。只针对 AMD Radeon Pro 555X 优化；在 555X 与 Windows 上的 RTX 4060 Laptop、Iris Xe 上验证，范围见[已验证的范围](#已验证的范围)。
 
 ## 组成
 
 | 位置 | 作用 |
 |---|---|
-| [`crates/nncoss-gpu-kernels`](../crates/nncoss-gpu-kernels) | 内核源码（`no_std` Rust）：`gpu` 模块（缓冲区、共享内存、线程编号、屏障、数学与子组函数）、`math`（与 CPU 逐位相同的 exp、silu、f16 转换等）、`llm`（decode）、`prefill`（INT8 模型的多个 token）、`dense`（f32 权重的矩阵乘向量与矩阵乘） |
+| [`crates/nncoss-gpu-kernels`](../crates/nncoss-gpu-kernels) | 内核源码（`no_std` Rust）：`gpu` 模块（缓冲区、共享内存、线程编号、屏障、数学与子组函数）、`math`（与 CPU 逐位相同的 exp、silu、f16 转换等）、`llm`（decode）、`prefill`（INT8 模型的多个 token）、`q4`（Q4 模型的矩阵乘向量、矩阵乘、激活量化与嵌入）、`dense`（f32 权重的矩阵乘向量与矩阵乘） |
 | [`crates/nncoss-gpuc`](../crates/nncoss-gpuc) | 把 rustc 生成的 wasm32 LLVM IR 改写成 SPIR-V 后端能接受的形式，并修正后端生成的 SPIR-V |
 | [`tools/build_gpu_kernels.py`](../tools/build_gpu_kernels.py) | 串起整条编译流程，生成 `crates/nncoss-gpu/kernels/*.spv` 与哈希清单 |
 | [`crates/nncoss-gpu`](../crates/nncoss-gpu) | Vulkan 运行时（[ash](https://crates.io/crates/ash) 0.38）：设备、显存、预先录制的命令缓冲、`GpuModel`／`GpuSession`；单独的 `Q8Matvec` 测速 |
-| `nncoss_llm::export` | 只读访问已加载模型的权重（INT8 按文件中的行主序还原）与 RoPE 表，供 GPU 上传 |
-| `nncoss_llm::synthetic`（feature `synthetic`） | 测试用的合成模型，nncoss-gpu 的测试用它与 CPU 对拍 |
+| `nncoss_llm::export` | 只读访问已加载模型的权重（INT8 按文件中的行主序还原，Q4 给出行系数、组码与半字节）与 RoPE 表，供 GPU 上传 |
+| `nncoss_llm::synthetic`（feature `synthetic`） | 测试用的合成模型（f32、INT8 与 Q4），nncoss-gpu 的测试用它与 CPU 对拍 |
 
 生成的 SPIR-V 入库，`nncoss-gpu` 用 `include_bytes!` 嵌入，构建 nncoss 不需要 LLVM 23。Vulkan 在运行时动态加载，没有 Vulkan 的机器上 `Gpu::new` 返回错误，其余代码照常编译与运行。
 
@@ -109,7 +109,8 @@ CPU 的运算顺序都是确定的（AVX2 与标量路径逐位相同，批量 p
 - **注意力**：按 CPU 的 256 个位置一段、`dot_rows` 的 16 路点积、自写的 `exp` 多项式、8 路求和、依次累加 V，再按段的顺序在线合并。
 - **f16 KV Cache**：照抄 CPU 的就近取偶转换；读取用硬件的 f16 → f32（精确）。
 
-- **INT8 的两套内核**：名字以 `_dot` 结尾的内核用打包的 4×8 位整数点积指令（SPIR-V `OpSDot`，Vulkan 1.3 的 `shaderIntegerDotProduct`），点积是精确的整数，结果与另一套逐位相同。设备报告 `integerDotProduct4x8BitPackedSignedAccelerated` 时使用，Intel 的设备支持就使用；`Gpu::set_integer_dot`（`llm` 示例的 `--dot`／`--no-dot`）可以改。555X 没有硬件加速，强制打开时 prefill 慢约 30%，默认不用；Windows 上的 RTX 4060 与 Iris Xe 报告有硬件加速，默认使用，Q8_0 的 prefill 分别快约 30% 与 80%（见[已验证的范围](#已验证的范围)）。
+- **Q4 线性层**（CPU `Q4Matrix::row_scalar`）：激活每 32 个一组，按 `round_ties_even(x × 127 / 峰值)` 量化，组内第 c 个元素放在第 c / 2 + (c % 2) × 16 个槽位。每行 8 路，第 L 路负责 4 个槽位：每组先算精确的整数 Σ (半字节 − 8) × 码，再累加 `整数 × (组码 × 激活系数)`；8 路按 `sum_lanes` 合并后乘以行系数。GPU 上每行 4 个线程，第 w 个线程读每组 16 字节中的第 w 个 u32，低 4 位是第 w 路、高 4 位是第 w + 4 路，按组的顺序各自累加；两路之和正是 `sum_lanes` 最里层的 l_w + l_{w+4}，最后按 (p0 + p2) + (p1 + p3) 合并。半字节减 8 后成为有符号字节，与 INT8 一样用 4 字节的整数点积（有整数点积指令时用指令）。
+- **INT8 与 Q4 的两套内核**：名字以 `_dot` 结尾的内核用打包的 4×8 位整数点积指令（SPIR-V `OpSDot`，Vulkan 1.3 的 `shaderIntegerDotProduct`），点积是精确的整数，结果与另一套逐位相同。设备报告 `integerDotProduct4x8BitPackedSignedAccelerated` 时使用，Intel 的设备支持就使用；`Gpu::set_integer_dot`（`llm` 示例的 `--dot`／`--no-dot`）可以改。555X 没有硬件加速，强制打开时 prefill 慢约 30%，默认不用；Windows 上的 RTX 4060 与 Iris Xe 报告有硬件加速，默认使用，Q8_0 的 prefill 分别快约 30% 与 80%（见[已验证的范围](#已验证的范围)）。
 
 设备上的前提由 `Gpu::new` 核对：
 
@@ -150,6 +151,8 @@ CPU 的运算顺序都是确定的（AVX2 与标量路径逐位相同，批量 p
 
 prefill 每批最多 256 个 token：每个 token 的 RMSNorm、RoPE、注意力、合并与 SwiGLU 各在网格中多一维；线性层用 GEMM（每组 64 行 × 16 个 token，每块的激活先读进共享内存），权重另存一份“每个线程一行”的布局（Qwen3-0.6B 多占约 440 MB 显存）。最后一个 token 的 state 交给 decode 的 LM Head。
 
+Q4 模型 decode 的调度与 INT8 相同（每层 6 次，激活的计算与量化融合在矩阵乘向量里）；LM Head 前 RMSNorm、量化各调度一次。权重每 64 行一个行块，每项（行块 × 组 × 行）16 字节的半字节连续存放，256 个线程一次读 1 KB；组码每项一个字节，之后是每行的系数（布局见内核 `q4` 模块）。gate/up 每 16 行交错（8 行 gate、8 行 up），decode 与 prefill 都在同一组里算出 SwiGLU。prefill 读同一份权重（不像 INT8 另存一份）：每层 RMSNorm（f32）、量化（每个线程一组）、GEMM（每组 16 行 × 16 个 token，每行 4 个线程，每 4 组的激活先读进共享内存），注意力各段的合并用 f32 模型的 `merge_rows`。
+
 f32 模型每层 9 次调度：RMSNorm、Q/K/V、RoPE、注意力、各段合并（`merge_rows`）、o_proj、RMSNorm、gate/up + SwiGLU、down_proj。RMSNorm 与合并单独调度，矩阵乘直接从显存读 f32 的输入；与 INT8 模型相比，每个矩阵是 4 倍大，多出的调度开销所占比例很小。权重为每 16 行一组、每步 16 行 × 16 列（1 KB）连续的布局，decode 的矩阵乘向量与 prefill 的 GEMM 读同一份，不另存；共享的 f32 嵌入也只存一份，嵌入按行读、LM Head 按矩阵读。prefill 的 GEMM 每组 16 行 × 16 个 token，每 256 列把 16 个 token 的激活读进共享内存；网格的第一维是 token，同一组行的各组同时运行，权重多从 L2 缓存读到。Qwen3-0.6B f32 约占 2.4 GB 显存（不含 KV Cache）。
 
 ## 已验证的范围
@@ -165,7 +168,9 @@ f32 模型每层 9 次调度：RMSNorm、Q/K/V、RoPE、注意力、各段合并
 | MNN-Pocket-0.3B-qat f32 | 同上 | 同上 |
 | MNN-Pocket-0.3B Q8_0 与 MNN-Pocket-0.3B-qat f32，555X 打开快速数学（模拟除法与开方不合格的设备） | 256 个 token 的 prefill 与之后 64 步 decode | logits 逐位相同 |
 | MNN-Pocket-0.3B Q8_0，Intel UHD 630 打开快速数学 | 4 个 token 的 prefill 与之后 16 步 decode | logits 逐位相同 |
-| 合成模型（CI 中在 lavapipe 上，加上 NoContraction；另强制修正除法与开方再跑一遍） | INT8 模型：块长 32／64；bf16／f32／INT8 嵌入；f32 模型；共享与不共享的 LM Head（bf16、f32、INT8）；Q/K/V 偏置；QK 归一化；两种 RoPE；每个 KV 头 2／4／8 个 Q 头；补齐的列；跨段的注意力；多批 prefill | 每一步逐位相同 |
+| Qwen3-0.6B Q4、Qwen3-1.7B Q4、MNN-Pocket-0.3B-qat Q4（全部矩阵为 Q4，f16 KV Cache） | 256 个 token 的 prefill 与之后 64 步 decode | logits 逐位相同 |
+| MNN-Pocket-0.3B-qat Q4，Intel UHD 630（整数点积） | 64 个 token 的 prefill 与之后 16 步 decode | logits 逐位相同 |
+| 合成模型（CI 中在 lavapipe 上，加上 NoContraction；另强制修正除法与开方再跑一遍） | INT8 模型：块长 32／64；bf16／f32／INT8 嵌入；Q4 模型（hidden、intermediate 不是 32 的倍数）；f32 模型；共享与不共享的 LM Head（bf16、f32、INT8、Q4）；Q/K/V 偏置；QK 归一化；两种 RoPE；每个 KV 头 2／4／8 个 Q 头；补齐的列；跨段的注意力；多批 prefill | 每一步逐位相同 |
 
 速度（同一时段测量，机器负载 4–6.5；prefill 256 个 token，decode 64 个 token，贪心；CPU 为 nncoss-llm 的 `bench`，6 线程）：
 
@@ -238,12 +243,23 @@ prefill 量化内核的共享内存（12-02，555X，与之前的版本交替运
 
 decode 不变，`greedy_checksum` 不变。UHD 630（整数点积）上 MNN-Pocket-0.3B Q8_0 的 prefill 从 19.5 提高到 22.0，logits 与 CPU 逐位相同。只改了 `swiglu_rows` 与 `finish_rows`，f32 模型不受影响；Windows 上尚未测量。
 
+Q4 模型（12-02，555X，256 个 token 的 prefill 与 64 步贪心 decode，单位 tokens/s；GPU 为 3 次的中位数，CPU 为 nncoss-llm 的 `bench`，6 线程，1 次，没有交替运行）：
+
+| 模型 | CPU prefill | GPU prefill | CPU decode | GPU decode |
+|---|---:|---:|---:|---:|
+| MNN-Pocket-0.3B-qat Q4 | 373.0 | 164.1 | 123.0 | 55.7 |
+| Qwen3-0.6B Q4 | 201.6 | 86.3 | 52.0 | 37.2 |
+| Qwen3-1.7B Q4 | 64.0 | 27.4 | 21.0 | 18.9 |
+
+555X 上 Q4 都慢于 6 核 CPU：它没有整数点积指令，Q4 每字节权重的整数点积是 INT8 的两倍，用移位与乘法模拟。临时把点积换成不计算的占位运算，Qwen3-0.6B Q4 每个 token 的 GPU 时间从约 30 ms 降到约 16.5 ms，约一半花在模拟点积上。有整数点积指令的设备（RTX 4060、Iris Xe）默认用 `_dot` 内核，Windows 上尚未测量。UHD 630 上 MNN-Pocket-0.3B-qat Q4 prefill 6.7、decode 2.6 tokens/s。
+
 ## 为什么不更快
 
 - **每次调度的固定开销**：Metal 在 555X 上顺序执行各次调度，极小的调度每次约 8–25 µs（随 GPU 频率变化，`examples/overhead.rs`），去掉调度之间的内存屏障也一样。decode 每个 token 约 170 次调度。
 - **小矩阵读不满带宽**：每个线程一行的 INT8 矩阵乘向量在 4096 × 1024（4 MB）上只有 36 GB/s，16384 × 1024 为 57 GB/s，65536 × 1024 为 76 GB/s。decode 的矩阵大多是 2–6 MB，一次调度里约有 60–70 µs 无法和读取重叠；bf16 LM Head（311 MB）达到约 72 GB/s。把整数点积换成 f32 乘加、改变访存方式都没有明显变化，瓶颈不在计算。
 - **串行的小步骤**：为了逐位相同，RMSNorm 的 8 路平方和、量化时的峰值等必须按 CPU 的顺序串行执行，每次几十微秒；融合进矩阵乘向量省掉了调度，但仍在每组的开头串行执行。
 - **prefill 的 GEMM 只达到 FMA 峰值的 10%–25%**：试过 4 × 4 的寄存器分块（更慢）、按存储体错开共享内存（几乎无变化）；没有 GPU 指令级的分析工具，原因未确定。
+- **没有整数点积指令的设备**：每 4 个字节的点积要拆成符号扩展、4 次乘法与加法。555X 上 INT8 与 Q4 的矩阵乘都受它限制，Q4 更明显（见上）。可以像 INT8 的 prefill 那样改用 f32 乘加（部分和都是小于 2^24 的整数，结果不变），尚未实现。
 - **共享内存占得多，同时驻留的组就少**：prefill 的两个量化内核原来都按整行（最多 2048 个数）声明共享内存，每组约 17 KB，而 `swiglu_rows` 每组只处理 64 个数，`finish_rows` 每组只处理一个头。Windows 的 profile 中 down_proj（含 SwiGLU 输出的量化）在 Iris Xe 上占一批 256 个 token 的 46%（91.6 ms），是乘加次数多一倍的 gate/up（34.0 ms）的 2.7 倍；在 555X 上把量化单独计时，`swiglu_rows` 约 105 ms、`finish_rows` 约 40 ms，去掉它们后 down_proj、o_proj 与 Q/K/V 的 GEMM 每次乘加的用时相近。改为按各内核最多处理的元素个数声明（`swiglu_rows` 552 字节，`finish_rows` 2208 字节）后，结果不变，prefill 在 555X 上快 13%–21%（见[已验证的范围](#已验证的范围)）。decode 的矩阵乘向量每组要暂存整个输入，仍占 15–22 KB；它们每次调度只有几十个组，这次没有改，影响也没有测量。
 
 ## 其他接口与路线

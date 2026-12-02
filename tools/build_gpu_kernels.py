@@ -46,6 +46,13 @@ KERNELS = [
     ("matvec_quantize_add32_dot", 256), ("matvec_merge_add_dot", 256),
     ("matvec_merge_add32_dot", 256), ("matvec_loaded_dot", 256), ("matvec_loaded32_dot", 256),
     ("gemm64_dot", 64), ("gemm64_add_dot", 64), ("gemm32_dot", 64), ("gemm32_add_dot", 64),
+    ("matvec_q4_norm", 256), ("matvec_q4_norm_swiglu", 256), ("matvec_q4_quantize_add", 256),
+    ("matvec_q4_merge_add", 256), ("matvec_q4_loaded", 256), ("matvec_q4_norm_dot", 256),
+    ("matvec_q4_norm_swiglu_dot", 256), ("matvec_q4_quantize_add_dot", 256),
+    ("matvec_q4_merge_add_dot", 256), ("matvec_q4_loaded_dot", 256),
+    ("quantize_rows_q4", 64), ("embed_q4", 256), ("gemm_q4", 64), ("gemm_q4_add", 64),
+    ("gemm_q4_swiglu", 64), ("gemm_q4_dot", 64), ("gemm_q4_add_dot", 64),
+    ("gemm_q4_swiglu_dot", 64),
 ]
 MANIFEST = OUTPUT / "manifest.json"
 # 决定 SPIR-V 内容的源码。

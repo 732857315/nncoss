@@ -9,7 +9,7 @@ pub const COMMON_OPTIONS: &str = "  --model <路径>         模型文件；默�
                          GPU 用 model/Qwen3-0.6B-ncnn-int8/qwen3-0.6b-ncnn-int8.nncossllm，
                          不存在时都用 model/Qwen3-0.6B/qwen3-0.6b-f32.nncossllm
   --tokenizer <路径>     分词器；默认模型同目录的 tokenizer.json，否则 model/Qwen3-0.6B/tokenizer.json
-  --gpu                  在独立显卡上运行（INT8 与 f32 模型；macOS 上的环境变量见 docs/gpu.md）
+  --gpu                  在独立显卡上运行（INT8、Q4 与 f32 模型；macOS 上的环境变量见 docs/gpu.md）
   --threads <数量>       CPU 线程数（默认全部核心，同 NNCOSS_THREADS）
   --system <文本>        系统提示
   --think                允许模型先思考（显示思考过程）

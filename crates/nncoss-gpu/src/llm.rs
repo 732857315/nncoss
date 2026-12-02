@@ -1,12 +1,12 @@
-//! 在 GPU 上运行 nncoss-llm 的 INT8 与 f32 模型。
+//! 在 GPU 上运行 nncoss-llm 的 INT8、Q4 与 f32 模型。
 //!
 //! [`GpuModel`] 把权重改排成分块布局上传到显存：Q/K/V 拼成一个矩阵；gate/up 按组交错（每组前一半
 //! 是 gate 行、后一半是对应的 up 行），在同一组里算出 SwiGLU；q_norm 与 k_norm 放在一起。
 //! [`GpuSession`] 为一个上下文分配 KV Cache 与中间缓冲区，把一个 token 的整个前向录制成一个命令缓冲；
 //! 每个 token 只写入 [位置, token]、提交并读回 logits。
 //!
-//! INT8 模型每层 6 次调度：Q/K/V（含 RMSNorm 与量化）、Q/K 归一化与 RoPE、注意力、o_proj（含各段
-//! 合并与量化、残差）、gate/up（含 RMSNorm 与量化、SwiGLU）、down_proj（含量化、残差）。f32 模型
+//! INT8 与 Q4 模型每层 6 次调度：Q/K/V（含 RMSNorm 与量化）、Q/K 归一化与 RoPE、注意力、o_proj（含
+//! 各段合并与量化、残差）、gate/up（含 RMSNorm 与量化、SwiGLU）、down_proj（含量化、残差）。f32 模型
 //! 每层 9 次：RMSNorm 与注意力各段的合并单独调度，矩阵乘向量直接读 f32 的输入。各内核逐位复现
 //! CPU 的运算（见 `nncoss-gpu-kernels` 的 llm 与 dense 模块），所以 logits 与 `nncoss_llm::Session`
 //! 相同。prefill 每批最多 [`PREFILL_BATCH`] 个 token，结果与逐个 decode 相同。
@@ -14,12 +14,16 @@
 //! 支持范围：
 //! - INT8 模型：投影矩阵为 INT8（块长 32 或 64），f16 KV Cache；hidden ≤ 2048，补齐后的 q_dim 与
 //!   intermediate ≤ 6144，Q 头不超过 32 个。
+//! - Q4 模型：全部矩阵（投影、嵌入与 LM Head）为 Q4，f16 KV Cache；hidden 与 q_dim ≤ 2048，
+//!   intermediate ≤ 6144，Q 头不超过 32 个。decode 与 prefill 读同一份权重。
 //! - f32 模型：投影矩阵为 f32，f32 KV Cache；hidden、q_dim、intermediate 是 16 的倍数，hidden ≤ 8192。
-//! - 嵌入为 bf16、f32 或 INT8（INT8 只用于 INT8 模型）；LM Head 为 bf16、f32 或 INT8；f32 表的列数
+//! - 嵌入为 bf16、f32、INT8 或 Q4（INT8、Q4 只用于同类模型）；LM Head 为 bf16、f32、INT8 或 Q4；f32 表的列数
 //!   是 16 的倍数。
 //! - head_dim 为 16 的倍数、2 的幂且不超过 256；上下文不超过 16 × 256 个位置。
 
-use nncoss_llm::export::{ATTENTION_CHUNK, Tensor, TensorView, default_kv_precision, rope_table};
+use nncoss_llm::export::{
+    ATTENTION_CHUNK, Q4Tensor, Tensor, TensorView, default_kv_precision, rope_table,
+};
 use nncoss_llm::{Config, KvPrecision, Model, RopeMode};
 
 use std::collections::HashMap;
@@ -35,6 +39,13 @@ use crate::{
     MATVEC_NORM32_DOT, MATVEC_QUANTIZE_ADD, MATVEC_QUANTIZE_ADD_DOT, MATVEC_QUANTIZE_ADD32,
     MATVEC_QUANTIZE_ADD32_DOT, MERGE_ROWS, NORM_ROWS, Pipeline, QK_ROPE_CACHE, QK_ROPE_CACHE_F32,
     RMS_NORM, Recording, Result, SWIGLU_ROWS, bytes_of, floats,
+};
+use crate::{
+    EMBED_Q4, GEMM_Q4, GEMM_Q4_ADD, GEMM_Q4_ADD_DOT, GEMM_Q4_DOT, GEMM_Q4_SWIGLU,
+    GEMM_Q4_SWIGLU_DOT, MATVEC_Q4_LOADED, MATVEC_Q4_LOADED_DOT, MATVEC_Q4_MERGE_ADD,
+    MATVEC_Q4_MERGE_ADD_DOT, MATVEC_Q4_NORM, MATVEC_Q4_NORM_DOT, MATVEC_Q4_NORM_SWIGLU,
+    MATVEC_Q4_NORM_SWIGLU_DOT, MATVEC_Q4_QUANTIZE_ADD, MATVEC_Q4_QUANTIZE_ADD_DOT,
+    QUANTIZE_ROWS_Q4,
 };
 
 /// 矩阵乘向量内核的线程数，也是分块布局中一段的项数。
@@ -284,6 +295,132 @@ struct PrefillWeights {
     down: RowsMatrix,
 }
 
+/// Q4 矩阵一个行块的行数（见内核 `q4` 模块）。
+const Q4_BLOCK_ROWS: usize = 64;
+/// Q4 prefill 的 GEMM 每组的行数。
+const Q4_GEMM_ROWS: usize = 16;
+/// Q4 每组的列数。
+const Q4_GROUP: usize = Q4Tensor::GROUP;
+/// Q4 decode 的激活在共享内存中最多的组数（6144 个元素）。
+const Q4_MAX_GROUPS: usize = MAX_ACTIVATION / Q4_GROUP;
+
+/// 显存中的 Q4 矩阵（布局见内核 `q4` 模块）：每 64 行一个行块，decode 与 prefill 共用。
+struct Q4Weights {
+    /// 每项（行块 × 组 × 行）16 字节的半字节。
+    nibbles: Buffer,
+    /// 每项一个字节的组码，之后从第 scale_offset 个 u32 起每行一个 f32 系数。
+    meta: Buffer,
+    scale_offset: usize,
+    /// 输出的个数（SwiGLU 的 gate/up 矩阵为 intermediate）。
+    outputs: usize,
+    /// 补齐后的行数（64 的倍数）。
+    rows: usize,
+    groups: usize,
+}
+
+impl Q4Weights {
+    /// decode：每组一个行块。
+    fn blocks(&self) -> u32 {
+        (self.rows / Q4_BLOCK_ROWS) as u32
+    }
+
+    /// prefill 的 GEMM：每组 16 行。
+    fn gemm_groups(&self) -> u32 {
+        (self.rows / Q4_GEMM_ROWS) as u32
+    }
+}
+
+fn q4_tensor<'a>(view: &TensorView<'a>, name: &str) -> Result<Q4Tensor<'a>> {
+    match view.data {
+        Tensor::Q4(tensor) => Ok(tensor),
+        _ => Err(unsupported(format!("Q4 模型中不是 Q4 的 {name}"))),
+    }
+}
+
+/// 按行的来源改排上传：第 p 行来自 `rows[p]`（张量与其中的行），None 为零行。
+/// 行数补齐到 64 的倍数；补齐的行半字节为 8、组码与系数为零，结果为零。
+fn upload_q4(
+    gpu: &Gpu,
+    rows: &[Option<(Q4Tensor<'_>, usize)>],
+    groups: usize,
+    outputs: usize,
+) -> Result<Q4Weights> {
+    let padded = rows.len().div_ceil(Q4_BLOCK_ROWS) * Q4_BLOCK_ROWS;
+    let items = padded / Q4_BLOCK_ROWS * groups;
+    let mut nibbles = vec![0x88u8; items * Q4_BLOCK_ROWS * 16];
+    let mut codes = vec![0u8; (items * Q4_BLOCK_ROWS).next_multiple_of(4)];
+    let mut scales = vec![0.0f32; padded];
+    for (row, source) in rows.iter().enumerate() {
+        let Some((tensor, index)) = source else {
+            continue;
+        };
+        let (block, slot) = (row / Q4_BLOCK_ROWS, row % Q4_BLOCK_ROWS);
+        let (row_codes, row_nibbles) = (tensor.row_codes(*index), tensor.row_nibbles(*index));
+        for group in 0..groups {
+            let item = block * groups + group;
+            let target = (item * Q4_BLOCK_ROWS + slot) * 16;
+            nibbles[target..target + 16].copy_from_slice(&row_nibbles[group * 16..group * 16 + 16]);
+            codes[item * Q4_BLOCK_ROWS + slot] = row_codes[group];
+        }
+        scales[row] = tensor.row_scale(*index);
+    }
+    let scale_offset = codes.len() / 4;
+    codes.extend_from_slice(bytes_of(&scales));
+    Ok(Q4Weights {
+        nibbles: gpu.upload(&nibbles)?,
+        meta: gpu.upload(&codes)?,
+        scale_offset,
+        outputs,
+        rows: padded,
+        groups,
+    })
+}
+
+/// 把若干个列数相同的 Q4 矩阵按行拼起来上传。
+fn upload_q4_rows(gpu: &Gpu, views: &[TensorView<'_>], name: &str) -> Result<Q4Weights> {
+    let mut rows = Vec::new();
+    let mut groups = None;
+    for view in views {
+        let tensor = q4_tensor(view, name)?;
+        if groups.is_some_and(|groups| groups != tensor.groups()) {
+            return Err(unsupported(format!("{name} 的各部分列数不同")));
+        }
+        groups = Some(tensor.groups());
+        rows.extend((0..view.rows).map(|row| Some((tensor, row))));
+    }
+    let groups = groups.unwrap_or(0);
+    if groups > Q4_MAX_GROUPS {
+        return Err(unsupported(format!("{name} 的列数超过 {MAX_ACTIVATION}")));
+    }
+    let outputs = rows.len();
+    upload_q4(gpu, &rows, groups, outputs)
+}
+
+/// gate 与 up 每 16 行交错：前 8 行是 gate 的 8 行，后 8 行是 up 的同样 8 行。
+fn upload_q4_gate_up(gpu: &Gpu, gate: TensorView<'_>, up: TensorView<'_>) -> Result<Q4Weights> {
+    let (gate_tensor, up_tensor) = (q4_tensor(&gate, "gate_proj")?, q4_tensor(&up, "up_proj")?);
+    let outputs = gate.rows;
+    if (up.rows, up.columns) != (outputs, gate.columns) {
+        return Err(unsupported("gate_proj 与 up_proj 的形状不同"));
+    }
+    let groups = gate_tensor.groups();
+    if groups > Q4_MAX_GROUPS {
+        return Err(unsupported(format!("gate/up 的列数超过 {MAX_ACTIVATION}")));
+    }
+    let rows: Vec<_> = (0..outputs.div_ceil(8) * 16)
+        .map(|row| {
+            let (pair, slot) = (row / 16, row % 16);
+            let (tensor, index) = if slot < 8 {
+                (gate_tensor, pair * 8 + slot)
+            } else {
+                (up_tensor, pair * 8 + slot - 8)
+            };
+            (index < outputs).then_some((tensor, index))
+        })
+        .collect();
+    upload_q4(gpu, &rows, groups, outputs)
+}
+
 /// f32 矩阵每组的行数（见内核 `dense` 模块）。
 const DENSE_ROWS: usize = 16;
 
@@ -399,6 +536,7 @@ enum Table {
     Bf16(Buffer),
     F32(Dense),
     Int8(Matrix),
+    Q4(Q4Weights),
 }
 
 fn upload_table(gpu: &Gpu, view: TensorView<'_>, block: usize, name: &str) -> Result<Table> {
@@ -411,7 +549,7 @@ fn upload_table(gpu: &Gpu, view: TensorView<'_>, block: usize, name: &str) -> Re
         }
         Tensor::F32(_) => Table::F32(upload_dense(gpu, &[view], name)?),
         Tensor::Int8(_) => Table::Int8(upload_int8(gpu, &[view], block, name)?),
-        Tensor::Q4 => return Err(unsupported(format!("Q4 的 {name}"))),
+        Tensor::Q4(_) => Table::Q4(upload_q4_rows(gpu, &[view], name)?),
     })
 }
 
@@ -431,10 +569,11 @@ fn tile_bf16(bits: &[u16], rows: usize, columns: usize) -> Vec<u16> {
     tiled
 }
 
-/// 投影矩阵的类型，决定 KV Cache 的精度（INT8 模型 f16，f32 模型 f32）与所用的内核。
+/// 投影矩阵的类型，决定 KV Cache 的精度（INT8 与 Q4 模型 f16，f32 模型 f32）与所用的内核。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Int8,
+    Q4,
     Dense,
 }
 
@@ -447,6 +586,13 @@ enum Projections {
         gate_up: Matrix,
         down: Matrix,
         prefill: Box<PrefillWeights>,
+    },
+    /// decode 与 prefill 读同一份。
+    Q4 {
+        qkv: Q4Weights,
+        o: Q4Weights,
+        gate_up: Q4Weights,
+        down: Q4Weights,
     },
     /// decode 与 prefill 读同一份。
     Dense {
@@ -475,6 +621,8 @@ struct Pipelines {
     attention: Pipeline,
     /// INT8 投影矩阵或 INT8 的 LM Head 用到时建立。
     int8: Option<Int8Pipelines>,
+    /// Q4 模型建立。
+    q4: Option<Q4Pipelines>,
     /// f32 投影矩阵或 f32 的 LM Head 用到时建立。
     dense: Option<DensePipelines>,
 }
@@ -492,6 +640,19 @@ struct Int8Pipelines {
     gemm_add: Pipeline,
 }
 
+struct Q4Pipelines {
+    norm: Pipeline,
+    norm_swiglu: Pipeline,
+    quantize_add: Pipeline,
+    merge_add: Pipeline,
+    loaded: Pipeline,
+    quantize_rows: Pipeline,
+    merge: Pipeline,
+    gemm: Pipeline,
+    gemm_add: Pipeline,
+    gemm_swiglu: Pipeline,
+}
+
 struct DensePipelines {
     matvec: Pipeline,
     matvec_add: Pipeline,
@@ -507,6 +668,10 @@ impl Pipelines {
         self.int8.as_ref().expect("用到 INT8 矩阵时已建立")
     }
 
+    fn q4(&self) -> &Q4Pipelines {
+        self.q4.as_ref().expect("Q4 模型已建立")
+    }
+
     fn dense(&self) -> &DensePipelines {
         self.dense.as_ref().expect("用到 f32 矩阵时已建立")
     }
@@ -517,7 +682,7 @@ pub struct GpuModel {
     gpu: Gpu,
     config: Config,
     kind: Kind,
-    /// INT8 的块长（f32 模型为 0）。
+    /// INT8 的块长，Q4 模型为每组的列数 32（f32 模型为 0）。
     block: usize,
     pipelines: Pipelines,
     embedding: Table,
@@ -534,7 +699,10 @@ impl GpuModel {
     pub fn new(gpu: &Gpu, model: &Model) -> Result<Self> {
         let config = model.config().clone();
         let kind = check(&config)?;
-        let block = config.int8_block;
+        let block = match kind {
+            Kind::Q4 => Q4_GROUP,
+            _ => config.int8_block,
+        };
         let embedding = upload_table(gpu, model.embedding(), block, "词嵌入")?;
         let head = if config.tied_embeddings {
             None
@@ -576,6 +744,12 @@ impl GpuModel {
                         }),
                     }
                 }
+                Kind::Q4 => Projections::Q4 {
+                    qkv: upload_q4_rows(gpu, &[view.q, view.k, view.v], "Q/K/V")?,
+                    o: upload_q4_rows(gpu, &[view.o], "o_proj")?,
+                    gate_up: upload_q4_gate_up(gpu, view.gate, view.up)?,
+                    down: upload_q4_rows(gpu, &[view.down], "down_proj")?,
+                },
                 Kind::Dense => Projections::Dense {
                     qkv: upload_dense(gpu, &[view.q, view.k, view.v], "Q/K/V")?,
                     o: upload_dense(gpu, &[view.o], "o_proj")?,
@@ -630,6 +804,26 @@ impl GpuModel {
         } else {
             None
         };
+        let q4 = if kind == Kind::Q4 {
+            // 每个内核有不用与用整数点积指令的两个版本。
+            let pick = |plain: Kernel, dot: Kernel| {
+                gpu.pipeline(if gpu.integer_dot() { dot } else { plain })
+            };
+            Some(Q4Pipelines {
+                norm: pick(MATVEC_Q4_NORM, MATVEC_Q4_NORM_DOT)?,
+                norm_swiglu: pick(MATVEC_Q4_NORM_SWIGLU, MATVEC_Q4_NORM_SWIGLU_DOT)?,
+                quantize_add: pick(MATVEC_Q4_QUANTIZE_ADD, MATVEC_Q4_QUANTIZE_ADD_DOT)?,
+                merge_add: pick(MATVEC_Q4_MERGE_ADD, MATVEC_Q4_MERGE_ADD_DOT)?,
+                loaded: pick(MATVEC_Q4_LOADED, MATVEC_Q4_LOADED_DOT)?,
+                quantize_rows: gpu.pipeline(QUANTIZE_ROWS_Q4)?,
+                merge: gpu.pipeline(MERGE_ROWS)?,
+                gemm: pick(GEMM_Q4, GEMM_Q4_DOT)?,
+                gemm_add: pick(GEMM_Q4_ADD, GEMM_Q4_ADD_DOT)?,
+                gemm_swiglu: pick(GEMM_Q4_SWIGLU, GEMM_Q4_SWIGLU_DOT)?,
+            })
+        } else {
+            None
+        };
         let dense = if kind == Kind::Dense || matches!(head_table, Table::F32(_)) {
             Some(DensePipelines {
                 matvec: gpu.pipeline(DENSE_MATVEC)?,
@@ -649,6 +843,7 @@ impl GpuModel {
                 Table::Bf16(_) => EMBED_BF16,
                 Table::F32(_) => EMBED_F32,
                 Table::Int8(_) => EMBED_Q8,
+                Table::Q4(_) => EMBED_Q4,
             })?,
             rms_norm: gpu.pipeline(RMS_NORM)?,
             bf16: gpu.pipeline(BF16_MATVEC)?,
@@ -659,6 +854,7 @@ impl GpuModel {
             })?,
             attention: gpu.pipeline(if f32_cache { ATTENTION_F32 } else { ATTENTION })?,
             int8,
+            q4,
             dense,
         };
         Ok(Self {
@@ -688,15 +884,24 @@ impl GpuModel {
     }
 }
 
+/// 只看配置，模型是否在 GPU 的支持范围内（见模块说明）。嵌入与 LM Head 的格式在
+/// [`GpuModel::new`] 上传时再检查。
+pub fn supports(config: &Config) -> Result<()> {
+    check(config).map(|_| ())
+}
+
 /// 模型是否在支持范围内（见模块说明），返回投影矩阵的类型。
 fn check(config: &Config) -> Result<Kind> {
-    if config.quantized {
-        return Err(unsupported("Q4 模型"));
-    }
-    let kind = if config.int8 { Kind::Int8 } else { Kind::Dense };
-    // KV Cache 用 Session::new 的默认精度：INT8 模型 f16，f32 模型 f32。
+    let kind = if config.quantized {
+        Kind::Q4
+    } else if config.int8 {
+        Kind::Int8
+    } else {
+        Kind::Dense
+    };
+    // KV Cache 用 Session::new 的默认精度：INT8 与 Q4 模型 f16，f32 模型 f32。
     let cache = match kind {
-        Kind::Int8 => KvPrecision::F16,
+        Kind::Int8 | Kind::Q4 => KvPrecision::F16,
         Kind::Dense => KvPrecision::F32,
     };
     if default_kv_precision(config) != cache {
@@ -728,6 +933,19 @@ fn check(config: &Config) -> Result<Kind> {
                 || config.intermediate_size.next_multiple_of(block) > MAX_ACTIVATION
             {
                 return Err(unsupported("q_dim 超过 2048 或 intermediate 超过 6144"));
+            }
+            if config.head_count > 32 {
+                return Err(unsupported("Q 头超过 32 个"));
+            }
+        }
+        Kind::Q4 => {
+            // RMSNorm 的输入与合并后的注意力输出暂存在共享内存中（2048 个 f32），
+            // 量化后的激活最多 6144 个元素。
+            if config.hidden_size > MAX_HIDDEN || config.q_dim() > MAX_HIDDEN {
+                return Err(unsupported("hidden 或 q_dim 超过 2048"));
+            }
+            if config.intermediate_size.next_multiple_of(Q4_GROUP) > MAX_ACTIVATION {
+                return Err(unsupported("intermediate 超过 6144"));
             }
             if config.head_count > 32 {
                 return Err(unsupported("Q 头超过 32 个"));
@@ -793,6 +1011,8 @@ struct Indices {
     embed: usize,
     norm: usize,
     head_norm: usize,
+    /// Q4 的 LM Head 前量化（`quantize_rows_q4`）。
+    head_quantize: usize,
     rope: usize,
     attention: usize,
     /// f32 模型合并注意力各段（`merge_rows`）。
@@ -807,6 +1027,7 @@ struct Scratch {
     state: Buffer,
     normalized: Buffer,
     /// INT8 LM Head 的激活（`norm_rows` 的输出）：码（f32）、每块码之和、每块还原系数。
+    /// Q4 的 LM Head：码（u32，写在 head_values 里）与每组还原系数（head_scales）。
     head_values: Buffer,
     head_sums: Buffer,
     head_scales: Buffer,
@@ -1007,10 +1228,36 @@ impl<'m> GpuSession<'m> {
     }
 }
 
-/// 矩阵乘向量的一次调度：0 码，1 还原系数，2 输入，3 范数权重，4 输出，5 偏置，6 参数，7 step。
+/// 矩阵乘向量读的两个权重缓冲区（INT8：码与还原系数；Q4：半字节与组码、行系数）与组数。
+trait MatvecWeights {
+    fn buffers(&self) -> [&Buffer; 2];
+    fn groups(&self) -> u32;
+}
+
+impl MatvecWeights for Matrix {
+    fn buffers(&self) -> [&Buffer; 2] {
+        [&self.codes, &self.descales]
+    }
+
+    fn groups(&self) -> u32 {
+        Matrix::groups(self)
+    }
+}
+
+impl MatvecWeights for Q4Weights {
+    fn buffers(&self) -> [&Buffer; 2] {
+        [&self.nibbles, &self.meta]
+    }
+
+    fn groups(&self) -> u32 {
+        self.blocks()
+    }
+}
+
+/// 矩阵乘向量的一次调度：0、1 权重，2 输入，3 范数权重，4 输出，5 偏置，6 参数，7 step。
 struct MatvecCall<'a> {
     pipeline: &'a Pipeline,
-    matrix: &'a Matrix,
+    matrix: &'a dyn MatvecWeights,
     input: &'a Buffer,
     norm: &'a Buffer,
     output: &'a Buffer,
@@ -1021,9 +1268,10 @@ struct MatvecCall<'a> {
 
 impl<'a> MatvecCall<'a> {
     fn buffers(&self) -> [&'a Buffer; 8] {
+        let [first, second] = self.matrix.buffers();
         [
-            &self.matrix.codes,
-            &self.matrix.descales,
+            first,
+            second,
             self.input,
             self.norm,
             self.output,
@@ -1059,7 +1307,7 @@ impl Scratch {
         }
         // 每个位置一行：f16 缓存 head_dim / 2 个 u32，f32 缓存 head_dim 个。
         let row_words = match model.kind {
-            Kind::Int8 => half,
+            Kind::Int8 | Kind::Q4 => half,
             Kind::Dense => head_dim,
         };
         let v_offset = kv_heads * capacity * row_words;
@@ -1076,6 +1324,11 @@ impl Scratch {
             Table::Int8(matrix) => {
                 constant(&[hidden as u32, matrix.row_shift, matrix.blocks as u32, shift])?
             }
+            Table::Q4(matrix) => constant(&[
+                hidden as u32,
+                matrix.groups as u32,
+                matrix.scale_offset as u32,
+            ])?,
             _ => constant(&[hidden as u32])?,
         };
         let norm = constant(&[hidden as u32, epsilon])?;
@@ -1119,6 +1372,26 @@ impl Scratch {
                 head_dim.trailing_zeros(),
             ]
         };
+        // Q4：[输出个数, scale_offset, 组数, 5, 偏置, n, eps 的位, heads, log2(head_dim)]
+        let q4 = |matrix: &Q4Weights, bias: bool, n: usize| {
+            [
+                matrix.outputs as u32,
+                matrix.scale_offset as u32,
+                matrix.groups as u32,
+                Q4_GROUP.trailing_zeros(),
+                u32::from(bias),
+                n as u32,
+                epsilon,
+                heads as u32,
+                head_dim.trailing_zeros(),
+            ]
+        };
+        // Q4 的 LM Head 先量化一次：[n, 组数, 每行的长度]。
+        let head_quantize = constant(&[
+            hidden as u32,
+            hidden.div_ceil(Q4_GROUP) as u32,
+            hidden as u32,
+        ])?;
         // f32 矩阵：[输出个数, 列数, 偏置]。
         let dense = |matrix: &Dense, bias: bool| {
             [
@@ -1143,6 +1416,17 @@ impl Scratch {
                     constant(&matvec(gate_up, false, hidden))?,
                     constant(&matvec(down, false, inner))?,
                 ],
+                Projections::Q4 {
+                    qkv,
+                    o,
+                    gate_up,
+                    down,
+                } => [
+                    constant(&q4(qkv, bias, hidden))?,
+                    constant(&q4(o, false, q_dim))?,
+                    constant(&q4(gate_up, false, hidden))?,
+                    constant(&q4(down, false, inner))?,
+                ],
                 Projections::Dense {
                     qkv,
                     o,
@@ -1158,6 +1442,7 @@ impl Scratch {
         }
         let head = match model.head.as_ref().unwrap_or(&model.embedding) {
             Table::Int8(matrix) => constant(&matvec(matrix, false, hidden))?,
+            Table::Q4(matrix) => constant(&q4(matrix, false, hidden))?,
             Table::F32(matrix) => constant(&dense(matrix, false))?,
             Table::Bf16(_) => constant(&[config.vocab_size as u32, hidden as u32])?,
         };
@@ -1180,6 +1465,7 @@ impl Scratch {
                 embed,
                 norm,
                 head_norm,
+                head_quantize,
                 rope,
                 attention,
                 merge,
@@ -1249,6 +1535,12 @@ impl Scratch {
                     ],
                     groups(hidden, 256),
                 )?,
+                Table::Q4(matrix) => dispatch(
+                    Stage::Embed,
+                    &pipelines.embed,
+                    &[&matrix.nibbles, &matrix.meta, state, step, p(indices.embed)],
+                    groups(hidden, 256),
+                )?,
             }
             // RMSNorm（f32 模型）：state → normalized。
             let norm = |dispatch: &mut Dispatch<'_>, stage: Stage, weight: &Buffer| {
@@ -1284,6 +1576,18 @@ impl Scratch {
                         Projections::Int8 { qkv, .. } => {
                             let qkv = call(
                                 &pipelines.int8().norm,
+                                qkv,
+                                state,
+                                &layer.attn_norm,
+                                &self.qkv,
+                                bias,
+                                index[0],
+                            );
+                            dispatch(Stage::Qkv, qkv.pipeline, &qkv.buffers(), qkv.groups())?;
+                        }
+                        Projections::Q4 { qkv, .. } => {
+                            let qkv = call(
+                                &pipelines.q4().norm,
                                 qkv,
                                 state,
                                 &layer.attn_norm,
@@ -1351,6 +1655,23 @@ impl Scratch {
                                 output.groups(),
                             )?;
                         }
+                        Projections::Q4 { o, .. } => {
+                            let output = call(
+                                &pipelines.q4().merge_add,
+                                o,
+                                &self.partials,
+                                dummy,
+                                state,
+                                dummy,
+                                index[1],
+                            );
+                            dispatch(
+                                Stage::Output,
+                                output.pipeline,
+                                &output.buffers(),
+                                output.groups(),
+                            )?;
+                        }
                         Projections::Dense { o, .. } => {
                             dispatch(
                                 Stage::Output,
@@ -1391,6 +1712,33 @@ impl Scratch {
                             )?;
                             let down = call(
                                 &pipelines.int8().quantize_add,
+                                down,
+                                &self.hidden,
+                                dummy,
+                                state,
+                                dummy,
+                                index[3],
+                            );
+                            dispatch(Stage::Down, down.pipeline, &down.buffers(), down.groups())?;
+                        }
+                        Projections::Q4 { gate_up, down, .. } => {
+                            let gate_up = call(
+                                &pipelines.q4().norm_swiglu,
+                                gate_up,
+                                state,
+                                &layer.ffn_norm,
+                                &self.hidden,
+                                dummy,
+                                index[2],
+                            );
+                            dispatch(
+                                Stage::GateUp,
+                                gate_up.pipeline,
+                                &gate_up.buffers(),
+                                gate_up.groups(),
+                            )?;
+                            let down = call(
+                                &pipelines.q4().quantize_add,
                                 down,
                                 &self.hidden,
                                 dummy,
@@ -1453,6 +1801,31 @@ impl Scratch {
                     );
                     dispatch(Stage::Head, head.pipeline, &head.buffers(), head.groups())?;
                 }
+                Table::Q4(matrix) => {
+                    // RMSNorm 后量化一次，各组只读量化好的激活。
+                    norm(&mut dispatch, Stage::Head, &model.final_norm)?;
+                    dispatch(
+                        Stage::Head,
+                        &pipelines.q4().quantize_rows,
+                        &[
+                            &self.normalized,
+                            &self.head_values,
+                            &self.head_scales,
+                            p(indices.head_quantize),
+                        ],
+                        groups(hidden.div_ceil(Q4_GROUP), 64),
+                    )?;
+                    let head = call(
+                        &pipelines.q4().loaded,
+                        matrix,
+                        &self.head_values,
+                        &self.head_scales,
+                        &self.logits,
+                        dummy,
+                        indices.head,
+                    );
+                    dispatch(Stage::Head, head.pipeline, &head.buffers(), head.groups())?;
+                }
                 Table::Bf16(table) => {
                     norm(&mut dispatch, Stage::Head, &model.final_norm)?;
                     dispatch(
@@ -1499,6 +1872,8 @@ struct Prefill {
     values: Buffer,
     sums: Buffer,
     scales: Buffer,
+    /// Q4 模型：激活的码（每个 token 一行，每组 8 个 u32）。
+    words: Buffer,
     step: Buffer,
     /// 只算 LM Head（读 decode 的 state，最后一批会把最后一个 token 复制过去）。
     head: Recording,
@@ -1517,12 +1892,13 @@ impl Prefill {
         );
         let (q_dim, kv_dim, head_dim) = (config.q_dim(), config.kv_dim(), config.head_dim);
         let block = model.block.max(1);
-        // INT8 模型：激活的码（每个 token 一行，补齐到整块）；f32 模型：RMSNorm 的输出与合并后的
-        // 注意力输出（每个 token 一行 hidden 或 q_dim 个）。
+        // INT8 模型：激活的码（每个 token 一行，补齐到整块）；f32 与 Q4 模型：RMSNorm 的输出与合并后的
+        // 注意力输出（每个 token 一行 hidden 或 q_dim 个）。补齐到 32 的倍数（Q4 的整组）。
         let width = hidden
             .next_multiple_of(block)
             .max(q_dim)
-            .max(inner.next_multiple_of(64));
+            .max(inner.next_multiple_of(64))
+            .next_multiple_of(32);
         let chunks = capacity.div_ceil(ATTENTION_CHUNK);
         // 每个输出缓冲区末尾留一个空位，GEMM 把超出范围的结果写到那里。f32 模型的 SwiGLU 输出
         // （每个 token 一行 intermediate 个）也写在 gate_up 里。
@@ -1534,6 +1910,11 @@ impl Prefill {
             values: gpu.zeroed(batch * width * 4)?,
             sums: gpu.zeroed(batch * (width / 32) * 4)?,
             scales: gpu.zeroed(batch * (width / 32) * 4)?,
+            words: if model.kind == Kind::Q4 {
+                gpu.zeroed(batch * (width / 32) * 8 * 4)?
+            } else {
+                gpu.zeroed(16)?
+            },
             step: gpu.host_buffer((1 + batch) * 4)?,
             head: scratch.record(model, &|stage| stage == Stage::Head)?,
             batches: HashMap::new(),
@@ -1603,6 +1984,23 @@ impl Prefill {
                 spare as u32,
             ]
         };
+        // Q4 激活的量化：[n, 组数, 输入每行的长度]。
+        let quantize = |n: usize| [n as u32, n.div_ceil(Q4_GROUP) as u32, n as u32];
+        let quantize_hidden = constant(&quantize(hidden))?;
+        let quantize_q = constant(&quantize(q_dim))?;
+        let quantize_inner = constant(&quantize(inner))?;
+        // Q4：[输出个数, scale_offset, 组数, 偏置, tokens, 输出每行的长度, 空位]
+        let q4 = |matrix: &Q4Weights, bias: bool, stride: usize, spare: usize| {
+            [
+                matrix.outputs as u32,
+                matrix.scale_offset as u32,
+                matrix.groups as u32,
+                u32::from(bias),
+                tokens as u32,
+                stride as u32,
+                spare as u32,
+            ]
+        };
         // f32：[输出个数, 列数, 偏置, tokens, 输入每行的长度, 输出每行的长度, 空位]
         let dense = |matrix: &Dense, bias: bool, input: usize, output: usize, spare: usize| {
             [
@@ -1651,6 +2049,18 @@ impl Prefill {
                         PREFILL_BATCH * hidden,
                     ))?,
                 ],
+                Projections::Q4 {
+                    qkv,
+                    o,
+                    gate_up,
+                    down,
+                } => [
+                    constant(&q4(qkv, bias, qkv_dim, PREFILL_BATCH * qkv_dim))?,
+                    constant(&q4(o, false, hidden, PREFILL_BATCH * hidden))?,
+                    // SwiGLU 的输出写在 gate_up 缓冲区里，每个 token 一行 intermediate 个。
+                    constant(&q4(gate_up, false, inner, PREFILL_BATCH * 2 * inner))?,
+                    constant(&q4(down, false, hidden, PREFILL_BATCH * hidden))?,
+                ],
                 Projections::Dense {
                     qkv,
                     o,
@@ -1667,7 +2077,8 @@ impl Prefill {
         }
         let token_groups = tokens.div_ceil(16) as u32;
         let rows = tokens as u32;
-        let capacity = 2 + model.layers.len() * 10;
+        // Q4 模型每层最多 13 次调度。
+        let capacity = 2 + model.layers.len() * 13;
         let recording = gpu.record(capacity, |r| {
             let p = |index: usize| &params[index];
             let mut dispatch =
@@ -1702,6 +2113,18 @@ impl Prefill {
                     &[
                         &matrix.codes,
                         &matrix.descales,
+                        &self.state,
+                        step,
+                        embed_params,
+                    ],
+                    [embed_groups, rows, 1],
+                )?,
+                Table::Q4(matrix) => dispatch(
+                    Stage::Embed,
+                    &pipelines.embed,
+                    &[
+                        &matrix.nibbles,
+                        &matrix.meta,
                         &self.state,
                         step,
                         embed_params,
@@ -1750,6 +2173,42 @@ impl Prefill {
                     [1, rows, 1],
                 )
             };
+            // Q4：每个 token 一行的激活（码、每组还原系数）× decode 用的同一份权重，组 (16 行, 16 个 token)。
+            let gemm_q4 = |dispatch: &mut Dispatch<'_>,
+                           stage: Stage,
+                           pipeline: &Pipeline,
+                           matrix: &Q4Weights,
+                           output: &Buffer,
+                           bias: &Buffer,
+                           params: usize| {
+                dispatch(
+                    stage,
+                    pipeline,
+                    &[
+                        &matrix.nibbles,
+                        &matrix.meta,
+                        &self.words,
+                        &self.scales,
+                        output,
+                        bias,
+                        p(params),
+                    ],
+                    [matrix.gemm_groups(), token_groups, 1],
+                )
+            };
+            // Q4：每个 token 一行 f32 量化成激活（每个线程一组）。
+            let quantize_q4 = |dispatch: &mut Dispatch<'_>,
+                               stage: Stage,
+                               input: &Buffer,
+                               params: usize,
+                               n: usize| {
+                dispatch(
+                    stage,
+                    &pipelines.q4().quantize_rows,
+                    &[input, &self.words, &self.scales, p(params)],
+                    [n.div_ceil(Q4_GROUP).div_ceil(64) as u32, rows, 1],
+                )
+            };
             // f32：组 (16 个 token, 16 行)，读 decode 用的同一份权重。
             let dense = |dispatch: &mut Dispatch<'_>,
                          stage: Stage,
@@ -1793,6 +2252,25 @@ impl Prefill {
                                 Stage::Qkv,
                                 &pipelines.int8().gemm,
                                 &weights.qkv,
+                                &self.qkv,
+                                bias,
+                                index[0],
+                            )?;
+                        }
+                        Projections::Q4 { qkv, .. } => {
+                            norm_dense(&mut dispatch, Stage::Qkv, &layer.attn_norm)?;
+                            quantize_q4(
+                                &mut dispatch,
+                                Stage::Qkv,
+                                &self.values,
+                                quantize_hidden,
+                                hidden,
+                            )?;
+                            gemm_q4(
+                                &mut dispatch,
+                                Stage::Qkv,
+                                &pipelines.q4().gemm,
+                                qkv,
                                 &self.qkv,
                                 bias,
                                 index[0],
@@ -1865,6 +2343,36 @@ impl Prefill {
                                 index[1],
                             )?;
                         }
+                        Projections::Q4 { o, .. } => {
+                            // 合并后的注意力输出写到 values（每行 q_dim 个），再量化。
+                            dispatch(
+                                Stage::Output,
+                                &pipelines.q4().merge,
+                                &[
+                                    &self.partials,
+                                    step,
+                                    &self.values,
+                                    &scratch.params[scratch.indices.merge],
+                                ],
+                                [heads as u32, rows, 1],
+                            )?;
+                            quantize_q4(
+                                &mut dispatch,
+                                Stage::Output,
+                                &self.values,
+                                quantize_q,
+                                q_dim,
+                            )?;
+                            gemm_q4(
+                                &mut dispatch,
+                                Stage::Output,
+                                &pipelines.q4().gemm_add,
+                                o,
+                                &self.state,
+                                dummy,
+                                index[1],
+                            )?;
+                        }
                         Projections::Dense { o, .. } => {
                             // 合并后的注意力输出写到 values（每行 q_dim 个）。
                             dispatch(
@@ -1924,6 +2432,41 @@ impl Prefill {
                                 Stage::Down,
                                 &pipelines.int8().gemm_add,
                                 &weights.down,
+                                &self.state,
+                                dummy,
+                                index[3],
+                            )?;
+                        }
+                        Projections::Q4 { gate_up, down, .. } => {
+                            norm_dense(&mut dispatch, Stage::GateUp, &layer.ffn_norm)?;
+                            quantize_q4(
+                                &mut dispatch,
+                                Stage::GateUp,
+                                &self.values,
+                                quantize_hidden,
+                                hidden,
+                            )?;
+                            gemm_q4(
+                                &mut dispatch,
+                                Stage::GateUp,
+                                &pipelines.q4().gemm_swiglu,
+                                gate_up,
+                                &self.gate_up,
+                                dummy,
+                                index[2],
+                            )?;
+                            quantize_q4(
+                                &mut dispatch,
+                                Stage::Down,
+                                &self.gate_up,
+                                quantize_inner,
+                                inner,
+                            )?;
+                            gemm_q4(
+                                &mut dispatch,
+                                Stage::Down,
+                                &pipelines.q4().gemm_add,
+                                down,
                                 &self.state,
                                 dummy,
                                 index[3],

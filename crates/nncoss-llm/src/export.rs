@@ -9,7 +9,7 @@ use crate::math::Bf16;
 use crate::model::{Config, LayerWeights, Model};
 pub use crate::model::{F32Layer, WritePrecision, write_f32_model, write_model};
 use crate::ops::{rope_frequencies, rope_table as cpu_rope_table};
-use crate::q4::Weight;
+use crate::q4::{Q4Matrix, Weight};
 use crate::q8::Q8Matrix;
 
 /// 一个矩阵：rows × columns，行主序。
@@ -40,8 +40,7 @@ pub enum Tensor<'a> {
     /// bf16 的位模式。
     Bf16(&'a [u16]),
     Int8(Int8Tensor<'a>),
-    /// Q4 尚不导出。
-    Q4,
+    Q4(Q4Tensor<'a>),
 }
 
 /// INT8 分块矩阵（见 `q8` 模块）。
@@ -67,12 +66,45 @@ impl Int8Tensor<'_> {
     }
 }
 
+/// Q4 矩阵（见 `q4` 模块）：每行一个 f32 系数；每 32 列一组，每组一个 int8 组码与 16 字节的半字节。
+/// 第 c 列（组内第 c % 32 个）在组内第 (c % 32) / 2 个字节，偶数列为低 4 位、奇数列为高 4 位；
+/// 还原值为 `(行系数 × 组码) × (半字节 − 8)`。补齐的列半字节为 8（还原为零）。
+#[derive(Clone, Copy)]
+pub struct Q4Tensor<'a> {
+    matrix: &'a Q4Matrix,
+}
+
+impl Q4Tensor<'_> {
+    /// 每组的列数。
+    pub const GROUP: usize = crate::q4::GROUP_SIZE;
+
+    /// 每行的组数。
+    pub fn groups(&self) -> usize {
+        crate::q4::groups(self.matrix.columns)
+    }
+
+    /// 第 row 行的系数。
+    pub fn row_scale(&self, row: usize) -> f32 {
+        self.matrix.row_scale(row)
+    }
+
+    /// 第 row 行各组的组码（int8 的位模式）。
+    pub fn row_codes(&self, row: usize) -> &[u8] {
+        self.matrix.row_codes(row)
+    }
+
+    /// 第 row 行的半字节，每组 16 字节。
+    pub fn row_nibbles(&self, row: usize) -> &[u8] {
+        self.matrix.row_nibbles(row)
+    }
+}
+
 fn view(weight: &Weight, rows: usize, columns: usize) -> TensorView<'_> {
     let data = match weight {
         Weight::F32(values) => Tensor::F32(values),
         Weight::BF16(values) => Tensor::Bf16(bf16_bits(values)),
         Weight::Q8(matrix) => Tensor::Int8(Int8Tensor { matrix }),
-        Weight::Q4(_) => Tensor::Q4,
+        Weight::Q4(matrix) => Tensor::Q4(Q4Tensor { matrix }),
     };
     TensorView {
         rows,

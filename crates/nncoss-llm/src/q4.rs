@@ -709,10 +709,11 @@ pub(crate) fn linear(
     output
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "synthetic"))]
 pub(crate) mod test_support {
     use super::*;
 
+    /// 把行主序的 f32 编码成 Q4（每 32 列一组，奇数组的组码取负，覆盖负的组码）。
     pub(crate) fn encode(values: &[f32], rows: usize, columns: usize) -> Vec<u8> {
         let groups = groups(columns);
         let mut scales = Vec::new();
@@ -769,6 +770,7 @@ pub(crate) mod test_support {
         bytes
     }
 
+    #[cfg(test)]
     pub(crate) fn pseudo_random(count: usize, seed: u64) -> Vec<f32> {
         let mut state = seed | 1;
         (0..count)

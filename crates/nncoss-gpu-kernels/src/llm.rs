@@ -15,6 +15,7 @@ use crate::gpu::{
     local_id, sqrt, thread_id, to_bits, to_i32, unpack_half,
 };
 use crate::math::{abs, exp, f32_to_f16, max, min, round_away, silu};
+use core::marker::PhantomData;
 
 /// 小于它的块视为全零，与 CPU 的 MIN_PEAK 相同。
 pub(crate) const MIN_PEAK: f32 = 1.0e-30;
@@ -41,12 +42,12 @@ pub(crate) fn not_finite(value: f32) -> bool {
 }
 
 /// 4 对有符号字节的整数点积的算法。用 trait 静态分派而不是常量分支：rustc -O0 的 IR 中不留分支。
-trait Dot4 {
+pub(crate) trait Dot4 {
     fn dot4(left: u32, right: u32) -> i32;
 }
 
 /// 逐字节展开，任何设备都能用。
-struct Expanded;
+pub(crate) struct Expanded;
 
 impl Dot4 for Expanded {
     #[inline(always)]
@@ -64,7 +65,7 @@ impl Dot4 for Expanded {
 }
 
 /// 整数点积指令（名字以 `_dot` 结尾的内核）。
-struct Packed;
+pub(crate) struct Packed;
 
 impl Dot4 for Packed {
     #[inline(always)]
@@ -315,7 +316,7 @@ pub extern "C" fn rms_norm() {
 // INT8 矩阵乘向量（融合激活的计算与量化）
 
 /// 矩阵乘向量的线程数，也是分块布局中一段的项数。
-const MATVEC: u32 = 256;
+pub(crate) const MATVEC: u32 = 256;
 
 /// INT8 矩阵的分块布局（[`matvec`] 与 [`embed_q8`] 读它，主机端上传时改排）：
 ///
@@ -352,23 +353,23 @@ fn tiled_int8_descale(row: u32, block: u32, row_shift: u32, blocks: u32) -> u32 
 }
 
 /// 共享内存中的 INT8 激活：码（每 4 个一个 u32）与每块的还原系数。
-type Codes = SharedU32<5, 1536>;
-type CodeScales = SharedF32<6, 192>;
+pub(crate) type Codes = SharedU32<5, 1536>;
+pub(crate) type CodeScales = SharedF32<6, 192>;
 /// 量化时每 16 个元素的绝对值最大值（含非有限值时为 +∞），以及每块的 127 / 峰值。
 type Peaks = SharedF32<2, 384>;
 type BlockScales = SharedF32<3, 192>;
 /// 每项的 点积 × 系数；RMSNorm 的输入也暂存在这里（两者不同时使用）。
 type Terms = SharedF32<0, 2176>;
-type RowTotals = SharedF32<7, 128>;
+pub(crate) type RowTotals = SharedF32<7, 128>;
 
 /// 量化前的激活值从哪里来。
-trait Source {
+pub(crate) trait Source {
     fn value(&self, index: u32) -> f32;
 }
 
 /// 已经算好、暂存在共享内存 Terms 中的激活（RMSNorm 的输出、合并后的注意力输出）。
 #[derive(Clone, Copy)]
-struct Staged;
+pub(crate) struct Staged;
 
 impl Source for Staged {
     #[inline(always)]
@@ -379,12 +380,29 @@ impl Source for Staged {
 
 /// 缓冲区 2 中的 f32（SwiGLU 的输出）。
 #[derive(Clone, Copy)]
-struct Plain;
+pub(crate) struct Plain;
 
 impl Source for Plain {
     #[inline(always)]
     fn value(&self, index: u32) -> f32 {
         F32Buffer::<2>.get(index)
+    }
+}
+
+/// 激活量化成哪种格式（写入共享内存的 Codes 与 CodeScales）：INT8 为 [`Blocks`]，Q4 见 `q4` 模块。
+/// 同一个前置步骤（RMSNorm、合并注意力各段）后接不同的格式。
+pub(crate) trait Quantizer {
+    /// width 为补齐后的长度（INT8 为整块，Q4 为整组），shift 为 INT8 的 block_shift。
+    fn quantize<S: Source>(source: S, n: u32, width: u32, shift: u32);
+}
+
+/// INT8 的按块量化（[`quantize`]）。
+pub(crate) struct Blocks;
+
+impl Quantizer for Blocks {
+    #[inline(always)]
+    fn quantize<S: Source>(source: S, n: u32, width: u32, shift: u32) {
+        quantize(source, n, width, shift);
     }
 }
 
@@ -539,15 +557,15 @@ impl Shape {
 }
 
 /// 每块点积 × 系数之后、按行求和之前的处理方式。
-trait Prologue {
+pub(crate) trait Prologue {
     /// 计算并量化激活，写入共享内存。
     fn run(params: U32Buffer<6>);
 }
 
 /// RMSNorm：缓冲区 2 为 state，3 为范数权重。参数 5 为 n，6 为 eps 的位。
-struct Norm;
+pub(crate) struct Norm<Q>(PhantomData<Q>);
 
-impl Prologue for Norm {
+impl<Q: Quantizer> Prologue for Norm<Q> {
     #[inline(always)]
     fn run(params: U32Buffer<6>) {
         let (n, epsilon, shift) = (params.get(5), from_bits(params.get(6)), params.get(3));
@@ -568,18 +586,18 @@ impl Prologue for Norm {
             index += MATVEC;
         }
         barrier();
-        quantize(Staged, n, width, shift);
+        Q::quantize(Staged, n, width, shift);
     }
 }
 
 /// 缓冲区 2 中的 f32 直接量化。参数 5 为 n。
-struct Quantize;
+pub(crate) struct Quantize<Q>(PhantomData<Q>);
 
-impl Prologue for Quantize {
+impl<Q: Quantizer> Prologue for Quantize<Q> {
     #[inline(always)]
     fn run(params: U32Buffer<6>) {
         let (n, shift) = (params.get(5), params.get(3));
-        quantize(Plain, n, params.get(2) << shift, shift);
+        Q::quantize(Plain, n, params.get(2) << shift, shift);
     }
 }
 
@@ -589,14 +607,14 @@ impl Prologue for Quantize {
 ///
 /// 每段的 old、new 系数与最后的权重之和只取决于头，先由每个头的一个线程按段的顺序算好放进共享内存；
 /// 每个输出维度再按同样的顺序 value = value × old + u × new，最后除以权重之和。
-struct Merge;
+pub(crate) struct Merge<Q>(PhantomData<Q>);
 
 /// 每个头每段的 (old, new) 与权重之和：[头][段] 两个 f32，之后是每个头的权重之和。
 type Factors = SharedF32<8, 1056>;
 /// Factors 中每个头最多的段数（上下文 ≤ 16 × 256）。
 const MAX_CHUNKS: u32 = 16;
 
-impl Prologue for Merge {
+impl<Q: Quantizer> Prologue for Merge<Q> {
     #[inline(always)]
     fn run(params: U32Buffer<6>) {
         let partials = F32Buffer::<2>;
@@ -645,7 +663,7 @@ impl Prologue for Merge {
             index += MATVEC;
         }
         barrier();
-        quantize(Staged, n, params.get(2) << shift, shift);
+        Q::quantize(Staged, n, params.get(2) << shift, shift);
     }
 }
 
@@ -760,49 +778,49 @@ fn matvec<const VECTORS: u32, D: Dot4, P: Prologue, const EPILOGUE: u32>() {
 /// Q/K/V（与 INT8 的 LM Head）：RMSNorm，写出（可加偏置）。块长 64。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_norm() {
-    matvec::<4, Expanded, Norm, 0>();
+    matvec::<4, Expanded, Norm<Blocks>, 0>();
 }
 
 /// 块长 32 的 [`matvec_norm`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_norm32() {
-    matvec::<2, Expanded, Norm, 0>();
+    matvec::<2, Expanded, Norm<Blocks>, 0>();
 }
 
 /// gate/up：RMSNorm，SwiGLU。块长 64。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_norm_swiglu() {
-    matvec::<4, Expanded, Norm, 2>();
+    matvec::<4, Expanded, Norm<Blocks>, 2>();
 }
 
 /// 块长 32 的 [`matvec_norm_swiglu`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_norm_swiglu32() {
-    matvec::<2, Expanded, Norm, 2>();
+    matvec::<2, Expanded, Norm<Blocks>, 2>();
 }
 
 /// down_proj：量化 SwiGLU 的输出，加到残差上。块长 64。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_quantize_add() {
-    matvec::<4, Expanded, Quantize, 1>();
+    matvec::<4, Expanded, Quantize<Blocks>, 1>();
 }
 
 /// 块长 32 的 [`matvec_quantize_add`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_quantize_add32() {
-    matvec::<2, Expanded, Quantize, 1>();
+    matvec::<2, Expanded, Quantize<Blocks>, 1>();
 }
 
 /// o_proj：合并注意力各段并量化，加到残差上。块长 64。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_merge_add() {
-    matvec::<4, Expanded, Merge, 1>();
+    matvec::<4, Expanded, Merge<Blocks>, 1>();
 }
 
 /// 块长 32 的 [`matvec_merge_add`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_merge_add32() {
-    matvec::<2, Expanded, Merge, 1>();
+    matvec::<2, Expanded, Merge<Blocks>, 1>();
 }
 
 /// INT8 的 LM Head：激活已由 `norm_rows` 量化好。块长 64。
@@ -820,49 +838,49 @@ pub extern "C" fn matvec_loaded32() {
 /// 用整数点积指令的 [`matvec_norm`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_norm_dot() {
-    matvec::<4, Packed, Norm, 0>();
+    matvec::<4, Packed, Norm<Blocks>, 0>();
 }
 
 /// 用整数点积指令的 [`matvec_norm32`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_norm32_dot() {
-    matvec::<2, Packed, Norm, 0>();
+    matvec::<2, Packed, Norm<Blocks>, 0>();
 }
 
 /// 用整数点积指令的 [`matvec_norm_swiglu`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_norm_swiglu_dot() {
-    matvec::<4, Packed, Norm, 2>();
+    matvec::<4, Packed, Norm<Blocks>, 2>();
 }
 
 /// 用整数点积指令的 [`matvec_norm_swiglu32`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_norm_swiglu32_dot() {
-    matvec::<2, Packed, Norm, 2>();
+    matvec::<2, Packed, Norm<Blocks>, 2>();
 }
 
 /// 用整数点积指令的 [`matvec_quantize_add`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_quantize_add_dot() {
-    matvec::<4, Packed, Quantize, 1>();
+    matvec::<4, Packed, Quantize<Blocks>, 1>();
 }
 
 /// 用整数点积指令的 [`matvec_quantize_add32`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_quantize_add32_dot() {
-    matvec::<2, Packed, Quantize, 1>();
+    matvec::<2, Packed, Quantize<Blocks>, 1>();
 }
 
 /// 用整数点积指令的 [`matvec_merge_add`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_merge_add_dot() {
-    matvec::<4, Packed, Merge, 1>();
+    matvec::<4, Packed, Merge<Blocks>, 1>();
 }
 
 /// 用整数点积指令的 [`matvec_merge_add32`]。
 #[unsafe(no_mangle)]
 pub extern "C" fn matvec_merge_add32_dot() {
-    matvec::<2, Packed, Merge, 1>();
+    matvec::<2, Packed, Merge<Blocks>, 1>();
 }
 
 /// 用整数点积指令的 [`matvec_loaded`]。

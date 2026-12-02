@@ -51,9 +51,9 @@ impl ModelInfo {
         layer * config.layer_count as u64 + embedding * tables
     }
 
-    /// GPU 支持 INT8 与 f32 模型（Q4 只能在 CPU 上运行）。
+    /// 配置在 GPU 的支持范围内（INT8、Q4 与 f32 模型，尺寸上限见 docs/gpu.md）。
     pub fn runs_on_gpu(&self) -> bool {
-        !self.config.quantized
+        nncoss_gpu::supports(&self.config).is_ok()
     }
 
     /// 一行说明，例如“Q4 · 0.6B 参数 · 304 MB · CPU”。

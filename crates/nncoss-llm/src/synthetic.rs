@@ -1,10 +1,10 @@
 //! 测试用的合成模型（feature `synthetic`）：按真实文件格式写出随机 f32 权重，再按需在内存中
-//! 量化成 INT8，嵌入可改为 bf16 或 INT8。供其他 crate（如 nncoss-gpu）与 CPU 推理对拍，
+//! 量化成 INT8（嵌入可改为 bf16 或 INT8）或 Q4。供其他 crate（如 nncoss-gpu）与 CPU 推理对拍，
 //! 不需要下载模型。
 
 use crate::math::Bf16;
 use crate::model::MODEL_MAGIC;
-use crate::q4::Weight;
+use crate::q4::{Q4Matrix, Weight, test_support::encode as encode_q4};
 use crate::q8::{Q8Matrix, test_support::encode};
 use crate::{Model, RopeMode};
 
@@ -35,6 +35,8 @@ pub enum SyntheticWeights {
         block: usize,
         embeddings: SyntheticEmbeddings,
     },
+    /// 全部矩阵（投影、嵌入与 LM Head）为 Q4，与 Q4 模型文件相同。
+    Q4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,8 +117,13 @@ impl SyntheticSpec {
 
     pub fn model(&self, weights: SyntheticWeights) -> Model {
         let mut model = Model::from_bytes(&self.bytes()).expect("合成模型的格式有效");
-        let SyntheticWeights::Int8 { block, embeddings } = weights else {
-            return model;
+        let (block, embeddings) = match weights {
+            SyntheticWeights::F32 => return model,
+            SyntheticWeights::Q4 => {
+                to_q4(&mut model);
+                return model;
+            }
+            SyntheticWeights::Int8 { block, embeddings } => (block, embeddings),
         };
         let config = model.config.clone();
         let (hidden, q_dim, kv_dim) = (config.hidden_size, config.q_dim(), config.kv_dim());
@@ -151,6 +158,33 @@ impl SyntheticSpec {
         model.config.int8_embeddings = embeddings == SyntheticEmbeddings::Int8;
         model
     }
+}
+
+fn to_q4(model: &mut Model) {
+    let config = model.config.clone();
+    let (hidden, q_dim, kv_dim) = (config.hidden_size, config.q_dim(), config.kv_dim());
+    let inner = config.intermediate_size;
+    model.config.quantized = true;
+    for layer in &mut model.layers {
+        quantize_q4(&mut layer.q_proj, q_dim, hidden);
+        quantize_q4(&mut layer.k_proj, kv_dim, hidden);
+        quantize_q4(&mut layer.v_proj, kv_dim, hidden);
+        quantize_q4(&mut layer.o_proj, hidden, q_dim);
+        quantize_q4(&mut layer.gate_proj, inner, hidden);
+        quantize_q4(&mut layer.up_proj, inner, hidden);
+        quantize_q4(&mut layer.down_proj, hidden, inner);
+        layer.refresh_skips();
+    }
+    quantize_q4(&mut model.token_embedding, config.vocab_size, hidden);
+    if let Some(head) = &mut model.lm_head {
+        quantize_q4(head, config.vocab_size, hidden);
+    }
+}
+
+fn quantize_q4(weight: &mut Weight, rows: usize, columns: usize) {
+    let values = std::mem::take(weight).into_f32();
+    let bytes = encode_q4(&values, rows, columns);
+    *weight = Weight::Q4(Q4Matrix::new(rows, columns, bytes).expect("合成 Q4 矩阵有效"));
 }
 
 fn quantize(weight: &mut Weight, rows: usize, columns: usize, block: usize) {

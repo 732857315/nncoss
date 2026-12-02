@@ -204,16 +204,89 @@
     [
       "gemm32_add_dot",
       64
+    ],
+    [
+      "matvec_q4_norm",
+      256
+    ],
+    [
+      "matvec_q4_norm_swiglu",
+      256
+    ],
+    [
+      "matvec_q4_quantize_add",
+      256
+    ],
+    [
+      "matvec_q4_merge_add",
+      256
+    ],
+    [
+      "matvec_q4_loaded",
+      256
+    ],
+    [
+      "matvec_q4_norm_dot",
+      256
+    ],
+    [
+      "matvec_q4_norm_swiglu_dot",
+      256
+    ],
+    [
+      "matvec_q4_quantize_add_dot",
+      256
+    ],
+    [
+      "matvec_q4_merge_add_dot",
+      256
+    ],
+    [
+      "matvec_q4_loaded_dot",
+      256
+    ],
+    [
+      "quantize_rows_q4",
+      64
+    ],
+    [
+      "embed_q4",
+      256
+    ],
+    [
+      "gemm_q4",
+      64
+    ],
+    [
+      "gemm_q4_add",
+      64
+    ],
+    [
+      "gemm_q4_swiglu",
+      64
+    ],
+    [
+      "gemm_q4_dot",
+      64
+    ],
+    [
+      "gemm_q4_add_dot",
+      64
+    ],
+    [
+      "gemm_q4_swiglu_dot",
+      64
     ]
   ],
   "files": {
     "crates/nncoss-gpu-kernels/src/dense.rs": "645fb9b1d107dc433c58a58e6ffefbefb257d3f8ab13d8c1e479cea9db4bc992",
     "crates/nncoss-gpu-kernels/src/gpu.rs": "15c1497e523ad134e23385c802c6e537a97fa424765e36325c1a17c7eb471f95",
-    "crates/nncoss-gpu-kernels/src/lib.rs": "17f119f70fe08a436a0a0cff99a66b9ccf0bac219090ef7aef98f14328033e1e",
-    "crates/nncoss-gpu-kernels/src/llm.rs": "57b3b7be3cea1d184c1e80611d9e8f1121956318118d3961580922a14940efaf",
+    "crates/nncoss-gpu-kernels/src/lib.rs": "a1d85cddd6db0ca9e788170c9d45d0714d14e4a6fc9828fc835fdbe74ae90d0a",
+    "crates/nncoss-gpu-kernels/src/llm.rs": "4bee4aa45cd36e3907192345bab81ab4230612b357760ab9b4f7402e81de1b09",
     "crates/nncoss-gpu-kernels/src/math.rs": "1f90f30c2148a2a113c713c08ab8bea0e0c4753c7b9c0d122ce2386493831024",
     "crates/nncoss-gpu-kernels/src/prefill.rs": "8494ef078e3757f3688aa0b588e5d34baeff59cf3ca97dfefdf05c51891b4fc6",
     "crates/nncoss-gpu-kernels/src/probe.rs": "95f930025988279bdf0f7f8070148a5d259de72a99bb8ae54e74576e13892efb",
+    "crates/nncoss-gpu-kernels/src/q4.rs": "7f2b90936da699c794da89f6a5bf7f361126935dc3c77356cbc3dcf058b81d91",
     "crates/nncoss-gpuc/src/lib.rs": "795e64563bb720534481ab8604d74208c49498d3728c897efff49acf5296e98c",
     "crates/nncoss-gpu/kernels/vector_add.spv": "64f51fe07a262b586f7bdf2d347e0e4ed2ddc0f808c26aa2ee7a15b23ffcfbae",
     "crates/nncoss-gpu/kernels/q8_matvec_f32.spv": "34c0e6d9ed324aff97d87224b28623a3f01870f983244f989595b38c10deee96",
@@ -223,16 +296,16 @@
     "crates/nncoss-gpu/kernels/embed_f32.spv": "e5947e1c867575614a43b366c8809b1e39ca59fbdbdde97f4cd08e0450cffc26",
     "crates/nncoss-gpu/kernels/embed_q8.spv": "7ee42f6c1590c03b9acf6dcd7e2ebfe9aeb3f53b65b043898e4494e96e0ac223",
     "crates/nncoss-gpu/kernels/rms_norm.spv": "43dcebb9ef49ff436c5b8df48d68ab32e308bf1533e18b6ba910dd1d4df0df2f",
-    "crates/nncoss-gpu/kernels/matvec_norm.spv": "ad56cbec620f93f135824171984dd8a0ccae33abc5e6d93794e046baeb3ef4db",
-    "crates/nncoss-gpu/kernels/matvec_norm32.spv": "80a4b30d6634304e857c6460ce796f9d9b465b552af5644baf4c291bb05b44ab",
-    "crates/nncoss-gpu/kernels/matvec_norm_swiglu.spv": "1fb6cb6d3c8d04f9e86e4c4445e93169ab713032d1cad030dea55f86cbed2eba",
-    "crates/nncoss-gpu/kernels/matvec_norm_swiglu32.spv": "75bdce415dec38d0cb584d0e1ff3d73038496e5ca2f2824f412a7581d063efad",
-    "crates/nncoss-gpu/kernels/matvec_quantize_add.spv": "77cc74254311a7474daa129a33dfb19d935e5947c2813a1343f21da4900fa891",
-    "crates/nncoss-gpu/kernels/matvec_quantize_add32.spv": "f89144462334ff1088b37eba900ef53db479b7d4b5155ea895667047ccf7cd2d",
-    "crates/nncoss-gpu/kernels/matvec_merge_add.spv": "a97b0fadedd22eee0053fe91fe5f1e710d716f24eccea686d814a3178203db41",
-    "crates/nncoss-gpu/kernels/matvec_merge_add32.spv": "ede0e2d008a2f822672cf2b638b62ff7d848f0085350fa37e341107c65a3eab7",
-    "crates/nncoss-gpu/kernels/matvec_loaded.spv": "e96184822ebb6bb234b517888ce97083146e311eb469a0f3dee6714b7e8fbe3f",
-    "crates/nncoss-gpu/kernels/matvec_loaded32.spv": "af329cb8b97646f73e0b464c43bb4602f49fa69d1fe769cd1442ea2b1f78f466",
+    "crates/nncoss-gpu/kernels/matvec_norm.spv": "e2a00b2da2581827073df40a497178405895eb6e1d0d3394c2e88badcb32fd16",
+    "crates/nncoss-gpu/kernels/matvec_norm32.spv": "81a5aec14d1b4e250f71573cde7614d3814c8f9aa8bff97fe8c26b5024400073",
+    "crates/nncoss-gpu/kernels/matvec_norm_swiglu.spv": "eb8350f4353cd78f77a4347351d12ba01d91de8e3d88fcf8fd2889d4020b8262",
+    "crates/nncoss-gpu/kernels/matvec_norm_swiglu32.spv": "64c6642a7e476556afb5580d1cc371dedbc8f5b1e07cc950c59b899813268fe7",
+    "crates/nncoss-gpu/kernels/matvec_quantize_add.spv": "0f7684035168f1bb4d388074398392ce71e6b769c4c2ee6ddb59ea4ce323a034",
+    "crates/nncoss-gpu/kernels/matvec_quantize_add32.spv": "01aaba6cf26418167a1926bf0fe3eab8f7e200f9688989f937e5500e7537efe6",
+    "crates/nncoss-gpu/kernels/matvec_merge_add.spv": "8505d856a4c175ddb8f106cce21be46b8b225ad6c0e8154898e325fbe17ae127",
+    "crates/nncoss-gpu/kernels/matvec_merge_add32.spv": "5ea6969b8bb2840eefb1a7b6c2c8ca83a02ff88c05e8cdf9f592cc69fef3f7fa",
+    "crates/nncoss-gpu/kernels/matvec_loaded.spv": "968befeaf92fd54ee0f1d0faf3b412dc8e6a451794a7cd8e4cd5fea2eaa715e0",
+    "crates/nncoss-gpu/kernels/matvec_loaded32.spv": "21e851fe5b26c517dc5b796a252d5aff54d9470b99e7a37286e1583b2ff78ab3",
     "crates/nncoss-gpu/kernels/bf16_matvec.spv": "e0783561523e084a25da0cfdec0ab8fe2e8ed3e759e95e36185b40897e77008a",
     "crates/nncoss-gpu/kernels/qk_rope_cache.spv": "e75abf06050c007d7bd0fcb8ed2fa4c2a4d0ab17f41db25b853cce04c80a7ada",
     "crates/nncoss-gpu/kernels/attention.spv": "2a832b81ed2cb5c294150f8bf7c41ed49c50a5945d03b92574ab37b00d1e1a1a",
@@ -252,19 +325,37 @@
     "crates/nncoss-gpu/kernels/dense_gemm.spv": "a43a134df30b1dd3a333e667cc64f1c0174cb58990301f3f30df59e8b2a5cc60",
     "crates/nncoss-gpu/kernels/dense_gemm_add.spv": "9824bc9acaf2c61dcbe177ea40d1d5fc21f260426efaf7caf35989846c1d7936",
     "crates/nncoss-gpu/kernels/dense_gemm_swiglu.spv": "0a18637f40bf9462e3c7308acf9520964cf3810af657ad9f1376e7ed4cd32406",
-    "crates/nncoss-gpu/kernels/matvec_norm_dot.spv": "dda84141e500e9f2ebca0ab9cf1adb5c3335f152ec4010a29e0dc550d2180776",
-    "crates/nncoss-gpu/kernels/matvec_norm32_dot.spv": "4a803f847ae4d031cf7b2972584e50dc7f0bf9053f3946748827f0324d1a2feb",
-    "crates/nncoss-gpu/kernels/matvec_norm_swiglu_dot.spv": "fcb1d4bd1b4434cf4edf570a3326675aca6d4600a11a13963b8c612e3bc645d4",
-    "crates/nncoss-gpu/kernels/matvec_norm_swiglu32_dot.spv": "448ac1653be68fae2a71e0ea9607d25b68e01e440f87024ac7299e4437240e28",
-    "crates/nncoss-gpu/kernels/matvec_quantize_add_dot.spv": "21f5ff91b1913a6c1dc8ef3877b566a0cd3eb6b6fcfa811574783a4b44a43b98",
-    "crates/nncoss-gpu/kernels/matvec_quantize_add32_dot.spv": "df166c7528e017a6ef37ff8f7040d37a8f38491c78c9579db360f6b4d3a713d8",
-    "crates/nncoss-gpu/kernels/matvec_merge_add_dot.spv": "b15def926f73720d8f2138172fb941457356cac245babce9c0ecbf5f4a42869d",
-    "crates/nncoss-gpu/kernels/matvec_merge_add32_dot.spv": "f073548efd439e83fb4b249ec846a7f54d5c34d842442c83c89d1f2e3f66b3e1",
-    "crates/nncoss-gpu/kernels/matvec_loaded_dot.spv": "9dff477885bb976ba576e1a02156ecd3a1270725d557199335bedc9e8e8f6a39",
-    "crates/nncoss-gpu/kernels/matvec_loaded32_dot.spv": "86d2672116d1361a4e01a38777b2aa08b46abfff21b11de609fae63cebbee925",
+    "crates/nncoss-gpu/kernels/matvec_norm_dot.spv": "08b85b3e177725144427a9a5f0d187d8eb3fafe34826bd3632514a68c406e50e",
+    "crates/nncoss-gpu/kernels/matvec_norm32_dot.spv": "99df6e2f0e0b3bc553b5509c50c71bea848702d242aba8914233c8ca5a0592bd",
+    "crates/nncoss-gpu/kernels/matvec_norm_swiglu_dot.spv": "ba5d0988fea98d416c561afbaa349005fbe004ac2997a35f1ab59c1f0e6ebf15",
+    "crates/nncoss-gpu/kernels/matvec_norm_swiglu32_dot.spv": "8151c68ab58f9dd5aa812ff9fbe4a429dfa54c9fe3b3d225d05acbe521c9a633",
+    "crates/nncoss-gpu/kernels/matvec_quantize_add_dot.spv": "982f9002ce42e62d01efdb7899d84fa709d98d22a5b755132f44aa2dadbe21e2",
+    "crates/nncoss-gpu/kernels/matvec_quantize_add32_dot.spv": "78f954a3d02d81b002b5fdcf419f58e1dd1c6e26da963ed3fa74e32967a951bb",
+    "crates/nncoss-gpu/kernels/matvec_merge_add_dot.spv": "05f1aaac097b2f612e84d3aac4c40bf8f2ca14fc3ce3463cf883f97b33d5829a",
+    "crates/nncoss-gpu/kernels/matvec_merge_add32_dot.spv": "c621e5805b9a167cf9ab410d51da2e55a4e2bcdb40690cc4ff158da800112f02",
+    "crates/nncoss-gpu/kernels/matvec_loaded_dot.spv": "e2c1f6ee1ad748935e14fa7f0e0dc993152d829bc3360b73525935195487e555",
+    "crates/nncoss-gpu/kernels/matvec_loaded32_dot.spv": "73ae17dd2ddac53bee202fb1250aa0f005f2733aa5c3c82f8f0dbfe5fd4d3114",
     "crates/nncoss-gpu/kernels/gemm64_dot.spv": "514ba6e2f32f6ca63829d7210dac1001b1e863315bcd5098227244fe12010f93",
     "crates/nncoss-gpu/kernels/gemm64_add_dot.spv": "5e3a6136b9463d475e1a089ba6b233fba0507129fc628a4e6922163b3b583b08",
     "crates/nncoss-gpu/kernels/gemm32_dot.spv": "46791f0a3c3ce80b2fdb26921829f91187e32bf3908025670c25a0d55d3fcc70",
-    "crates/nncoss-gpu/kernels/gemm32_add_dot.spv": "214206548b659a539e1b8a4494e19936031c679b18e7e7349ac237c27b47de91"
+    "crates/nncoss-gpu/kernels/gemm32_add_dot.spv": "214206548b659a539e1b8a4494e19936031c679b18e7e7349ac237c27b47de91",
+    "crates/nncoss-gpu/kernels/matvec_q4_norm.spv": "b1b8b437171aef2cb7b02346524940f945ea2ac0f2623427270fd77a64696083",
+    "crates/nncoss-gpu/kernels/matvec_q4_norm_swiglu.spv": "2e821da09e94f5b98bf138f3f6c58e1abaea83cf0eafbb121ec8630a5ec91c8e",
+    "crates/nncoss-gpu/kernels/matvec_q4_quantize_add.spv": "2956ef2b4f18794decb3fdc7f9eb2c775f9b9128fc1ced75447b469c7ac3f428",
+    "crates/nncoss-gpu/kernels/matvec_q4_merge_add.spv": "89fba2af7cf05ef4852cb992c73f2912e670340b6006a073358e9abf8b44a2fb",
+    "crates/nncoss-gpu/kernels/matvec_q4_loaded.spv": "3f4a842df4206cc7b47f87472df985edd6b65e3f58fd6b8dcfb9f25b98f9791b",
+    "crates/nncoss-gpu/kernels/matvec_q4_norm_dot.spv": "aa2bc972fa34978c25b1fc6e38f4fc655bd892d01912041f30ecdf4d1b04a2e7",
+    "crates/nncoss-gpu/kernels/matvec_q4_norm_swiglu_dot.spv": "971165a3570a9a46f960a5681dd88cd9da288fcc05d897c296ed9baf171ba89a",
+    "crates/nncoss-gpu/kernels/matvec_q4_quantize_add_dot.spv": "e12ea95c3b4f07241a6af3db428cd23c4255f392b7a990b55ba3eea35a516279",
+    "crates/nncoss-gpu/kernels/matvec_q4_merge_add_dot.spv": "1e4d94400874c95636156be38977fa45419b6510386e4a77b011b3b27fee655a",
+    "crates/nncoss-gpu/kernels/matvec_q4_loaded_dot.spv": "e0e0c0434455ac2755c2472c484ccb3ed88152c03943db96c0e1cba8f1c543f3",
+    "crates/nncoss-gpu/kernels/quantize_rows_q4.spv": "8c838690182d9af9a11cbd9814c822becce7435ad26331a281cdb479fe20102a",
+    "crates/nncoss-gpu/kernels/embed_q4.spv": "736b3b7dbe1076dafc44491fc0042fc05c241072d0e4ea7bfa2a719275a78518",
+    "crates/nncoss-gpu/kernels/gemm_q4.spv": "1330095571edb21146d593ef1c18af88f13ef8ddd4c5ded617d729b9d20ef904",
+    "crates/nncoss-gpu/kernels/gemm_q4_add.spv": "60ca605efbe6c14f6603b7fa3c4ec6c6e1d2b3f9fc2eab17dcb337e0282f7a20",
+    "crates/nncoss-gpu/kernels/gemm_q4_swiglu.spv": "698834855a991000f41095478343d00ccf07e0b5f078c0687744559b28b0f000",
+    "crates/nncoss-gpu/kernels/gemm_q4_dot.spv": "02097d3afc30c390bd27c6bf60946e9523669f01f55b9d2a64d35c5970c8158d",
+    "crates/nncoss-gpu/kernels/gemm_q4_add_dot.spv": "a79af7ee844d8d7d29e030d7c3f690c48f4a94cea3cfc21b25efcc60f74f1ba5",
+    "crates/nncoss-gpu/kernels/gemm_q4_swiglu_dot.spv": "790e735121f21766a0a5dfb7e3002f9ceb508af84bb7f837c257ac9eb79d2e1b"
   }
 }

@@ -1,4 +1,4 @@
-//! GPU 的 decode 与 prefill 与 nncoss-llm 的 CPU 推理逐位对拍（合成的 INT8 与 f32 模型，不需要下载）。
+//! GPU 的 decode 与 prefill 与 nncoss-llm 的 CPU 推理逐位对拍（合成的 INT8、Q4 与 f32 模型，不需要下载）。
 //! 没有 Vulkan 时跳过；设置 NNCOSS_GPU_REQUIRED=1 时改为失败。
 
 use std::sync::Arc;
@@ -154,6 +154,7 @@ fn corrected_rounding_matches_the_cpu_bit_for_bit() {
     for weights in [
         int8(64, SyntheticEmbeddings::Bf16),
         int8(32, SyntheticEmbeddings::Int8),
+        SyntheticWeights::Q4,
         SyntheticWeights::F32,
     ] {
         compare(&gpu, spec, weights, 20);
@@ -181,9 +182,54 @@ fn integer_dot_kernels_match_the_cpu_bit_for_bit() {
         compare_prefill(&gpu, spec, int8(block, SyntheticEmbeddings::Int8), 70);
         compare_prefill(&gpu, BASE, int8(block, SyntheticEmbeddings::Bf16), 290);
     }
+    // Q4：共享的嵌入用作 LM Head（matvec_q4_loaded）。
+    compare(&gpu, spec, SyntheticWeights::Q4, 20);
+    compare_prefill(&gpu, spec, SyntheticWeights::Q4, 70);
     // 与除法、开方的修正同时使用。
     gpu.force_corrected_rounding(0);
     compare_prefill(&gpu, BASE, int8(32, SyntheticEmbeddings::Int8), 70);
+    compare_prefill(&gpu, BASE, SyntheticWeights::Q4, 70);
+}
+
+/// Q4 模型：全部矩阵为 Q4，f16 KV Cache。intermediate（720）与 hidden（200）不是 32 的倍数，
+/// 覆盖不满的组；300 步跨过一个注意力段。
+#[test]
+fn q4_model_matches_the_cpu_bit_for_bit() {
+    let Some(gpu) = gpu() else { return };
+    compare(&gpu, BASE, SyntheticWeights::Q4, 300);
+    let spec = SyntheticSpec {
+        hidden: 200,
+        heads: 8,
+        kv_heads: 2,
+        head_dim: 32,
+        tied: true,
+        qkv_bias: true,
+        qk_norm: false,
+        rope_mode: RopeMode::Interleaved,
+        max_context: 64,
+        seed: 0xabcd,
+        ..BASE
+    };
+    compare(&gpu, spec, SyntheticWeights::Q4, 40);
+}
+
+#[test]
+fn q4_batched_prefill_matches_the_cpu_bit_for_bit() {
+    let Some(gpu) = gpu() else { return };
+    compare_prefill(&gpu, BASE, SyntheticWeights::Q4, 290);
+    let spec = SyntheticSpec {
+        hidden: 200,
+        intermediate: 1360,
+        heads: 4,
+        kv_heads: 1,
+        head_dim: 128,
+        tied: true,
+        qkv_bias: true,
+        max_context: 48,
+        seed: 0x1234,
+        ..BASE
+    };
+    compare_prefill(&gpu, spec, SyntheticWeights::Q4, 40);
 }
 
 #[test]

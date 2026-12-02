@@ -34,7 +34,7 @@ pub use search::{Grounding, Searcher, Source};
 pub use tools::{Agent, Host, Step, ToolCall, ToolUse, Toolbox};
 pub use workbench::{ModelInfo, Workbench};
 
-/// 默认模型：已导出的 Q4，否则 f32（CPU）；GPU 默认用 INT8，否则 f32。
+/// 默认模型：已导出的 Q4，否则 f32（CPU）；GPU 默认用 INT8，否则 f32（GPU 也能运行 Q4）。
 pub const DEFAULT_Q4_MODEL: &str = "model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm";
 pub const DEFAULT_INT8_MODEL: &str = "model/Qwen3-0.6B-ncnn-int8/qwen3-0.6b-ncnn-int8.nncossllm";
 pub const DEFAULT_F32_MODEL: &str = "model/Qwen3-0.6B/qwen3-0.6b-f32.nncossllm";
@@ -49,7 +49,7 @@ pub const DEFAULT_GPU_CONTEXT: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Device {
     Cpu,
-    /// 独立显卡（Vulkan）；支持 INT8 与 f32 模型，见 docs/gpu.md。
+    /// 独立显卡（Vulkan）；支持 INT8、Q4 与 f32 模型，见 docs/gpu.md。
     Gpu,
 }
 
@@ -278,7 +278,7 @@ impl Engine {
                 })?;
                 let name = format!("GPU（{}）", gpu.name());
                 let uploaded = GpuModel::new(&gpu, &model).map_err(|error| {
-                    format!("{error}（GPU 支持 INT8 与 f32 模型，例如 {DEFAULT_INT8_MODEL}）")
+                    format!("{error}（GPU 支持 INT8、Q4 与 f32 模型，例如 {DEFAULT_INT8_MODEL}）")
                 })?;
                 // 权重已在显存中，释放内存中的一份。
                 drop(model);

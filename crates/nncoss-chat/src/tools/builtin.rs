@@ -112,7 +112,7 @@ impl Tool for AskModel {
                 .is_some_and(|info| !info.runs_on_gpu())
         {
             return Err(format!(
-                "{model} is a Q4 model and cannot run on the GPU; choose another model"
+                "{model} is outside the GPU's supported range; choose another model"
             ));
         }
         let engine = context.workbench.load(&path)?;

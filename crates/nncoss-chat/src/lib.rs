@@ -1,4 +1,5 @@
-//! 本地对话：加载 nncoss-llm 模型与分词器，按 Qwen3 的聊天模板在 CPU 或 GPU 上流式生成。
+//! 本地对话：加载对话模型的 nncoss 模型包（`.nncoss`，解码器与分词器在同一个文件里），按
+//! Qwen3 的聊天模板在 CPU 或 GPU 上流式生成。
 //!
 //! 命令行 `nncoss-chat` 用它，终端界面与网页界面计划改用同一套接口。[`Engine`] 加载一次模型，
 //! 可以开多个 [`Conversation`]；[`Conversation::send`] 每生成一个 token 回调一次（思考与回答
@@ -11,14 +12,12 @@
 //! 工具（其他模型、联网搜索、打开网页、计算，见 [`tools`]），结果交回模型接着回答。
 
 use std::fmt;
-use std::fs::File;
-use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nncoss_gpu::{Gpu, GpuModel, GpuSession, Preference};
-use nncoss_llm::{Config, Model, ModelLoader, Sampler, SamplingConfig, Session};
+use nncoss_llm::{Config, Model, Sampler, SamplingConfig, Session};
 use tokenizers::Tokenizer;
 
 pub mod browser;
@@ -35,12 +34,12 @@ pub use search::{Grounding, Searcher, Source};
 pub use tools::{Agent, Host, Step, ToolCall, ToolUse, Toolbox};
 pub use workbench::{ModelInfo, Workbench};
 
-/// 默认模型：已导出的 Q4，否则 f32（CPU）；GPU 默认用 INT8，否则 f32（GPU 也能运行 Q4）。
-pub const DEFAULT_Q4_MODEL: &str = "model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm";
-pub const DEFAULT_INT8_MODEL: &str = "model/Qwen3-0.6B-ncnn-int8/qwen3-0.6b-ncnn-int8.nncossllm";
-pub const DEFAULT_F32_MODEL: &str = "model/Qwen3-0.6B/qwen3-0.6b-f32.nncossllm";
-/// 模型目录里没有 tokenizer.json 时使用的分词器。
-pub const DEFAULT_TOKENIZER: &str = "model/Qwen3-0.6B/tokenizer.json";
+/// 默认模型：Q4，否则 f32（CPU）；GPU 默认用 INT8，否则 f32（GPU 也能运行 Q4）。前两个是
+/// Hugging Face 上 w732857315/nncoss-Qwen3-0.6B 下载到 model/Qwen3-0.6B/ 的位置，f32 是
+/// `nncoss pack model/Qwen3-0.6B --precision f32` 的默认输出（见 docs/models.md）。
+pub const DEFAULT_Q4_MODEL: &str = "model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss";
+pub const DEFAULT_INT8_MODEL: &str = "model/Qwen3-0.6B/qwen3-0.6b-ncnn-int8.nncoss";
+pub const DEFAULT_F32_MODEL: &str = "model/Qwen3-0.6B-f32.nncoss";
 /// 不思考时 assistant 回合的开头（Qwen3 模板 enable_thinking=False 的写法）。
 pub const NO_THINKING: &str = "<think>\n\n</think>\n\n";
 /// GPU 上一个对话默认的最大位置数（GPU 目前最多 4096）。
@@ -67,58 +66,21 @@ pub fn default_model(device: Device) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(candidates[candidates.len() - 1]))
 }
 
-/// 未指定分词器时依次找：模型同目录的 tokenizer.json；同级目录中名字是本目录名开头的那个
-/// （如 `Qwen3-0.6B-ncnn-int8` 用 `Qwen3-0.6B`，`MNN-Pocket-0.3B-GGUF` 用 `MNN-Pocket-0.3B`，
-/// 取最长的）；都没有时用 [`DEFAULT_TOKENIZER`]。
-pub fn default_tokenizer(model: &Path) -> PathBuf {
-    let beside = model.with_file_name("tokenizer.json");
-    if beside.is_file() {
-        return beside;
-    }
-    let directory = model.parent();
-    let name = directory
-        .and_then(Path::file_name)
-        .map(|name| name.to_string_lossy().into_owned());
-    let siblings = directory
-        .and_then(Path::parent)
-        .and_then(|root| std::fs::read_dir(root).ok());
-    if let (Some(name), Some(siblings)) = (name, siblings) {
-        let best = siblings
-            .flatten()
-            .filter_map(|entry| {
-                let sibling = entry.file_name().to_string_lossy().into_owned();
-                let tokenizer = entry.path().join("tokenizer.json");
-                (sibling != name && name.starts_with(&sibling) && tokenizer.is_file())
-                    .then_some((sibling.len(), tokenizer))
-            })
-            .max_by_key(|(length, _)| *length);
-        if let Some((_, tokenizer)) = best {
-            return tokenizer;
-        }
-    }
-    PathBuf::from(DEFAULT_TOKENIZER)
-}
-
 #[derive(Clone, Debug)]
 pub struct EngineOptions {
+    /// 对话模型的模型包（`.nncoss`），或 Hugging Face 的 Qwen3 目录（加载时转成 INT8）。
     pub model: PathBuf,
-    /// None：见 [`default_tokenizer`]。
-    pub tokenizer: Option<PathBuf>,
     pub device: Device,
     /// GPU 上每个对话的最大位置数（CPU 用模型的上限）。
     pub gpu_context: usize,
-    /// 读取模型文件的块大小。
-    pub chunk_bytes: usize,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
         Self {
             model: default_model(Device::Cpu),
-            tokenizer: None,
             device: Device::Cpu,
             gpu_context: DEFAULT_GPU_CONTEXT,
-            chunk_bytes: 1 << 20,
         }
     }
 }
@@ -204,48 +166,12 @@ pub struct Engine {
     gpu_context: usize,
 }
 
-fn load_model(path: &Path, chunk_bytes: usize) -> Result<Model, String> {
-    let file =
-        File::open(path).map_err(|error| format!("无法打开模型 {}：{error}", path.display()))?;
-    let total = file
-        .metadata()
-        .map_err(|error| format!("无法读取模型信息：{error}"))?
-        .len() as usize;
-    let mut loader = ModelLoader::new(total);
-    let mut reader = BufReader::new(file);
-    let mut buffer = vec![0u8; chunk_bytes.max(4096)];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|error| format!("读取模型失败：{error}"))?;
-        if read == 0 {
-            break;
-        }
-        loader
-            .write(&buffer[..read])
-            .map_err(|error| error.to_string())?;
-    }
-    loader.finish().map_err(|error| error.to_string())
-}
-
 impl Engine {
-    /// 从文件加载模型与分词器。
+    /// 加载模型包中的解码器与分词器（也可以是 Hugging Face 的 Qwen3 目录）。
     pub fn load(options: &EngineOptions) -> Result<Self, String> {
-        let model = load_model(&options.model, options.chunk_bytes)?;
-        let tokenizer_path = options
-            .tokenizer
-            .clone()
-            .unwrap_or_else(|| default_tokenizer(&options.model));
-        let tokenizer = Tokenizer::from_file(&tokenizer_path)
-            .map_err(|error| format!("无法加载分词器 {}：{error}", tokenizer_path.display()))?;
-        let vocabulary = tokenizer.get_vocab_size(true);
-        if vocabulary > model.config().vocab_size {
-            return Err(format!(
-                "分词器 {} 有 {vocabulary} 个词，模型只有 {} 个，两者不配套；请用 --tokenizer 指定",
-                tokenizer_path.display(),
-                model.config().vocab_size
-            ));
-        }
+        let source = nncoss_nn::Source::open(&options.model)?;
+        let (model, tokenizer) = nncoss_nn::llm::load(&source, None)?;
+        drop(source);
         Self::from_parts(model, tokenizer, options)
     }
 
@@ -305,7 +231,7 @@ impl Engine {
         &self.tokenizer
     }
 
-    /// 例如“qwen3-0.6b-q4.nncossllm · CPU”。
+    /// 例如“qwen3-0.6b-q4.nncoss · CPU”。
     pub fn description(&self) -> String {
         let name = self
             .model_path

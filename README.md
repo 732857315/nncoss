@@ -41,10 +41,10 @@ cargo build -p nncoss-llm --release --target wasm32-unknown-unknown
 python3 -m pip install huggingface_hub==0.36.2 tokenizers==0.22.2 wasmtime==50.0.1
 ```
 
-下载已发布的 Qwen3-0.6B 校准蒸馏 Q4 和分词器，不必先在本地执行量化：
+下载已发布的 Qwen3-0.6B 校准蒸馏 Q4，不必先在本地执行量化。nncoss 的模型都是模型包（`.nncoss`，[格式](docs/format.md)）：一个文件装着模型运行所需的全部内容，对话模型的包里就有分词器：
 
 ```bash
-python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-qwen3-0.6b', local_dir='model/Qwen3-0.6B', allow_patterns=['LICENSE', 'tokenizer.json', 'tokenizer_config.json', 'qwen3-0.6b-q4.nncossllm'])"
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-Qwen3-0.6B', local_dir='model/Qwen3-0.6B', allow_patterns=['qwen3-0.6b-q4.nncoss'])"
 ```
 
 统一命令 `nncoss`（原生后端，流式输出）：
@@ -57,14 +57,14 @@ target/release/nncoss web                                        # 浏览器界�
 target/release/nncoss models                                     # 列出本地的模型
 target/release/nncoss tts --play "你好"                          # 文本转语音（先下载语音模型，见下文）
 target/release/nncoss asr 录音.m4a                                # 语音识别（先下载识别模型，见下文）
-target/release/nncoss pack model/Qwen3-ASR-0.6B                  # 转成 nncoss 模型包，加载更快
+target/release/nncoss pack model/Qwen3-ASR-0.6B                  # 把 Hugging Face 目录转成 nncoss 模型包
 ```
 
 Python 辅助宿主的原生单次对话：
 
 ```bash
 python3 tools/run_qwen3.py --target native \
-  --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm \
+  --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss \
   --prompt "用一句话介绍 WebAssembly"
 ```
 
@@ -72,7 +72,7 @@ WASM／wasmtime 单次对话：
 
 ```bash
 python3 tools/run_qwen3.py --target wasm \
-  --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm \
+  --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss \
   --prompt "用一句话介绍 WebAssembly"
 ```
 
@@ -462,11 +462,11 @@ python3 tools/make_golden_llm.py --write
 
 ### 分块加载与真实模型本地对拍
 
-`ModelLoader` 与 `nncoss_llm_model_loader_*` 接口按声明的总长度接收任意大小的连续分块，逐个张量解析 `.nncossllm`，模型格式保持不变。加载器只保留 64 字节的头部与跨分块的不完整数值，每个张量在进入时按文件头给出的尺寸一次性可失败地分配；声明长度不足以容纳下一个张量时，在分配前即报告截断。整块加载 `Model::from_bytes` 与 `nncoss_llm_model_load` 复用同一解析器，已有错误码与错误消息不变。
+`ModelLoader` 与 `nncoss_llm_model_loader_*` 接口按声明的总长度接收任意大小的连续分块，逐个张量解析解码器（模型包中的 nncoss-llm 编码，见[模型包格式](docs/format.md)），解码器编码保持不变；`ModelLoader` 也实现了 `std::io::Write`，可以直接 `std::io::copy` 进去。加载器只保留 64 字节的头部与跨分块的不完整数值，每个张量在进入时按文件头给出的尺寸一次性可失败地分配；声明长度不足以容纳下一个张量时，在分配前即报告截断。整块加载 `Model::from_bytes` 与 `nncoss_llm_model_load` 复用同一解析器，已有错误码与错误消息不变。
 
 整块加载要求输入缓冲区与解析后的权重同时驻留内存，且 wasm32 的单次分配不能超过 `isize::MAX`（2 GiB − 1 字节）。分块加载不需要整文件输入缓冲区，最大的单次分配是最大的单个权重张量。
 
-模型文件不随 Git 仓库分发，可按[模型说明](docs/models.md)下载已发布的 Q4，或下载 Qwen3-0.6B 并导出 `model/Qwen3-0.6B/qwen3-0.6b-f32.nncossllm`（2,384,199,744 字节）。下列命令以 1 MiB 分块把 f32 模型分别加载到原生动态库与 `wasm32-unknown-unknown` 产物，执行 5 个 token 的 prefill 与 4 步贪心 decode 并比较 logits；`--hf-model` 为可选项，需要 `tools/golden_requirements.txt` 的依赖，用 Hugging Face f32 eager 前向作为参考：
+模型文件不随 Git 仓库分发，可按[模型说明](docs/models.md)下载已发布的 Q4，或下载 Qwen3-0.6B 后用 `nncoss pack model/Qwen3-0.6B --precision f32` 生成 `model/Qwen3-0.6B-f32.nncoss`（其中的 f32 解码器 2,384,199,744 字节）。下列命令以 1 MiB 分块把模型包中的 f32 解码器分别加载到原生动态库与 `wasm32-unknown-unknown` 产物，执行 5 个 token 的 prefill 与 4 步贪心 decode 并比较 logits；`--hf-model` 为可选项，需要 `tools/golden_requirements.txt` 的依赖，用 Hugging Face f32 eager 前向作为参考：
 
 ```bash
 python3 tools/check_real_llm.py
@@ -493,10 +493,10 @@ python3 tools/check_real_llm.py --hf-model model/Qwen3-0.6B
 推理时线性层的输入按同样的 32 列分组量化为 int8（每组一个 f32 scale），组内做整数点积后乘以 `组倍率 × 输入 scale` 累加。x86_64 在运行时检测到 AVX2 时使用向量化内核和常驻线程池（默认取物理核数，最多 8 个，可用环境变量 `NNCOSS_THREADS` 覆盖），每个线程顺序读取一段连续的权重行；prefill 每批 32 个 token，内核外层按每 4 个 token 一组、内层逐行计算，这组 token 的激活（约 4 KB）留在 L1，同一段权重行对各组 token 复用、从 L2 重读，注意力把每个 KV 头的历史位置切成固定的 256 个位置一块，按块分别计算局部最大值、指数和与未归一化输出，再按块的顺序合并；单 token decode 时（KV 头 × 块）并行，长上下文下 6 个线程负载均衡，prefill 每块的 K/V 对整批 token 复用。指数小于 e^-41 的注意力权重视为 0，以免产生非规格化浮点数拖慢计算，对结果的影响低于 f32 精度。分块与合并顺序与线程数无关，标量与 AVX2 路径逐位一致。KV Cache 按 `[KV 头][位置][head_dim]` 连续存放；Q4 模型的 KV Cache 以 f16 存储（Qwen3-0.6B 每个位置 114,688 字节），f32 模型保持 f32（每个位置 229,376 字节），f16 与 f32 之间的转换使用软件实现的就近舍入，原生目标在支持 F16C 时批量转换，两者逐位一致。其他目标（包括 WASM）使用标量实现。另有可选的 int8 KV Cache，见下文。向量化与标量路径按相同的通道划分和求和顺序计算，RoPE 的幂与正余弦、softmax 与 SiLU 的指数使用只依赖 IEEE 754 基本运算的实现，因此原生与 WASM 的 logits 逐位一致；批量 prefill 与逐 token decode 的结果也逐位一致。
 
 ```bash
-python3 tools/export_llm.py --model model/Qwen3-0.6B --output model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm --outtype q4
-python3 tools/check_real_llm.py --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm --targets native,wasm
+python3 tools/export_llm.py --model model/Qwen3-0.6B --output model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss --outtype q4
+python3 tools/check_real_llm.py --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss --targets native,wasm
 python3 tools/check_q4_llm.py
-cargo run -p nncoss-llm --release --example bench -- --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm --prompt 24 --decode 64
+cargo run -p nncoss-llm --release --example bench -- --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss --prompt 24 --decode 64
 ```
 
 本地 Qwen3-0.6B Q4 文件为 318,862,912 字节，约 304.1 MiB；不经校准导出约需 6 分钟，校准与蒸馏见下文。以下数据在一台 Intel Core i7-9750H（6 核 12 线程、16 GiB、macOS、接通电源）上测得，均为本地结果，不纳入 CI，也不构成性能承诺：
@@ -551,11 +551,11 @@ int8 的误差约为 f16 的 2.5 倍，但远小于 Q4 权重本身的误差（�
 `tools/calibration/qwen3_chat.txt` 是 Qwen3-0.6B 按 96 条中英文提示（科普、生活、写作、编程、数学、翻译等）生成的对话，与 `check_q4_llm.py` 的评估文本不重叠。只用对话文本校准的效果不如混合文本，因此当前模型同时使用了 README 与几份 Rust、Python 源码。本地 Q4 模型由以下命令生成，在测试机上导出约 25 分钟、蒸馏约 37 分钟，需要 torch 与 transformers：
 
 ```bash
-python3 tools/export_llm.py --model model/Qwen3-0.6B --output tmp/qwen3-0.6b-q4-gptq.nncossllm --outtype q4 \
+python3 tools/export_llm.py --model model/Qwen3-0.6B --output tmp/qwen3-0.6b-q4-gptq.nncoss --outtype q4 \
   --calibration tools/calibration/qwen3_chat.txt README.md crates/nncoss-llm/src/session.rs \
   crates/nncoss-llm/src/model.rs tools/export_llm.py crates/nncoss-web/src/lib.rs
-python3 tools/distill_q4_llm.py --model model/Qwen3-0.6B --input tmp/qwen3-0.6b-q4-gptq.nncossllm \
-  --output model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm --steps 300 \
+python3 tools/distill_q4_llm.py --model model/Qwen3-0.6B --input tmp/qwen3-0.6b-q4-gptq.nncoss \
+  --output model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss --steps 300 \
   --calibration tools/calibration/qwen3_chat.txt README.md crates/nncoss-llm/src/session.rs \
   crates/nncoss-llm/src/model.rs tools/export_llm.py crates/nncoss-web/src/lib.rs
 ```
@@ -581,7 +581,8 @@ python3 tools/distill_q4_llm.py --model model/Qwen3-0.6B --input tmp/qwen3-0.6b-
 `crates/nncoss-chat` 提供 Rust 编写的命令行对话与全屏的终端界面，以及它们与网页界面共用的对话引擎与模型工作台；`crates/nncoss-cli` 把三者合成统一命令 `nncoss`：`nncoss chat`、`nncoss tui`、`nncoss web` 与 `nncoss models`。原来的 `nncoss-chat`、`nncoss-tui`、`nncoss-web` 仍可直接运行。
 
 - **模型工作台**：
-  - `nncoss models` 列出 `model/` 与其下一层子目录中的 `.nncossllm` 模型（只读文件头），显示格式、参数量、大小与可以运行的设备；之后列出语音模型的模型包（`.nncoss`）。
+  - `nncoss models` 列出 `model/` 与其下一层子目录中的对话模型包（`.nncoss`，只读清单与解码器的头部），显示格式、参数量、大小与可以运行的设备；之后列出语音识别与语音合成的模型包。
+  - `--model` 也可以给 Hugging Face 的 Qwen3 目录，加载时转成 INT8；`nncoss pack <目录>` 把它预先转成模型包。
   - `--model` 可以写文件路径，也可以写模型名或名字的一部分。
   - 对话中可以换模型，已有的对话在新模型上按文字重放后接着说；历史放不进新模型的上下文时留在原来的模型上。
 - **对话**：
@@ -702,11 +703,11 @@ target/release/nncoss chat --gpu --tools          # GPU 上被调用的模型也
 - 写诗交给 1.7B 模型：0.6B 调用 `ask_model`，转述 1.7B 写的诗，用时约 15 s。
 - “2025年诺贝尔物理学奖颁给了谁？”先调用 `web_search`，再答出三位获奖者。
 
-`tools/run_qwen3.py` 是直接输入文字的 Python 辅助宿主，复用 `nncoss-llm` 的原生动态库或 WASM 流式 ABI，不是独立语言绑定。`--target` 默认为 `wasm`，`--tokenizer` 默认为模型同目录的 `tokenizer.json`；不传 `--model` 时默认读取本地导出的 Qwen3-0.6B f32，因此使用已发布 Q4 应显式传入模型路径。
+`tools/run_qwen3.py` 是直接输入文字的 Python 辅助宿主，复用 `nncoss-llm` 的原生动态库或 WASM 流式 ABI，不是独立语言绑定。`--target` 默认为 `wasm`，`--model` 默认为已发布的 `model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss`，分词器取自模型包。
 
 ```bash
-python3 tools/run_qwen3.py --target native --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm --prompt "你好" --decode 128
-python3 tools/run_qwen3.py --target wasm --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm
+python3 tools/run_qwen3.py --target native --prompt "你好" --decode 128
+python3 tools/run_qwen3.py --target wasm --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss
 ```
 
 第二条省略 `--prompt`，进入逐行交互。`--think` 允许输出思考过程，`--raw` 改为不套聊天模板的文本补全；`--temperature`、`--top-k`、`--top-p`、`--seed` 控制采样，`--chunk-bytes` 控制模型分块加载的宿主缓冲区。运行 WASM 目标需要 `wasmtime==50.0.1`，两个目标都需要 `tokenizers==0.22.2`。
@@ -737,8 +738,8 @@ target/release/nncoss-web
 
 ```bash
 target/release/nncoss-web --think --decode 4096
-target/release/nncoss-web --gpu --model model/Qwen3-0.6B/qwen3-0.6b-f32.nncossllm
-target/release/nncoss-web --model /path/to/model.nncossllm --tokenizer /path/to/tokenizer.json
+target/release/nncoss-web --gpu --model model/Qwen3-0.6B-f32.nncoss
+target/release/nncoss-web --model /path/to/model.nncoss
 ```
 
 无模型的 mock 验收会构建服务，检查表单、UTF-8、HTML 转义、Cookie 隔离、空消息和清空操作：
@@ -767,7 +768,7 @@ python3 tools/check_web_ui.py
   - 优化器是 AdamW，加梯度裁剪；学习率先升温，再余弦下降。
   - 一批样本按 `--rows` 分成几次前向，梯度累加，以控制内存。
 - **输出**：
-  - 默认写到 `model/<名字>/<名字>.nncossllm`，旁边放分词器与 `train.json`（设置与每步的损失）。`nncoss models` 与对话中的 `/model` 直接可用。
+  - 默认写到 `model/<名字>.nncoss`：一个模型包，装着训练出的解码器、分词器与 `train.json`（设置与每步的损失）。解码器直接写进包里，不另存中间文件。`nncoss models` 与对话中的 `/model` 直接可用。
   - `--save int8` 写成全部矩阵 Q8_0 的 INT8 模型，约为 f32 的 28%，CPU 与 GPU 都能运行；原模型是量化的时默认如此。
   - 训练中按 Ctrl-C，做完这一步后保存。
 - **验证**（`cargo test -p nncoss-train`，用合成模型，不需要下载）：
@@ -949,13 +950,14 @@ python3 tools/bench_wasm_llm.py --preset small
 
 ### 导出模型
 
-`tools/export_llm.py` 将具有常见 Llama／Qwen 权重命名的本地 safetensors 模型转换为 `.nncossllm`。导出环境需要 `torch` 与 `safetensors`：
+Qwen3 的 Hugging Face 目录用 `nncoss pack <目录>` 直接转成模型包（Rust，不需要 Python；解码器 INT8，`--precision f32` 为 f32）。需要 Q4，或者是其他 Llama／Qwen 结构时，用 `tools/export_llm.py` 把本地 safetensors 模型导出成对话模型包，分词器默认取模型目录中的 `tokenizer.json`（`--tokenizer` 可指定）。导出环境需要 `torch` 与 `safetensors`：
 
 ```bash
-python3 tools/export_llm.py --model /path/to/local-model --output model.nncossllm
+target/release/nncoss pack model/Qwen3-0.6B                         # → model/Qwen3-0.6B-int8.nncoss
+python3 tools/export_llm.py --model /path/to/local-model --output model.nncoss --outtype q4
 ```
 
-导出 Q4 时可用 `--calibration` 做 GPTQ 量化，再用 `tools/distill_q4_llm.py` 蒸馏，见[校准量化与蒸馏](#校准量化与蒸馏)。导出器不加载 `.pt/.pth`，仅接受 `model_type` 为 `llama`、`qwen2` 或 `qwen3` 的已知 HalfSplit RoPE 配置，并按名称和形状写入 f32 权重（`--outtype q4` 时二维矩阵改写为 Q4，见 [Q4 量化与原生加速](#q4-量化与原生加速)）；导出日志会记录该 RoPE 约定。当前拒绝 RoPE scaling、partial rotary 和 sliding window attention；Tokenizer、聊天模板与文本解码由调用方处理。`.nncossllm` 是版本为 1 的原型格式，尚未承诺跨版本兼容。
+导出 Q4 时可用 `--calibration` 做 GPTQ 量化，再用 `tools/distill_q4_llm.py` 蒸馏，见[校准量化与蒸馏](#校准量化与蒸馏)。导出器不加载 `.pt/.pth`，仅接受 `model_type` 为 `llama`、`qwen2` 或 `qwen3` 的已知 HalfSplit RoPE 配置，并按名称和形状写入 f32 权重（`--outtype q4` 时二维矩阵改写为 Q4，见 [Q4 量化与原生加速](#q4-量化与原生加速)）；导出日志会记录该 RoPE 约定。当前拒绝 RoPE scaling、partial rotary 和 sliding window attention；聊天模板与文本解码由调用方处理。模型包与其中的解码器编码都是版本为 1 的原型格式，尚未承诺跨版本兼容。辅助脚本读写模型包用 `tools/nncoss_package.py`，写出的文件与 Rust 的逐字节相同。
 
 ### Rust 调用
 
@@ -1025,7 +1027,7 @@ fn load(path: &str) -> Result<Model, Box<dyn std::error::Error>> {
 内核用普通 Rust 编写，经 rustc（wasm32 LLVM IR）、`nncoss-gpuc` 与 LLVM 23 的 SPIR-V 后端编译成 Vulkan 计算着色器，由 `nncoss-gpu` 调度；macOS 上经 MoltenVK 运行。`GpuModel`／`GpuSession` 在 GPU 上运行 INT8、Q4 与 f32 模型的 prefill 与 decode，logits 与 CPU 推理逐位相同，已在 AMD Radeon Pro 555X 上用 Qwen3-0.6B INT8、Qwen3-0.6B Q8_0、MNN-Pocket-0.3B Q8_0、Qwen3-0.6B Q4、Qwen3-1.7B Q4、MNN-Pocket-0.3B-qat Q4、Qwen3-0.6B f32 与 MNN-Pocket-0.3B-qat f32 验证。f32 模型上 555X 的 prefill 约为 6 核 CPU 的 1.8 倍、decode 约 2 倍（Qwen3-0.6B f32：197.5 对 106–112、26.6 对 12.5–12.7 tokens/s）；INT8 模型只有 Qwen3-0.6B INT8 的 decode 快于 6 核 CPU（40.0 对 30.3 tokens/s），其余都更慢；555X 没有整数点积指令，Q4 模型的 prefill 与 decode 都慢于 6 核 CPU。原因、写法约束与支持范围见 [GPU](docs/gpu.md)。
 
 ```sh
-cargo run --release -p nncoss-gpu --example llm -- --model model.nncossllm --tokens prompt.txt --compare
+cargo run --release -p nncoss-gpu --example llm -- --model model.nncoss --tokens prompt.txt --compare
 ```
 
 ## 知识库与权重改写实验
@@ -1046,18 +1048,18 @@ cargo run --release -p nncoss-gpu --example llm -- --model model.nncossllm --tok
 cargo build -p nncoss-knowledge --release
 target/release/nncoss-know ingest --store modelbook/knowledge/store-base --input modelbook/knowledge/oiwiki.jsonl
 target/release/nncoss-know search --store modelbook/knowledge/store-base --query "光合作用 产物"
-target/release/nncoss-know ask --store tmp/store-try --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm \
-  --tokenizer model/Qwen3-0.6B/tokenizer.json --question "光合作用的产物是什么？"
-target/release/nncoss-know batch --store <知识库> --model <模型> --tokenizer <分词器> --input <题目.jsonl> --output <结果.jsonl>
+target/release/nncoss-know ask --store tmp/store-try --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss \
+  --question "光合作用的产物是什么？"
+target/release/nncoss-know batch --store <知识库> --model <模型.nncoss> --input <题目.jsonl> --output <结果.jsonl>
 target/release/nncoss-know prompt --input <题目.jsonl> --output <提示.jsonl> [--prefetch|--reference --store <知识库>]
-target/release/nncoss-know probe --model <模型> --tokenizer <分词器> --input <batch 结果.jsonl> --output <把握.jsonl>
+target/release/nncoss-know probe --model <模型.nncoss> --input <batch 结果.jsonl> --output <把握.jsonl>
 ```
 
 `ask` 与 `batch` 会把模型写的笔记存进 `--store` 指向的目录，试用时应先复制一份知识库。`prompt` 只输出模型开口前看到的完整提示，供测量脚本使用。`probe` 对 `batch` 已有的作答记录逐条追问最终选项，输出 A–D 的概率，追问与 `--consult-below` 相同，用来离线比较“把握不足才查书”等作答方式而不必重新作答；记录须以作答回复结束（`--no-learn`）。
 
 ### 权重改写：nncoss-edit
 
-`crates/nncoss-edit` 提供命令行 `nncoss-edit`，按 JSON 改动计划直接改写 `.nncossllm` 文件，不做任何训练：
+`crates/nncoss-edit` 提供命令行 `nncoss-edit`，按 JSON 改动计划直接改写对话模型包中的解码器，分词器等其余内容原样保留，不做任何训练：
 
 - **缩放**：`{"op": "scale", "target": ..., "layer": ..., "index": [...], "factor": ...}`。`mlp` 的第 i 个神经元对应 up_proj 的第 i 行（SwiGLU 对 up 是线性的，缩放这一行等于缩放该神经元的输出）；`kv_head` 对应 v_proj 中该头的全部行；另可缩放 `q_norm`、`k_norm`、`attn_norm`、`ffn_norm`、`final_norm` 的单个元素和词嵌入 `token` 的行。Q4 文件只改每行的 f32 scale，因此不接受负数因子。
 - **删层**：`{"op": "drop_layers", "layers": [...]}` 删除整层，其余张量逐字节保留，层号随后重新连续编号。
@@ -1065,7 +1067,7 @@ target/release/nncoss-know probe --model <模型> --tokenizer <分词器> --inpu
 
 ```bash
 cargo build -p nncoss-edit --release
-target/release/nncoss-edit inspect model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm
+target/release/nncoss-edit inspect model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss
 target/release/nncoss-edit apply --input <模型> --output <新模型> --plan <改动.json> --edit '{"op": "drop_layers", "layers": [20]}'
 ```
 
@@ -1198,7 +1200,7 @@ nncoss/
 │   ├── nncoss-chat/        # 命令行、终端界面、对话引擎、模型工作台与工具（CPU／GPU，流式输出）
 │   ├── nncoss-web/         # 本地浏览器对话界面，原生后端
 │   ├── nncoss-knowledge/   # 外部知识库、检索与笔记，命令行 nncoss-know
-│   ├── nncoss-edit/        # 直接改写 .nncossllm 的权重与删层，命令行 nncoss-edit
+│   ├── nncoss-edit/        # 直接改写模型包中解码器的权重与删层，命令行 nncoss-edit
 │   ├── nncoss-gpu-kernels/ # GPU 内核（no_std Rust）：decode、prefill，经 LLVM 编译为 SPIR-V
 │   ├── nncoss-gpuc/        # 把内核的 LLVM IR 改写为 SPIR-V 后端的形式
 │   └── nncoss-gpu/         # Vulkan 运行时与 GpuModel/GpuSession，嵌入生成的 SPIR-V

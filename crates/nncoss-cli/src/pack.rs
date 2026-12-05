@@ -1,52 +1,61 @@
-//! `nncoss pack`：把 Hugging Face 模型目录转换成 nncoss 模型包（`.nncoss`）。
+//! `nncoss pack`：生成 nncoss 模型包（`.nncoss`）。
 //!
-//! 包的格式与生成都在 nncoss-nn（见 docs/format.md）；这里只按 config.json 的 `model_type`
-//! 选出模型 crate 的 `pack`，它用模型自己的加载代码加载一次并记录读过的内容。
+//! 包的格式与生成都在 nncoss-nn（见 docs/format.md）。由 Hugging Face 目录生成时，这里只按
+//! config.json 的 `model_type` 选出模型的 `pack`，它用模型自己的加载代码加载一次并记录读过的
+//! 内容；单独的解码器文件（旧格式 `.nncossllm`）与分词器一起装成对话模型的包。
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use nncoss_nn::package::{EXTENSION, find_all, precision_from, precision_name};
-use nncoss_nn::{Package, Packed, Source, WritePrecision};
+use nncoss_nn::package::{EXTENSION, find_all, parse_precision, precision_name};
+use nncoss_nn::{Content, Package, Packed, Source, WritePrecision, llm};
 
 const USAGE: &str = "\
-用法: nncoss pack [选项] <模型目录>
+用法: nncoss pack [选项] <模型目录或解码器文件>
 
-把 Hugging Face 格式的模型目录转换成 nncoss 模型包（.nncoss）：一个文件，装着模型加载时实际
-读过的配置、分词器与张量，解码器预先转换好（INT8 或 f32），加载时直接读入，不再转换与量化。
-各个命令的 --model 都可以给模型包；model/ 下的模型包优先于同一模型的目录。
+生成 nncoss 模型包（.nncoss）：一个文件装下模型运行所需的全部内容，nncoss 的所有模型都用它。
 
-支持的模型（按 config.json 的 model_type）：
+由 Hugging Face 模型目录生成：装进模型加载时实际读过的配置、分词器与张量，解码器预先转换好
+（INT8 或 f32），加载时直接读入，不再转换与量化。按 config.json 的 model_type 支持：
+  qwen3       Qwen3 对话模型（nncoss chat、tui、web、train）
   qwen3_asr   Qwen3-ASR（nncoss asr、对话与网页的语音输入）
   qwen3_tts   Qwen3-TTS-12Hz CustomVoice（nncoss tts、对话与网页的朗读）
 
+由单独的解码器文件（旧格式 .nncossllm，f32、INT8 或 Q4）生成：解码器原样复制，与分词器一起
+装成对话模型的包。
+
 选项:
-  --out <文件>            输出路径，默认与目录同级的 <目录名>-<精度>.nncoss
-  --precision <int8|f32>  解码器的存储方式，默认 int8（f32 只用于对拍）
+  --out <文件>            输出路径；目录默认与它同级的 <目录名>-<精度>.nncoss，解码器文件默认
+                          同名的 .nncoss
+  --precision <int8|f32>  由目录生成时解码器的存储方式，默认 int8（f32 只用于对拍）
+  --tokenizer <路径>      解码器文件的分词器（tokenizer.json），默认同目录的 tokenizer.json
   --force                 输出文件已存在时覆盖
   -h, --help              显示帮助";
 
 type Packer = fn(&Path, &Path, WritePrecision) -> Result<Packed, String>;
 
-/// 可以打包的模型：config.json 的 model_type、名字与模型 crate 的生成函数。
+/// 可以由目录生成的模型：config.json 的 model_type、名字与生成函数。
 const PACKERS: &[(&str, &str, Packer)] = &[
+    ("qwen3", "Qwen3", llm::pack),
     ("qwen3_asr", "Qwen3-ASR", nncoss_asr::pack),
     ("qwen3_tts", "Qwen3-TTS", nncoss_tts::pack),
 ];
 
 #[derive(Debug, PartialEq)]
 struct Args {
-    directory: PathBuf,
+    input: PathBuf,
     out: Option<PathBuf>,
     precision: WritePrecision,
+    tokenizer: Option<PathBuf>,
     force: bool,
 }
 
 fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
-    let mut directory = None;
+    let mut input = None;
     let mut out = None;
     let mut precision = WritePrecision::Int8;
+    let mut tokenizer = None;
     let mut force = false;
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
@@ -58,35 +67,40 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
         match argument.as_str() {
             "-h" | "--help" => return Ok(None),
             "--out" => out = Some(PathBuf::from(value()?)),
-            "--precision" => {
-                let name = value()?;
-                precision = precision_from(&name)
-                    .ok_or_else(|| format!("--precision 只接受 int8 或 f32，不是“{name}”"))?;
-            }
+            "--precision" => precision = parse_precision(&value()?)?,
+            "--tokenizer" => tokenizer = Some(PathBuf::from(value()?)),
             "--force" => force = true,
             other if other.starts_with("--") => {
                 return Err(format!("未知参数：{other}（--help 查看用法）"));
             }
-            _ if directory.is_some() => return Err("只能给出一个模型目录".into()),
-            _ => directory = Some(PathBuf::from(argument)),
+            _ if input.is_some() => return Err("只能给出一个模型目录或解码器文件".into()),
+            _ => input = Some(PathBuf::from(argument)),
         }
     }
-    let directory = directory.ok_or("请给出 Hugging Face 格式的模型目录（--help 查看用法）")?;
+    let input = input.ok_or("请给出模型目录或解码器文件（--help 查看用法）")?;
     Ok(Some(Args {
-        directory,
+        input,
         out,
         precision,
+        tokenizer,
         force,
     }))
 }
 
-/// 默认的输出路径：与目录同级的 `<目录名>-<精度>.nncoss`。
-fn default_output(directory: &Path, precision: WritePrecision) -> Result<PathBuf, String> {
-    let name = directory
+/// 默认的输出路径：目录为与它同级的 `<目录名>-<精度>.nncoss`，文件为同名的 `.nncoss`。
+fn default_output(
+    input: &Path,
+    is_directory: bool,
+    precision: WritePrecision,
+) -> Result<PathBuf, String> {
+    if !is_directory {
+        return Ok(input.with_extension(EXTENSION));
+    }
+    let name = input
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("{} 没有目录名，请用 --out 指定输出", directory.display()))?;
-    let parent = directory.parent().unwrap_or(Path::new("."));
+        .ok_or_else(|| format!("{} 没有目录名，请用 --out 指定输出", input.display()))?;
+    let parent = input.parent().unwrap_or(Path::new("."));
     Ok(parent.join(format!("{name}-{}.{EXTENSION}", precision_name(precision))))
 }
 
@@ -94,10 +108,12 @@ fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1e6)
 }
 
-/// `root` 下的模型包（`nncoss models` 用）：路径、种类、解码器精度与大小；没有时为空。
+/// `root` 下对话模型以外的模型包（`nncoss models` 用）：路径、种类、解码器格式与大小；没有时
+/// 为空。对话模型在上面的模型表中。
 pub fn table(root: &Path) -> String {
     let rows: Vec<(String, String)> = find_all(root)
         .iter()
+        .filter(|path| llm::inspect(path).is_err())
         .map(|path| {
             let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
             let shown = path
@@ -109,7 +125,7 @@ pub fn table(root: &Path) -> String {
                 Ok(package) => format!(
                     "{} · {} · {:.2} GB",
                     package.kind(),
-                    package.precision().map_or("-", precision_name),
+                    package.format().unwrap_or("-"),
                     size as f64 / 1e9
                 ),
                 Err(_) => "无法读取".to_string(),
@@ -125,7 +141,7 @@ pub fn table(root: &Path) -> String {
         .map(|(name, _)| name.chars().count())
         .max()
         .unwrap_or(0);
-    let mut lines = vec!["模型包（.nncoss，nncoss asr／tts 与对话中的语音使用）：".to_string()];
+    let mut lines = vec!["其他模型（nncoss asr／tts 与对话中的语音使用）：".to_string()];
     for (name, note) in rows {
         let padding = " ".repeat(width - name.chars().count());
         lines.push(format!("  {name}{padding}  {note}"));
@@ -134,27 +150,11 @@ pub fn table(root: &Path) -> String {
 }
 
 fn run(args: Args) -> Result<(), String> {
-    let directory = args.directory.as_path();
-    if !directory.is_dir() {
-        return Err(format!("{} 不是模型目录", directory.display()));
-    }
-    let model_type = Source::open(directory)?.json("config.json")?["model_type"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    let (_, name, pack) = PACKERS
-        .iter()
-        .find(|(kind, _, _)| *kind == model_type)
-        .ok_or_else(|| {
-            let known: Vec<&str> = PACKERS.iter().map(|(kind, _, _)| *kind).collect();
-            format!(
-                "不支持 model_type 为“{model_type}”的模型；支持 {}",
-                known.join("、")
-            )
-        })?;
-    let output = match args.out {
-        Some(path) => path,
-        None => default_output(directory, args.precision)?,
+    let input = args.input.as_path();
+    let is_directory = input.is_dir();
+    let output = match &args.out {
+        Some(path) => path.clone(),
+        None => default_output(input, is_directory, args.precision)?,
     };
     if output.exists() && !args.force {
         return Err(format!(
@@ -162,14 +162,55 @@ fn run(args: Args) -> Result<(), String> {
             output.display()
         ));
     }
-    eprintln!(
-        "正在把 {}（{name}）转换成 {}（{}）……",
-        directory.display(),
-        output.display(),
-        precision_name(args.precision)
-    );
     let started = Instant::now();
-    let packed = pack(directory, &output, args.precision)?;
+    let packed = if is_directory {
+        let model_type = Source::open(input)?.json("config.json")?["model_type"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let (_, name, pack) = PACKERS
+            .iter()
+            .find(|(kind, _, _)| *kind == model_type)
+            .ok_or_else(|| {
+                let known: Vec<&str> = PACKERS.iter().map(|(kind, _, _)| *kind).collect();
+                format!(
+                    "不支持 model_type 为“{model_type}”的模型；支持 {}",
+                    known.join("、")
+                )
+            })?;
+        eprintln!(
+            "正在把 {}（{name}）转换成 {}（{}）……",
+            input.display(),
+            output.display(),
+            precision_name(args.precision)
+        );
+        pack(input, &output, args.precision)?
+    } else if input.is_file() {
+        let tokenizer = args
+            .tokenizer
+            .clone()
+            .unwrap_or_else(|| input.with_file_name(llm::TOKENIZER));
+        if !tokenizer.is_file() {
+            return Err(format!(
+                "找不到分词器 {}；用 --tokenizer 指定 tokenizer.json",
+                tokenizer.display()
+            ));
+        }
+        eprintln!(
+            "正在把 {} 与分词器 {} 装成 {}……",
+            input.display(),
+            tokenizer.display(),
+            output.display()
+        );
+        llm::assemble(
+            Content::File(input.to_path_buf()),
+            Content::File(tokenizer),
+            Vec::new(),
+            &output,
+        )?
+    } else {
+        return Err(format!("找不到 {}", input.display()));
+    };
     println!(
         "已写出 {}：{}，用时 {:.1} s",
         packed.path.display(),
@@ -223,8 +264,12 @@ mod tests {
             .unwrap();
         assert_eq!(args.precision, WritePrecision::Int8);
         assert_eq!(
-            default_output(&args.directory, args.precision).unwrap(),
+            default_output(&args.input, true, args.precision).unwrap(),
             Path::new("model/Qwen3-ASR-0.6B-int8.nncoss")
+        );
+        assert_eq!(
+            default_output(Path::new("model/a/b.nncossllm"), false, args.precision).unwrap(),
+            Path::new("model/a/b.nncoss")
         );
         let args = parse(arguments(&[
             "--precision",
@@ -254,9 +299,10 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("config.json"), r#"{"model_type": "llama"}"#).unwrap();
         let error = run(Args {
-            directory,
+            input: directory,
             out: None,
             precision: WritePrecision::Int8,
+            tokenizer: None,
             force: false,
         })
         .unwrap_err();

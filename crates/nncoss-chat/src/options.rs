@@ -5,10 +5,9 @@ use std::path::PathBuf;
 use crate::{Device, EngineOptions, GenerationOptions, default_model};
 
 /// 模型、设备与采样的参数说明（两个程序的帮助都包含这一段）。
-pub const COMMON_OPTIONS: &str = "  --model <路径>         模型文件；默认 CPU 用 model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm，
-                         GPU 用 model/Qwen3-0.6B-ncnn-int8/qwen3-0.6b-ncnn-int8.nncossllm，
-                         不存在时都用 model/Qwen3-0.6B/qwen3-0.6b-f32.nncossllm
-  --tokenizer <路径>     分词器；默认模型同目录的 tokenizer.json，否则 model/Qwen3-0.6B/tokenizer.json
+pub const COMMON_OPTIONS: &str = "  --model <路径>         模型包（.nncoss）或模型名；默认 CPU 用 model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss，
+                         GPU 用 model/Qwen3-0.6B/qwen3-0.6b-ncnn-int8.nncoss，
+                         不存在时都用 model/Qwen3-0.6B-f32.nncoss（下载与生成见 docs/models.md）
   --gpu                  在独立显卡上运行（INT8、Q4 与 f32 模型；macOS 上的环境变量见 docs/gpu.md）
   --threads <数量>       CPU 线程数（默认全部核心，同 NNCOSS_THREADS）
   --system <文本>        系统提示
@@ -71,7 +70,6 @@ pub fn parse(arguments: Vec<String>, batch: bool) -> Result<Option<Args>, String
         match argument.as_str() {
             "-h" | "--help" => return Ok(None),
             "--model" => model = Some(PathBuf::from(value()?)),
-            "--tokenizer" => engine.tokenizer = Some(PathBuf::from(value()?)),
             "--gpu" => engine.device = Device::Gpu,
             "--threads" => threads = Some(number(value()?, "--threads")?),
             "--system" => system = Some(value()?),
@@ -128,7 +126,7 @@ mod tests {
         let parsed = parse(
             args(&[
                 "--model",
-                "m.nncossllm",
+                "m.nncoss",
                 "--gpu",
                 "--prompt",
                 "一",
@@ -146,7 +144,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(parsed.engine.model, PathBuf::from("m.nncossllm"));
+        assert_eq!(parsed.engine.model, PathBuf::from("m.nncoss"));
         assert_eq!(parsed.engine.device, Device::Gpu);
         assert_eq!(
             parsed.prompts,

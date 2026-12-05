@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -8,17 +8,17 @@ use nncoss_knowledge::{
     Agent, AgentConfig, KnowledgeBase, opening_prompt, prefetch_prompt, probe_transcript,
     reference_prompt,
 };
-use nncoss_llm::{KvPrecision, Model, ModelLoader};
+use nncoss_llm::{KvPrecision, Model};
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
 const USAGE: &str = "用法：
   nncoss-know ingest --store <目录> --input <段落.jsonl>
   nncoss-know search --store <目录> --query <问题> [--limit N]
-  nncoss-know ask    --store <目录> --model <模型> --tokenizer <分词器> --question <问题> [选项]
-  nncoss-know batch  --store <目录> --model <模型> --tokenizer <分词器> --input <题目.jsonl> --output <结果.jsonl> [选项]
+  nncoss-know ask    --store <目录> --model <模型> --question <问题> [选项]
+  nncoss-know batch  --store <目录> --model <模型> --input <题目.jsonl> --output <结果.jsonl> [选项]
   nncoss-know prompt (--question <问题> | --input <题目.jsonl> --output <提示.jsonl>) [--prefetch|--reference --store <目录>] [选项]
-  nncoss-know probe  --model <模型> --tokenizer <分词器> --input <batch 结果.jsonl> --output <把握.jsonl> [--kv …]
+  nncoss-know probe  --model <模型> --input <batch 结果.jsonl> --output <把握.jsonl> [--kv …]
                      对每条作答记录追问最终选项，输出 A–D 的概率（单选题；记录须以作答回复结束，即 --no-learn）
 
 选项：
@@ -51,7 +51,6 @@ struct Options {
     input: Option<PathBuf>,
     output: Option<PathBuf>,
     model: Option<PathBuf>,
-    tokenizer: Option<PathBuf>,
     query: Option<String>,
     limit: usize,
     temperature: Option<f32>,
@@ -103,7 +102,6 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--input" => options.input = Some(value(&mut args, &arg)?.into()),
             "--output" => options.output = Some(value(&mut args, &arg)?.into()),
             "--model" => options.model = Some(value(&mut args, &arg)?.into()),
-            "--tokenizer" => options.tokenizer = Some(value(&mut args, &arg)?.into()),
             "--query" | "--question" => options.query = Some(value(&mut args, &arg)?),
             "--limit" => options.limit = number(value(&mut args, &arg)?, &arg)?,
             "--think" => options.config.thinking = true,
@@ -178,36 +176,11 @@ fn required<T: Clone>(value: &Option<T>, name: &str) -> Result<T, String> {
         .ok_or_else(|| format!("缺少 {name}\n\n{USAGE}"))
 }
 
-fn load_model(path: &PathBuf) -> Result<Arc<Model>, String> {
-    let file =
-        File::open(path).map_err(|error| format!("无法打开模型 {}: {error}", path.display()))?;
-    let total = file.metadata().map_err(|error| error.to_string())?.len() as usize;
-    let mut loader = ModelLoader::new(total);
-    let mut reader = BufReader::new(file);
-    let mut buffer = vec![0u8; 16 << 20];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|error| format!("读取模型失败: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        loader
-            .write(&buffer[..read])
-            .map_err(|error| error.to_string())?;
-    }
-    loader
-        .finish()
-        .map(Arc::new)
-        .map_err(|error| error.to_string())
-}
-
+/// 对话模型的模型包（`.nncoss`）中的解码器与分词器。
 fn engine(options: &Options) -> Result<(Arc<Model>, Tokenizer), String> {
-    let model = load_model(&required(&options.model, "--model")?)?;
-    let path = required(&options.tokenizer, "--tokenizer")?;
-    let tokenizer = Tokenizer::from_file(&path)
-        .map_err(|error| format!("无法加载分词器 {}: {error}", path.display()))?;
-    Ok((model, tokenizer))
+    let source = nncoss_nn::Source::open(&required(&options.model, "--model")?)?;
+    let (model, tokenizer) = nncoss_nn::llm::load(&source, None)?;
+    Ok((Arc::new(model), tokenizer))
 }
 
 #[derive(Serialize)]

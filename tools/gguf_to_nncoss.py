@@ -1,4 +1,5 @@
-"""把 Qwen3 稠密模型的 GGUF 直接转换为 nncoss 格式，权重逐位保留，便于与 llama.cpp 等用同一份权重比较。
+"""把 Qwen3 稠密模型的 GGUF 直接转换为 nncoss 对话模型包（.nncoss），权重逐位保留，便于与 llama.cpp
+等用同一份权重比较。GGUF 中没有 tokenizer.json，分词器用 --tokenizer 给出（同一模型 Hugging Face 目录中的）。
 
 - Q8_0（32 个元素一块、f16 系数）的矩阵写成 nncoss 的 INT8 分块格式（块长 32），f16 系数无损展开成 f32，
   int8 码逐字节保留；嵌入与 LM Head 也是 Q8_0 时一并写成 INT8。
@@ -8,7 +9,7 @@ GGUF 中嵌入与输出层的字节完全相同时写成共用 LM Head 的模型
 
 依赖：gguf、numpy。只支持 general.architecture 为 qwen3 的模型；Qwen3 的 GGUF 不对 Q/K 权重做 RoPE 置换。
 
-用法：python tools/gguf_to_nncoss.py MODEL.gguf OUT.nncossllm [--max-context N]
+用法：python tools/gguf_to_nncoss.py MODEL.gguf OUT.nncoss --tokenizer tokenizer.json [--max-context N]
 """
 
 import argparse
@@ -19,6 +20,8 @@ from pathlib import Path
 
 import numpy as np
 from gguf import GGMLQuantizationType, GGUFReader
+
+import nncoss_package
 
 BLOCK = 32
 FLAG_TIED, FLAG_QKV_BIAS, FLAG_QK_NORM = 1, 2, 4
@@ -68,7 +71,8 @@ def q8_0_bytes(tensor, rows, columns):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("gguf", type=Path)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("output", type=Path, help="输出的 .nncoss 模型包")
+    parser.add_argument("--tokenizer", type=Path, required=True, help="放进包里的 tokenizer.json")
     parser.add_argument("--max-context", type=int)
     args = parser.parse_args()
 
@@ -138,7 +142,7 @@ def main():
     shapes = {"attn_q": (q_dim, hidden), "attn_k": (kv_dim, hidden), "attn_v": (kv_dim, hidden),
               "attn_output": (hidden, q_dim), "ffn_gate": (intermediate, hidden), "ffn_up": (intermediate, hidden),
               "ffn_down": (hidden, intermediate)}
-    with args.output.open("wb") as out:
+    with nncoss_package.decoder_file(args.output, args.tokenizer) as decoder, decoder.open("wb") as out:
         out.write(b"NNCSLLM\0")
         out.write(struct.pack("<12I", 1, 1, vocab, hidden, intermediate, layers, heads, kv_heads, head_dim,
                               maximum, flags, 0))

@@ -992,7 +992,7 @@ impl App {
             .unwrap_or(0);
         let lines: Vec<Line<'static>> = if self.models.is_empty() {
             vec![Line::from(
-                " model/ 下没有 .nncossllm 模型（见 docs/models.md）",
+                " model/ 下没有对话模型（.nncoss，见 docs/models.md）",
             )]
         } else {
             self.models
@@ -1215,7 +1215,7 @@ mod tests {
         let (mut app, inbox) = app();
         app.handle_event(Event::Loaded {
             description: "测试模型 · CPU".into(),
-            path: "m.nncossllm".into(),
+            path: "m.nncoss".into(),
             used: 0,
             capacity: 100,
             models: Vec::new(),
@@ -1251,7 +1251,7 @@ mod tests {
         assert!(inbox.try_recv().is_err(), "加载完成前不能发送");
         app.handle_event(Event::Loaded {
             description: "测试模型 · CPU".into(),
-            path: "m.nncossllm".into(),
+            path: "m.nncoss".into(),
             used: 0,
             capacity: 100,
             models: Vec::new(),
@@ -1305,7 +1305,7 @@ mod tests {
         let (mut app, inbox) = app();
         app.handle_event(Event::Loaded {
             description: "m".into(),
-            path: "m.nncossllm".into(),
+            path: "m.nncoss".into(),
             used: 0,
             capacity: 10,
             models: Vec::new(),
@@ -1350,10 +1350,9 @@ mod tests {
         .model(nncoss_llm::synthetic::SyntheticWeights::F32);
         ModelInfo {
             name: name.into(),
-            path: format!("model/{name}.nncossllm").into(),
+            path: format!("model/{name}.nncoss").into(),
             config: model.config().clone(),
             bytes: 1 << 20,
-            tokenizer: "tokenizer.json".into(),
         }
     }
 
@@ -1362,7 +1361,7 @@ mod tests {
         let (mut app, inbox) = app();
         app.handle_event(Event::Loaded {
             description: "甲 · CPU".into(),
-            path: "model/甲.nncossllm".into(),
+            path: "model/甲.nncoss".into(),
             used: 0,
             capacity: 10,
             models: vec![model("甲"), model("乙")],
@@ -1374,14 +1373,12 @@ mod tests {
         assert!(picker.contains("● 甲") && picker.contains("乙"), "{picker}");
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Enter));
-        assert!(
-            matches!(inbox.try_recv(), Ok(Command::Switch(path)) if path == "model/乙.nncossllm")
-        );
+        assert!(matches!(inbox.try_recv(), Ok(Command::Switch(path)) if path == "model/乙.nncoss"));
         app.handle_event(Event::Switching("乙".into()));
         assert_eq!(app.state, State::Loading);
         app.handle_event(Event::Switched {
             description: "乙 · CPU".into(),
-            path: "model/乙.nncossllm".into(),
+            path: "model/乙.nncoss".into(),
             used: 0,
             capacity: 10,
             message: "已换成 乙".into(),
@@ -1412,7 +1409,7 @@ mod tests {
         let (mut app, _inbox) = app();
         app.handle_event(Event::Loaded {
             description: "m".into(),
-            path: "m.nncossllm".into(),
+            path: "m.nncoss".into(),
             used: 0,
             capacity: 10,
             models: Vec::new(),
@@ -1437,7 +1434,7 @@ mod tests {
         let (mut app, inbox) = app();
         app.handle_event(Event::Loaded {
             description: "测试模型 · CPU".into(),
-            path: "model/甲.nncossllm".into(),
+            path: "model/甲.nncoss".into(),
             used: 0,
             capacity: 100,
             models: Vec::new(),

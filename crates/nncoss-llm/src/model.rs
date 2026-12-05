@@ -652,6 +652,21 @@ impl Assembly {
     }
 }
 
+/// 以标准的写入接口接收模型数据，例如用 `std::io::copy` 从文件分块读入，或者让
+/// [`crate::ModelWriter`] 直接写给加载器，都不在内存中另存整个文件。
+impl std::io::Write for ModelLoader {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        ModelLoader::write(self, bytes).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 enum LoaderState {
     Header,

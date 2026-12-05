@@ -116,7 +116,7 @@ impl Source {
                 let bytes = std::fs::read(&path)
                     .map_err(|error| format!("读取 {} 失败：{error}", path.display()))?;
                 if let Some(recorder) = recorder {
-                    recorder.file(name);
+                    recorder.file(name, &path);
                 }
                 Ok(bytes)
             }
@@ -164,6 +164,52 @@ impl Source {
     }
 }
 
+/// 本地模型的默认目录（相对当前目录）。
+pub const MODEL_ROOT: &str = "model";
+
+/// 命令行给出的模型：存在的路径，或者 `root` 下的这个路径；没有给出时用 `find` 在 `root` 下
+/// 找，找不到时报 `missing`。
+pub fn resolve_model(
+    query: Option<&Path>,
+    root: &Path,
+    find: impl FnOnce(&Path) -> Option<PathBuf>,
+    missing: &str,
+) -> Result<PathBuf, String> {
+    match query {
+        Some(path) if path.exists() => Ok(path.to_path_buf()),
+        Some(path) => {
+            let under = root.join(path);
+            if under.exists() {
+                Ok(under)
+            } else {
+                Err(format!("找不到模型 {}", path.display()))
+            }
+        }
+        None => find(root).ok_or_else(|| missing.to_string()),
+    }
+}
+
+/// 按名字选：名字与 `query` 相同（不分大小写）的，否则唯一包含它的。选不出时 Err 中是包含它
+/// 的全部候选，没有时为空。
+pub fn match_name<'a, T>(
+    items: &'a [T],
+    name: impl Fn(&T) -> String,
+    query: &str,
+) -> Result<&'a T, Vec<&'a T>> {
+    let query = query.trim().to_lowercase();
+    if let Some(exact) = items.iter().find(|item| name(item).to_lowercase() == query) {
+        return Ok(exact);
+    }
+    let matches: Vec<&T> = items
+        .iter()
+        .filter(|item| name(item).to_lowercase().contains(&query))
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok(one),
+        _ => Err(matches),
+    }
+}
+
 /// `root` 下的模型：种类为 `kind` 的模型包（INT8 的在前），然后是 `is_directory` 认可的
 /// Hugging Face 模型目录（`root` 的子目录），各自按路径排序。
 pub fn find_models(root: &Path, kind: &str, is_directory: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
@@ -191,6 +237,27 @@ pub fn find_models(root: &Path, kind: &str, is_directory: impl Fn(&Path) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_match_exactly_or_by_a_unique_part() {
+        let names = ["qwen3-0.6b-q4", "Qwen3-0.6B-f32", "qwen3-1.7b-q4"];
+        let pick = |query| match_name(&names, |name| name.to_string(), query);
+        assert_eq!(pick("QWEN3-0.6B-Q4"), Ok(&"qwen3-0.6b-q4"));
+        assert_eq!(pick(" 1.7b "), Ok(&"qwen3-1.7b-q4"));
+        assert_eq!(pick("q4").unwrap_err().len(), 2);
+        assert!(pick("llama").unwrap_err().is_empty());
+        // 测试在 crate 目录中运行：nncoss-nn/src 只在上一级目录下存在。
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+        assert_eq!(
+            resolve_model(Some(Path::new("nncoss-nn/src")), root, |_| None, "").unwrap(),
+            root.join("nncoss-nn/src")
+        );
+        assert!(resolve_model(Some(Path::new("missing")), root, |_| None, "").is_err());
+        assert_eq!(
+            resolve_model(None, root, |_| None, "没有模型").unwrap_err(),
+            "没有模型"
+        );
+    }
 
     #[test]
     fn names_stay_inside_the_model() {

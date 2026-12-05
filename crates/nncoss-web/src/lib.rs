@@ -884,7 +884,6 @@ pub fn usage() -> String {
          \x20 --host <地址>          监听地址，默认 127.0.0.1\n\
          \x20 --port <端口>          监听端口，默认 8765\n\
          \x20 --mock                 不加载模型，回复“MOCK_REPLY:”加上提问（验收用）\n\
-         \x20 --chunk-bytes <字节>   读取模型文件的块大小，默认 1048576\n\
          {COMMON_OPTIONS}"
     )
 }
@@ -894,8 +893,7 @@ pub fn parse_args<I>(args: I) -> Result<Option<Options>, String>
 where
     I: IntoIterator<Item = String>,
 {
-    let (mut host, mut port, mut mock, mut chunk_bytes) =
-        ("127.0.0.1".to_string(), 8765u16, false, None);
+    let (mut host, mut port, mut mock) = ("127.0.0.1".to_string(), 8765u16, false);
     let mut rest = Vec::new();
     let mut args = args.into_iter();
     while let Some(argument) = args.next() {
@@ -908,24 +906,12 @@ where
                     .map_err(|_| "--port 必须是有效端口".to_string())?
             }
             "--mock" => mock = true,
-            "--chunk-bytes" => {
-                let bytes: usize = value()?
-                    .parse()
-                    .map_err(|_| "--chunk-bytes 必须是正整数".to_string())?;
-                if bytes == 0 {
-                    return Err("--chunk-bytes 必须大于 0".into());
-                }
-                chunk_bytes = Some(bytes);
-            }
             _ => rest.push(argument),
         }
     }
-    let Some(mut chat) = nncoss_chat::options::parse(rest, false)? else {
+    let Some(chat) = nncoss_chat::options::parse(rest, false)? else {
         return Ok(None);
     };
-    if let Some(bytes) = chunk_bytes {
-        chat.engine.chunk_bytes = bytes;
-    }
     Ok(Some(Options {
         host,
         port,

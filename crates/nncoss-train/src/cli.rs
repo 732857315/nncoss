@@ -5,29 +5,34 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use nncoss_llm::ModelWriter;
 use nncoss_llm::export::WritePrecision;
-use nncoss_llm::{Model, ModelLoader};
-use serde_json::json;
+use nncoss_nn::package::{self, Package, precision_name};
+use nncoss_nn::{Content, MODEL_ROOT, Source, llm, match_name};
+use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
 use crate::data::{self, Example, Format};
 use crate::params::{Params, Shape, TARGETS};
 use crate::{Method, Sampler, TrainOptions, Trainer};
 
-const MODEL_ROOT: &str = "model";
-const DEFAULT_TOKENIZER: &str = "model/Qwen3-0.6B/tokenizer.json";
+/// `--init` 默认用这个对话模型包中的分词器。
+const DEFAULT_TOKENIZER: &str = "model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
 pub const USAGE: &str = "\
 用法: nncoss train --data <文件> (--model <模型> | --init <大小>) [选项]
 
-在 CPU 上训练模型，写出 f32 的 .nncossllm（放在 model/ 下时 nncoss models 与对话中的 /model 可以直接用）。
+在 CPU 上训练模型，写出对话模型的模型包 .nncoss（解码器、分词器与训练记录 train.json 在同一个
+文件里；放在 model/ 下时 nncoss models 与对话中的 /model 可以直接用）。
 
 模型:
-  --model <路径或名字>   在已有模型上训练（f32、bf16、INT8、Q4 都可以，统一还原成 f32），默认 LoRA
+  --model <路径或名字>   在已有的模型包上训练（f32、bf16、INT8、Q4 都可以，统一还原成 f32），默认
+                         LoRA；分词器用包中的
   --init <大小>          从头训练新模型（全部参数）：tiny、small、base，Qwen3 结构，词表取自分词器
-  --tokenizer <路径>     默认模型同目录的 tokenizer.json，否则 model/Qwen3-0.6B/tokenizer.json
+  --tokenizer <路径>     --init 的分词器：tokenizer.json，或者用某个模型包中的分词器；
+                         默认 model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss 中的
   --context <数量>       --init 时模型的最大位置数，默认 2048
 
 数据:
@@ -49,7 +54,7 @@ pub const USAGE: &str = "\
   --seed <值>            默认 42                       --threads <数量>  默认全部核心
 
 输出:
-  --out <路径>           默认 model/<名字>/<名字>.nncossllm（名字如 qwen3-0.6b-q4-lora），旁边放分词器与 train.json
+  --out <路径>           默认 model/<名字>.nncoss（名字如 qwen3-0.6b-q4-lora）
   --save <f32|int8>      存储方式：int8 为全部矩阵 Q8_0（约 f32 的 28%，CPU 与 GPU 都能运行）；
                          原模型是量化的（Q4、INT8）时默认 int8，否则 f32
   --save-every <数量>    每隔这些步保存一次
@@ -165,13 +170,7 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
             "--seed" => args.seed = number(value()?, "--seed")?,
             "--threads" => args.threads = Some(number(value()?, "--threads")?),
             "--out" => args.out = Some(PathBuf::from(value()?)),
-            "--save" => {
-                args.save = Some(match value()?.as_str() {
-                    "f32" => WritePrecision::F32,
-                    "int8" => WritePrecision::Int8,
-                    other => return Err(format!("--save 只接受 f32 或 int8，不是“{other}”")),
-                })
-            }
+            "--save" => args.save = Some(package::parse_precision(&value()?)?),
             "--save-every" => args.save_every = number(value()?, "--save-every")?,
             other => return Err(format!("未知参数：{other}（--help 查看用法）")),
         }
@@ -220,128 +219,76 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
     }
 }
 
-/// 模型文件：存在的路径，或 model/ 与其下一层子目录中名字相同（或唯一包含它）的 .nncossllm。
+/// 模型包：存在的路径，或 model/ 与其下一层子目录中名字相同（或唯一包含它）的对话模型包。
 pub fn find_model(query: &str) -> Result<PathBuf, String> {
     if Path::new(query).is_file() {
         return Ok(PathBuf::from(query));
     }
-    let mut files = Vec::new();
-    let mut directories = vec![PathBuf::from(MODEL_ROOT)];
-    if let Ok(entries) = std::fs::read_dir(MODEL_ROOT) {
-        directories.extend(
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.is_dir()),
-        );
-    }
-    for directory in directories {
-        for entry in std::fs::read_dir(&directory)
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let path = entry.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "nncossllm")
-            {
-                files.push(path);
-            }
-        }
-    }
+    let files = package::find(Path::new(MODEL_ROOT), llm::KIND);
     let stem = |path: &PathBuf| {
         path.file_stem()
-            .map(|stem| stem.to_string_lossy().to_lowercase())
+            .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default()
     };
-    let lower = query.to_lowercase();
-    if let Some(exact) = files.iter().find(|path| stem(path) == lower) {
-        return Ok(exact.clone());
-    }
-    let matches: Vec<&PathBuf> = files
-        .iter()
-        .filter(|path| stem(path).contains(&lower))
-        .collect();
-    match matches.as_slice() {
-        [one] => Ok((*one).clone()),
-        [] => Err(format!(
+    match match_name(&files, stem, query) {
+        Ok(path) => Ok(path.clone()),
+        Err(many) if many.is_empty() => Err(format!(
             "没有名为“{query}”的模型（nncoss models 列出本地的模型）"
         )),
-        many => Err(format!(
+        Err(many) => Err(format!(
             "“{query}”对应多个模型：{}",
-            many.iter()
-                .map(|path| stem(path))
-                .collect::<Vec<_>>()
-                .join("、")
+            many.into_iter().map(stem).collect::<Vec<_>>().join("、")
         )),
     }
 }
 
-/// 分词器：模型同目录的 tokenizer.json；同级目录中名字是本目录名开头的那个（取最长的）；
-/// 都没有时用 model/Qwen3-0.6B/tokenizer.json（与 nncoss-chat 的规则相同）。
-pub fn default_tokenizer(model: &Path) -> PathBuf {
-    let beside = model.with_file_name("tokenizer.json");
-    if beside.is_file() {
-        return beside;
+/// 分词器的内容：tokenizer.json，或者模型包中的 tokenizer.json。
+fn tokenizer_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    if path
+        .extension()
+        .is_some_and(|extension| extension == package::EXTENSION)
+    {
+        Package::open(path)?.read(llm::TOKENIZER)
+    } else {
+        std::fs::read(path).map_err(|error| format!("无法读取分词器 {}：{error}", path.display()))
     }
-    let directory = model.parent();
-    let name = directory
-        .and_then(Path::file_name)
-        .map(|name| name.to_string_lossy().into_owned());
-    let siblings = directory
-        .and_then(Path::parent)
-        .and_then(|root| std::fs::read_dir(root).ok());
-    if let (Some(name), Some(siblings)) = (name, siblings) {
-        let best = siblings
-            .flatten()
-            .filter_map(|entry| {
-                let sibling = entry.file_name().to_string_lossy().into_owned();
-                let tokenizer = entry.path().join("tokenizer.json");
-                (sibling != name && name.starts_with(&sibling) && tokenizer.is_file())
-                    .then_some((sibling.len(), tokenizer))
-            })
-            .max_by_key(|(length, _)| *length);
-        if let Some((_, tokenizer)) = best {
-            return tokenizer;
-        }
-    }
-    PathBuf::from(DEFAULT_TOKENIZER)
 }
 
-/// 分块读入模型（不另占一份整个文件大小的内存）。
-fn load_model(path: &Path) -> Result<Model, String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)
-        .map_err(|error| format!("无法打开 {}：{error}", path.display()))?;
-    let total = file
-        .metadata()
-        .map_err(|error| format!("无法读取 {}：{error}", path.display()))?
-        .len() as usize;
-    let mut loader = ModelLoader::new(total);
-    let mut buffer = vec![0u8; 1 << 20];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("读取 {} 失败：{error}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        loader
-            .write(&buffer[..read])
-            .map_err(|error| error.to_string())?;
-    }
-    loader.finish().map_err(|error| error.to_string())
+/// 写出对话模型包：解码器直接写进包里（不另存一份），加上分词器与训练记录。
+fn save(
+    out: &Path,
+    params: &Params,
+    precision: WritePrecision,
+    tokenizer: &[u8],
+    report: Option<&Value>,
+) -> Result<(), String> {
+    let decoder = Content::Stream {
+        length: ModelWriter::encoded_length(&params.config, precision) as u64,
+        format: precision_name(precision),
+        write: Box::new(move |writer: &mut dyn std::io::Write| {
+            params
+                .write(precision, writer)
+                .map_err(|error| error.to_string())
+        }),
+    };
+    let extra = report
+        .map(|report| {
+            let text = serde_json::to_vec_pretty(report).unwrap_or_default();
+            ("train.json".to_string(), Content::Bytes(text))
+        })
+        .into_iter()
+        .collect();
+    llm::assemble(decoder, Content::Bytes(tokenizer.to_vec()), extra, out).map(drop)
 }
 
-/// 输出位置：model/<名字>/<名字>.nncossllm，已存在时名字后面加 -2、-3……
+/// 输出位置：model/<名字>.nncoss，已存在时名字后面加 -2、-3……
 fn default_output(name: &str) -> PathBuf {
     let mut candidate = name.to_string();
     let mut counter = 1;
     loop {
-        let directory = Path::new(MODEL_ROOT).join(&candidate);
-        if !directory.exists() {
-            return directory.join(format!("{candidate}.nncossllm"));
+        let path = Path::new(MODEL_ROOT).join(format!("{candidate}.{}", package::EXTENSION));
+        if !path.exists() {
+            return path;
         }
         counter += 1;
         candidate = format!("{name}-{counter}");
@@ -377,15 +324,13 @@ fn run(args: Args) -> Result<(), String> {
     let started = Instant::now();
     let mut quantized = false;
     // 模型与分词器。
-    let (params, tokenizer_path, name, base) = match (&args.model, &args.init) {
+    let (params, tokenizer_path, tokenizer_bytes, name, base) = match (&args.model, &args.init) {
         (Some(query), _) => {
             let path = find_model(query)?;
-            let tokenizer = args
-                .tokenizer
-                .clone()
-                .unwrap_or_else(|| default_tokenizer(&path));
             eprintln!("正在加载 {} …", path.display());
-            let model = load_model(&path)?;
+            let source = Source::open(&path)?;
+            let model = llm::load_decoder(&source, None)?;
+            let tokenizer = source.read(llm::TOKENIZER)?;
             quantized = model.config().quantized || model.config().int8;
             let params = Params::from_model(&model);
             drop(model);
@@ -393,33 +338,35 @@ fn run(args: Args) -> Result<(), String> {
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "model".into());
-            (params, tokenizer, stem, Some(path))
+            (params, path.clone(), tokenizer, stem, Some(path))
         }
         (None, Some(preset)) => {
-            let tokenizer = args
+            let path = args
                 .tokenizer
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_TOKENIZER));
-            let loaded = Tokenizer::from_file(&tokenizer)
-                .map_err(|error| format!("无法加载分词器 {}：{error}", tokenizer.display()))?;
+            let bytes = tokenizer_bytes(&path)?;
+            let loaded = Tokenizer::from_bytes(&bytes)
+                .map_err(|error| format!("无法加载分词器 {}：{error}", path.display()))?;
             let vocab = loaded.get_vocab_size(true);
             let shape = Shape::preset(preset).expect("已检查");
             let config = shape.config(vocab, args.context.max(args.length + 1));
             (
                 Params::init(config, args.seed),
-                tokenizer,
+                path,
+                bytes,
                 format!("nncoss-{preset}"),
                 None,
             )
         }
         _ => unreachable!("已检查"),
     };
-    let tokenizer = Tokenizer::from_file(&tokenizer_path)
+    let tokenizer = Tokenizer::from_bytes(&tokenizer_bytes)
         .map_err(|error| format!("无法加载分词器 {}：{error}", tokenizer_path.display()))?;
     let vocabulary = tokenizer.get_vocab_size(true);
     if vocabulary > params.config.vocab_size {
         return Err(format!(
-            "分词器 {} 有 {vocabulary} 个词，模型只有 {} 个；请用 --tokenizer 指定配套的分词器",
+            "分词器 {} 有 {vocabulary} 个词，模型只有 {} 个，两者不配套",
             tokenizer_path.display(),
             params.config.vocab_size
         ));
@@ -584,7 +531,7 @@ fn run(args: Args) -> Result<(), String> {
             "seconds": report.seconds,
         }));
         if args.save_every > 0 && report.step % args.save_every == 0 && report.step < steps {
-            trainer.merged().save(&out, precision)?;
+            save(&out, &trainer.merged(), precision, &tokenizer_bytes, None)?;
             eprintln!("已保存到 {}（第 {} 步）", out.display(), report.step);
         }
         if STOP.load(Ordering::SeqCst) {
@@ -604,52 +551,35 @@ fn run(args: Args) -> Result<(), String> {
     });
     let steps_done = trainer.steps_done();
     let merged = trainer.into_merged();
-    merged.save(&out, precision)?;
-    if let Some(directory) = out.parent() {
-        let tokenizer_copy = directory.join("tokenizer.json");
-        if !tokenizer_copy.exists() {
-            std::fs::copy(&tokenizer_path, &tokenizer_copy).map_err(|error| {
-                format!("无法复制分词器到 {}：{error}", tokenizer_copy.display())
-            })?;
-        }
-        let report = json!({
-            "base": base.as_ref().map(|path| path.display().to_string()),
-            "init": args.init,
-            "tokenizer": tokenizer_path.display().to_string(),
-            "data": args.data.display().to_string(),
-            "eval": args.eval.as_ref().map(|path| path.display().to_string()),
-            "method": match method {
-                Method::Full => json!({"kind": "full"}),
-                Method::Lora { rank, alpha, targets } => json!({
-                    "kind": "lora",
-                    "rank": rank,
-                    "alpha": alpha,
-                    "targets": TARGETS.iter().zip(targets).filter(|(_, on)| *on).map(|(name, _)| *name).collect::<Vec<_>>(),
-                }),
-            },
-            "save": match precision {
-                WritePrecision::F32 => "f32",
-                WritePrecision::Int8 => "int8",
-            },
-            "steps": steps_done,
-            "stopped_early": stopped,
-            "batch": args.batch,
-            "length": length,
-            "learning_rate": options.learning_rate,
-            "warmup": options.warmup,
-            "weight_decay": options.adam.weight_decay,
-            "seed": args.seed,
-            "eval_before": before.map(|loss| loss.mean()),
-            "eval_after": after.map(|loss| loss.mean()),
-            "history": history,
-        });
-        let report_path = directory.join("train.json");
-        std::fs::write(
-            &report_path,
-            serde_json::to_string_pretty(&report).unwrap_or_default(),
-        )
-        .map_err(|error| format!("无法写入 {}：{error}", report_path.display()))?;
-    }
+    let report = json!({
+        "base": base.as_ref().map(|path| path.display().to_string()),
+        "init": args.init,
+        "tokenizer": tokenizer_path.display().to_string(),
+        "data": args.data.display().to_string(),
+        "eval": args.eval.as_ref().map(|path| path.display().to_string()),
+        "method": match method {
+            Method::Full => json!({"kind": "full"}),
+            Method::Lora { rank, alpha, targets } => json!({
+                "kind": "lora",
+                "rank": rank,
+                "alpha": alpha,
+                "targets": TARGETS.iter().zip(targets).filter(|(_, on)| *on).map(|(name, _)| *name).collect::<Vec<_>>(),
+            }),
+        },
+        "save": precision_name(precision),
+        "steps": steps_done,
+        "stopped_early": stopped,
+        "batch": args.batch,
+        "length": length,
+        "learning_rate": options.learning_rate,
+        "warmup": options.warmup,
+        "weight_decay": options.adam.weight_decay,
+        "seed": args.seed,
+        "eval_before": before.map(|loss| loss.mean()),
+        "eval_after": after.map(|loss| loss.mean()),
+        "history": history,
+    });
+    save(&out, &merged, precision, &tokenizer_bytes, Some(&report))?;
     eprintln!(
         "完成：{steps_done} 步，用时 {}；模型已保存到 {}（{}）",
         duration(started.elapsed().as_secs_f64()),

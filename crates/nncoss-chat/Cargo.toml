@@ -24,6 +24,7 @@ ctrlc = "3.4"
 nncoss-asr = { path = "../nncoss-asr" }
 nncoss-gpu = { path = "../nncoss-gpu" }
 nncoss-llm = { path = "../nncoss-llm" }
+nncoss-nn = { path = "../nncoss-nn" }
 nncoss-tts = { path = "../nncoss-tts" }
 ratatui = "0.29"
 rustyline = "17"

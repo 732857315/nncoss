@@ -5,12 +5,11 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use nncoss_nn::Source;
-use nncoss_nn::package::precision_from;
+use nncoss_nn::package::parse_precision;
 
 use crate::{AsrConfig, AsrModel, Options, SAMPLE_RATE, WritePrecision, find_model};
 
-/// 默认查找模型的目录。
-pub const MODEL_ROOT: &str = "model";
+pub use nncoss_nn::MODEL_ROOT;
 /// 转换音频格式时的临时目录（相对当前目录）。
 pub const SCRATCH_DIR: &str = "tmp/asr-input";
 
@@ -72,13 +71,7 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
         match argument.as_str() {
             "-h" | "--help" => return Ok(None),
             "--model" => args.model = Some(PathBuf::from(value()?)),
-            "--precision" => {
-                let name = value()?;
-                args.precision = Some(
-                    precision_from(&name)
-                        .ok_or_else(|| format!("--precision 只接受 int8 或 f32，不是“{name}”"))?,
-                );
-            }
+            "--precision" => args.precision = Some(parse_precision(&value()?)?),
             "--list" => args.list = true,
             "--language" => args.options.language = Some(value()?),
             "--context" => args.options.context = value()?,
@@ -106,23 +99,15 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
 
 /// 模型：给出的路径（模型包或目录）、`model/<名字>`，或者 model/ 下找到的 ASR 模型。
 pub fn resolve_model(query: Option<&Path>) -> Result<PathBuf, String> {
-    match query {
-        Some(path) if path.exists() => Ok(path.to_path_buf()),
-        Some(path) => {
-            let under = Path::new(MODEL_ROOT).join(path);
-            if under.exists() {
-                Ok(under)
-            } else {
-                Err(format!("找不到模型 {}", path.display()))
-            }
-        }
-        None => find_model(Path::new(MODEL_ROOT)).ok_or_else(|| {
-            format!(
-                "{MODEL_ROOT}/ 下没有 ASR 模型；下载方法见 docs/models.md\
-                 （Qwen/Qwen3-ASR-0.6B），或用 --model 指定模型包或目录"
-            )
-        }),
-    }
+    nncoss_nn::resolve_model(
+        query,
+        Path::new(MODEL_ROOT),
+        find_model,
+        &format!(
+            "{MODEL_ROOT}/ 下没有 ASR 模型；下载方法见 docs/models.md\
+             （w732857315/nncoss-Qwen3-ASR-0.6B），或用 --model 指定模型包或目录"
+        ),
+    )
 }
 
 /// 读入音频文件，转成 16 kHz 单声道。

@@ -149,8 +149,7 @@ def judge_acm(question, reply):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--model", type=Path)
-    parser.add_argument("--tokenizer", type=Path)
+    parser.add_argument("--model", type=Path, help="对话模型包（.nncoss）")
     parser.add_argument("--label", required=True)
     parser.add_argument("--finalize", action="store_true", help="读入评审后的 review.json，计算总分")
     parser.add_argument("--store", type=Path, help="知识库目录；给出时模型可以检索，并复制一份供本次使用")
@@ -174,8 +173,8 @@ def main():
     work = args.work / args.label
     if args.finalize:
         return finalize(work)
-    if not args.model or not args.tokenizer:
-        parser.error("需要 --model 与 --tokenizer")
+    if not args.model:
+        parser.error("需要 --model")
     seed = args.seed if args.seed is not None else random.SystemRandom().randrange(1 << 31)
     rng = random.Random(seed)
     questions = (exam_questions(args.exam, rng) + subjective_questions(args.subjective, rng)
@@ -191,7 +190,7 @@ def main():
     else:
         store.mkdir()
     command = [str(ROOT / "target/release/nncoss-know"), "batch", "--store", str(store), "--model", str(args.model),
-               "--tokenizer", str(args.tokenizer), "--input", str(work / "questions.jsonl"),
+               "--input", str(work / "questions.jsonl"),
                "--output", str(work / "answers.jsonl"),
                "--turn-tokens", str(args.turn_tokens or (4096 if args.think else 2048))]
     command += ["--think"] * args.think + ["--browse"] * args.browse + ["--prefetch"] * args.prefetch

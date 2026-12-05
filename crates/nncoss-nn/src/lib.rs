@@ -3,7 +3,8 @@
 //! 某一个模型。
 //!
 //! - [`source`]：模型的来源，Hugging Face 的模型目录或 nncoss 模型包，配置、分词器与权重都经它读；
-//! - [`package`]：nncoss 模型包（`.nncoss`）的格式、读取与生成；
+//! - [`package`]：nncoss 模型包（`.nncoss`，nncoss 所有模型的文件格式）的格式、读取与生成；
+//! - [`llm`]：对话模型（decoder-only 语言模型）的模型包：由 HF 目录或解码器加分词器生成，加载；
 //! - [`weights`]：safetensors 文件、Hugging Face 的分片（`*.index.json`）或模型包中的张量，
 //!   [`Scope`] 加前缀；
 //! - [`config`]：读 Hugging Face 的 JSON 配置；
@@ -21,6 +22,7 @@ pub mod config;
 pub mod decoder;
 pub mod gemm;
 pub mod layers;
+pub mod llm;
 pub mod package;
 pub mod safetensors;
 pub mod source;
@@ -30,6 +32,6 @@ pub mod weights;
 
 pub use decoder::{DecoderShape, DecoderSpec, Embedding, Head, build_causal_lm, build_decoder};
 pub use nncoss_llm::WritePrecision;
-pub use package::{Package, Packed, pack};
-pub use source::{Source, find_models};
+pub use package::{Content, Package, Packed, pack};
+pub use source::{MODEL_ROOT, Source, find_models, match_name, resolve_model};
 pub use weights::{Scope, Tensor, Weights};

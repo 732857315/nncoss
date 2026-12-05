@@ -78,42 +78,40 @@ pub struct DecoderSpec<'a> {
     pub precision: WritePrecision,
 }
 
-/// 把写出的字节直接交给加载器，不在内存中另存整个模型文件。
-struct LoaderSink<'a>(&'a mut ModelLoader);
-
-impl std::io::Write for LoaderSink<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.write(bytes).map_err(|error| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-        })?;
-        Ok(bytes.len())
+/// 模型包中 `scope` 处预先转换好的解码器；给出 `precision` 时检查格式相同。不是模型包或
+/// 没有时为 None。
+pub fn prebuilt_decoder(
+    scope: &Scope,
+    precision: Option<WritePrecision>,
+) -> Result<Option<Model>, String> {
+    let Some((package, entry)) = scope.weights().prebuilt(scope.prefix()) else {
+        return Ok(None);
+    };
+    if let Some(precision) = precision {
+        if entry.format != precision_name(precision) {
+            return Err(format!(
+                "{} 中的 {} 是 {}，不能按 {} 加载（请用 Hugging Face 模型目录，或生成 {} 的模型包）",
+                package.path().display(),
+                scope.prefix(),
+                entry.format,
+                precision_name(precision),
+                precision_name(precision)
+            ));
+        }
     }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    package.load_decoder(entry).map(Some)
 }
 
-/// 模型包中 `scope` 处预先转换好的解码器（检查精度与尺寸）；不是模型包或没有时为 None。
+/// 同 [`prebuilt_decoder`]，并检查尺寸与模型的配置一致。
 fn prebuilt(
     scope: &Scope,
     shape: &DecoderShape,
     vocab: Option<usize>,
     precision: WritePrecision,
 ) -> Result<Option<Model>, String> {
-    let Some((package, entry)) = scope.weights().prebuilt(scope.prefix()) else {
+    let Some(model) = prebuilt_decoder(scope, Some(precision))? else {
         return Ok(None);
     };
-    let place = format!("{} 中的 {}", package.path().display(), scope.prefix());
-    if entry.precision != precision {
-        return Err(format!(
-            "{place} 是 {}，不能按 {} 加载（{} 请用 Hugging Face 模型目录，或生成对应的模型包）",
-            precision_name(entry.precision),
-            precision_name(precision),
-            precision_name(precision)
-        ));
-    }
-    let model = package.load_decoder(entry)?;
     let config = model.config();
     let matches = config.hidden_size == shape.hidden
         && config.intermediate_size == shape.intermediate
@@ -125,7 +123,17 @@ fn prebuilt(
         && config.rope_theta == shape.rope_theta
         && vocab.is_none_or(|vocab| vocab == config.vocab_size);
     if !matches {
-        return Err(format!("{place} 与模型的配置不符"));
+        let package = scope
+            .weights()
+            .prebuilt(scope.prefix())
+            .map(|(package, _)| package);
+        return Err(format!(
+            "{} 中的 {} 与模型的配置不符",
+            package
+                .map(|package| package.path().display().to_string())
+                .unwrap_or_default(),
+            scope.prefix()
+        ));
     }
     Ok(Some(model))
 }
@@ -197,9 +205,10 @@ pub fn build_decoder(scope: &Scope, spec: DecoderSpec) -> Result<Model, String> 
         )?;
         let model =
             Model::from_bytes(&bytes).map_err(|error| format!("加载 {name} 失败：{error}"))?;
-        recorder.decoder(weights.key(), &name, spec.precision, bytes);
+        recorder.decoder(weights.key(), &name, bytes);
         return Ok(model);
     }
+    // 写出的字节直接交给加载器，不在内存中另存整个模型文件。
     let mut loader = ModelLoader::new(length);
     write(
         scope,
@@ -208,7 +217,7 @@ pub fn build_decoder(scope: &Scope, spec: DecoderSpec) -> Result<Model, String> 
         embedding,
         spec.head,
         spec.precision,
-        &mut LoaderSink(&mut loader),
+        &mut loader,
     )?;
     loader
         .finish()

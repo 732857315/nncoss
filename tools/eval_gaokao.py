@@ -112,8 +112,7 @@ def other_questions(questions):
 
 def main():
     parser = argparse.ArgumentParser(description="用 nncoss-know 在高考客观题上测评；作答由 Rust 完成，本脚本只负责抽题与判分")
-    parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--tokenizer", type=Path, required=True)
+    parser.add_argument("--model", type=Path, required=True, help="对话模型包（.nncoss）")
     parser.add_argument("--store", type=Path, help="基础知识库目录；每次运行会复制一份，笔记只在这次运行中积累")
     parser.add_argument("--label", required=True)
     parser.add_argument("--think", action="store_true")
@@ -172,7 +171,7 @@ def main():
     else:
         store.mkdir()
     command = [str(ROOT / "target/release/nncoss-know"), "batch", "--store", str(store), "--model", str(args.model),
-               "--tokenizer", str(args.tokenizer), "--input", str(batch_input), "--output", str(batch_output)]
+               "--input", str(batch_input), "--output", str(batch_output)]
     if args.think:
         command.append("--think")
     if args.no_tools:

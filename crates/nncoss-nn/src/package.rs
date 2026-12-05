@@ -1,19 +1,20 @@
-//! nncoss 模型包（`.nncoss`）：一个文件装下一个模型的全部内容：配置与分词器等文件，原样
-//! （bf16／f16／f32）保存的张量，以及预先转换好的解码器（`.nncossllm`，加载时直接读入，不再
-//! 转换与量化）。格式见 docs/format.md。
+//! nncoss 模型包（`.nncoss`）：nncoss 所有模型的文件格式。一个文件装下一个模型的全部内容：
+//! 配置与分词器等文件，原样（bf16／f16／f32）保存的张量，以及预先转换好的解码器（每个是一段
+//! `.nncossllm` 编码，f32、INT8 或 Q4，加载时直接读入，不再转换与量化）。格式见 docs/format.md。
 //!
 //! 包由 [`pack`] 生成：按模型自己的加载代码从 Hugging Face 目录加载一次，记录读过的文件与
 //! 张量；解码器写出的 `.nncossllm` 存进包里，只有解码器读过的张量不再另存。哪些内容进包由
 //! 加载代码决定，不需要为每个模型另写转换程序。加载时经 [`Source`] 读，与目录用同一份代码。
+//! 已有的单独 `.nncossllm` 文件由 [`assemble`] 原样装进包里。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nncoss_llm::{Model, ModelLoader, WritePrecision};
+use nncoss_llm::{Config, HEADER_BYTES, Model, ModelLoader, WritePrecision, read_header};
 use serde_json::{Value, json};
 
 use crate::safetensors::{Dtype, TensorInfo};
@@ -47,7 +48,7 @@ pub fn precision_name(precision: WritePrecision) -> &'static str {
     }
 }
 
-/// 由名字（int8、f32）得到精度，供命令行参数等使用。
+/// 由名字（int8、f32）得到精度。
 pub fn precision_from(name: &str) -> Option<WritePrecision> {
     match name {
         "f32" => Some(WritePrecision::F32),
@@ -55,6 +56,24 @@ pub fn precision_from(name: &str) -> Option<WritePrecision> {
         _ => None,
     }
 }
+
+/// 命令行参数中的精度（int8、f32），名字不对时报错。
+pub fn parse_precision(name: &str) -> Result<WritePrecision, String> {
+    precision_from(name).ok_or_else(|| format!("精度只能是 int8 或 f32，不是“{name}”"))
+}
+
+/// 解码器的格式名（清单中的 `precision`）：q4、int8 或 f32，取自 `.nncossllm` 的头部。
+pub fn decoder_format(config: &Config) -> &'static str {
+    if config.quantized {
+        "q4"
+    } else if config.int8 {
+        "int8"
+    } else {
+        "f32"
+    }
+}
+
+const DECODER_FORMATS: [&str; 3] = ["f32", "int8", "q4"];
 
 /// 文件中的一段（绝对位置）。
 #[derive(Clone, Copy, Debug)]
@@ -65,7 +84,8 @@ struct Span {
 
 #[derive(Clone, Debug)]
 pub(crate) struct DecoderEntry {
-    pub(crate) precision: WritePrecision,
+    /// 见 [`decoder_format`]。
+    pub(crate) format: String,
     span: Span,
 }
 
@@ -177,14 +197,13 @@ impl Package {
                 group.tensors.insert(name, (dtype, shape, span));
             }
             for (prefix, decoder) in object(&entry["decoders"], "decoders")? {
-                let precision = decoder["precision"]
+                let format = decoder["precision"]
                     .as_str()
-                    .and_then(precision_from)
-                    .ok_or_else(|| fail(format!("{prefix} 的 precision 无效")))?;
+                    .filter(|name| DECODER_FORMATS.contains(name))
+                    .ok_or_else(|| fail(format!("{prefix} 的 precision 无效")))?
+                    .to_string();
                 let span = span(&prefix, &decoder)?;
-                group
-                    .decoders
-                    .insert(prefix, DecoderEntry { precision, span });
+                group.decoders.insert(prefix, DecoderEntry { format, span });
             }
             groups.insert(key, group);
         }
@@ -231,19 +250,49 @@ impl Package {
         Ok(bytes)
     }
 
-    /// 包中解码器共同的精度；没有解码器或精度不一时为 None。
-    pub fn precision(&self) -> Option<WritePrecision> {
+    /// 包中解码器共同的格式（q4、int8 或 f32，见 [`decoder_format`]）；没有解码器或格式
+    /// 不一时为 None。
+    pub fn format(&self) -> Option<&str> {
         let mut found = self
             .groups
             .values()
             .flat_map(|group| group.decoders.values())
-            .map(|entry| entry.precision);
+            .map(|entry| entry.format.as_str());
         let first = found.next()?;
-        found.all(|precision| precision == first).then_some(first)
+        found.all(|format| format == first).then_some(first)
+    }
+
+    /// 包中解码器共同的精度（f32 或 INT8）；没有解码器、格式不一或是 Q4 时为 None。
+    pub fn precision(&self) -> Option<WritePrecision> {
+        self.format().and_then(precision_from)
     }
 
     pub(crate) fn decoder(&self, key: &str, prefix: &str) -> Option<&DecoderEntry> {
         self.groups.get(key)?.decoders.get(prefix)
+    }
+
+    /// `key` 组中 `prefix` 处解码器的全部字节（`.nncossllm` 编码），例如改写后另存。
+    pub fn decoder_bytes(&self, key: &str, prefix: &str) -> Result<Vec<u8>, String> {
+        let entry = self
+            .decoder(key, prefix)
+            .ok_or_else(|| format!("{} 中没有 {key} 的解码器 {prefix}", self.path.display()))?;
+        self.read_span(entry.span)
+            .map_err(|error| format!("读取 {} 失败：{error}", self.path.display()))
+    }
+
+    /// `key` 组中 `prefix` 处解码器的配置（只读它的头部）。
+    pub fn decoder_config(&self, key: &str, prefix: &str) -> Result<Config, String> {
+        let entry = self
+            .decoder(key, prefix)
+            .ok_or_else(|| format!("{} 中没有 {key} 的解码器 {prefix}", self.path.display()))?;
+        let length = (HEADER_BYTES as u64).min(entry.span.length);
+        let header = self
+            .read_span(Span {
+                offset: entry.span.offset,
+                length,
+            })
+            .map_err(|error| format!("读取 {} 失败：{error}", self.path.display()))?;
+        read_header(&header).map_err(|error| format!("{} 的解码器：{error}", self.path.display()))
     }
 
     /// 一组张量（`key` 为原来的权重文件名，例如 `model.safetensors`）。
@@ -278,16 +327,13 @@ impl Package {
             .map_err(|error| fail(error.to_string()))?;
         let length = usize::try_from(entry.span.length).map_err(|error| fail(error.to_string()))?;
         let mut loader = ModelLoader::new(length);
-        let mut buffer = vec![0; CHUNK.min(length.max(1))];
-        let mut left = length;
-        while left > 0 {
-            let size = left.min(buffer.len());
-            file.read_exact(&mut buffer[..size])
-                .map_err(|error| fail(error.to_string()))?;
-            loader
-                .write(&buffer[..size])
-                .map_err(|error| fail(error.to_string()))?;
-            left -= size;
+        let copied = std::io::copy(
+            &mut BufReader::with_capacity(CHUNK, file.take(entry.span.length)),
+            &mut loader,
+        )
+        .map_err(|error| fail(error.to_string()))?;
+        if copied != entry.span.length {
+            return Err(fail("文件被截断".into()));
         }
         loader.finish().map_err(|error| fail(error.to_string()))
     }
@@ -338,23 +384,14 @@ pub fn find_all(root: &Path) -> Vec<PathBuf> {
 /// 生成模型包时的记录：读过的文件与张量，以及写出的解码器。
 #[derive(Default)]
 pub(crate) struct Recorder {
-    files: Mutex<BTreeSet<String>>,
+    /// 包中的文件名 → 实际的文件。
+    files: Mutex<BTreeMap<String, PathBuf>>,
     /// (权重文件, 张量名) → 是否在建立解码器之外用到。
     tensors: Mutex<BTreeMap<(String, String), bool>>,
     /// 正在建立解码器（可以嵌套）。
     depth: AtomicUsize,
-    /// (权重文件, 前缀) → 写出的解码器。
-    decoders: Mutex<BTreeMap<(String, String), Captured>>,
-}
-
-/// 记录下的解码器：精度与 `.nncossllm` 的字节。
-type Captured = (WritePrecision, Vec<u8>);
-
-/// 写包时的一组：原来的权重，以及清单中的张量与解码器。
-struct Pending {
-    weights: Weights,
-    tensors: BTreeMap<String, Value>,
-    decoders: BTreeMap<String, Value>,
+    /// (权重文件, 前缀) → 写出的解码器（`.nncossllm` 编码）。
+    decoders: Mutex<BTreeMap<(String, String), Vec<u8>>>,
 }
 
 /// 建立解码器期间；离开时恢复。
@@ -372,8 +409,8 @@ impl Recorder {
         PhaseGuard(self)
     }
 
-    pub(crate) fn file(&self, name: &str) {
-        lock(&self.files).insert(name.to_string());
+    pub(crate) fn file(&self, name: &str, path: &Path) {
+        lock(&self.files).insert(name.to_string(), path.to_path_buf());
     }
 
     pub(crate) fn tensor(&self, key: &str, name: &str) {
@@ -383,15 +420,115 @@ impl Recorder {
             .or_insert(false) |= outside;
     }
 
-    pub(crate) fn decoder(
-        &self,
-        key: &str,
-        prefix: &str,
-        precision: WritePrecision,
-        bytes: Vec<u8>,
-    ) {
-        lock(&self.decoders).insert((key.to_string(), prefix.to_string()), (precision, bytes));
+    pub(crate) fn decoder(&self, key: &str, prefix: &str, bytes: Vec<u8>) {
+        lock(&self.decoders).insert((key.to_string(), prefix.to_string()), bytes);
     }
+
+    /// 记录的内容变成写包的计划：解码器之外用到的张量另存，只在解码器中用到的不存。
+    fn into_plan(self) -> Plan<'static> {
+        let files = self
+            .files
+            .into_inner()
+            .unwrap_or_else(|error| error.into_inner());
+        let tensors = self
+            .tensors
+            .into_inner()
+            .unwrap_or_else(|error| error.into_inner());
+        let decoders = self
+            .decoders
+            .into_inner()
+            .unwrap_or_else(|error| error.into_inner());
+        let absorbed = tensors.values().filter(|outside| !**outside).count();
+        Plan {
+            files: files
+                .into_iter()
+                .map(|(name, path)| (name, Content::File(path)))
+                .collect(),
+            tensors: tensors
+                .into_iter()
+                .filter_map(|(key, outside)| outside.then_some(key))
+                .collect(),
+            absorbed,
+            decoders: decoders
+                .into_iter()
+                .map(|(key, bytes)| (key, Content::Bytes(bytes)))
+                .collect(),
+        }
+    }
+}
+
+/// 写进包的一项内容。
+pub enum Content<'a> {
+    /// 内存中的字节。
+    Bytes(Vec<u8>),
+    /// 文件（写包时复制）。
+    File(PathBuf),
+    /// 写包时才由 `write` 写出的解码器，共 `length` 个字节，格式为 `format`（见
+    /// [`decoder_format`]）。例如训练后保存：直接写进包，不在内存或磁盘上另存一份。
+    Stream {
+        length: u64,
+        format: &'static str,
+        write: StreamWriter<'a>,
+    },
+}
+
+/// [`Content::Stream`] 的写出函数。
+pub type StreamWriter<'a> = Box<dyn FnOnce(&mut dyn Write) -> Result<(), String> + 'a>;
+
+impl Content<'_> {
+    fn length(&self) -> Result<u64, String> {
+        match self {
+            Content::Bytes(bytes) => Ok(bytes.len() as u64),
+            Content::File(path) => std::fs::metadata(path)
+                .map(|meta| meta.len())
+                .map_err(|error| format!("{}：{error}", path.display())),
+            Content::Stream { length, .. } => Ok(*length),
+        }
+    }
+
+    /// 作为解码器时的格式：取自 `.nncossllm` 编码的头部。
+    fn decoder_format(&self) -> Result<&'static str, String> {
+        let head = match self {
+            Content::Bytes(bytes) => bytes[..HEADER_BYTES.min(bytes.len())].to_vec(),
+            Content::File(path) => {
+                let fail = |error: std::io::Error| format!("{}：{error}", path.display());
+                let mut head = Vec::with_capacity(HEADER_BYTES);
+                File::open(path)
+                    .map_err(fail)?
+                    .take(HEADER_BYTES as u64)
+                    .read_to_end(&mut head)
+                    .map_err(fail)?;
+                head
+            }
+            Content::Stream { format, .. } => return Ok(format),
+        };
+        let config = read_header(&head).map_err(|error| format!("不是有效的解码器：{error}"))?;
+        Ok(decoder_format(&config))
+    }
+
+    fn write_to(self, out: &mut dyn Write) -> Result<(), String> {
+        let fail = |error: std::io::Error| error.to_string();
+        match self {
+            Content::Bytes(bytes) => out.write_all(&bytes).map_err(fail),
+            Content::File(path) => File::open(&path)
+                .and_then(|mut file| std::io::copy(&mut file, out))
+                .map(drop)
+                .map_err(|error| format!("{}：{error}", path.display())),
+            Content::Stream { write, .. } => write(out),
+        }
+    }
+}
+
+/// 要写的包。
+struct Plan<'a> {
+    /// 包中的文件名 → 内容。
+    files: BTreeMap<String, Content<'a>>,
+    /// (组, 张量名)：从模型目录的权重中原样复制的张量。
+    tensors: BTreeSet<(String, String)>,
+    /// 只在解码器中用到、不另存的张量个数。
+    absorbed: usize,
+    /// (组, 前缀) → 解码器。
+    decoders: BTreeMap<(String, String), Content<'a>>,
 }
 
 /// 生成的模型包。
@@ -420,121 +557,155 @@ pub fn pack<T>(
     if !directory.is_dir() {
         return Err(format!("{} 不是模型目录", directory.display()));
     }
-    if kind.is_empty() {
-        return Err("模型包的种类不能为空".into());
-    }
     let recorder = Arc::new(Recorder::default());
     let source = Source::recording(directory, Arc::clone(&recorder));
     drop(load(&source)?);
     drop(source);
-    write(directory, output, kind, &recorder)
+    let recorder = Arc::try_unwrap(recorder)
+        .map_err(|_| "加载的模型仍在使用权重，无法生成模型包".to_string())?;
+    write(Some(directory), output, kind, recorder.into_plan())
 }
 
-enum Item {
-    File(PathBuf),
-    Tensor(String, String),
-    Decoder(Vec<u8>),
-}
-
-fn write(
-    directory: &Path,
+/// 由已有的内容组装模型包：`files` 为（包中的文件名，内容），`decoders` 为（组名，前缀，
+/// `.nncossllm` 编码的解码器），格式取自解码器的头部。例如把训练出的解码器与分词器装成对话
+/// 模型的包，或者改写包中的解码器后另存。
+pub fn assemble<'a>(
     output: &Path,
     kind: &str,
-    recorder: &Recorder,
+    files: Vec<(String, Content<'a>)>,
+    decoders: Vec<(String, String, Content<'a>)>,
 ) -> Result<Packed, String> {
-    let files: Vec<String> = lock(&recorder.files).iter().cloned().collect();
-    let tensors = lock(&recorder.tensors).clone();
-    let decoders = std::mem::take(&mut *lock(&recorder.decoders));
-    let plain = Source::open(directory)?;
-    let mut groups: BTreeMap<String, Pending> = BTreeMap::new();
-    let keys: BTreeSet<&String> = tensors
-        .keys()
-        .map(|(key, _)| key)
-        .chain(decoders.keys().map(|(key, _)| key))
-        .collect();
-    for key in keys {
-        let pending = Pending {
-            weights: plain.weights(key)?,
-            tensors: BTreeMap::new(),
-            decoders: BTreeMap::new(),
-        };
-        groups.insert(key.clone(), pending);
+    let mut plan = Plan {
+        files: BTreeMap::new(),
+        tensors: BTreeSet::new(),
+        absorbed: 0,
+        decoders: BTreeMap::new(),
+    };
+    for (name, content) in files {
+        check_name(&name)?;
+        plan.files.insert(name, content);
+    }
+    for (key, prefix, content) in decoders {
+        check_name(&key)?;
+        plan.decoders.insert((key, prefix), content);
+    }
+    write(None, output, kind, plan)
+}
+
+/// 写出时清单中一组权重的内容。
+#[derive(Default)]
+struct GroupManifest {
+    tensors: BTreeMap<String, Value>,
+    decoders: BTreeMap<String, Value>,
+}
+
+enum Item<'a> {
+    Content(Content<'a>),
+    Tensor(String, String),
+}
+
+/// 数着写出字节数的写入器。
+struct Counted<W> {
+    inner: W,
+    written: u64,
+}
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let count = self.inner.write(bytes)?;
+        self.written += count as u64;
+        Ok(count)
     }
 
-    // 排布：文件、各组的张量、各组的解码器，每项按 64 字节对齐。
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// 排布并写出模型包：文件、各组的张量、各组的解码器，每项按 64 字节对齐。先写到
+/// `<输出>.partial`，成功后改名并重新打开检查；失败时删除未写完的文件。
+fn write(
+    directory: Option<&Path>,
+    output: &Path,
+    kind: &str,
+    plan: Plan,
+) -> Result<Packed, String> {
+    if kind.is_empty() {
+        return Err("模型包的种类不能为空".into());
+    }
+    let plain = directory.map(Source::open).transpose()?;
+    let mut weights: BTreeMap<String, Weights> = BTreeMap::new();
+    for (key, _) in &plan.tensors {
+        if !weights.contains_key(key) {
+            let plain = plain.as_ref().ok_or("只有从模型目录生成时才能保存张量")?;
+            weights.insert(key.clone(), plain.weights(key)?);
+        }
+    }
+
     let mut offset = 0u64;
     let mut place = |length: u64| {
         let at = align(offset);
         offset = at + length;
         at
     };
-    let mut items: Vec<(u64, Item)> = Vec::new();
     let mut summary = Packed {
         path: output.to_path_buf(),
         bytes: 0,
-        files: files.len(),
-        tensors: 0,
+        files: plan.files.len(),
+        tensors: plan.tensors.len(),
         tensor_bytes: 0,
-        decoders: decoders.len(),
+        decoders: plan.decoders.len(),
         decoder_bytes: 0,
-        absorbed: 0,
+        absorbed: plan.absorbed,
     };
-    let mut file_entries = BTreeMap::new();
-    for name in &files {
-        let path = directory.join(name);
-        let length = std::fs::metadata(&path)
-            .map_err(|error| format!("{}：{error}", path.display()))?
-            .len();
+    let mut items: Vec<(u64, Item)> = Vec::new();
+    let mut files = BTreeMap::new();
+    // 键按字母顺序写，清单与 serde_json 是否保持插入顺序无关。
+    let mut groups: BTreeMap<String, GroupManifest> = BTreeMap::new();
+    for (name, content) in plan.files {
+        let length = content.length()?;
         let at = place(length);
-        // 键按字母顺序写，清单与 serde_json 是否保持插入顺序无关。
-        file_entries.insert(name.clone(), json!({"length": length, "offset": at}));
-        items.push((at, Item::File(path)));
+        files.insert(name, json!({"length": length, "offset": at}));
+        items.push((at, Item::Content(content)));
     }
-    for ((key, name), outside) in &tensors {
-        if !*outside {
-            summary.absorbed += 1;
-            continue;
-        }
-        let group = groups.get_mut(key).expect("每组都已打开");
-        let info = group.weights.info(name)?;
+    for (key, name) in plan.tensors {
+        let info = weights[&key].info(&name)?;
         let at = place(info.bytes as u64);
-        group.tensors.insert(
+        groups.entry(key.clone()).or_default().tensors.insert(
             name.clone(),
             json!({"dtype": info.dtype.name(), "length": info.bytes, "offset": at, "shape": info.shape}),
         );
-        summary.tensors += 1;
         summary.tensor_bytes += info.bytes as u64;
-        items.push((at, Item::Tensor(key.clone(), name.clone())));
+        items.push((at, Item::Tensor(key, name)));
     }
-    for ((key, prefix), (precision, bytes)) in decoders {
-        let group = groups.get_mut(&key).expect("每组都已打开");
-        let at = place(bytes.len() as u64);
-        group.decoders.insert(
+    for ((key, prefix), content) in plan.decoders {
+        let format = content
+            .decoder_format()
+            .map_err(|error| format!("{key} 中的解码器 {prefix}：{error}"))?;
+        let length = content.length()?;
+        let at = place(length);
+        groups.entry(key).or_default().decoders.insert(
             prefix,
-            json!({"length": bytes.len(), "offset": at, "precision": precision_name(precision)}),
+            json!({"length": length, "offset": at, "precision": format}),
         );
-        summary.decoder_bytes += bytes.len() as u64;
-        items.push((at, Item::Decoder(bytes)));
+        summary.decoder_bytes += length;
+        items.push((at, Item::Content(content)));
     }
-    let weights: serde_json::Map<String, Value> = groups
-        .iter()
+    let groups: serde_json::Map<String, Value> = groups
+        .into_iter()
         .map(|(key, group)| {
-            (
-                key.clone(),
-                json!({"decoders": group.decoders, "tensors": group.tensors}),
-            )
+            let GroupManifest { tensors, decoders } = group;
+            (key, json!({"decoders": decoders, "tensors": tensors}))
         })
         .collect();
     let manifest = json!({
-        "files": file_entries,
+        "files": files,
         "format": FORMAT,
         "kind": kind,
         "version": VERSION,
-        "weights": weights,
+        "weights": groups,
     })
     .to_string();
-    let manifest_length =
-        u32::try_from(manifest.len()).map_err(|_| "模型包的清单过长".to_string())?;
 
     if let Some(parent) = output
         .parent()
@@ -544,50 +715,69 @@ fn write(
             .map_err(|error| format!("创建 {} 失败：{error}", parent.display()))?;
     }
     let partial = PathBuf::from(format!("{}.partial", output.display()));
-    let fail = |error: std::io::Error| format!("写入 {} 失败：{error}", partial.display());
-    let mut out = BufWriter::new(File::create(&partial).map_err(fail)?);
-    let mut written = 0u64;
-    let emit = |out: &mut BufWriter<File>, written: &mut u64, bytes: &[u8]| {
-        *written += bytes.len() as u64;
-        out.write_all(bytes).map_err(fail)
-    };
-    emit(&mut out, &mut written, MAGIC)?;
-    emit(&mut out, &mut written, &VERSION.to_le_bytes())?;
-    emit(&mut out, &mut written, &manifest_length.to_le_bytes())?;
-    emit(&mut out, &mut written, manifest.as_bytes())?;
-    let data = align(written);
-    let zeros = [0u8; ALIGN as usize];
-    let padding = (data - written) as usize;
-    emit(&mut out, &mut written, &zeros[..padding])?;
-    for (at, item) in items {
-        let padding = (data + at - written) as usize;
-        emit(&mut out, &mut written, &zeros[..padding])?;
-        match item {
-            Item::File(path) => {
-                let bytes =
-                    std::fs::read(&path).map_err(|error| format!("{}：{error}", path.display()))?;
-                emit(&mut out, &mut written, &bytes)?;
-            }
-            Item::Tensor(key, name) => {
-                let (_, bytes) = groups[&key].weights.raw(&name)?;
-                emit(&mut out, &mut written, &bytes)?;
-            }
-            Item::Decoder(bytes) => emit(&mut out, &mut written, &bytes)?,
-        }
+    let result = write_items(&partial, &manifest, items, &weights).and_then(|bytes| {
+        std::fs::rename(&partial, output)
+            .map_err(|error| format!("写入 {} 失败：{error}", output.display()))?;
+        Ok(bytes)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
     }
-    out.flush()
-        .map_err(|error| format!("写入 {} 失败：{error}", partial.display()))?;
-    drop(out);
-    summary.bytes = written;
-    std::fs::rename(&partial, output)
-        .map_err(|error| format!("写入 {} 失败：{error}", output.display()))?;
-    // 立即读回清单，确认能打开。
+    summary.bytes = result?;
     Package::open(output)?;
     Ok(summary)
 }
 
+fn write_items(
+    partial: &Path,
+    manifest: &str,
+    items: Vec<(u64, Item)>,
+    weights: &BTreeMap<String, Weights>,
+) -> Result<u64, String> {
+    let fail = |error: std::io::Error| format!("写入 {} 失败：{error}", partial.display());
+    let manifest_length = u32::try_from(manifest.len()).map_err(|_| "模型包的清单过长")?;
+    let file = File::create(partial).map_err(fail)?;
+    let mut out = Counted {
+        inner: BufWriter::with_capacity(CHUNK, file),
+        written: 0,
+    };
+    let zeros = [0u8; ALIGN as usize];
+    let pad = |out: &mut Counted<BufWriter<File>>, to: u64| {
+        out.write_all(&zeros[..(to - out.written) as usize])
+            .map_err(fail)
+    };
+    out.write_all(MAGIC).map_err(fail)?;
+    out.write_all(&VERSION.to_le_bytes()).map_err(fail)?;
+    out.write_all(&manifest_length.to_le_bytes())
+        .map_err(fail)?;
+    out.write_all(manifest.as_bytes()).map_err(fail)?;
+    let data = align(out.written);
+    pad(&mut out, data)?;
+    for (at, item) in items {
+        pad(&mut out, data + at)?;
+        match item {
+            Item::Tensor(key, name) => {
+                let (_, bytes) = weights[&key].raw(&name)?;
+                out.write_all(&bytes).map_err(fail)?;
+            }
+            Item::Content(content) => {
+                let length = content.length()?;
+                content.write_to(&mut out)?;
+                if out.written != data + at + length {
+                    return Err(format!(
+                        "写入 {} 时内容的长度与预先给出的 {length} 字节不符",
+                        partial.display()
+                    ));
+                }
+            }
+        }
+    }
+    out.flush().map_err(fail)?;
+    Ok(out.written)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::decoder::{DecoderShape, build_causal_lm};
     use nncoss_llm::Session;
@@ -598,7 +788,7 @@ mod tests {
 
     /// 一个很小的 Qwen3 结构的 Hugging Face 目录：解码器（f32）、共享的 lm_head 与一个另外用的
     /// 张量（bf16）。
-    fn model_directory(dir: &Path) {
+    pub(crate) fn model_directory(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("config.json"), CONFIG).unwrap();
         std::fs::write(dir.join("unused.txt"), "不会进包").unwrap();

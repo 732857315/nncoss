@@ -186,7 +186,7 @@ def save_checkpoint(case_name, family, config, directory, torch, transformers):
 
 def quiet_export(checkpoint, output):
     with contextlib.redirect_stdout(io.StringIO()):
-        export_llm.export(checkpoint, output)
+        export_llm.export_decoder(checkpoint, output)
     return output.read_bytes()
 
 

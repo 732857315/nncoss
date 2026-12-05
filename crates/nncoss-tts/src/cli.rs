@@ -7,15 +7,14 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use nncoss_nn::Source;
-use nncoss_nn::package::{precision_from, precision_name};
+use nncoss_nn::package::{parse_precision, precision_name};
 
 use crate::{
     KIND, Player, Sampling, TalkerConfig, TtsModel, Voice, WritePrecision, find_model, text,
     write_wav,
 };
 
-/// 默认查找模型的目录。
-pub const MODEL_ROOT: &str = "model";
+pub use nncoss_nn::MODEL_ROOT;
 
 pub const USAGE: &str = "\
 用法: nncoss tts [选项] [文本]
@@ -114,13 +113,7 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
         match argument.as_str() {
             "-h" | "--help" => return Ok(None),
             "--model" => args.model = Some(PathBuf::from(value()?)),
-            "--precision" => {
-                let name = value()?;
-                args.precision = Some(
-                    precision_from(&name)
-                        .ok_or_else(|| format!("--precision 只接受 int8 或 f32，不是“{name}”"))?,
-                );
-            }
+            "--precision" => args.precision = Some(parse_precision(&value()?)?),
             "--speaker" => args.voice.speaker = value()?,
             "--language" => args.voice.language = value()?,
             "--list" => args.list = true,
@@ -162,23 +155,15 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
 
 /// 模型：给出的路径（模型包或目录）、`model/<名字>`，或者 model/ 下找到的 TTS 模型。
 pub fn resolve_model(query: Option<&Path>) -> Result<PathBuf, String> {
-    match query {
-        Some(path) if path.exists() => Ok(path.to_path_buf()),
-        Some(path) => {
-            let under = Path::new(MODEL_ROOT).join(path);
-            if under.exists() {
-                Ok(under)
-            } else {
-                Err(format!("找不到模型 {}", path.display()))
-            }
-        }
-        None => find_model(Path::new(MODEL_ROOT)).ok_or_else(|| {
-            format!(
-                "{MODEL_ROOT}/ 下没有 TTS 模型；下载方法见 docs/models.md\
-                 （Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice），或用 --model 指定模型包或目录"
-            )
-        }),
-    }
+    nncoss_nn::resolve_model(
+        query,
+        Path::new(MODEL_ROOT),
+        find_model,
+        &format!(
+            "{MODEL_ROOT}/ 下没有 TTS 模型；下载方法见 docs/models.md\
+             （w732857315/nncoss-Qwen3-TTS-12Hz-0.6B-CustomVoice），或用 --model 指定模型包或目录"
+        ),
+    )
 }
 
 /// 说话人与语言的列表。

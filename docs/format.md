@@ -2,23 +2,25 @@
 
 模型包把一个模型运行所需的全部内容放进一个文件：配置与分词器文件、加载时用到的张量，以及预先转换好的解码器。加载时直接读入解码器，不再逐层转换与量化。
 
-目前语音识别（`nncoss-asr`）与文本转语音（`nncoss-tts`）使用模型包；对话模型仍然使用单个解码器的 `.nncossllm` 文件，见 [models.md](models.md#导出为-nncoss-格式)。两者的关系是：`.nncossllm` 只有一个解码器，`.nncoss` 是整个模型，其中可以有零个或多个 `.nncossllm`。
+nncoss 的所有模型都用模型包：对话模型（种类 `llm`，`nncoss chat`、`tui`、`web`、`train`、`nncoss-know` 与 `nncoss-edit`）、语音识别（`asr`）与文本转语音（`tts`）。解码器在包中按 nncoss-llm 的编码存放（f32、INT8 或 Q4，以前单独作为 `.nncossllm` 文件发布）；这种编码只是包的一部分，不再作为模型文件单独使用。
 
-格式与生成代码都在通用库 `nncoss-nn`（`crates/nncoss-nn/src/package.rs` 与 `source.rs`），不为单个模型特化；模型的 crate 只提供一个调用 `nncoss_nn::pack` 的 `pack` 函数。
+格式与生成代码都在通用库 `nncoss-nn`（`crates/nncoss-nn/src/package.rs`、`source.rs` 与 `llm.rs`），不为单个模型特化；模型的 crate 只提供一个调用 `nncoss_nn::pack` 的 `pack` 函数。辅助脚本用 `tools/nncoss_package.py` 读写对话模型包，写出的文件与 Rust 的逐字节相同。
 
 ## 用法
 
 ```bash
 cargo build --release -p nncoss-cli
+target/release/nncoss pack model/Qwen3-0.6B                           # → model/Qwen3-0.6B-int8.nncoss
 target/release/nncoss pack model/Qwen3-ASR-0.6B                       # → model/Qwen3-ASR-0.6B-int8.nncoss
 target/release/nncoss pack model/Qwen3-TTS-12Hz-0.6B-CustomVoice      # → model/Qwen3-TTS-12Hz-0.6B-CustomVoice-int8.nncoss
-target/release/nncoss models                                          # 列出模型与模型包
+target/release/nncoss pack 旧模型.nncossllm --tokenizer tokenizer.json  # → 旧模型.nncoss
+target/release/nncoss models                                          # 列出模型
 target/release/nncoss asr --model model/Qwen3-ASR-0.6B-int8.nncoss 录音.wav
 ```
 
-- `nncoss pack` 按 `config.json` 的 `model_type` 选择模型：`qwen3_asr` 或 `qwen3_tts`。
-- 默认输出与目录同级的 `<目录名>-<精度>.nncoss`；输出已存在时需要 `--force`。
-- `--precision f32` 写出 f32 的解码器，只用于对拍。
+- 由 Hugging Face 目录生成时，`nncoss pack` 按 `config.json` 的 `model_type` 选择模型：`qwen3`、`qwen3_asr` 或 `qwen3_tts`。默认输出与目录同级的 `<目录名>-<精度>.nncoss`；`--precision f32` 写出 f32 的解码器，只用于对拍。
+- 由单独的解码器文件（以前的 `.nncossllm`，f32、INT8 或 Q4）生成时，解码器原样复制，与 `--tokenizer`（默认同目录的 `tokenizer.json`）一起装成对话模型的包，默认输出同名的 `.nncoss`。Q4 与 Python 导出的模型（`tools/export_llm.py` 等）直接写出模型包，不需要这一步；它只用来转换以前的文件。
+- 输出已存在时需要 `--force`。
 - `--model` 可以给模型包，也可以给目录。`model/` 下的模型包会被自动找到，优先于同一模型的目录；同一模型有多个包时优先 INT8。
 
 在 Rust 中：
@@ -36,19 +38,36 @@ let packed = nncoss_asr::pack(
 let model = AsrModel::load(Path::new("model/Qwen3-ASR-0.6B-int8.nncoss"), None)?;
 ```
 
+对话模型由 `nncoss_nn::llm` 加载与组装：
+
+```rust
+use std::path::Path;
+use nncoss_nn::{Content, Source, llm};
+
+// 模型包或 Hugging Face 的 Qwen3 目录（加载时转成 INT8）。
+let (model, tokenizer) = llm::load(&Source::open(Path::new("model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss"))?, None)?;
+// 把训练或改写得到的解码器与分词器装成包；Content 可以是字节、文件或流式写入（训练输出用它，不另存中间文件）。
+llm::assemble(
+    Content::File("解码器.bin".into()),
+    Content::File("tokenizer.json".into()),
+    vec![("train.json".into(), Content::Bytes(b"{}".to_vec()))],
+    Path::new("model/新模型.nncoss"),
+)?;
+```
+
 ## 内容怎样决定
 
 包的内容不是为每个模型手写的转换规则，而是记录模型正常加载一次时实际读过的内容：
 
 1. `nncoss_nn::pack` 用模型 crate 自己的加载函数加载 Hugging Face 目录。加载代码只通过 `Source` 读取文件与权重，此时 `Source` 记下读过的文件与张量。
-2. 建立解码器时，`build_decoder` 写出的 `.nncossllm` 字节交给记录，不再流式加载。
+2. 建立解码器时，`build_decoder` 写出的解码器字节交给记录，不再流式加载。
 3. 只在建立解码器时读过的张量已经包含在解码器中，不另存。这包括各层权重、嵌入表和输出层。解码器之外也用到的张量照常保存，例如 TTS 的文本嵌入与预测器的输出头。
 4. 没有读过的内容不进包。例如 Qwen3-TTS 的 `speech_tokenizer/model.safetensors` 中，语音编码器部分只在声音克隆时才需要，所以不进包；`README.md` 等文件同样不进包。
 
 加载模型包时走的是同一份加载代码：
 
 - 文件与张量从包中读取，张量仍是原来的 dtype，读取时转成 f32；
-- 遇到解码器时，`build_decoder` 与 `build_causal_lm` 直接读入预先转换好的 `.nncossllm`，每次 8 MB 交给加载器，不在内存中另存整个文件。
+- 遇到解码器时，`build_decoder` 与 `build_causal_lm` 直接读入预先转换好的解码器，每次 8 MB 交给加载器（`ModelLoader` 实现了 `std::io::Write`），不在内存中另存整个文件。
 
 因此新的模型只要它的加载代码经过 `Source`，就能生成模型包，不需要另写转换程序。
 
@@ -96,10 +115,10 @@ let model = AsrModel::load(Path::new("model/Qwen3-ASR-0.6B-int8.nncoss"), None)?
 ```
 
 - `files`：模型中的文件，键是相对路径，用 `/` 分隔，不允许出现 `.`、`..`、空的部分、`\` 或以 `/` 开头，例如 `speech_tokenizer/config.json`。
-- `kind`：模型的种类，由生成它的模型 crate 给出，例如 `asr`、`tts`。加载时用它核对，把 ASR 的包交给 TTS 会报错。
+- `kind`：模型的种类，由生成它的代码给出：`llm`、`asr`、`tts`。加载时用它核对，把 ASR 的包交给 TTS 会报错。对话模型（`llm`）的分词器是 `tokenizer.json`，解码器在 `model.safetensors` 组的 `model` 处，与由 Hugging Face 目录生成时的位置相同；训练出的包另有 `train.json`。
 - `weights`：按原来的 safetensors 文件名分组，例如 `model.safetensors`、`speech_tokenizer/model.safetensors`。分片的模型以未分片的名字作为组名。
   - `tensors`：张量名、`dtype`（`F32`、`F16`、`BF16`）、`shape` 与数据位置，数据与 safetensors 中的原始字节相同。
-  - `decoders`：键是解码器在权重中的前缀，例如 `thinker.model`；`precision` 是 `int8` 或 `f32`，数据是一个完整的 `.nncossllm`。
+  - `decoders`：键是解码器在权重中的前缀，例如 `thinker.model`；`precision` 是解码器的格式 `f32`、`int8` 或 `q4`（取自解码器的头部），数据是 nncoss-llm 编码的完整解码器。
 - 键按字母顺序写出。同一个目录以同样的精度生成，得到的文件逐字节相同。
 
 ## 加载时的检查
@@ -109,6 +128,7 @@ let model = AsrModel::load(Path::new("model/Qwen3-ASR-0.6B-int8.nncoss"), None)?
 - 文件名与组名必须符合上面的相对路径规则，不能指向包外。
 - `kind` 必须与加载它的模型相符。
 - 解码器的精度必须与要求的相同：不指定精度时按包中的；指定了不同的精度会报错，这时请用 Hugging Face 目录，或者另外生成对应精度的包。
+- 对话模型的分词器词表不能大于解码器的词表。
 - 解码器的尺寸必须与模型配置一致，包括 hidden、中间层、层数、头数、KV 头数、head_dim、norm eps、RoPE θ 与词表。
 
 写包时先写到 `<输出>.partial`，写完再改名，然后重新打开检查清单。
@@ -129,7 +149,7 @@ i7-9750H，12 线程，INT8。
 
 两个包的 SHA-256 记在 [models.md](models.md)。
 
-`cargo test -p nncoss-nn` 用一个很小的 Qwen3 结构目录检查以下几项：
+`cargo test -p nncoss-nn` 用一个很小的 Qwen3 结构目录检查以下几项（`tools/test_nncoss_package.py` 另外检查 Python 写出的包与 Rust 的逐字节相同）：
 
 - 生成与读取；
 - f32 与 INT8 的 logits 与从目录加载完全相同；
@@ -138,7 +158,8 @@ i7-9750H，12 线程，INT8。
 - 精度与种类不符时报错；
 - 查找模型包；
 - 两次生成逐字节相同；
-- 截断或改坏的文件报错。
+- 截断或改坏的文件报错；
+- 对话模型包与目录加载出同样的模型与分词器，组装、替换解码器后其余文件不变，别的种类的包不能当作对话模型。
 
 ## 注意
 

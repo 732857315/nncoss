@@ -1,16 +1,15 @@
-//! 工作台：列出本地的模型（只读文件头，不加载权重），按需加载并缓存引擎，供各个界面切换模型。
+//! 工作台：列出本地的对话模型（`.nncoss` 模型包，只读清单与解码器头部，不加载权重），按需
+//! 加载并缓存引擎，供各个界面切换模型。
 
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nncoss_llm::{Config, HEADER_BYTES, read_header};
+use nncoss_llm::Config;
+use nncoss_nn::{llm, match_name, package};
 
-use crate::{Device, Engine, EngineOptions, default_tokenizer};
+use crate::{Device, Engine, EngineOptions};
 
-/// 默认的模型目录（相对于当前目录）。
-pub const MODEL_ROOT: &str = "model";
+pub use nncoss_nn::MODEL_ROOT;
 /// CPU 上同时缓存的引擎个数（正被对话使用的不计）。GPU 上的模型加载后一直留在显存中。
 const CACHED: usize = 2;
 
@@ -22,7 +21,6 @@ pub struct ModelInfo {
     pub path: PathBuf,
     pub config: Config,
     pub bytes: u64,
-    pub tokenizer: PathBuf,
 }
 
 impl ModelInfo {
@@ -76,49 +74,25 @@ impl ModelInfo {
     }
 }
 
-/// 读一个模型文件的头部；不是模型文件时返回 None。
+/// 读一个对话模型包的清单与解码器头部；不是对话模型的模型包时返回 None。
 pub fn inspect(path: &Path) -> Option<ModelInfo> {
-    let mut header = vec![0u8; HEADER_BYTES];
-    let mut file = File::open(path).ok()?;
-    file.read_exact(&mut header).ok()?;
-    let config = read_header(&header).ok()?;
-    let bytes = file.metadata().ok()?.len();
+    let config = llm::inspect(path).ok()?;
+    let bytes = std::fs::metadata(path).ok()?.len();
     let name = path.file_stem()?.to_string_lossy().into_owned();
     Some(ModelInfo {
         name,
         path: path.to_path_buf(),
         config,
         bytes,
-        tokenizer: default_tokenizer(path),
     })
 }
 
-/// 列出 `root` 与其下一层子目录中的 `.nncossllm` 文件，按名字排序。
+/// 列出 `root` 与其下一层子目录中的对话模型包（`.nncoss`，种类为 llm），按名字排序。
 pub fn scan(root: &Path) -> Vec<ModelInfo> {
-    let mut files = Vec::new();
-    let mut directories = vec![root.to_path_buf()];
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                directories.push(entry.path());
-            }
-        }
-    }
-    for directory in directories {
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "nncossllm")
-            {
-                files.push(path);
-            }
-        }
-    }
-    let mut models: Vec<ModelInfo> = files.iter().filter_map(|path| inspect(path)).collect();
+    let mut models: Vec<ModelInfo> = package::find_all(root)
+        .iter()
+        .filter_map(|path| inspect(path))
+        .collect();
     // 重名的加上目录名区分。
     let names: Vec<String> = models.iter().map(|model| model.name.clone()).collect();
     for model in &mut models {
@@ -142,7 +116,7 @@ pub struct Workbench {
 }
 
 impl Workbench {
-    /// `template` 提供设备、GPU 上下文与读取块大小；其中的分词器只用于它指定的模型。
+    /// `template` 提供设备与 GPU 上下文。
     pub fn new(root: impl Into<PathBuf>, template: EngineOptions) -> Self {
         let root = root.into();
         let models = scan(&root);
@@ -169,22 +143,15 @@ impl Workbench {
     /// 按名字、路径或唯一的部分名字（不分大小写）找模型文件。
     pub fn find(&self, query: &str) -> Result<PathBuf, String> {
         let query = query.trim();
-        if Path::new(query).is_file() {
+        if Path::new(query).exists() {
             return Ok(PathBuf::from(query));
         }
-        if let Some(model) = self.models.iter().find(|model| model.name == query) {
-            return Ok(model.path.clone());
-        }
-        let lower = query.to_lowercase();
-        let matches: Vec<&ModelInfo> = self
-            .models
-            .iter()
-            .filter(|model| model.name.to_lowercase().contains(&lower))
-            .collect();
-        match matches.as_slice() {
-            [model] => Ok(model.path.clone()),
-            [] => Err(format!("没有名为“{query}”的模型；/models 查看本地的模型")),
-            many => Err(format!(
+        match match_name(&self.models, |model| model.name.clone(), query) {
+            Ok(model) => Ok(model.path.clone()),
+            Err(many) if many.is_empty() => {
+                Err(format!("没有名为“{query}”的模型；/models 查看本地的模型"))
+            }
+            Err(many) => Err(format!(
                 "“{query}”对应多个模型：{}",
                 many.iter()
                     .map(|model| model.name.as_str())
@@ -217,9 +184,6 @@ impl Workbench {
             return Ok(engine);
         }
         let mut options = self.template.clone();
-        if options.model != path {
-            options.tokenizer = None;
-        }
         options.model = path.to_path_buf();
         let engine = Arc::new(Engine::load(&options)?);
         self.engines

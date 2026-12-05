@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 nncoss-llm = { path = "../nncoss-llm" }
+nncoss-nn = { path = "../nncoss-nn" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }

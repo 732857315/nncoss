@@ -3,10 +3,10 @@ import sys
 import time
 from pathlib import Path
 
-from check_real_llm import ROOT, checked, file_chunks
+import nncoss_package
+from check_real_llm import DEFAULT_MODEL, ROOT, checked
 from check_wasm_llm import NativeTarget, native_library_name, stream_model, with_buffer
 
-DEFAULT_DIR = ROOT / "model" / "Qwen3-0.6B"
 CHAT = "<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n{answer}<|im_end|>\n"
 SAMPLES = (
     CHAT.format(
@@ -81,9 +81,9 @@ SAMPLES = (
 
 def parse_args():
     parser = argparse.ArgumentParser(description="比较 Q4 与 f32 模型在真实文本上的下一 token 分布")
-    parser.add_argument("--reference", type=Path, default=DEFAULT_DIR / "qwen3-0.6b-f32.nncossllm")
-    parser.add_argument("--model", type=Path, default=DEFAULT_DIR / "qwen3-0.6b-q4.nncossllm")
-    parser.add_argument("--tokenizer", type=Path, default=DEFAULT_DIR / "tokenizer.json")
+    parser.add_argument("--reference", type=Path, default=DEFAULT_MODEL, help="f32 模型包")
+    parser.add_argument("--model", type=Path, default=ROOT / "model" / "Qwen3-0.6B" / "qwen3-0.6b-q4.nncoss",
+                        help="Q4 模型包，分词器也取自它")
     parser.add_argument("--native", type=Path, default=ROOT / "target" / "release" / native_library_name())
     parser.add_argument("--chunk-bytes", type=int, default=16 * 1024 * 1024)
     parser.add_argument("--min-top1", type=float, default=0.83, help="top-1 一致率下限")
@@ -94,7 +94,8 @@ def parse_args():
 
 def load(target, path, chunk_bytes):
     started = time.perf_counter()
-    model, status, message = stream_model(target, file_chunks(path, chunk_bytes), path.stat().st_size, chunk_bytes)
+    size = nncoss_package.decoder_span(path)[1]
+    model, status, message = stream_model(target, nncoss_package.decoder_chunks(path, chunk_bytes), size, chunk_bytes)
     if not model:
         raise RuntimeError(f"{path.name} 加载失败（{status}）：{message}")
     print(f"已加载 {path.name}，耗时 {time.perf_counter() - started:.1f}s")
@@ -131,10 +132,10 @@ def main():
     args = parse_args()
     try:
         import numpy as np
-        from tokenizers import Tokenizer
+        import tokenizers  # noqa: F401  read_tokenizer 需要
     except ImportError as error:
         raise SystemExit(f"需要 numpy 与 tokenizers：{error}")
-    tokenizer = Tokenizer.from_file(str(args.tokenizer))
+    tokenizer = nncoss_package.read_tokenizer(args.model)
     target = NativeTarget(args.native)
     reference = load(target, args.reference, args.chunk_bytes)
     model = load(target, args.model, args.chunk_bytes)

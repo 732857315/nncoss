@@ -310,14 +310,7 @@ fn arguments_combine_web_and_chat_options() {
             .collect::<Vec<_>>()
     };
     let options = parse_args(args(&[
-        "--port",
-        "9000",
-        "--mock",
-        "--decode",
-        "4",
-        "--think",
-        "--chunk-bytes",
-        "4096",
+        "--port", "9000", "--mock", "--decode", "4", "--think",
     ]))
     .unwrap()
     .unwrap();
@@ -325,11 +318,10 @@ fn arguments_combine_web_and_chat_options() {
     assert!(options.mock);
     assert_eq!(options.chat.generation.max_new_tokens, 4);
     assert!(options.chat.generation.thinking);
-    assert_eq!(options.chat.engine.chunk_bytes, 4096);
     assert!(parse_args(args(&["--help"])).unwrap().is_none());
     assert!(parse_args(args(&["--port", "x"])).is_err());
     assert!(parse_args(args(&["--prompt", "x"])).is_err());
-    assert!(parse_args(args(&["--chunk-bytes", "0"])).is_err());
+    assert!(parse_args(args(&["--chunk-bytes", "4096"])).is_err());
 }
 
 #[test]
@@ -362,21 +354,23 @@ fn the_model_picker_lists_choices_and_marks_the_current_one() {
     let models = vec![
         ModelChoice {
             name: "甲".into(),
-            path: "model/a.nncossllm".into(),
+            path: "model/a.nncoss".into(),
             summary: "Q4".into(),
         },
         ModelChoice {
             name: "<乙>".into(),
-            path: "model/b.nncossllm".into(),
+            path: "model/b.nncoss".into(),
             summary: "f32".into(),
         },
     ];
-    let head = page::head("甲 · CPU", None, &models, "model/b.nncossllm", false);
+    let head = page::head("甲 · CPU", None, &models, "model/b.nncoss", false);
     assert!(head.contains("action=\"/model\""));
-    assert!(head.contains(
-        "<option value=\"model/b.nncossllm\" title=\"f32\" selected>&lt;乙&gt;</option>"
-    ));
-    assert!(head.contains("<option value=\"model/a.nncossllm\" title=\"Q4\">甲</option>"));
+    assert!(
+        head.contains(
+            "<option value=\"model/b.nncoss\" title=\"f32\" selected>&lt;乙&gt;</option>"
+        )
+    );
+    assert!(head.contains("<option value=\"model/a.nncoss\" title=\"Q4\">甲</option>"));
 }
 
 #[test]

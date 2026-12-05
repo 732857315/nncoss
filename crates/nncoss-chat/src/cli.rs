@@ -114,7 +114,7 @@ fn summary(turn: &Turn) -> String {
 /// 模型列表，当前的模型前加 *。
 pub fn model_table(models: &[ModelInfo], current: Option<&Path>) -> String {
     if models.is_empty() {
-        return format!("{MODEL_ROOT}/ 下没有 .nncossllm 模型（下载与导出见 docs/models.md）");
+        return format!("{MODEL_ROOT}/ 下没有对话模型（.nncoss，下载与生成见 docs/models.md）");
     }
     let width = models
         .iter()

@@ -33,9 +33,9 @@ fn models(arguments: &[String]) -> ExitCode {
         .any(|argument| argument == "-h" || argument == "--help")
     {
         println!(
-            "用法: nncoss models [目录]\n\n列出目录（默认 {MODEL_ROOT}/）与其下一层子目录中的 .nncossllm 模型：\n\
+            "用法: nncoss models [目录]\n\n列出目录（默认 {MODEL_ROOT}/）与其下一层子目录中的对话模型（.nncoss）：\n\
              名字、格式、参数量、大小与可以运行的设备。对话中用 /model <名字> 换模型。\n\
-             之后列出其中的 nncoss 模型包（.nncoss，由 nncoss pack 生成）：种类、精度与大小。"
+             之后列出其他模型（语音识别、语音合成）的模型包：种类、格式与大小。"
         );
         return ExitCode::SUCCESS;
     }

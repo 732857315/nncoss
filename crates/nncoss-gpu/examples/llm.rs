@@ -1,4 +1,4 @@
-//! 在 GPU 上运行 .nncossllm 模型：prefill 与贪心 decode 的速度，可选与 CPU 逐位对拍。
+//! 在 GPU 上运行对话模型包（.nncoss）：prefill 与贪心 decode 的速度，可选与 CPU 逐位对拍。
 //!
 //! 用法：cargo run --release -p nncoss-gpu --example llm -- --model PATH
 //!       [--tokens FILE | --prompt N] [--decode N] [--iterations N] [--compare] [--profile] [--integrated]
@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nncoss_gpu::{Gpu, GpuModel, GpuSession, Precision, Preference};
-use nncoss_llm::{Model, Session};
+use nncoss_llm::Session;
 
 struct Options {
     model: String,
@@ -133,7 +133,8 @@ impl Comparison {
 
 fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
-    let model = Arc::new(Model::from_bytes(&std::fs::read(&options.model)?)?);
+    let source = nncoss_nn::Source::open(std::path::Path::new(&options.model))?;
+    let model = Arc::new(nncoss_nn::llm::load_decoder(&source, None)?);
     let load = started.elapsed().as_secs_f64();
     let mut gpu = Gpu::with_precision(options.preference, options.precision)?;
     if let Some(dot) = options.dot

@@ -823,6 +823,7 @@ dependencies = [
  "nncoss-asr",
  "nncoss-gpu",
  "nncoss-llm",
+ "nncoss-nn",
  "nncoss-tts",
  "ratatui",
  "rustyline",
@@ -850,6 +851,7 @@ name = "nncoss-edit"
 version = "0.1.0"
 dependencies = [
  "nncoss-llm",
+ "nncoss-nn",
  "serde",
  "serde_json",
 ]
@@ -861,6 +863,7 @@ dependencies = [
  "ash",
  "nncoss-gpuc",
  "nncoss-llm",
+ "nncoss-nn",
 ]
 
 [[package]]
@@ -876,6 +879,7 @@ name = "nncoss-knowledge"
 version = "0.1.0"
 dependencies = [
  "nncoss-llm",
+ "nncoss-nn",
  "serde",
  "serde_json",
  "tokenizers",
@@ -884,6 +888,9 @@ dependencies = [
 [[package]]
 name = "nncoss-llm"
 version = "0.1.0"
+dependencies = [
+ "nncoss-nn",
+]
 
 [[package]]
 name = "nncoss-nn"

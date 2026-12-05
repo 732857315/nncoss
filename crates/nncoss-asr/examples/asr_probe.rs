@@ -55,13 +55,7 @@ fn parse() -> Result<Args, String> {
             "--model" => args.model = Some(value()?.into()),
             "--audio" => args.audio = value()?.into(),
             "--out" => args.out = value()?.into(),
-            "--precision" => {
-                let name = value()?;
-                args.precision = Some(
-                    nncoss_nn::package::precision_from(&name)
-                        .ok_or(format!("未知的精度 {name}"))?,
-                )
-            }
+            "--precision" => args.precision = Some(nncoss_nn::package::parse_precision(&value()?)?),
             "--seconds" => args.seconds = Some(value()?.parse().map_err(|_| "--seconds 需要数字")?),
             "--language" => args.language = Some(value()?),
             "--context" => args.context = value()?,

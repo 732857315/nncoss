@@ -5,6 +5,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import nncoss_package
 from check_golden_llm import ABS_TOLERANCE, REL_TOLERANCE
 from check_wasm_llm import (
     OK,
@@ -21,7 +22,8 @@ from check_wasm_llm import (
     stream_model,
 )
 
-DEFAULT_MODEL = ROOT / "model" / "Qwen3-0.6B" / "qwen3-0.6b-f32.nncossllm"
+# `nncoss pack model/Qwen3-0.6B --precision f32` 的默认输出。
+DEFAULT_MODEL = ROOT / "model" / "Qwen3-0.6B-f32.nncoss"
 DEFAULT_PROMPT = [785, 6722, 315, 9625, 374]
 HEADER = struct.Struct("<8s12I2f")
 MODEL_MAGIC = b"NNCSLLM\0"
@@ -33,8 +35,8 @@ ROLLBACK_MARGIN = 2
 
 
 def read_header(path):
-    with path.open("rb") as file:
-        data = file.read(HEADER.size)
+    """对话模型包中解码器的头部。"""
+    data = nncoss_package.decoder_head(path, HEADER.size)
     if len(data) != HEADER.size:
         raise ValueError("模型文件头被截断")
     fields = HEADER.unpack(data)
@@ -52,15 +54,6 @@ def largest_tensor_bytes(header):
     if header["quantized"]:
         return (rows * (4 + (hidden + 31) // 32 * 17) + 3) // 4 * 4
     return rows * hidden * 4
-
-
-def file_chunks(path, chunk_size):
-    with path.open("rb") as file:
-        while True:
-            chunk = file.read(chunk_size)
-            if not chunk:
-                return
-            yield chunk
 
 
 def resident_bytes():
@@ -96,7 +89,7 @@ def check_rollback(target, session, vocab, prompt, position, logits):
 
 
 def run_target(target, path, header, prompt, decode_count, chunk_size):
-    size = path.stat().st_size
+    size = nncoss_package.decoder_span(path)[1]
     vocab = header["vocab"]
     is_wasm = isinstance(target, WasmTarget)
     report = {"name": target.name}
@@ -105,7 +98,7 @@ def run_target(target, path, header, prompt, decode_count, chunk_size):
         report["whole_buffer_error"] = probe_whole_buffer(target, size)
     resident_before = resident_bytes()
     started = time.perf_counter()
-    model, status, message = stream_model(target, file_chunks(path, chunk_size), size, chunk_size)
+    model, status, message = stream_model(target, nncoss_package.decoder_chunks(path, chunk_size), size, chunk_size)
     report["load_seconds"] = time.perf_counter() - started
     expect(model != 0, target, f"分块加载失败（状态码 {status}）：{message}")
     report["resident_delta"] = resident_bytes() - resident_before
@@ -201,7 +194,7 @@ def parse_tokens(text):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="以固定大小分块加载真实 .nncossllm 模型，并对拍原生与 WASM 的 prefill／贪心 decode")
+    parser = argparse.ArgumentParser(description="以固定大小分块加载真实模型（.nncoss）的解码器，并对拍原生与 WASM 的 prefill／贪心 decode")
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("--native", type=Path, default=ROOT / "target" / "release" / native_library_name())
     parser.add_argument("--wasm", type=Path, default=ROOT / "target" / "wasm32-unknown-unknown" / "release" / "nncoss_llm.wasm")
@@ -220,7 +213,7 @@ def main():
     header = read_header(args.model)
     if header["quantized"] and args.hf_model is not None:
         parser.error("Q4 模型不与 f32 Hugging Face 参考直接比较，请分开进行任务质量验收")
-    size = args.model.stat().st_size
+    size = nncoss_package.decoder_span(args.model)[1]
     if any(token < 0 or token >= header["vocab"] for token in args.prompt):
         parser.error("prompt token 超出词表范围")
     print(

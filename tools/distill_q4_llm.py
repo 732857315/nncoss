@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import export_llm
+import nncoss_package
 
 HEADER = struct.Struct("<8s12I2f")
 FLAG_TIED = 1
@@ -21,8 +22,8 @@ def parse_args():
         description="以 f32 原模型为教师，蒸馏 Q4 模型的行 scale、Norm 与 bias；4-bit 权重与组倍率保持不变"
     )
     parser.add_argument("--model", type=Path, required=True, help="原始 Hugging Face 模型目录")
-    parser.add_argument("--input", type=Path, required=True, help="Q4 .nncossllm 文件")
-    parser.add_argument("--output", type=Path, required=True, help="输出的 Q4 .nncossllm 文件")
+    parser.add_argument("--input", type=Path, required=True, help="Q4 的 .nncoss 模型包")
+    parser.add_argument("--output", type=Path, required=True, help="输出的 Q4 .nncoss 模型包（分词器取自输入）")
     parser.add_argument("--calibration", type=Path, nargs="+", required=True, help="训练文本（UTF-8）")
     parser.add_argument("--steps", type=int, default=300)
     parser.add_argument("--length", type=int, default=256, help="每步的 token 数")
@@ -35,12 +36,12 @@ def parse_args():
     return args
 
 
-def layout(path, spec):
-    with path.open("rb") as file:
-        fields = HEADER.unpack(file.read(HEADER.size))
+def layout(data, spec):
+    """Q4 解码器中各个张量的（形状，位置）。"""
+    fields = HEADER.unpack(data[:HEADER.size])
     flags = fields[11]
     if fields[0] != b"NNCSLLM\0" or not flags & FLAG_Q4:
-        raise ValueError("输入不是 Q4 .nncossllm 文件")
+        raise ValueError("输入的解码器不是 Q4")
     expected = (spec["vocab"], spec["hidden"], spec["intermediate"], spec["layers"], spec["heads"], spec["kv_heads"], spec["head_dim"])
     if tuple(fields[3:10]) != expected or bool(flags & FLAG_TIED) != spec["tied"]:
         raise ValueError("Q4 文件与模型目录的结构不一致")
@@ -55,8 +56,8 @@ def layout(path, spec):
             size = shape[0] * 4
         entries[name] = (shape, offset)
         offset += size
-    if offset != path.stat().st_size:
-        raise ValueError("Q4 文件长度与模型结构不一致")
+    if offset != len(data):
+        raise ValueError("Q4 解码器的长度与模型结构不一致")
     return entries
 
 
@@ -157,7 +158,7 @@ def build_student(args, spec, entries, data, np, torch, nn, functional, model_cl
     return model, lookup, scales, others
 
 
-def write(path, data, entries, lookup, np):
+def write(path, data, tokenizer, entries, lookup, np):
     buffer = bytearray(data)
     for name, (shape, offset) in entries.items():
         item = lookup[name]
@@ -166,9 +167,7 @@ def write(path, data, entries, lookup, np):
             raise ValueError(f"蒸馏结果无效：{name}")
         raw = values.tobytes()
         buffer[offset:offset + len(raw)] = raw
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_bytes(bytes(buffer))
-    temporary.replace(path)
+    nncoss_package.write_llm(path, bytes(buffer), tokenizer)
 
 
 def main():
@@ -182,8 +181,8 @@ def main():
     except ImportError as error:
         raise SystemExit(f"需要 numpy、torch 与 transformers：{error}")
     spec = export_llm.parse_config(json.loads((args.model / "config.json").read_text(encoding="utf-8")))
-    entries = layout(args.input, spec)
-    data = args.input.read_bytes()
+    data = nncoss_package.read_decoder(args.input)
+    entries = layout(data, spec)
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     tokenizer = AutoTokenizer.from_pretrained(args.model)
@@ -220,7 +219,7 @@ def main():
         average = loss.item() if average is None else 0.9 * average + 0.1 * loss.item()
         if step % 25 == 0 or step == args.steps - 1:
             print(f"step {step}: KL={loss.item():.4f} 平均={average:.4f} {time.time() - started:.0f}s", flush=True)
-    write(args.output, data, entries, lookup, np)
+    write(args.output, data, nncoss_package.read_file(args.input, nncoss_package.TOKENIZER), entries, lookup, np)
     print(f"已写入 {args.output}", flush=True)
 
 

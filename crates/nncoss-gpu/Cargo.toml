@@ -12,3 +12,4 @@ nncoss-gpuc = { path = "../nncoss-gpuc" }
 
 [dev-dependencies]
 nncoss-llm = { path = "../nncoss-llm", features = ["synthetic"] }
+nncoss-nn = { path = "../nncoss-nn" }

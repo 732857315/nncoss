@@ -1,0 +1,18 @@
+[package]
+name = "nncoss-asr"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "语音识别：Qwen3-ASR 的 Rust 推理，音频编码器由 nncoss-nn 的通用层组成，文本解码器用 nncoss-llm"
+
+[lib]
+name = "nncoss_asr"
+path = "src/lib.rs"
+
+[dependencies]
+nncoss-audio = { path = "../nncoss-audio" }
+nncoss-llm = { path = "../nncoss-llm" }
+nncoss-nn = { path = "../nncoss-nn" }
+rayon = "1"
+serde_json = "1"

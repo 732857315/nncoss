@@ -1,57 +1,60 @@
 # 模型
 
-模型文件不随 Git 仓库分发。已发布的 nncoss 模型与 school-r1 训练数据可从 Hugging Face 直接下载；其余模型在下文记录来源和生成方法，并给出测试机上得到的文件大小和 SHA-256，便于核对。整个 `model/` 目录都不纳入版本库，中间文件写到同样不入库的 `tmp/`。
+模型文件不随 Git 仓库分发。nncoss 的模型都是模型包（`.nncoss`，格式见 [format.md](format.md)）：一个文件装着模型运行所需的全部内容，对话模型的包里有解码器与分词器，语音模型的包里还有其他张量。已发布的模型包与 school-r1 训练数据可从 Hugging Face 直接下载，本机不长期保留；其余模型在下文记录来源和生成方法，并给出测试机上得到的文件大小和 SHA-256，便于核对。整个 `model/` 目录都不纳入版本库，中间文件写到同样不入库的 `tmp/`。
 
-测试机为 Intel Core i7-9750H（6 核 12 线程、16 GiB 内存、macOS），Python 3.11。完整开发依赖见 [tools/knowledge_requirements.txt](../tools/knowledge_requirements.txt)，可用 `python3 -m pip install -r tools/knowledge_requirements.txt` 安装；只运行下面的已发布 Q4 时使用更小的依赖集合。所有命令都从仓库根目录执行。
+测试机为 Intel Core i7-9750H（6 核 12 线程、16 GiB 内存、macOS），Python 3.11。完整开发依赖见 [tools/knowledge_requirements.txt](../tools/knowledge_requirements.txt)，可用 `python3 -m pip install -r tools/knowledge_requirements.txt` 安装；只运行下面的已发布模型时使用更小的依赖集合。所有命令都从仓库根目录执行。
 
 ## 已发布模型与数据集
 
 | 仓库 | 内容 |
 |---|---|
-| [w732857315/nncoss-qwen3-0.6b](https://huggingface.co/w732857315/nncoss-qwen3-0.6b) | Qwen3-0.6B 校准蒸馏 Q4、同权重速度对比用的 Q8_0 与 INT8 模型及其 Q8_0 GGUF、4 个不推荐的权重改写实验模型，以及 `school-r1/` 下与独立 school 仓库重复的存档副本 |
-| [w732857315/nncoss-qwen3-1.7b](https://huggingface.co/w732857315/nncoss-qwen3-1.7b) | Qwen3-1.7B 未校准最小二乘 Q4 |
-| [w732857315/nncoss-mnn-pocket-0.3b](https://huggingface.co/w732857315/nncoss-mnn-pocket-0.3b) | MNN-Pocket-0.3B 的 nncoss Q4、由官方 QAT Q4_1 精确还原的 f32，以及由官方 Q8_0 GGUF 原样转换的 INT8 |
-| [w732857315/nncoss-Qwen3-0.6B-school](https://huggingface.co/w732857315/nncoss-Qwen3-0.6B-school) | school-r1 的 nncoss Q4、f32 safetensors、配置、分词器与模型卡 |
+| [w732857315/nncoss-Qwen3-0.6B](https://huggingface.co/w732857315/nncoss-Qwen3-0.6B) | Qwen3-0.6B 校准蒸馏 Q4、同权重速度对比用的 Q8_0 与 INT8、`nncoss train` 的 LoRA 示例，以及 4 个不推荐的权重改写实验模型 |
+| [w732857315/nncoss-Qwen3-1.7B](https://huggingface.co/w732857315/nncoss-Qwen3-1.7B) | Qwen3-1.7B 未校准最小二乘 Q4 |
+| [w732857315/nncoss-MNN-Pocket-0.3B](https://huggingface.co/w732857315/nncoss-MNN-Pocket-0.3B) | MNN-Pocket-0.3B 的 nncoss Q4、由官方 QAT Q4_1 精确还原的 f32，以及由官方 Q8_0 GGUF 原样转换的 INT8 |
+| [w732857315/nncoss-Qwen3-0.6B-school](https://huggingface.co/w732857315/nncoss-Qwen3-0.6B-school) | school-r1 的 Q4 模型包，以及 f32 safetensors、配置与分词器 |
+| [w732857315/nncoss-Qwen3-ASR-0.6B](https://huggingface.co/w732857315/nncoss-Qwen3-ASR-0.6B) | Qwen3-ASR-0.6B 的模型包，文本解码器为 INT8（见[语音识别模型](#语音识别模型)） |
+| [w732857315/nncoss-Qwen3-TTS-12Hz-0.6B-CustomVoice](https://huggingface.co/w732857315/nncoss-Qwen3-TTS-12Hz-0.6B-CustomVoice) | Qwen3-TTS-12Hz-0.6B-CustomVoice 的模型包，talker 与预测器为 INT8（见[语音合成模型](#语音合成模型)） |
 | [w732857315/nncoss-qwen3-0.6b-school-r1-data](https://huggingface.co/datasets/w732857315/nncoss-qwen3-0.6b-school-r1-data) | 891 条实际训练样本、575 条原始保留轨迹，以及 1,161／427 条训练／留出题库 |
 | [w732857315/nncoss](https://huggingface.co/datasets/w732857315/nncoss)（数据集） | [速度对比](benchmarks.md)的 44 次运行结果（`results.csv`）、各框架基准程序的原始输出与所用提示 |
 | [w732857315/nncoss](https://huggingface.co/w732857315/nncoss)（模型仓库） | 不含权重，只汇总以上模型与数据集的链接 |
 
+以前发布的单个解码器文件（`.nncossllm`）、Qwen3-0.6B 的 Q8_0 GGUF 与 `school-r1/` 下的重复副本已经从这些仓库移除（仓库的提交历史中仍有）。模型包中的解码器与原来的 `.nncossllm` 逐字节相同，下文的表格同时给出整个包与其中解码器的 SHA-256。
+
 以下公开文件来自本文记录的本地实验，未纳入 CI 模型验收；文件大小和 SHA-256 用于核对，不代表相应模型已经通过所有平台与任务测试。
 
-安装推理与下载依赖，并构建原生和 WASM 目标。以下以 `python3` 指向 Python 3.11 为例；在启用 PEP 668 或不允许向环境安装包的系统上，先执行 `python3.11 -m venv tmp/infer-env`，并用 `tmp/infer-env/bin/python` 替代后续命令中的 `python3`：
+安装下载依赖，并构建命令 `nncoss`：
 
 ```bash
-python3 -m pip install huggingface_hub==0.36.2 tokenizers==0.22.2 wasmtime==50.0.1
-cargo build --release
-rustup target add wasm32-unknown-unknown
-cargo build -p nncoss-llm --release --target wasm32-unknown-unknown
+python3 -m pip install huggingface_hub==0.36.2
+cargo build --release -p nncoss-cli
 ```
 
-下载常用模型。四条命令都使用 `allow_patterns`，避免下载实验改写、f32 school 权重、仓库模型卡等不需要或可能覆盖基座模型同名文件的内容：
+下载常用模型。对话模型的命令使用 `allow_patterns`，只下载需要的模型包：
 
 ```bash
-python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-qwen3-0.6b', local_dir='model/Qwen3-0.6B', allow_patterns=['LICENSE', 'tokenizer.json', 'tokenizer_config.json', 'qwen3-0.6b-q4.nncossllm'])"
-python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-Qwen3-0.6B-school', local_dir='model/Qwen3-0.6B-school-r1', allow_patterns=['LICENSE', '*.json', '*q4.nncossllm'])"
-python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-qwen3-1.7b', local_dir='model/Qwen3-1.7B', allow_patterns=['LICENSE', 'tokenizer.json', 'tokenizer_config.json', 'qwen3-1.7b-q4-ls.nncossllm'])"
-python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-mnn-pocket-0.3b', local_dir='model/MNN-Pocket-0.3B-qat', allow_patterns=['LICENSE', 'tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja', 'mnn-pocket-0.3b-qat-*.nncossllm'])"
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-Qwen3-0.6B', local_dir='model/Qwen3-0.6B', allow_patterns=['qwen3-0.6b-q4.nncoss'])"
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-Qwen3-0.6B-school', local_dir='model/Qwen3-0.6B-school-r1', allow_patterns=['*.nncoss'])"
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-Qwen3-1.7B', local_dir='model/Qwen3-1.7B', allow_patterns=['*.nncoss'])"
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-MNN-Pocket-0.3B', local_dir='model/MNN-Pocket-0.3B', allow_patterns=['*q4.nncoss'])"
+python3 -c "from huggingface_hub import hf_hub_download; hf_hub_download('w732857315/nncoss-Qwen3-ASR-0.6B', 'Qwen3-ASR-0.6B-int8.nncoss', local_dir='model')"
+python3 -c "from huggingface_hub import hf_hub_download; hf_hub_download('w732857315/nncoss-Qwen3-TTS-12Hz-0.6B-CustomVoice', 'Qwen3-TTS-12Hz-0.6B-CustomVoice-int8.nncoss', local_dir='model')"
 ```
 
-下载与其他推理框架同权重比较速度所用的文件（见[速度对比](benchmarks.md)），存放位置与下文 [Q8_0 模型](#q8_0-模型与-llamacppncnn-moe-runtime-同一份权重对比用)、[Qwen3-0.6B INT8](#qwen3-06b-int8与-ncnn_llm-同一模型对比用) 两节一致：
+`model/` 与其下一层子目录中的模型都会被自动找到：`nncoss chat` 不给 `--model` 时用 `model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss`，`--model` 也可以写模型名（例如 `qwen3-1.7b-q4-ls`）；`nncoss asr`、`nncoss tts` 与对话中的语音直接找到 `model/` 下的语音模型包。`nncoss models` 列出本地的全部模型。
+
+下载与其他推理框架同权重比较速度所用的模型（见[速度对比](benchmarks.md)），生成方法见下文 [Q8_0 模型](#q8_0-模型与-llamacppncnn-moe-runtime-同一份权重对比用)与 [Qwen3-0.6B INT8](#qwen3-06b-int8与-ncnn_llm-同一模型对比用) 两节：
 
 ```bash
-python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-qwen3-0.6b', local_dir='model/Qwen3-0.6B-GGUF', allow_patterns=['qwen3-0.6b-q8_0.nncossllm', 'qwen3-0.6b-q8_0.gguf'])"
-python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-qwen3-0.6b', local_dir='model/Qwen3-0.6B-ncnn-int8', allow_patterns=['qwen3-0.6b-ncnn-int8.nncossllm'])"
-python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-mnn-pocket-0.3b', local_dir='model/MNN-Pocket-0.3B-GGUF', allow_patterns=['mnn-pocket-0.3b-q8_0.nncossllm'])"
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-Qwen3-0.6B', local_dir='model/Qwen3-0.6B', allow_patterns=['qwen3-0.6b-q8_0.nncoss', 'qwen3-0.6b-ncnn-int8.nncoss'])"
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-MNN-Pocket-0.3B', local_dir='model/MNN-Pocket-0.3B', allow_patterns=['mnn-pocket-0.3b-q8_0.nncoss'])"
 ```
 
-其中三个 `.nncossllm` 文件使用 INT8 权重，nncoss 从 `main` 分支的提交 `a57947d` 起支持；分词器与上一组命令下载到 `model/Qwen3-0.6B`、`model/MNN-Pocket-0.3B-qat` 的相同。
-
-运行 school-r1 Q4；把 `--target native` 改成 `--target wasm` 即使用已构建的 WASM 产物：
+运行 school-r1 Q4，或者用 Python 辅助宿主在原生与 WASM 目标上运行（需要 `tokenizers==0.22.2`，WASM 另需 `wasmtime==50.0.1` 与 `cargo build -p nncoss-llm --release --target wasm32-unknown-unknown`）：
 
 ```bash
-python3 tools/run_qwen3.py --target native \
-  --model model/Qwen3-0.6B-school-r1/qwen3-0.6b-school-r1-q4.nncossllm \
-  --prompt "用一句话介绍 WebAssembly"
+target/release/nncoss chat --model qwen3-0.6b-school-r1-q4 --prompt "用一句话介绍 WebAssembly"
+python3 tools/run_qwen3.py --target wasm \
+  --model model/Qwen3-0.6B-school-r1/qwen3-0.6b-school-r1-q4.nncoss --prompt "用一句话介绍 WebAssembly"
 ```
 
 读取训练数据集：
@@ -79,32 +82,104 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('Qw
 
 测试机使用的 Qwen3-0.6B 权重 `model.safetensors` 的 SHA-256 为 `f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b`。
 
-## 导出为 nncoss 格式
-
-f32 模型直接复制权重，结果是确定的：
+对话命令也可以直接用这些目录（`--model model/Qwen3-0.6B`，加载时转成 INT8）。`nncoss pack` 把目录预先转成模型包；f32 的包是 `tools/check_real_llm.py`、`tools/check_q4_llm.py` 与对话命令在没有 Q4 时默认用的参考模型：
 
 ```bash
-python3 tools/export_llm.py --model model/Qwen3-0.6B --output model/Qwen3-0.6B/qwen3-0.6b-f32.nncossllm
+target/release/nncoss pack model/Qwen3-0.6B                    # → model/Qwen3-0.6B-int8.nncoss
+target/release/nncoss pack model/Qwen3-0.6B --precision f32    # → model/Qwen3-0.6B-f32.nncoss
+```
+
+2026-12-05 在 i7-9750H 上用上面 SHA-256 的权重执行第二条命令，用时 15 s，峰值内存约 4.8 GB。同样的输入写出的包逐字节相同：
+
+| 文件 | 字节数 | SHA-256 | 其中解码器的 SHA-256 |
+|---|---:|---|---|
+| `Qwen3-0.6B-f32.nncoss` | 2,395,623,488 | `3fbc9da9a0abf38cda0c75c45f32919802bc95a09271c28ebb1bec4964f02fb3` | `1738cc3266f38cd84bee2ba9d9638fa0bca1902bbb46693e0871e8b76c97b632` |
+
+包里有 `config.json`、`tokenizer.json` 与解码器（2,384,199,744 字节）。解码器与以前用 `tools/export_llm.py --outtype f32` 导出的 `qwen3-0.6b-f32.nncossllm` 逐字节相同。f32 的包可以随时重新生成，因此不上传 Hugging Face。
+
+## 语音合成模型
+
+`nncoss tts`、对话中的 `/speak` 与网页的朗读（见 README 的[文本转语音](../README.md#文本转语音nncoss-tts)）可以直接读取 Hugging Face 上的模型目录，也可以读取由它生成的 nncoss 模型包，后者加载更快（见 [format.md](format.md)）。放在 `model/` 下时会被自动找到：模型包优先，其次是目录名含 “TTS” 的目录。
+
+| 目录 | 来源 | 许可 |
+|---|---|---|
+| `Qwen3-TTS-12Hz-0.6B-CustomVoice/`（约 2.3 GB） | [Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice) | Apache License 2.0 |
+
+```bash
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice', local_dir='model/Qwen3-TTS-12Hz-0.6B-CustomVoice')"
 ```
 
 | 文件 | 字节数 | SHA-256 |
 |---|---|---|
-| `Qwen3-0.6B/qwen3-0.6b-f32.nncossllm` | 2,384,199,744 | `1738cc3266f38cd84bee2ba9d9638fa0bca1902bbb46693e0871e8b76c97b632` |
+| `model.safetensors`（talker 与多码本预测器，bf16） | 1,811,626,576 | `bc3c7e785eb961179c25450d1acff03f839e0002f2f3a5aeb67b5735c0fa2adb` |
+| `speech_tokenizer/model.safetensors`（声码器） | 682,293,092 | `836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258` |
+
+已发布的模型包可以直接下载（见[已发布模型与数据集](#已发布模型与数据集)），也可以由上面的目录生成（talker 与预测器预先转成 INT8；约 10 s）：
+
+```bash
+target/release/nncoss pack model/Qwen3-TTS-12Hz-0.6B-CustomVoice
+```
+
+| 文件 | 字节数 | SHA-256 |
+|---|---|---|
+| `Qwen3-TTS-12Hz-0.6B-CustomVoice-int8.nncoss` | 1,785,280,832 | `0fa38d9e8546f44eb1d2875db9e69243e5438011201e00d1d73dad54416eac19` |
+
+目前只支持预置说话人的 CustomVoice 模型，且没有实现模型卡中用自然语言指令控制语气（`instruct`）的用法；同系列其他模型的声音克隆与按描述设计声音也还没有实现。
+
+## 语音识别模型
+
+`nncoss asr`、对话中的 `/listen` 与网页的语音输入（见 README 的[语音识别](../README.md#语音识别nncoss-asr)）可以直接读取 Hugging Face 上的模型目录，也可以读取由它生成的 nncoss 模型包，后者加载更快（见 [format.md](format.md)）。放在 `model/` 下时会被自动找到：有几个模型时优先 0.6B，同一模型优先模型包，其次是目录名含 “ASR” 的目录。
+
+| 目录 | 来源 | 许可 |
+|---|---|---|
+| `Qwen3-ASR-0.6B/`（约 1.9 GB） | [Qwen/Qwen3-ASR-0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B)，revision `5eb144179a02acc5e5ba31e748d22b0cf3e303b0` | Apache License 2.0 |
+
+```bash
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen3-ASR-0.6B', revision='5eb144179a02acc5e5ba31e748d22b0cf3e303b0', local_dir='model/Qwen3-ASR-0.6B')"
+```
+
+| 文件 | 字节数 | SHA-256 |
+|---|---|---|
+| `model.safetensors`（音频编码器与文本解码器，bf16） | 1,876,091,704 | `79d6cbd4c98c7bbffe9db2edac07f56cd6637d0d5944b27f6c2b8353840323ea` |
+
+已发布的模型包可以直接下载（见[已发布模型与数据集](#已发布模型与数据集)），也可以由上面的目录生成（文本解码器预先转成 INT8；约 9 s）：
+
+```bash
+target/release/nncoss pack model/Qwen3-ASR-0.6B
+```
+
+| 文件 | 字节数 | SHA-256 |
+|---|---|---|
+| `Qwen3-ASR-0.6B-int8.nncoss` | 1,048,001,152 | `c0dfb3e59b819131ff24496ce264a8e4512ad2829dfdb1b1e2c1ad1f5cf36665` |
+
+同一目录、同样的精度生成的模型包逐字节相同。
+
+目前只验证了 0.6B。同系列的 [Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) 按配置读取尺寸，但没有下载与对拍过；时间戳用的 ForcedAligner 模型没有实现。
+
+## 导出为 nncoss 格式
+
+以下命令都写出对话模型包（`.nncoss`）：Python 脚本先写出解码器，再与分词器（默认取模型目录中的 `tokenizer.json`，可用 `--tokenizer` 指定）装成一个文件，读写模型包的部分在 `tools/nncoss_package.py`，与 Rust 写出的文件逐字节相同。表中“解码器”一列是包中解码器部分的 SHA-256，与以前单独发布的 `.nncossllm` 文件相同；可用下面的命令核对：
+
+```bash
+python3 -c "import sys; sys.path.insert(0, 'tools'); import nncoss_package as p; print(p.decoder_sha256(sys.argv[1]))" model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss
+```
+
+不需要 Q4 时，Qwen3 目录直接用 `nncoss pack`（见[基础模型](#基础模型)），不需要 Python。
 
 Q4 模型先做 GPTQ 校准量化，再蒸馏行 scale、Norm 与 bias。命令与效果见 [README 的校准量化与蒸馏一节](../README.md#校准量化与蒸馏)，在测试机上约需 1 小时：
 
 ```bash
 CAL="tools/calibration/qwen3_chat.txt README.md crates/nncoss-llm/src/session.rs crates/nncoss-llm/src/model.rs tools/export_llm.py crates/nncoss-web/src/lib.rs"
-python3 tools/export_llm.py --model model/Qwen3-0.6B --output tmp/qwen3-0.6b-q4-gptq.nncossllm --outtype q4 --calibration $CAL
-python3 tools/distill_q4_llm.py --model model/Qwen3-0.6B --input tmp/qwen3-0.6b-q4-gptq.nncossllm \
-  --output model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm --steps 300 --calibration $CAL
+python3 tools/export_llm.py --model model/Qwen3-0.6B --output tmp/qwen3-0.6b-q4-gptq.nncoss --outtype q4 --calibration $CAL
+python3 tools/distill_q4_llm.py --model model/Qwen3-0.6B --input tmp/qwen3-0.6b-q4-gptq.nncoss \
+  --output model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss --steps 300 --calibration $CAL
 ```
 
 在 zsh 中 `$CAL` 不会自动按空格拆分，需要直接写出文件列表或改用 bash。
 
-| 文件 | 字节数 | SHA-256 |
-|---|---|---|
-| `Qwen3-0.6B/qwen3-0.6b-q4.nncossllm` | 318,862,912 | `81c66fdfa82eb696172806cb265d5dc98012e435df20cf515f1fd8f9d1bbefba` |
+| 文件 | 字节数 | SHA-256 | 解码器的 SHA-256 |
+|---|---|---|---|
+| `Qwen3-0.6B/qwen3-0.6b-q4.nncoss` | 330,285,824 | `08159f828be04bed53ca105fad5c73f35b6679370724d69043016796c7ba389a` | `81c66fdfa82eb696172806cb265d5dc98012e435df20cf515f1fd8f9d1bbefba` |
 
 蒸馏使用 PyTorch 在 CPU 上训练，不同机器、线程数或库版本得到的 scale 会有微小差异，因此 Q4 文件不保证逐字节一致；可用 `tools/check_q4_llm.py` 检查质量是否达到 README 给出的水平。
 
@@ -113,12 +188,12 @@ python3 tools/distill_q4_llm.py --model model/Qwen3-0.6B --input tmp/qwen3-0.6b-
 1.7B 只做了不经校准的最小二乘 Q4 导出，用时几分钟，结果是确定的：
 
 ```bash
-python3 tools/export_llm.py --model model/Qwen3-1.7B --output model/Qwen3-1.7B/qwen3-1.7b-q4-ls.nncossllm --outtype q4
+python3 tools/export_llm.py --model model/Qwen3-1.7B --output model/Qwen3-1.7B/qwen3-1.7b-q4-ls.nncoss --outtype q4
 ```
 
-| 文件 | 字节数 | SHA-256 |
-|---|---|---|
-| `Qwen3-1.7B/qwen3-1.7b-q4-ls.nncossllm` | 917,386,816 | `7307b7eb14782bd1e422a84cb77ead6dc502063d263e0254ca84bcc92caa0ab8` |
+| 文件 | 字节数 | SHA-256 | 解码器的 SHA-256 |
+|---|---|---|---|
+| `Qwen3-1.7B/qwen3-1.7b-q4-ls.nncoss` | 928,809,728 | `1ff86112c625553f4b4fd51620fe5db015b743707a9ab67eb3c8a08fd60e13e2` | `7307b7eb14782bd1e422a84cb77ead6dc502063d263e0254ca84bcc92caa0ab8` |
 
 GPTQ 校准导出在 16 GiB 内存的测试机上没有完成：第一次进程无报错退出，第二次运行 3 小时 40 分钟后占用约 3.6 GB 交换空间，已手动停止。因此 1.7B 目前没有校准版。在 0.6B 上，不经校准的 Q4 与 f32 的平均 KL 约为校准加蒸馏版本的两倍（0.215 对 0.111）；1.7B 的对应数值没有测过。
 
@@ -132,16 +207,18 @@ curl -L -C - -o model/MNN-Pocket-0.3B-GGUF/MNN-Pocket-0.3B-Instruct-Q4_1.gguf \
 # config.json、分词器文件与 model.safetensors 同样从 taobao-mnn/MNN-Pocket-0.3B 下载到 model/MNN-Pocket-0.3B/
 python3 tools/gguf_to_safetensors.py --gguf model/MNN-Pocket-0.3B-GGUF/MNN-Pocket-0.3B-Instruct-Q4_1.gguf \
   --config model/MNN-Pocket-0.3B --output model/MNN-Pocket-0.3B-qat
-python3 tools/export_llm.py --model model/MNN-Pocket-0.3B-qat --output model/MNN-Pocket-0.3B-qat/mnn-pocket-0.3b-qat-q4.nncossllm --outtype q4
-python3 tools/export_llm.py --model model/MNN-Pocket-0.3B-qat --output model/MNN-Pocket-0.3B-qat/mnn-pocket-0.3b-qat-f32.nncossllm --outtype f32
+python3 tools/export_llm.py --model model/MNN-Pocket-0.3B-qat --output model/MNN-Pocket-0.3B/mnn-pocket-0.3b-qat-q4.nncoss --outtype q4
+python3 tools/export_llm.py --model model/MNN-Pocket-0.3B-qat --output model/MNN-Pocket-0.3B/mnn-pocket-0.3b-qat-f32.nncoss --outtype f32
 ```
 
-| 文件 | 字节数 | SHA-256 |
-|---|---|---|
-| `MNN-Pocket-0.3B-GGUF/MNN-Pocket-0.3B-Instruct-Q4_1.gguf` | 191,896,672 | `a281c127e388b16537fd3f5d31ab32d3f87739e6dc514ac1093c80d9eac8d097` |
-| `MNN-Pocket-0.3B/model.safetensors`（BF16，未在对比中使用） | 723,137,248 | — |
-| `MNN-Pocket-0.3B-qat/mnn-pocket-0.3b-qat-q4.nncossllm` | 162,233,920 | `c10cbd1ad2de3ea5acf7b2730d6fa3f0a9b70f61bf4bf4e3d133a7e7a7661b0e` |
-| `MNN-Pocket-0.3B-qat/mnn-pocket-0.3b-qat-f32.nncossllm` | 1,211,323,968 | `55d1c285954adf016c48da6d4baec1daf53af65ce6a841e77eb7e3732190137e` |
+| 文件 | 字节数 | SHA-256 | 解码器的 SHA-256 |
+|---|---|---|---|
+| `MNN-Pocket-0.3B-GGUF/MNN-Pocket-0.3B-Instruct-Q4_1.gguf` | 191,896,672 | `a281c127e388b16537fd3f5d31ab32d3f87739e6dc514ac1093c80d9eac8d097` | — |
+| `MNN-Pocket-0.3B/model.safetensors`（BF16，未在对比中使用） | 723,137,248 | — | — |
+| `MNN-Pocket-0.3B/mnn-pocket-0.3b-qat-q4.nncoss` | 167,000,704 | `f24c1ba40c132a8d4bd8339db1f6a3d64d8d1a145d063a68938cff5496b6992a` | `c10cbd1ad2de3ea5acf7b2730d6fa3f0a9b70f61bf4bf4e3d133a7e7a7661b0e` |
+| `MNN-Pocket-0.3B/mnn-pocket-0.3b-qat-f32.nncoss` | 1,216,090,752 | `e7ecad03e804791bf37ff8560dc77023d07ea9e50d5b886f3b5f7d82a2204740` | `55d1c285954adf016c48da6d4baec1daf53af65ce6a841e77eb7e3732190137e` |
+
+2026-12-05 用 `tools/export_llm.py` 由 `model/MNN-Pocket-0.3B-qat` 重新导出的 Q4 模型包与上表逐字节相同。
 
 对比方法与结果见[决策记录](decisions.md)。
 
@@ -155,19 +232,21 @@ GGUF 的 Q8_0 每 32 个元素一块、每块一个 f16 系数，`tools/gguf_to_
 ```bash
 python convert_hf_to_gguf.py model/Qwen3-0.6B --outtype bf16 --outfile model/Qwen3-0.6B-GGUF/qwen3-0.6b-bf16.gguf
 llama-quantize model/Qwen3-0.6B-GGUF/qwen3-0.6b-bf16.gguf model/Qwen3-0.6B-GGUF/qwen3-0.6b-q8_0.gguf Q8_0
-python3 tools/gguf_to_nncoss.py model/Qwen3-0.6B-GGUF/qwen3-0.6b-q8_0.gguf model/Qwen3-0.6B-GGUF/qwen3-0.6b-q8_0.nncossllm
-python3 tools/gguf_to_nncoss.py model/MNN-Pocket-0.3B-GGUF/MNN-Pocket-0.3B-Instruct-Q8_0.gguf model/MNN-Pocket-0.3B-GGUF/mnn-pocket-0.3b-q8_0.nncossllm
+python3 tools/gguf_to_nncoss.py model/Qwen3-0.6B-GGUF/qwen3-0.6b-q8_0.gguf model/Qwen3-0.6B/qwen3-0.6b-q8_0.nncoss \
+  --tokenizer model/Qwen3-0.6B/tokenizer.json
+python3 tools/gguf_to_nncoss.py model/MNN-Pocket-0.3B-GGUF/MNN-Pocket-0.3B-Instruct-Q8_0.gguf model/MNN-Pocket-0.3B/mnn-pocket-0.3b-q8_0.nncoss \
+  --tokenizer model/MNN-Pocket-0.3B/tokenizer.json
 ```
 
-两个 GGUF 都另存了与嵌入字节完全相同的 `output.weight`，转换时写成共用 LM Head。
+两个 GGUF 都另存了与嵌入字节完全相同的 `output.weight`，转换时写成共用 LM Head。GGUF 中没有 `tokenizer.json`，分词器取自同一模型的 Hugging Face 目录。
 
-| 文件 | 字节数 | SHA-256 |
-|---|---|---|
-| `Qwen3-0.6B-GGUF/qwen3-0.6b-bf16.gguf` | 1,509,347,264 | `39ad5cb0a0a33c358ad29b637ee96e05ef2450d0b2452810653ef3844e2ace3e` |
-| `Qwen3-0.6B-GGUF/qwen3-0.6b-q8_0.gguf` | 804,753,344 | `0586a13343ed9c8d4539087b325a78670a0c5396598118b5d1a71ee82587d44a` |
-| `Qwen3-0.6B-GGUF/qwen3-0.6b-q8_0.nncossllm` | 670,744,640 | `1f70080dc84d5106e9f02c6347d3ad145d999361fca618f09ad64989d2822c1f` |
-| `MNN-Pocket-0.3B-GGUF/MNN-Pocket-0.3B-Instruct-Q8_0.gguf` | 386,751,520 | `31eb5db92b2e02a80e9e3a9316aa83120cbee98e4f4a22ca19015ba601dbd690` |
-| `MNN-Pocket-0.3B-GGUF/mnn-pocket-0.3b-q8_0.nncossllm` | 340,842,048 | `0260e06c3ad08e095b9f22956c8f4ac41b453467bc46abbe13faced6ea0e85ce` |
+| 文件 | 字节数 | SHA-256 | 解码器的 SHA-256 |
+|---|---|---|---|
+| `Qwen3-0.6B-GGUF/qwen3-0.6b-bf16.gguf` | 1,509,347,264 | `39ad5cb0a0a33c358ad29b637ee96e05ef2450d0b2452810653ef3844e2ace3e` | — |
+| `Qwen3-0.6B-GGUF/qwen3-0.6b-q8_0.gguf` | 804,753,344 | `0586a13343ed9c8d4539087b325a78670a0c5396598118b5d1a71ee82587d44a` | — |
+| `Qwen3-0.6B/qwen3-0.6b-q8_0.nncoss` | 682,167,552 | `8ce3c1e157e17ca2886c0168b306378b88352aec3776ae73e78f57825842b261` | `1f70080dc84d5106e9f02c6347d3ad145d999361fca618f09ad64989d2822c1f` |
+| `MNN-Pocket-0.3B-GGUF/MNN-Pocket-0.3B-Instruct-Q8_0.gguf` | 386,751,520 | `31eb5db92b2e02a80e9e3a9316aa83120cbee98e4f4a22ca19015ba601dbd690` | — |
+| `MNN-Pocket-0.3B/mnn-pocket-0.3b-q8_0.nncoss` | 345,608,832 | `8f336e827aad0d6aac3730aa34898ef383fe8623c4e7b58c1f5d547259ea157a` | `0260e06c3ad08e095b9f22956c8f4ac41b453467bc46abbe13faced6ea0e85ce` |
 
 对比方法与结果见[决策记录](decisions.md)。
 
@@ -181,10 +260,11 @@ ncnn_llm 从这个模型的 `model.json` 读取 RoPE theta，值为 100000；Qwe
 for f in model.json qwen3_decoder.ncnn.param qwen3_decoder.ncnn.bin qwen3_embed_token.ncnn.bin qwen3_proj_out.ncnn.param; do
   curl -L -C - -o model/qwen3_0.6b_int8/$f https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_0.6b_int8/$f
 done
-python3 tools/ncnn_int8_to_nncoss.py model/qwen3_0.6b_int8 model/Qwen3-0.6B-ncnn-int8/qwen3-0.6b-ncnn-int8.nncossllm
+python3 tools/ncnn_int8_to_nncoss.py model/qwen3_0.6b_int8 model/Qwen3-0.6B/qwen3-0.6b-ncnn-int8.nncoss \
+  --tokenizer model/Qwen3-0.6B/tokenizer.json
 ```
 
-转换需要 numpy。脚本解析 ncnn 的 param，按层读取 bin，检查每个矩阵的形状，并要求 bin 恰好读完。
+转换需要 numpy。脚本解析 ncnn 的 param，按层读取 bin，检查每个矩阵的形状，并要求 bin 恰好读完。ncnn 的模型目录中没有 `tokenizer.json`，分词器取自 Qwen3-0.6B 的 Hugging Face 目录。
 
 | 文件 | 字节数 | SHA-256 |
 |---|---|---|
@@ -193,38 +273,40 @@ python3 tools/ncnn_int8_to_nncoss.py model/qwen3_0.6b_int8 model/Qwen3-0.6B-ncnn
 | `qwen3_0.6b_int8/qwen3_decoder.ncnn.bin` | 468,189,184 | `d625e72d8d4bc2d0557e3f96ccc85720e31b44a3cd78b74d01041e5492fd4c54` |
 | `qwen3_0.6b_int8/qwen3_embed_token.ncnn.bin` | 311,164,932 | `297c38d88b9a0196016090f18ac0b84b8975566233bdafc2f610048d8c64cb5b` |
 | `qwen3_0.6b_int8/qwen3_proj_out.ncnn.param` | 179 | `f541d86b9c837bc2718edfacca1ae5e21607f8bf5fdf0f20612386654cb86ca8` |
-| `Qwen3-0.6B-ncnn-int8/qwen3-0.6b-ncnn-int8.nncossllm`（bf16 嵌入，默认） | 779,354,176 | `7b68d137b64f59a6989fb8816f2621d7c60c47fc0d031fd49adf82281a1dbf92` |
-| 同上，`--embeddings f32` | 1,090,519,104 | `70e18ed6e8f9097d4392144ce06e37edf424bb36d4803b6c83d24cf02c00de31` |
+| `Qwen3-0.6B/qwen3-0.6b-ncnn-int8.nncoss`（bf16 嵌入，默认） | 790,777,088 | `683cea0c9de15e97e0010897d6162b4c8612191236af26a20c5e504cdec10877` |
+| 其中的解码器 | 779,354,176 | `7b68d137b64f59a6989fb8816f2621d7c60c47fc0d031fd49adf82281a1dbf92` |
+| `--embeddings f32` 时包中的解码器 | 1,090,519,104 | `70e18ed6e8f9097d4392144ce06e37edf424bb36d4803b6c83d24cf02c00de31` |
 
 对比方法与结果见[决策记录](decisions.md)。
 
 ## 直接改写权重得到的模型
 
-`nncoss-edit` 按改动计划改写 Q4 文件中的行 scale 或删除整层，几秒内完成，结果是确定的。用法见 [README](../README.md#知识库与权重改写实验)。目前保留的改写模型：
+`nncoss-edit` 按改动计划改写 Q4 模型包中解码器的行 scale 或删除整层，分词器原样保留，几秒内完成，结果是确定的。用法见 [README](../README.md#知识库与权重改写实验)。目前保留的改写模型：
 
 ```bash
 cargo build -p nncoss-edit --release
-target/release/nncoss-edit apply --input model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm \
-  --output model/edits/qwen3-0.6b-q4-l1n2997-off.nncossllm \
+target/release/nncoss-edit apply --input model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss \
+  --output model/Qwen3-0.6B/edits/qwen3-0.6b-q4-l1n2997-off.nncoss \
   --edit '{"op": "scale", "target": "mlp", "layer": 1, "index": [2997], "factor": 0.0}'
 ```
 
-| 文件 | 字节数 | SHA-256 |
+| 文件（`model/Qwen3-0.6B/` 下，每个 330,285,824 字节） | SHA-256 | 解码器的 SHA-256 |
 |---|---|---|
-| `edits/qwen3-0.6b-q4-l1n2997-off.nncossllm`（第 1 层 2997 号神经元置零） | 318,862,912 | `51c5a98653a6acb5a5d89aa310aff1d4d7e2fca128b52590021a2ff827f8cd8c` |
-| `edits/qwen3-0.6b-q4-retrieval-gate.nncossllm`（检索门改写，16 个 MLP 神经元） | 318,862,912 | `8533724547a891030df0da9a9563b90d82f50603dd002766146293e13588a45e` |
-| `edits/qwen3-0.6b-q4-gate-repetition.nncossllm`（检索门 + 重复循环改写，另加 8 个 KV 头） | 318,862,912 | `3c45b262024e7d68e00d7abe4767e3ff591df0cd15144c1aaa4b584f0ab33f2e` |
-| `edits/qwen3-0.6b-q4-repetition.nncossllm`（只有重复循环改写的 8 个 KV 头） | 318,862,912 | `677c230fad9ae3eacf9f8e2b99176b99ca35be02636da42add6996ee3586cd1d` |
+| `edits/qwen3-0.6b-q4-l1n2997-off.nncoss`（第 1 层 2997 号神经元置零） | `47e3897b6e0511c47b99902a8dfa01a4cf79e1cf0f4330602c65dee8810d8dcd` | `51c5a98653a6acb5a5d89aa310aff1d4d7e2fca128b52590021a2ff827f8cd8c` |
+| `edits/qwen3-0.6b-q4-retrieval-gate.nncoss`（检索门改写，16 个 MLP 神经元） | `af78e0a8237fd60953e4a74ad4478d2e4da81c175ece123f1ce1b4e82a447747` | `8533724547a891030df0da9a9563b90d82f50603dd002766146293e13588a45e` |
+| `edits/qwen3-0.6b-q4-gate-repetition.nncoss`（检索门 + 重复循环改写，另加 8 个 KV 头） | `3e432dbdfd25bfcadc49a2283a660cc46cfa099974f05c2489431b902e8c3aef` | `3c45b262024e7d68e00d7abe4767e3ff591df0cd15144c1aaa4b584f0ab33f2e` |
+| `edits/qwen3-0.6b-q4-repetition.nncoss`（只有重复循环改写的 8 个 KV 头） | `410f097f3ea79903b76cfc8eaa0a4c9fb7dc32a3dc6b2f1846a8d0c2cc8d5784` | `677c230fad9ae3eacf9f8e2b99176b99ca35be02636da42add6996ee3586cd1d` |
 
 后三个模型的改动计划由 `tools/retrieval_gate.py` 与 `tools/repetition_edit.py` 定位得到（见[实验记录 5.5](brain-experiments.md#55-定位只依据资料作答的部件)），计划原文如下。把它们分别存为 `tmp/retrieval-gate.json` 与 `tmp/repetition.json` 后执行：
 
 ```bash
-target/release/nncoss-edit apply --input model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm \
-  --output model/edits/qwen3-0.6b-q4-retrieval-gate.nncossllm --plan tmp/retrieval-gate.json
-target/release/nncoss-edit apply --input model/edits/qwen3-0.6b-q4-retrieval-gate.nncossllm \
-  --output model/edits/qwen3-0.6b-q4-gate-repetition.nncossllm --plan tmp/repetition.json
-target/release/nncoss-edit apply --input model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm \
-  --output model/edits/qwen3-0.6b-q4-repetition.nncossllm --plan tmp/repetition.json
+E=model/Qwen3-0.6B/edits
+target/release/nncoss-edit apply --input model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss \
+  --output $E/qwen3-0.6b-q4-retrieval-gate.nncoss --plan tmp/retrieval-gate.json
+target/release/nncoss-edit apply --input $E/qwen3-0.6b-q4-retrieval-gate.nncoss \
+  --output $E/qwen3-0.6b-q4-gate-repetition.nncoss --plan tmp/repetition.json
+target/release/nncoss-edit apply --input model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss \
+  --output $E/qwen3-0.6b-q4-repetition.nncoss --plan tmp/repetition.json
 ```
 
 `tmp/retrieval-gate.json`：
@@ -272,9 +354,18 @@ target/release/nncoss-edit apply --input model/Qwen3-0.6B/qwen3-0.6b-q4.nncossll
 
 生成它的是 Python 训练流程。按项目约定，功能代码须用 Rust 实现，所以这套流程已经从当前开发树删除，不再提供一键复现命令；当时的脚本和原始经验数据可以在提交 `aa625fd` 中查看。整理后的[训练数据集](https://huggingface.co/datasets/w732857315/nncoss-qwen3-0.6b-school-r1-data)包含 575 条原始保留轨迹、实际训练的 891 条增强与筛选后样本，以及训练／留出题库；文本、token ID、损失掩码和统计均已公开。
 
-测试机上生成的模型文件如下；仓库还包含模型卡、`LICENSE`、`config.json`、`generation_config.json`、`tokenizer.json` 与 `tokenizer_config.json`：
+测试机上生成的模型文件如下；仓库还包含模型卡、`LICENSE`，以及与 f32 权重配套的 `config.json`、`generation_config.json`、`tokenizer.json` 与 `tokenizer_config.json`：
 
 | 文件 | 字节数 | SHA-256 |
 |---|---|---|
-| `Qwen3-0.6B-school-r1/model.safetensors`（f32 合并权重） | 3,006,565,056 | `9a2414a22822a1b830dd3325517906aad404ae1662b5b91c6c5920d5a037dc66` |
-| `Qwen3-0.6B-school-r1/qwen3-0.6b-school-r1-q4.nncossllm` | 318,862,912 | `f473d21bab9abb58b0337eef72b8152e4b448eb08c51c6de1308976e64411d85` |
+| `Qwen3-0.6B-school-r1/model.safetensors`（f32 合并权重，标准 Hugging Face 格式） | 3,006,565,056 | `9a2414a22822a1b830dd3325517906aad404ae1662b5b91c6c5920d5a037dc66` |
+| `Qwen3-0.6B-school-r1/qwen3-0.6b-school-r1-q4.nncoss` | 330,285,824 | `9d611e0b3311b3a3db384d6deea37de5644c51c2c25887e7c6cddd0a9c8e8cf3` |
+| 其中的解码器 | 318,862,912 | `f473d21bab9abb58b0337eef72b8152e4b448eb08c51c6de1308976e64411d85` |
+
+## 训练示例
+
+`nncoss train` 的 LoRA 示例（命令见 [README 的训练一节](../README.md#训练与微调nncoss-train)）：在 `qwen3-0.6b-q4` 上用 `crates/nncoss-train/examples/identity.jsonl` 训练 40 步（rank 8、学习率 5e-4、种子 42），合并后存为 INT8。包中另有训练记录 `train.json`。
+
+| 文件 | 字节数 | SHA-256 | 解码器的 SHA-256 |
+|---|---|---|---|
+| `Qwen3-0.6B/qwen3-0.6b-q4-lora.nncoss` | 682,177,920 | `a91abd44ca025b0d3e4bc0df72ef69e4f36a01e2dc6bf84008264d31fb14caa9` | `7c68f52264092214c9895dfc411e6a2be8293cf12166deb0acc99f09a380e0d2` |

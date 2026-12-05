@@ -96,7 +96,7 @@
 
 ## 三、基准测评
 
-原模型为本地的 `qwen3-0.6b-q4.nncossllm`，来源见[模型说明](models.md)。表中每格为"第 1 次 → 反馈后"的正确率。
+原模型为 `qwen3-0.6b-q4`（现在发布为模型包 `qwen3-0.6b-q4.nncoss`），来源见[模型说明](models.md)。表中每格为"第 1 次 → 反馈后"的正确率。
 
 | 条件 | 全部 | 选择 | 计算 | 读程序 | 写函数 |
 |---|---|---|---|---|---|
@@ -184,11 +184,11 @@
 - **命令：**
 
   ```bash
-  python3 tools/eval_gaokao.py --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm --tokenizer model/Qwen3-0.6B/tokenizer.json \
+  python3 tools/eval_gaokao.py --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss \
     --label q06-nothink-notool --no-tools
-  python3 tools/eval_gaokao.py --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm --tokenizer model/Qwen3-0.6B/tokenizer.json \
+  python3 tools/eval_gaokao.py --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss \
     --store modelbook/knowledge/store-160 --label q06-nothink-prefetch --prefetch
-  python3 tools/eval_gaokao.py --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncossllm --tokenizer model/Qwen3-0.6B/tokenizer.json \
+  python3 tools/eval_gaokao.py --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss \
     --label q06-nothink-prefetch-empty --prefetch          # 不给 --store：知识库为空
   ```
 
@@ -240,7 +240,7 @@
 
 在“检索结果为空”的提示后强制续写这两段，对二者对数概率之差求各 MLP 神经元与 KV 头缩放系数的梯度。定位题分成两半：一半算梯度，另一半比较候选改动；同时要求不用工具时自身回答的概率基本不变。选出的改动交给 `nncoss-edit` 执行，先在定位题上检验，再到测验题上确认。
 
-选中的改动只动 16 个 MLP 神经元：8 个放大 1.5 倍、8 个减半（`model/edits/qwen3-0.6b-q4-retrieval-gate.nncossllm`）。在留出的一半定位题上，拒答开头与自身回答开头的对数概率差从 −0.29 升到 0.20，自身回答更可能的题从 0% 升到 67%；不用工具时自身回答的对数概率只降 0.027。
+选中的改动只动 16 个 MLP 神经元：8 个放大 1.5 倍、8 个减半（`qwen3-0.6b-q4-retrieval-gate`，现在发布为 `edits/qwen3-0.6b-q4-retrieval-gate.nncoss`）。在留出的一半定位题上，拒答开头与自身回答开头的对数概率差从 −0.29 升到 0.20，自身回答更可能的题从 0% 升到 67%；不用工具时自身回答的对数概率只降 0.027。
 
 之后用 `tools/repetition_edit.py` 定位让模型陷入重复循环（如把 “E．” 写 400 多遍）的部件：在模型自己的回答里把一句话再重复两遍，测量它第三次重复的对数概率。选中 8 个 KV 头（4 个减半、4 个放大 1.5 倍），留出的一半上诱发重复的对数概率从 −0.58 降到 −1.10，真实循环从 −0.20 降到 −0.54，自身回答只降 0.041。叠加在检索门改写之上得到 `qwen3-0.6b-q4-gate-repetition.nncossllm`。
 

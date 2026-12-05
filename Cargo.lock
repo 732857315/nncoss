@@ -796,12 +796,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "nncoss-asr"
+version = "0.1.0"
+dependencies = [
+ "nncoss-audio",
+ "nncoss-llm",
+ "nncoss-nn",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
+name = "nncoss-audio"
+version = "0.1.0"
+dependencies = [
+ "nncoss-nn",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "nncoss-chat"
 version = "0.1.0"
 dependencies = [
  "ctrlc",
+ "nncoss-asr",
  "nncoss-gpu",
  "nncoss-llm",
+ "nncoss-nn",
+ "nncoss-tts",
  "ratatui",
  "rustyline",
  "serde_json",
@@ -815,8 +838,11 @@ dependencies = [
 name = "nncoss-cli"
 version = "0.1.0"
 dependencies = [
+ "nncoss-asr",
  "nncoss-chat",
+ "nncoss-nn",
  "nncoss-train",
+ "nncoss-tts",
  "nncoss-web",
 ]
 
@@ -825,6 +851,7 @@ name = "nncoss-edit"
 version = "0.1.0"
 dependencies = [
  "nncoss-llm",
+ "nncoss-nn",
  "serde",
  "serde_json",
 ]
@@ -836,6 +863,7 @@ dependencies = [
  "ash",
  "nncoss-gpuc",
  "nncoss-llm",
+ "nncoss-nn",
 ]
 
 [[package]]
@@ -851,6 +879,7 @@ name = "nncoss-knowledge"
 version = "0.1.0"
 dependencies = [
  "nncoss-llm",
+ "nncoss-nn",
  "serde",
  "serde_json",
  "tokenizers",
@@ -859,12 +888,14 @@ dependencies = [
 [[package]]
 name = "nncoss-llm"
 version = "0.1.0"
+dependencies = [
+ "nncoss-nn",
+]
 
 [[package]]
-name = "nncoss-train"
+name = "nncoss-nn"
 version = "0.1.0"
 dependencies = [
- "ctrlc",
  "nncoss-llm",
  "rayon",
  "serde_json",
@@ -872,10 +903,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "nncoss-train"
+version = "0.1.0"
+dependencies = [
+ "ctrlc",
+ "nncoss-llm",
+ "nncoss-nn",
+ "rayon",
+ "serde_json",
+ "tokenizers",
+]
+
+[[package]]
+name = "nncoss-tts"
+version = "0.1.0"
+dependencies = [
+ "nncoss-audio",
+ "nncoss-llm",
+ "nncoss-nn",
+]
+
+[[package]]
 name = "nncoss-web"
 version = "0.1.0"
 dependencies = [
+ "nncoss-asr",
+ "nncoss-audio",
  "nncoss-chat",
+ "nncoss-tts",
  "serde_json",
 ]
 

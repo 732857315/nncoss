@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::workbench::Workbench;
+use nncoss_nn::Content;
 
 use nncoss_llm::RopeMode;
 use nncoss_llm::synthetic::{SyntheticSpec, SyntheticWeights};
@@ -61,7 +62,7 @@ const SPEC: SyntheticSpec = SyntheticSpec {
 
 fn engine(device: Device) -> Result<Arc<Engine>, String> {
     let options = EngineOptions {
-        model: PathBuf::from("synthetic.nncossllm"),
+        model: PathBuf::from("synthetic.nncoss"),
         device,
         ..EngineOptions::default()
     };
@@ -282,7 +283,7 @@ fn gpu_conversation_matches_the_cpu() {
 fn switching_models_keeps_the_conversation_and_retry_regenerates() {
     let first = engine(Device::Cpu).unwrap();
     let options = EngineOptions {
-        model: PathBuf::from("other.nncossllm"),
+        model: PathBuf::from("other.nncoss"),
         ..EngineOptions::default()
     };
     let other_spec = SyntheticSpec {
@@ -347,21 +348,28 @@ fn the_workbench_lists_finds_and_caches_models() {
     let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp"))
         .join(format!("test-workbench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
+    let tokenizer = byte_tokenizer().to_string(false).unwrap().into_bytes();
     for (directory, name) in [
         ("Alpha-0.1B", "alpha-f32"),
         ("Alpha-0.1B-int8", "alpha-int8"),
     ] {
-        std::fs::create_dir_all(root.join(directory)).unwrap();
-        std::fs::write(
-            root.join(directory).join(format!("{name}.nncossllm")),
-            SPEC.bytes(),
+        nncoss_nn::llm::assemble(
+            Content::Bytes(SPEC.bytes()),
+            Content::Bytes(tokenizer.clone()),
+            Vec::new(),
+            &root.join(directory).join(format!("{name}.nncoss")),
         )
         .unwrap();
     }
-    byte_tokenizer()
-        .save(root.join("Alpha-0.1B/tokenizer.json"), false)
-        .unwrap();
-    std::fs::write(root.join("not-a-model.nncossllm"), b"nope").unwrap();
+    std::fs::write(root.join("not-a-model.nncoss"), b"nope").unwrap();
+    // 不是对话模型的模型包不列出。
+    nncoss_nn::package::assemble(
+        &root.join("speech.nncoss"),
+        "asr",
+        vec![("config.json".into(), Content::Bytes(b"{}".to_vec()))],
+        Vec::new(),
+    )
+    .unwrap();
     let mut workbench = Workbench::new(&root, EngineOptions::default());
     let names: Vec<&str> = workbench
         .models()
@@ -372,16 +380,11 @@ fn the_workbench_lists_finds_and_caches_models() {
     let model = &workbench.models()[0];
     assert_eq!(model.format(), "f32");
     assert!(model.runs_on_gpu() && model.summary().contains("f32"));
-    // 同级目录 Alpha-0.1B 的分词器给 Alpha-0.1B-int8 用。
-    assert_eq!(
-        workbench.models()[1].tokenizer,
-        root.join("Alpha-0.1B/tokenizer.json")
-    );
     assert!(
         workbench
             .find("ALPHA-F")
             .unwrap()
-            .ends_with("alpha-f32.nncossllm")
+            .ends_with("alpha-f32.nncoss")
     );
     assert!(workbench.find("alpha").unwrap_err().contains("多个"));
     assert!(workbench.find("beta").is_err());
@@ -396,7 +399,7 @@ fn the_workbench_lists_finds_and_caches_models() {
 /// 上下文大一些的合成模型（字节级分词器下，工具一节就有几百个 token）。
 fn roomy_engine() -> Arc<Engine> {
     let options = EngineOptions {
-        model: PathBuf::from("synthetic.nncossllm"),
+        model: PathBuf::from("synthetic.nncoss"),
         ..EngineOptions::default()
     };
     let spec = SyntheticSpec {

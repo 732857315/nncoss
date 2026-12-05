@@ -1,0 +1,37 @@
+//! nncoss-nn：各个模型共用的神经网络部件。模型的 crate（`nncoss-tts`、`nncoss-asr` 等）只描述
+//! 部件怎样连接，权重读取、层的计算与解码器的加载都在这里，按张量的形状与配置工作，不针对
+//! 某一个模型。
+//!
+//! - [`source`]：模型的来源，Hugging Face 的模型目录或 nncoss 模型包，配置、分词器与权重都经它读；
+//! - [`package`]：nncoss 模型包（`.nncoss`，nncoss 所有模型的文件格式）的格式、读取与生成；
+//! - [`llm`]：对话模型（decoder-only 语言模型）的模型包：由 HF 目录或解码器加分词器生成，加载；
+//! - [`weights`]：safetensors 文件、Hugging Face 的分片（`*.index.json`）或模型包中的张量，
+//!   [`Scope`] 加前缀；
+//! - [`config`]：读 Hugging Face 的 JSON 配置；
+//! - [`tokenizer`]：由 `tokenizer.json`，或由 `vocab.json` + `merges.txt` 组装字节级 BPE 分词器；
+//! - [`layers`]：线性层、一维／二维／转置卷积（步长、膨胀、填充、分组）、LayerNorm／RMSNorm、
+//!   激活、SnakeBeta、嵌入与码本、多头注意力（RoPE、QK-norm、各种掩码）、MLP、Pre-norm 块、
+//!   正弦位置编码；
+//! - [`decoder`]：把 Llama／Qwen 结构的 HF 解码器逐层转成 nncoss-llm 模型（INT8 或 f32），
+//!   用它的 KV 缓存推理；模型包中是转换好的模型，直接读入；
+//! - [`gemm`]：分块的 f32 矩阵乘（也供 nncoss-train 的训练使用）。
+//!
+//! 激活统一按时间主序存放：一维序列为 `[T][C]`（每个时间步一行），二维特征为 `[H][W][C]`。
+
+pub mod config;
+pub mod decoder;
+pub mod gemm;
+pub mod layers;
+pub mod llm;
+pub mod package;
+pub mod safetensors;
+pub mod source;
+pub mod tensor;
+pub mod tokenizer;
+pub mod weights;
+
+pub use decoder::{DecoderShape, DecoderSpec, Embedding, Head, build_causal_lm, build_decoder};
+pub use nncoss_llm::WritePrecision;
+pub use package::{Content, Package, Packed, pack};
+pub use source::{MODEL_ROOT, Source, find_models, match_name, resolve_model};
+pub use weights::{Scope, Tensor, Weights};

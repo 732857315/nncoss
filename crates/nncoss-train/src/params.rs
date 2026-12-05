@@ -1,8 +1,6 @@
-//! 训练用的参数：模型的全部权重（f32，行主序，与 `.nncossllm` 的张量一一对应）与 LoRA 适配器。
+//! 训练用的参数：模型的全部权重（f32，行主序，与解码器编码中的张量一一对应）与 LoRA 适配器。
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::Write;
 
 use nncoss_llm::export::{F32Layer, WritePrecision, write_model};
 use nncoss_llm::{Config, Model, RopeMode};
@@ -239,7 +237,7 @@ impl Params {
         self.lm_head.as_deref().unwrap_or(&self.embedding)
     }
 
-    /// 写出 `.nncossllm`：f32，或全部矩阵为 INT8（Q8_0）。
+    /// 写出解码器（`.nncossllm` 编码，装进模型包）：f32，或全部矩阵为 INT8（Q8_0）。
     pub fn write(&self, precision: WritePrecision, out: &mut dyn Write) -> std::io::Result<()> {
         let layers: Vec<F32Layer<'_>> = self
             .layers
@@ -270,31 +268,6 @@ impl Params {
             precision,
             out,
         )
-    }
-
-    /// 写到文件（先写临时文件再改名，写到一半失败时不留下坏文件）。
-    pub fn save(&self, path: &Path, precision: WritePrecision) -> Result<(), String> {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("无法创建 {}：{error}", parent.display()))?;
-        }
-        let temporary = path.with_extension("nncossllm.partial");
-        let result = File::create(&temporary)
-            .map_err(|error| error.to_string())
-            .and_then(|file| {
-                let mut writer = BufWriter::with_capacity(1 << 20, file);
-                self.write(precision, &mut writer)
-                    .and_then(|()| writer.flush())
-                    .map_err(|error| error.to_string())
-            })
-            .and_then(|()| std::fs::rename(&temporary, path).map_err(|error| error.to_string()));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result.map_err(|error| format!("无法写入 {}：{error}", path.display()))
     }
 }
 

@@ -1,0 +1,56 @@
+//! 各种层。都按时间主序的激活计算（一维为 `[T][C]`，二维为 `[H][W][C]`），权重从
+//! [`Scope`](crate::Scope) 按相对名字加载，形状取自张量本身，可选的张量（偏置等）自动识别。
+
+mod activation;
+mod attention;
+mod block;
+mod conv;
+mod embedding;
+mod linear;
+mod mlp;
+mod norm;
+mod position;
+
+pub use activation::{Activation, Snake, erf, gelu, silu, sin_squared};
+pub use attention::{Attention, AttentionNames, Mask, Rope, RopeTable};
+pub use block::{Block, BlockConfig, BlockNames};
+pub use conv::{Conv1d, Conv2d, ConvTranspose1d, Padding};
+pub use embedding::Embedding;
+pub use linear::Linear;
+pub use mlp::Mlp;
+pub use norm::{LayerNorm, Norm, NormKind, RmsNorm};
+pub use position::sinusoids;
+
+/// 一次 im2col 或逐行运算的目标大小（f32 个数）：约 1 MB，留在 L2／L3 中。
+const TILE_VALUES: usize = 1 << 18;
+const MIN_TILE_ROWS: usize = 16;
+const MAX_TILE_ROWS: usize = 512;
+
+/// 每块多少行（每行 `width` 个值）。
+fn tile_rows(width: usize) -> usize {
+    (TILE_VALUES / width.max(1)).clamp(MIN_TILE_ROWS, MAX_TILE_ROWS)
+}
+
+/// 测试用的确定性数据：[−1, 1] 内。
+#[cfg(test)]
+pub(crate) fn test_values(count: usize, seed: u32) -> Vec<f32> {
+    (0..count)
+        .map(|index| {
+            let mixed = (index as u32)
+                .wrapping_mul(2_654_435_761)
+                .wrapping_add(seed.wrapping_mul(97));
+            ((mixed >> 8) % 2001) as f32 / 1000.0 - 1.0
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
+    assert_eq!(actual.len(), expected.len(), "长度不同");
+    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            (actual - expected).abs() <= tolerance * (1.0 + expected.abs()),
+            "第 {index} 个：{actual} != {expected}"
+        );
+    }
+}

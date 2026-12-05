@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 publish = false
 autobins = false
-description = "本地对话：命令行、终端界面与共用的对话引擎（CPU 或 GPU，流式输出）"
+description = "本地对话：命令行、终端界面与共用的对话引擎（CPU 或 GPU，流式输出，语音输入与朗读）"
 
 [lib]
 name = "nncoss_chat"
@@ -21,8 +21,11 @@ path = "src/bin/nncoss-tui.rs"
 
 [dependencies]
 ctrlc = "3.4"
+nncoss-asr = { path = "../nncoss-asr" }
 nncoss-gpu = { path = "../nncoss-gpu" }
 nncoss-llm = { path = "../nncoss-llm" }
+nncoss-nn = { path = "../nncoss-nn" }
+nncoss-tts = { path = "../nncoss-tts" }
 ratatui = "0.29"
 rustyline = "17"
 serde_json = { version = "1", features = ["preserve_order"] }

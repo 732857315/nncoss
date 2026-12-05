@@ -35,9 +35,9 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all --check
       - name: Run Clippy
-        run: cargo clippy -p nncoss-llm -p nncoss-web -p nncoss-knowledge -p nncoss-edit -p nncoss-chat -p nncoss-cli -p nncoss-train --all-targets -- -D warnings
+        run: cargo clippy -p nncoss-llm -p nncoss-web -p nncoss-knowledge -p nncoss-edit -p nncoss-chat -p nncoss-cli -p nncoss-nn -p nncoss-audio -p nncoss-train -p nncoss-tts -p nncoss-asr --all-targets -- -D warnings
       - name: Test native runtime
-        run: cargo test -p nncoss-llm && cargo test -p nncoss-llm --release && cargo test -p nncoss-web && cargo test -p nncoss-knowledge && cargo test -p nncoss-edit && cargo test -p nncoss-chat && cargo test -p nncoss-cli && cargo test -p nncoss-train
+        run: cargo test -p nncoss-llm && cargo test -p nncoss-llm --release && cargo test -p nncoss-web && cargo test -p nncoss-knowledge && cargo test -p nncoss-edit && cargo test -p nncoss-chat && cargo test -p nncoss-cli && cargo test -p nncoss-nn && cargo test -p nncoss-audio && cargo test -p nncoss-train && cargo test -p nncoss-tts && cargo test -p nncoss-asr
       - name: Test model exporter validation
         run: python3 -m unittest discover -s tools -p "test_*.py"
       - name: Build native runtime

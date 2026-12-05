@@ -1,13 +1,17 @@
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use nncoss_nn::llm;
 
 use nncoss_edit::{Edit, ModelFile};
 use nncoss_llm::Model;
 
 const USAGE: &str = "用法：
-  nncoss-edit inspect <模型>
-  nncoss-edit apply --input <模型> --output <新模型> (--plan <改动.json> | --edit <JSON>)... [--no-verify]
+  nncoss-edit inspect <模型.nncoss>
+  nncoss-edit apply --input <模型.nncoss> --output <新模型.nncoss> (--plan <改动.json> | --edit <JSON>)... [--no-verify]
+
+改写对话模型包中的解码器，分词器等其余内容原样保留。
 
 改动计划是 JSON 数组，每项形如：
   {\"op\": \"scale\", \"target\": \"mlp\", \"layer\": 1, \"index\": [2997], \"factor\": 0.0}
@@ -20,10 +24,8 @@ index 为空表示该张量的全部行或元素。
   {\"op\": \"drop_sublayer\", \"part\": \"mlp\", \"layers\": [12, 13]}
 part 可选 mlp、attention。";
 
-fn inspect(path: &PathBuf) -> Result<(), String> {
-    let file = ModelFile::parse(
-        fs::read(path).map_err(|error| format!("无法读取 {}: {error}", path.display()))?,
-    )?;
+fn inspect(path: &Path) -> Result<(), String> {
+    let file = ModelFile::parse(llm::decoder_bytes(path)?)?;
     let config = file.config();
     let mut out = std::io::stdout().lock();
     let _ = writeln!(
@@ -88,9 +90,7 @@ fn apply(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     if edits.is_empty() {
         return Err(format!("没有指定任何改动\n\n{USAGE}"));
     }
-    let mut file = ModelFile::parse(
-        fs::read(&input).map_err(|error| format!("无法读取 {}: {error}", input.display()))?,
-    )?;
+    let mut file = ModelFile::parse(llm::decoder_bytes(&input)?)?;
     let mut total = 0;
     for (number, edit) in edits.iter().enumerate() {
         let changed = file
@@ -102,11 +102,7 @@ fn apply(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         Model::from_bytes(file.bytes())
             .map_err(|error| format!("改动后的模型无法加载：{error}"))?;
     }
-    let temporary = output.with_extension("tmp");
-    fs::write(&temporary, file.bytes())
-        .map_err(|error| format!("无法写入 {}: {error}", temporary.display()))?;
-    fs::rename(&temporary, &output)
-        .map_err(|error| format!("无法写入 {}: {error}", output.display()))?;
+    llm::replace_decoder(&input, file.into_bytes(), &output)?;
     println!(
         "已应用 {} 项改动，修改 {total} 个数值，写入 {}",
         edits.len(),

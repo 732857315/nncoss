@@ -1,4 +1,5 @@
-"""把 ncnn_llm 的 INT8 分块量化 Qwen3 模型原样转换为 nncoss 的 INT8 模型（FLAG_INT8_WEIGHTS）。
+"""把 ncnn_llm 的 INT8 分块量化 Qwen3 模型原样转换为 nncoss 的 INT8 对话模型包（.nncoss，FLAG_INT8_WEIGHTS）。
+ncnn_llm 的模型目录中没有 tokenizer.json，分词器用 --tokenizer 给出（Qwen3 Hugging Face 目录中的）。
 
 读取 ncnn_llm 模型目录中的 model.json、qwen3_decoder.ncnn.param/bin 与 qwen3_embed_token.ncnn.bin：
 - 7 个投影矩阵：int8 码逐字节保留，ncnn 的每块 scale（还原值 = 码 / scale）换成 nncoss 的
@@ -8,8 +9,8 @@
   少读一半字节），与 LM Head 共用；--embeddings f32 时展开成 f32（无损，与旧版文件相同）。
 RoPE theta 默认取 model.json 中 ncnn_llm 实际使用的值，可用 --rope-theta 覆盖。
 
-用法：python tools/ncnn_int8_to_nncoss.py MODEL_DIR OUT.nncossllm [--rope-theta 1000000] [--max-context 40960]
-      [--embeddings bf16|f32]
+用法：python tools/ncnn_int8_to_nncoss.py MODEL_DIR OUT.nncoss --tokenizer tokenizer.json [--rope-theta 1000000]
+      [--max-context 40960] [--embeddings bf16|f32]
 """
 
 import argparse
@@ -19,6 +20,8 @@ import sys
 from pathlib import Path
 
 import numpy as np
+
+import nncoss_package
 
 BLOCK_SIZE = 64
 BF16_TAG = 0x01348B83
@@ -108,7 +111,8 @@ def int8_bytes(codes, scales):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("model_dir", type=Path)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("output", type=Path, help="输出的 .nncoss 模型包")
+    parser.add_argument("--tokenizer", type=Path, required=True, help="放进包里的 tokenizer.json")
     parser.add_argument("--rope-theta", type=float)
     parser.add_argument("--max-context", type=int, default=40960)
     parser.add_argument("--embeddings", choices=("bf16", "f32"), default="bf16")
@@ -156,7 +160,7 @@ def main():
     flags = FLAG_TIED | FLAG_QK_NORM | FLAG_INT8
     if args.embeddings == "bf16":
         flags |= FLAG_BF16_EMBEDDINGS
-    with args.output.open("wb") as output:
+    with nncoss_package.decoder_file(args.output, args.tokenizer) as decoder, decoder.open("wb") as output:
         output.write(b"NNCSLLM\0")
         output.write(struct.pack("<12I", 1, 1, vocab, hidden, intermediate, layers, heads, kv_heads,
                                  head_dim, args.max_context, flags, 0))

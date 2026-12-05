@@ -5,6 +5,7 @@ mod cache;
 mod error;
 pub mod export;
 mod math;
+mod matrix;
 mod model;
 mod ops;
 mod pool;
@@ -20,8 +21,10 @@ mod test_utils;
 
 pub use cache::KvPrecision;
 pub use error::Error;
+pub use matrix::Matrix;
 pub use model::{
-    Config, HEADER_BYTES, Model, ModelLoader, RopeMode, TensorLayout, read_header, tensor_layout,
+    Config, F32Layer, HEADER_BYTES, Model, ModelLoader, ModelWriter, RopeMode, TensorLayout,
+    WritePrecision, read_header, tensor_layout,
 };
 pub use sampler::{Sampler, SamplingConfig};
 pub use session::Session;

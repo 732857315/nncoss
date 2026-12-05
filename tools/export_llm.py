@@ -5,6 +5,8 @@ import sys
 from contextlib import ExitStack
 from pathlib import Path
 
+import nncoss_package
+
 FAMILY_FEATURES = {
     "llama": (False, False),
     "qwen2": (True, False),
@@ -23,9 +25,12 @@ REQUIRED_CONFIG_KEYS = (
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="将 Llama/Qwen 风格的 safetensors 权重复制为 nncoss LLM f32 或 Q4 模型")
+    parser = argparse.ArgumentParser(
+        description="将 Llama/Qwen 风格的 safetensors 权重导出为 nncoss 对话模型包（.nncoss），解码器为 f32 或 Q4"
+    )
     parser.add_argument("--model", type=Path, required=True, help="包含 config.json 和 safetensors 的本地模型目录")
-    parser.add_argument("--output", type=Path, required=True, help="输出的 .nncossllm 文件")
+    parser.add_argument("--output", type=Path, required=True, help="输出的 .nncoss 模型包")
+    parser.add_argument("--tokenizer", type=Path, help="放进包里的 tokenizer.json，默认为模型目录中的")
     parser.add_argument("--outtype", choices=("f32", "q4"), default="f32", help="权重编码，默认 f32")
     parser.add_argument(
         "--calibration",
@@ -422,7 +427,8 @@ def validate_tied_head(sources, torch):
         raise ValueError("tie_word_embeddings 为 true，但 lm_head.weight 与 model.embed_tokens.weight 不一致")
 
 
-def export(model_dir, output_path, outtype="f32", calibration=None, calibration_tokens=65536):
+def export_decoder(model_dir, output_path, outtype="f32", calibration=None, calibration_tokens=65536):
+    """只写出解码器（nncoss-llm 的编码）；模型包由 `export` 写出，测试向量直接用解码器。"""
     try:
         import torch
         from safetensors import safe_open
@@ -483,13 +489,20 @@ def export(model_dir, output_path, outtype="f32", calibration=None, calibration_
     )
 
 
+def export(model_dir, output_path, outtype="f32", calibration=None, calibration_tokens=65536, tokenizer=None):
+    """导出对话模型包：解码器与分词器（默认为模型目录中的 tokenizer.json）。"""
+    tokenizer = tokenizer or model_dir / nncoss_package.TOKENIZER
+    with nncoss_package.decoder_file(output_path, tokenizer) as decoder:
+        export_decoder(model_dir, decoder, outtype, calibration, calibration_tokens)
+
+
 def main():
     args = parse_args()
     if args.calibration and args.outtype != "q4":
         raise SystemExit("--calibration 只用于 --outtype q4")
     if args.calibration_tokens <= 0:
         raise SystemExit("--calibration-tokens 需要正整数")
-    export(args.model, args.output, args.outtype, args.calibration, args.calibration_tokens)
+    export(args.model, args.output, args.outtype, args.calibration, args.calibration_tokens, args.tokenizer)
 
 
 if __name__ == "__main__":

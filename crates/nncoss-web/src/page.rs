@@ -5,7 +5,8 @@
 //! - 输入框在文档中排在对话之前（生成时就能看到），用 `order` 显示在底部；
 //! - 生成时先显示原文，结束后输出排好版的 Markdown，再由 `:has()` 隐藏原文；
 //! - 停止按钮只在生成中的页面上显示（结束时页面末尾出现 `#done`）；
-//! - 工具调用是可以展开的一块（生成中展开，历史中收起），在它之前模型说的话照样排版。
+//! - 工具调用是可以展开的一块（生成中展开，历史中收起），在它之前模型说的话照样排版；
+//! - 有语音模型时每个回答下面有一个 `<audio>`，按下播放才合成（见 [`crate::speech`]）。
 
 use nncoss_chat::{Finish, ToolUse, Turn};
 
@@ -60,6 +61,7 @@ body { display: flex; flex-direction: column; background: Canvas; color: CanvasT
 .tool-output { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.85rem; opacity: 0.8;
   max-height: 18rem; overflow-y: auto; }
 .meta { margin: 0; font-size: 0.78rem; opacity: 0.6; }
+.speech { display: block; height: 2rem; width: min(18rem, 100%); }
 .sources { margin: 0.25rem 0 0; padding-left: 1.5rem; font-size: 0.8rem; opacity: 0.8; }
 .sources a { color: inherit; }
 .error { color: #c0392b; }
@@ -77,6 +79,7 @@ blockquote { margin: 0; padding-left: 0.75rem; border-left: 3px solid var(--line
   border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); border-radius: 0.6rem;
   background: Canvas; color: inherit; }
 .think { font-size: 0.85rem; white-space: nowrap; display: flex; gap: 0.25rem; align-items: center; }
+.voice input[type=file] { max-width: 11rem; font-size: 0.75rem; }
 button { padding: 0.55rem 1rem; font: inherit; border-radius: 0.6rem; cursor: pointer;
   border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); background: var(--soft); color: inherit; }
 .send button { background: var(--accent); border-color: var(--accent); color: white; }
@@ -143,7 +146,16 @@ pub fn head(
 
 /// 输入框与按钮。`serial` 防止刷新页面时重复发送；`thinking`、`search`、`tools` 是三个选项的
 /// 当前状态。
-pub fn composer(serial: u64, thinking: bool, search: bool, tools: bool, streaming: bool) -> String {
+/// 输入区。`voice` 为 true 时表单以 multipart/form-data 提交，带一个选择（或录制）语音的文件
+/// 输入，文字可以不填。
+pub fn composer(
+    serial: u64,
+    thinking: bool,
+    search: bool,
+    tools: bool,
+    streaming: bool,
+    voice: bool,
+) -> String {
     let checked = if thinking { " checked" } else { "" };
     let searching = if search { " checked" } else { "" };
     let tooling = if tools { " checked" } else { "" };
@@ -152,12 +164,23 @@ pub fn composer(serial: u64, thinking: bool, search: bool, tools: bool, streamin
     } else {
         ""
     };
+    let (enctype, required, placeholder, upload) = if voice {
+        (
+            " enctype=\"multipart/form-data\"",
+            "",
+            "输入消息或选择语音，按 Enter 发送",
+            "<label class=\"think voice\" title=\"选择或录一段语音，识别成文字后发送（可以同时输入文字）\">\
+             语音<input type=\"file\" name=\"audio\" accept=\"audio/*\"></label>",
+        )
+    } else {
+        ("", " required", "输入消息，按 Enter 发送", "")
+    };
     format!(
         "<footer class=\"composer\">\
-         <form class=\"send\" method=\"post\" action=\"/chat\">\
+         <form class=\"send\" method=\"post\" action=\"/chat\"{enctype}>\
          <input type=\"hidden\" name=\"serial\" value=\"{serial}\">\
-         <input type=\"text\" id=\"prompt\" name=\"prompt\" required autofocus autocomplete=\"off\" \
-         maxlength=\"4096\" placeholder=\"输入消息，按 Enter 发送\" aria-label=\"输入消息\">\
+         <input type=\"text\" id=\"prompt\" name=\"prompt\"{required} autofocus autocomplete=\"off\" \
+         maxlength=\"4096\" placeholder=\"{placeholder}\" aria-label=\"输入消息\">{upload}\
          <label class=\"think\"><input type=\"checkbox\" name=\"think\"{checked}>思考</label>\
          <label class=\"think\"><input type=\"checkbox\" name=\"search\"{searching}>联网</label>\
          <label class=\"think\" title=\"模型可以调用其他模型、联网搜索、打开网页与计算\">\
@@ -234,8 +257,17 @@ fn tool_use(item: &ToolUse) -> String {
     )
 }
 
-/// 已完成的一轮（历史中）：思考过程与工具调用收起。
-pub fn turn(turn: &Turn) -> String {
+/// 回答的语音播放器：按下播放时才请求（合成）；`autoplay` 时页面加载完就开始。
+pub fn audio(source: &str, autoplay: bool) -> String {
+    format!(
+        "<audio class=\"speech\" controls preload=\"none\"{} src=\"{}\" title=\"朗读\"></audio>",
+        if autoplay { " autoplay" } else { "" },
+        escape_html(source)
+    )
+}
+
+/// 已完成的一轮（历史中）：思考过程与工具调用收起。`audio` 为语音播放器（没有时为空）。
+pub fn turn(turn: &Turn, audio: &str) -> String {
     let mut html = user(&turn.user);
     html.push_str("<section class=\"message assistant\"><div class=\"who\">助手</div>");
     for step in &turn.steps {
@@ -254,7 +286,7 @@ pub fn turn(turn: &Turn) -> String {
         html.push_str(&thinking(&turn.thinking));
     }
     html.push_str(&format!(
-        "<div class=\"body\">{}</div>{}<p class=\"meta\">{}</p></section>\n",
+        "<div class=\"body\">{}</div>{}{audio}<p class=\"meta\">{}</p></section>\n",
         render(&turn.reply),
         sources(turn),
         escape_html(&summary(turn))
@@ -408,8 +440,8 @@ impl Streaming {
         html
     }
 
-    /// 结束：排好版的回答、统计与 `#done`。
-    pub fn finish(mut self, turn: &Turn) -> String {
+    /// 结束：排好版的回答、语音播放器（`audio`，没有时为空）、统计与 `#done`。
+    pub fn finish(mut self, turn: &Turn, audio: &str) -> String {
         let mut html = String::new();
         if self.in_tool {
             html.push_str("</div></details>");
@@ -422,7 +454,7 @@ impl Streaming {
             self.in_answer = true;
         }
         html.push_str(&format!(
-            "</div><div class=\"rendered\">{}</div></div>{}<p class=\"meta\">{}</p></section>\n\
+            "</div><div class=\"rendered\">{}</div></div>{}{audio}<p class=\"meta\">{}</p></section>\n\
              <div id=\"done\"></div>\n",
             render(&turn.reply),
             sources(turn),

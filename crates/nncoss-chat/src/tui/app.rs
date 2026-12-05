@@ -6,6 +6,7 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use crate::commands::{self, Command as Slash};
+use crate::speech::Narration;
 use crate::tools::truncate;
 use crate::workbench::ModelInfo;
 use crate::{Finish, GenerationOptions, Turn};
@@ -100,6 +101,10 @@ pub enum State {
         started: Instant,
         tokens: usize,
     },
+    /// 正在识别语音输入（之后进入 Generating）。
+    Listening {
+        started: Instant,
+    },
     /// 模型没有加载成功，只能退出。
     Broken,
 }
@@ -113,6 +118,8 @@ pub struct App {
     pub search: bool,
     /// 模型可以调用工具。
     pub tools: bool,
+    /// 朗读回答（/speak）。
+    pub narration: Narration,
     pub quit: bool,
     description: String,
     /// 当前模型的文件。
@@ -139,7 +146,7 @@ const HELP: &[(&str, &str)] = &[
     ("Alt+Enter / Ctrl+J", "换行"),
     ("↑ / ↓", "在输入中上下移动；首行／末行时翻输入历史"),
     ("PgUp / PgDn", "翻看对话（Shift+↑↓ 逐行）"),
-    ("Esc / Ctrl+C", "停止生成"),
+    ("Esc / Ctrl+C", "停止生成；空闲时 Esc 停止朗读"),
     ("F2", "选模型（换模型后对话接着用）"),
     ("Ctrl+R", "重新生成上一轮的回复"),
     ("Ctrl+L", "清空对话"),
@@ -152,6 +159,7 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+O", "展开／收起思考过程"),
     ("Ctrl+U", "删除光标前的内容"),
     ("Ctrl+C / Ctrl+D", "空闲且输入为空时退出"),
+    ("/speak", "朗读回答（Qwen3-TTS）：/speak on|off|说话人"),
     (
         "/model /ask /tools /save",
         "也可以输入命令（/help 列出全部）；/exit 退出",
@@ -172,6 +180,7 @@ impl App {
             options,
             search: false,
             tools: false,
+            narration: Narration::default(),
             quit: false,
             description: "正在加载模型…".into(),
             model: String::new(),
@@ -190,8 +199,12 @@ impl App {
         }
     }
 
+    /// 正在识别或生成（Esc 与 Ctrl+C 停止）。
     pub fn generating(&self) -> bool {
-        matches!(self.state, State::Generating { .. })
+        matches!(
+            self.state,
+            State::Generating { .. } | State::Listening { .. }
+        )
     }
 
     fn notice(&mut self, text: impl Into<String>) {
@@ -270,6 +283,11 @@ impl App {
                 self.notice(message);
             }
             Event::Notice(text) => self.notice(text),
+            Event::Heard { text, notice } => {
+                self.notice(notice);
+                self.messages.push(Message::new(Role::User, text));
+                self.start_reply();
+            }
             Event::Error(text) => {
                 if self.state == State::Loading {
                     self.state = State::Ready;
@@ -327,6 +345,7 @@ impl App {
                         })
                         .collect();
                 }
+                self.narration.reply(&turn.reply);
             }
             Event::Failed(error) => {
                 self.state = State::Ready;
@@ -451,6 +470,8 @@ impl App {
             KeyCode::Esc => {
                 if self.generating() {
                     self.stop.store(true, Ordering::SeqCst);
+                } else {
+                    self.narration.interrupt();
                 }
             }
             KeyCode::F(1) => self.help = !self.help,
@@ -546,6 +567,7 @@ impl App {
     }
 
     fn start_labelled(&mut self, label: Option<String>) {
+        self.narration.interrupt();
         let mut reply = Message::new(Role::Assistant, "");
         reply.label = label;
         reply.streaming = true;
@@ -564,11 +586,12 @@ impl App {
             "—".into()
         };
         self.notice(format!(
-            "模型：{}\n上下文：{context}\n设置：{} · 联网 {} · 工具 {}",
+            "模型：{}\n上下文：{context}\n设置：{} · 联网 {} · 工具 {} · {}",
             self.description,
             commands::settings(&self.options),
             if self.search { "开" } else { "关" },
-            if self.tools { "开" } else { "关" }
+            if self.tools { "开" } else { "关" },
+            self.narration.status()
         ));
     }
 
@@ -600,6 +623,8 @@ impl App {
             Slash::Save(file) => {
                 let _ = self.commands.send(Command::Save(file));
             }
+            Slash::Speak(setting) => self.speak(setting),
+            Slash::Listen(argument) => self.listen(&argument),
             Slash::Set(None) => self.notice(commands::settings(&self.options)),
             Slash::Set(Some((key, value))) => {
                 match commands::set(&mut self.options, &key, &value) {
@@ -607,6 +632,42 @@ impl App {
                     Err(error) => self.error(error),
                 }
             }
+        }
+    }
+
+    /// `/speak`（以及 `--speak`）：打开、关闭朗读或者换说话人。
+    pub fn speak(&mut self, setting: commands::Speak) {
+        match self.narration.command(setting) {
+            Ok(notice) => self.notice(notice),
+            Err(error) => self.error(error),
+        }
+    }
+
+    /// `/listen <文件>`：后台识别，识别出的话作为这一轮的消息（见 Event::Heard）。
+    fn listen(&mut self, argument: &str) {
+        if self.state != State::Ready {
+            return;
+        }
+        self.narration.interrupt();
+        self.scroll = None;
+        self.state = State::Listening {
+            started: Instant::now(),
+        };
+        let _ = self.commands.send(Command::Listen {
+            path: crate::speech::audio_path(argument),
+            options: self.options,
+            search: self.search,
+        });
+    }
+
+    /// 后台朗读的错误：显示出来。返回是否有新消息。
+    pub fn poll_speech(&mut self) -> bool {
+        match self.narration.take_error() {
+            Some(error) => {
+                self.error(format!("朗读出错：{error}"));
+                true
+            }
+            None => false,
         }
     }
 
@@ -799,6 +860,10 @@ impl App {
                 let name = call.split('(').next().unwrap_or(call);
                 format!("正在调用工具 {name} · Esc 停止")
             }
+            State::Listening { started } => format!(
+                "正在识别语音 {:.0} s · Esc 停止",
+                started.elapsed().as_secs_f64()
+            ),
             State::Generating { started, tokens } => {
                 let seconds = started.elapsed().as_secs_f64();
                 let rate = if seconds > 0.0 {
@@ -810,6 +875,9 @@ impl App {
             }
             State::Ready if self.scroll.is_some() => {
                 "正在翻看之前的对话 · PgDn 回到最新".to_string()
+            }
+            State::Ready if self.narration.is_active() => {
+                "正在朗读 · Esc 停止朗读 · /speak off 关闭朗读".to_string()
             }
             State::Ready => {
                 "Enter 发送 · F2 换模型 · F3 工具 · Ctrl+R 重新生成 · Ctrl+L 清空 · Ctrl+T 思考 · F1 帮助 · Ctrl+C 退出"
@@ -924,7 +992,7 @@ impl App {
             .unwrap_or(0);
         let lines: Vec<Line<'static>> = if self.models.is_empty() {
             vec![Line::from(
-                " model/ 下没有 .nncossllm 模型（见 docs/models.md）",
+                " model/ 下没有对话模型（.nncoss，见 docs/models.md）",
             )]
         } else {
             self.models
@@ -1098,6 +1166,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyEvent;
+    use std::path::PathBuf;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Duration;
 
@@ -1142,6 +1211,39 @@ mod tests {
     }
 
     #[test]
+    fn listening_recognizes_in_the_background_then_starts_a_turn() {
+        let (mut app, inbox) = app();
+        app.handle_event(Event::Loaded {
+            description: "测试模型 · CPU".into(),
+            path: "m.nncoss".into(),
+            used: 0,
+            capacity: 100,
+            models: Vec::new(),
+            tools: false,
+        });
+        typed(&mut app, "/listen '录音 1.wav'");
+        app.handle_key(key(KeyCode::Enter));
+        match inbox.try_recv().unwrap() {
+            Command::Listen { path, .. } => assert_eq!(path, PathBuf::from("录音 1.wav")),
+            _ => panic!("应当交给后台识别"),
+        }
+        assert!(app.generating(), "识别时 Esc 可以停止");
+        assert!(screen(&mut app, 60, 12).contains("正在识别语音"));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.stop.load(Ordering::SeqCst));
+        app.handle_event(Event::Heard {
+            text: "今天天气怎么样".into(),
+            notice: "已识别 录音 1.wav（2.0 s 音频）".into(),
+        });
+        assert!(matches!(app.state, State::Generating { .. }));
+        let shown = screen(&mut app, 60, 16);
+        assert!(shown.contains("今天天气怎么样"), "{shown}");
+        assert!(shown.contains("已识别"), "{shown}");
+        app.handle_event(Event::Failed("已停止".into()));
+        assert_eq!(app.state, State::Ready);
+    }
+
+    #[test]
     fn a_turn_streams_into_the_conversation_and_shows_stats() {
         let (mut app, inbox) = app();
         typed(&mut app, "还没加载");
@@ -1149,7 +1251,7 @@ mod tests {
         assert!(inbox.try_recv().is_err(), "加载完成前不能发送");
         app.handle_event(Event::Loaded {
             description: "测试模型 · CPU".into(),
-            path: "m.nncossllm".into(),
+            path: "m.nncoss".into(),
             used: 0,
             capacity: 100,
             models: Vec::new(),
@@ -1203,7 +1305,7 @@ mod tests {
         let (mut app, inbox) = app();
         app.handle_event(Event::Loaded {
             description: "m".into(),
-            path: "m.nncossllm".into(),
+            path: "m.nncoss".into(),
             used: 0,
             capacity: 10,
             models: Vec::new(),
@@ -1248,10 +1350,9 @@ mod tests {
         .model(nncoss_llm::synthetic::SyntheticWeights::F32);
         ModelInfo {
             name: name.into(),
-            path: format!("model/{name}.nncossllm").into(),
+            path: format!("model/{name}.nncoss").into(),
             config: model.config().clone(),
             bytes: 1 << 20,
-            tokenizer: "tokenizer.json".into(),
         }
     }
 
@@ -1260,7 +1361,7 @@ mod tests {
         let (mut app, inbox) = app();
         app.handle_event(Event::Loaded {
             description: "甲 · CPU".into(),
-            path: "model/甲.nncossllm".into(),
+            path: "model/甲.nncoss".into(),
             used: 0,
             capacity: 10,
             models: vec![model("甲"), model("乙")],
@@ -1272,14 +1373,12 @@ mod tests {
         assert!(picker.contains("● 甲") && picker.contains("乙"), "{picker}");
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Enter));
-        assert!(
-            matches!(inbox.try_recv(), Ok(Command::Switch(path)) if path == "model/乙.nncossllm")
-        );
+        assert!(matches!(inbox.try_recv(), Ok(Command::Switch(path)) if path == "model/乙.nncoss"));
         app.handle_event(Event::Switching("乙".into()));
         assert_eq!(app.state, State::Loading);
         app.handle_event(Event::Switched {
             description: "乙 · CPU".into(),
-            path: "model/乙.nncossllm".into(),
+            path: "model/乙.nncoss".into(),
             used: 0,
             capacity: 10,
             message: "已换成 乙".into(),
@@ -1310,7 +1409,7 @@ mod tests {
         let (mut app, _inbox) = app();
         app.handle_event(Event::Loaded {
             description: "m".into(),
-            path: "m.nncossllm".into(),
+            path: "m.nncoss".into(),
             used: 0,
             capacity: 10,
             models: Vec::new(),
@@ -1335,7 +1434,7 @@ mod tests {
         let (mut app, inbox) = app();
         app.handle_event(Event::Loaded {
             description: "测试模型 · CPU".into(),
-            path: "model/甲.nncossllm".into(),
+            path: "model/甲.nncoss".into(),
             used: 0,
             capacity: 100,
             models: Vec::new(),

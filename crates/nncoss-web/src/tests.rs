@@ -310,14 +310,7 @@ fn arguments_combine_web_and_chat_options() {
             .collect::<Vec<_>>()
     };
     let options = parse_args(args(&[
-        "--port",
-        "9000",
-        "--mock",
-        "--decode",
-        "4",
-        "--think",
-        "--chunk-bytes",
-        "4096",
+        "--port", "9000", "--mock", "--decode", "4", "--think",
     ]))
     .unwrap()
     .unwrap();
@@ -325,11 +318,10 @@ fn arguments_combine_web_and_chat_options() {
     assert!(options.mock);
     assert_eq!(options.chat.generation.max_new_tokens, 4);
     assert!(options.chat.generation.thinking);
-    assert_eq!(options.chat.engine.chunk_bytes, 4096);
     assert!(parse_args(args(&["--help"])).unwrap().is_none());
     assert!(parse_args(args(&["--port", "x"])).is_err());
     assert!(parse_args(args(&["--prompt", "x"])).is_err());
-    assert!(parse_args(args(&["--chunk-bytes", "0"])).is_err());
+    assert!(parse_args(args(&["--chunk-bytes", "4096"])).is_err());
 }
 
 #[test]
@@ -362,21 +354,23 @@ fn the_model_picker_lists_choices_and_marks_the_current_one() {
     let models = vec![
         ModelChoice {
             name: "甲".into(),
-            path: "model/a.nncossllm".into(),
+            path: "model/a.nncoss".into(),
             summary: "Q4".into(),
         },
         ModelChoice {
             name: "<乙>".into(),
-            path: "model/b.nncossllm".into(),
+            path: "model/b.nncoss".into(),
             summary: "f32".into(),
         },
     ];
-    let head = page::head("甲 · CPU", None, &models, "model/b.nncossllm", false);
+    let head = page::head("甲 · CPU", None, &models, "model/b.nncoss", false);
     assert!(head.contains("action=\"/model\""));
-    assert!(head.contains(
-        "<option value=\"model/b.nncossllm\" title=\"f32\" selected>&lt;乙&gt;</option>"
-    ));
-    assert!(head.contains("<option value=\"model/a.nncossllm\" title=\"Q4\">甲</option>"));
+    assert!(
+        head.contains(
+            "<option value=\"model/b.nncoss\" title=\"f32\" selected>&lt;乙&gt;</option>"
+        )
+    );
+    assert!(head.contains("<option value=\"model/a.nncoss\" title=\"Q4\">甲</option>"));
 }
 
 #[test]
@@ -406,7 +400,7 @@ fn search_sources_are_listed_as_safe_links() {
         },
         steps: Vec::new(),
     };
-    let html = page::turn(&turn);
+    let html = page::turn(&turn, "");
     assert!(html.contains(
         "<li><a href=\"https://example.com/a?b=1&amp;c=&quot;2&quot;\" target=\"_blank\" rel=\"noopener noreferrer\">&lt;标题&gt;</a></li>"
     ));
@@ -476,4 +470,187 @@ fn streaming_closes_steps_and_tool_blocks_in_order() {
     assert!(partial.ends_with(
         "</div></details><p class=\"error\">已停止</p></section>\n<div id=\"done\"></div>\n"
     ));
+}
+
+#[test]
+fn replies_get_audio_players_that_fetch_their_own_speech() {
+    let mut app = app();
+    // 没有语音模型：没有播放器，/speech 为 404。
+    let plain = chat(&app, None, "你好");
+    assert!(!plain.body.contains("<audio"));
+    assert_eq!(
+        call(&app, "GET", "/speech?turn=0&key=0", None, "").status,
+        404
+    );
+
+    // 模型目录不存在：页面照样有播放器（第一次播放时才加载），合成时报错。
+    app.speech = Some(Speech::new(
+        std::path::Path::new("model/没有这个模型"),
+        true,
+    ));
+    let streamed = chat(&app, None, "你好");
+    let session = streamed.session().unwrap();
+    let policy = streamed.header("Content-Security-Policy").unwrap();
+    assert!(policy.contains("media-src 'self'"));
+    let start = streamed.body.find("<audio").expect("回答下面有播放器");
+    let tag = &streamed.body[start..start + streamed.body[start..].find('>').unwrap()];
+    assert!(tag.contains("autoplay") && tag.contains("preload=\"none\""));
+    let source = tag
+        .split("src=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .replace("&amp;", "&");
+    assert!(source.starts_with("/speech?turn=0&key="));
+    // 历史中的播放器不自动播放。
+    let page = call(&app, "GET", "/", Some(&session), "");
+    assert!(page.body.contains("<audio") && !page.body.contains("autoplay"));
+
+    let failed = call(&app, "GET", &source, Some(&session), "");
+    assert_eq!(failed.status, 500);
+    assert!(failed.body.contains("朗读失败"));
+    // 别的会话、过期的摘要、不存在的轮次与错误的参数。
+    assert_eq!(call(&app, "GET", &source, None, "").status, 404);
+    assert_eq!(
+        call(&app, "GET", "/speech?turn=0&key=1", Some(&session), "").status,
+        404
+    );
+    assert_eq!(
+        call(&app, "GET", "/speech?turn=9&key=1", Some(&session), "").status,
+        404
+    );
+    assert_eq!(
+        call(&app, "GET", "/speech?turn=x&key=1", Some(&session), "").status,
+        400
+    );
+    assert_eq!(call(&app, "GET", "/speech", Some(&session), "").status, 400);
+    assert_eq!(call(&app, "POST", &source, Some(&session), "").status, 405);
+}
+
+#[test]
+fn audio_responses_honor_byte_ranges() {
+    let wav: Vec<u8> = (0..100).collect();
+    let head = |range: Option<&str>| {
+        let mut out = Vec::new();
+        Response::audio(&wav, range).write(&mut out).unwrap();
+        let split = out
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap();
+        (
+            String::from_utf8(out[..split].to_vec()).unwrap(),
+            out[split + 4..].to_vec(),
+        )
+    };
+    let (full, body) = head(None);
+    assert!(full.starts_with("HTTP/1.1 200") && full.contains("Accept-Ranges: bytes"));
+    assert!(full.contains("Content-Type: audio/wav"));
+    assert_eq!(body, wav);
+    let (part, body) = head(Some("bytes=0-1"));
+    assert!(part.starts_with("HTTP/1.1 206") && part.contains("Content-Range: bytes 0-1/100"));
+    assert_eq!(body, [0, 1]);
+    let (bad, body) = head(Some("bytes=200-"));
+    assert!(bad.starts_with("HTTP/1.1 416") && bad.contains("Content-Range: bytes */100"));
+    assert!(body.is_empty());
+}
+
+/// 带语音的表单（multipart/form-data）。
+fn voice_chat(app: &App, session: Option<&str>, prompt: &str, audio: &[u8]) -> Reply {
+    let boundary = "----nncossBoundary7MA4YWxk";
+    let mut body = Vec::new();
+    let mut text = |name: &str, value: &str| {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    };
+    text("prompt", prompt);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"录音.wav\"\r\n\
+             Content-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(audio);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let mut headers = vec![(
+        "content-type".to_string(),
+        format!("multipart/form-data; boundary={boundary}"),
+    )];
+    if let Some(session) = session {
+        headers.push(("cookie".to_string(), format!("nncoss_sid={session}")));
+    }
+    let request = Request {
+        method: "POST".into(),
+        target: "/chat".into(),
+        headers,
+        body,
+    };
+    let mut out = Vec::new();
+    app.respond(&request, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    Reply {
+        status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+        headers: Vec::new(),
+        body: body.to_string(),
+    }
+}
+
+#[test]
+fn voice_input_uploads_with_the_form_and_reports_failures() {
+    let mut app = app();
+    // 没有识别模型：普通的表单，文字必填，没有文件输入。
+    let page = call(&app, "GET", "/", None, "");
+    assert!(page.body.contains(" required ") && !page.body.contains("type=\"file\""));
+    // 上传了语音也不会悄悄丢掉：提示没有模型，对话不变。
+    let wav = nncoss_audio::wav_bytes(&[0.0; 1600], 16_000);
+    let refused = voice_chat(&app, None, "", &wav);
+    assert!(refused.body.contains("语音识别失败"), "{}", refused.body);
+    assert!(refused.body.contains(page::EMPTY));
+    // multipart 表单里只有文字时照常回答。
+    let typed = voice_chat(&app, None, "你好", b"");
+    assert!(typed.body.contains("MOCK_REPLY:你好"), "{}", typed.body);
+
+    // 有识别模型（目录不存在，上传时才加载）：表单改为 multipart，带文件输入，文字可以不填。
+    app.hearing = Some(Hearing::new(std::path::Path::new("model/没有这个模型")));
+    let page = call(&app, "GET", "/", None, "");
+    assert!(page.body.contains("enctype=\"multipart/form-data\""));
+    assert!(
+        page.body
+            .contains("type=\"file\" name=\"audio\" accept=\"audio/*\"")
+    );
+    assert!(!page.body.contains(" required "));
+    let failed = voice_chat(&app, None, "", &wav);
+    assert_eq!(failed.status, 200);
+    assert!(failed.body.contains("语音识别失败"), "{}", failed.body);
+    // 不是音频的文件。
+    let garbage = voice_chat(&app, None, "", b"RIFF\x04\x00\x00\x00WAVE");
+    assert!(garbage.body.contains("语音识别失败"));
+}
+
+#[test]
+fn only_multipart_chat_forms_may_exceed_the_body_limit() {
+    let request = |target: &str, content_type: &str, length: usize| {
+        format!(
+            "POST {target} HTTP/1.1\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\n\r\n"
+        )
+        .into_bytes()
+    };
+    let big = MAX_BODY + 1;
+    let mut upload = request("/chat", "multipart/form-data; boundary=x", big);
+    upload.extend(std::iter::repeat_n(b'a', big));
+    assert_eq!(read_request(upload.as_slice()).unwrap().body.len(), big);
+    for (target, content_type) in [
+        ("/chat", "application/x-www-form-urlencoded"),
+        ("/model", "multipart/form-data; boundary=x"),
+    ] {
+        let head = request(target, content_type, big);
+        assert_eq!(read_request(head.as_slice()).err().unwrap().0, 413);
+    }
+    let head = request("/chat", "multipart/form-data; boundary=x", MAX_UPLOAD + 1);
+    assert_eq!(read_request(head.as_slice()).err().unwrap().0, 413);
 }

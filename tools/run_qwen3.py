@@ -2,25 +2,22 @@ import argparse
 import time
 from pathlib import Path
 
-from tokenizers import Tokenizer
-
+import nncoss_package
 from check_real_llm import (
     ROOT,
     WASM_MEMORY_RESERVATION,
     checked,
-    file_chunks,
     read_header,
 )
 from check_wasm_llm import NativeTarget, WasmTarget, native_library_name, prefill, sample, stream_model
 
-DEFAULT_MODEL = ROOT / "model" / "Qwen3-0.6B" / "qwen3-0.6b-f32.nncossllm"
+DEFAULT_MODEL = ROOT / "model" / "Qwen3-0.6B" / "qwen3-0.6b-q4.nncoss"
 EOS_TOKENS = {151643, 151645}
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description="直接输入文字体验 Qwen3-0.6B 原生或 WASM 推理")
-    parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
-    parser.add_argument("--tokenizer", type=Path, help="默认使用模型同目录的 tokenizer.json")
+    parser.add_argument("--model", type=Path, default=DEFAULT_MODEL, help="对话模型包（.nncoss），分词器也取自它")
     parser.add_argument("--target", choices=("native", "wasm"), default="wasm")
     parser.add_argument("--native", type=Path, default=ROOT / "target" / "release" / native_library_name())
     parser.add_argument("--wasm", type=Path, default=ROOT / "target" / "wasm32-unknown-unknown" / "release" / "nncoss_llm.wasm")
@@ -93,15 +90,16 @@ def main():
     if args.decode < 0 or args.chunk_bytes <= 0:
         raise SystemExit("--decode 需要非负整数，--chunk-bytes 需要正整数")
     header = read_header(args.model)
-    tokenizer_path = args.tokenizer or args.model.parent / "tokenizer.json"
-    tokenizer = Tokenizer.from_file(str(tokenizer_path))
-    size = args.model.stat().st_size
+    tokenizer = nncoss_package.read_tokenizer(args.model)
+    size = nncoss_package.decoder_span(args.model)[1]
     if args.target == "wasm":
         target = WasmTarget(args.wasm, memory_reservation=WASM_MEMORY_RESERVATION)
     else:
         target = NativeTarget(args.native)
     started = time.perf_counter()
-    model, status, message = stream_model(target, file_chunks(args.model, args.chunk_bytes), size, args.chunk_bytes)
+    model, status, message = stream_model(
+        target, nncoss_package.decoder_chunks(args.model, args.chunk_bytes), size, args.chunk_bytes
+    )
     if not model:
         raise RuntimeError(f"模型加载失败（{status}）：{message}")
     print(f"模型已加载：{args.target}，耗时 {time.perf_counter() - started:.2f}s")

@@ -232,7 +232,7 @@ fn parse_options() -> Result<Options, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "用法：bench [--preset tiny|small] [--iterations N] [--write-model PATH]\n      bench --model PATH [--prompt N | --tokens FILE] [--decode N] [--greedy] [--print-tokens] [--kv f32|f16|i8] [--sparsity DROP|attn=…,mlp=…,head=…] [--generate [--eos IDS]] [--iterations N]\n      bench --model PATH --tokens FILE --kv-compare\n      bench --model PATH --tokens FILE --sparsity-compare SPEC [--sparsity-compare SPEC …]"
+                    "用法：bench [--preset tiny|small] [--iterations N] [--write-model PATH]\n      bench --model MODEL.nncoss [--prompt N | --tokens FILE] [--decode N] [--greedy] [--print-tokens] [--kv f32|f16|i8] [--sparsity DROP|attn=…,mlp=…,head=…] [--generate [--eos IDS]] [--iterations N]\n      bench --model PATH --tokens FILE --kv-compare\n      bench --model PATH --tokens FILE --sparsity-compare SPEC [--sparsity-compare SPEC …]"
                         .into(),
                 );
             }
@@ -264,7 +264,8 @@ fn median(values: &mut [f64]) -> f64 {
 }
 
 fn run_model(path: &str, options: &Options) -> Result<(), String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("读取 {path} 失败：{error}"))?;
+    // 模型是对话模型包（.nncoss），这里只取出其中的解码器；加载时间不含读文件。
+    let bytes = nncoss_nn::llm::decoder_bytes(std::path::Path::new(path))?;
     let started = Instant::now();
     let model = Arc::new(Model::from_bytes(&bytes).map_err(|error| error.to_string())?);
     let load_ms = started.elapsed().as_secs_f64() * 1e3;

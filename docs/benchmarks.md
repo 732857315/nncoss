@@ -13,7 +13,7 @@
 
 ## 方法
 
-- **同一份权重**：每组对比里各框架运行的权重逐位相同。nncoss 用的三个 `.nncossllm` 文件与 Qwen3-0.6B 的 Q8_0 GGUF 已发布到 Hugging Face，下载命令见[模型说明](models.md#已发布模型与数据集)。
+- **同一份权重**：每组对比里各框架运行的权重逐位相同。nncoss 用的三个模型已发布到 Hugging Face，现在是模型包（`.nncoss`），其中的解码器与测量时的 `.nncossllm` 文件逐字节相同，下载命令见[模型说明](models.md#已发布模型与数据集)。Qwen3-0.6B 的 Q8_0 GGUF 已从 Hugging Face 移除，生成命令与 SHA-256 见[模型说明](models.md#q8_0-模型与-llamacppncnn-moe-runtime-同一份权重对比用)。
   - **Q8_0 组**：llama.cpp 与 ncnn-MoE-Runtime 直接读 GGUF，nncoss 读由 `tools/gguf_to_nncoss.py` 原样转换的文件。
   - **INT8 组**：ncnn_llm 读 ncnn 模型库的 `qwen3_0.6b_int8`，nncoss 读由 `tools/ncnn_int8_to_nncoss.py` 原样转换的文件。
 - **各用自带的基准**：

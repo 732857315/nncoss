@@ -20,11 +20,13 @@ nncoss 的 GPU 推理原型。内核用普通 Rust 编写，经 rustc、`nncoss-
 ## 用法
 
 ```rust
+use std::path::Path;
 use std::sync::Arc;
 use nncoss_gpu::{Gpu, GpuModel, GpuSession, Preference};
-use nncoss_llm::Model;
+use nncoss_nn::{Source, llm};
 
-let model = Arc::new(Model::from_bytes(&std::fs::read("qwen3-0.6b-ncnn-int8.nncossllm")?)?);
+let source = Source::open(Path::new("model/Qwen3-0.6B/qwen3-0.6b-ncnn-int8.nncoss"))?;
+let model = Arc::new(llm::load_decoder(&source, None)?);
 let gpu = Gpu::new(Preference::Discrete)?;
 let gpu_model = GpuModel::new(&gpu, &model)?;
 let mut session = GpuSession::new(&gpu_model, 2048)?;
@@ -37,7 +39,7 @@ let logits = session.last_logits()?; // 与 nncoss_llm::Session 逐位相同
 ```sh
 V=/path/to/vulkan-prefix   # MoltenVK 与 Vulkan loader（见下文）
 export DYLD_LIBRARY_PATH=$V/lib VK_ICD_FILENAMES=$V/share/vulkan/icd.d/MoltenVK_icd.json MVK_CONFIG_LOG_LEVEL=1
-cargo run --release -p nncoss-gpu --example llm -- --model model.nncossllm \
+cargo run --release -p nncoss-gpu --example llm -- --model model/Qwen3-0.6B/qwen3-0.6b-ncnn-int8.nncoss \
   --tokens prompt.txt --decode 64 --compare --profile
 ```
 

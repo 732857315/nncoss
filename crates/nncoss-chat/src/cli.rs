@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use rustyline::completion::{Completer, Pair};
+use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
@@ -23,9 +23,9 @@ use rustyline::{Context, Editor, Helper};
 use serde_json::json;
 
 use crate::commands::{self, Command, HELP};
-use crate::options::{Args, COMMON_OPTIONS, parse};
+use crate::options::{Args, COMMON_OPTIONS, Prompt, parse};
 use crate::search::{Grounding, Searcher};
-use crate::speech::Narration;
+use crate::speech::{Heard, Listener, Narration, audio_path};
 use crate::tools::{self, Agent, Event, ToolCall, Toolbox};
 use crate::workbench::{MODEL_ROOT, ModelInfo, Workbench};
 use crate::{ChatError, Conversation, Finish, GenerationOptions, Turn};
@@ -43,6 +43,8 @@ fn usage() -> String {
          --model 可以是文件路径，也可以是 model/ 下的模型名（nncoss models 列出）。\n\n\
          选项:\n{COMMON_OPTIONS}\n\
          \x20 --prompt <文本>        回答后退出；可给多次，依次作为同一个对话的多轮\n\
+         \x20 --listen <音频文件>   同 --prompt，内容为识别出的语音（model/ 下的 Qwen3-ASR），\n\
+         \x20                        可以与 --prompt 交替给出\n\
          \x20 --stats                非交互模式下也在标准错误输出每轮的统计\n\n\
          交互命令:\n{HELP}\n\
          \x20 行末加 \\ 换行继续输入；Tab 补全命令与模型名；生成时 Ctrl-C 停止。"
@@ -384,6 +386,7 @@ fn run(args: Args) -> Result<(), String> {
             searcher: Searcher::new(),
             toolbox,
             narration,
+            listener: Listener::default(),
         }
         .run();
     }
@@ -392,13 +395,22 @@ fn run(args: Args) -> Result<(), String> {
         io::stdin()
             .read_to_string(&mut text)
             .map_err(|error| format!("读取标准输入失败：{error}"))?;
-        vec![text]
+        vec![Prompt::Text(text)]
     } else {
         args.prompts
     };
     let (mut stdout, mut stderr) = (io::stdout(), io::stderr());
     let searcher = Searcher::new();
+    let mut listener = Listener::default();
     for prompt in prompts {
+        let prompt = match prompt {
+            Prompt::Text(text) => text,
+            Prompt::Audio(path) => {
+                let heard = listen(&mut listener, &path, &note)?;
+                eprintln!("{}（语音）{}{}", note.dim, heard.text, note.reset);
+                heard.text
+            }
+        };
         let prompt = prompt.trim();
         if prompt.is_empty() {
             continue;
@@ -447,13 +459,15 @@ fn run(args: Args) -> Result<(), String> {
 /// Tab 补全：命令名，以及 /model 后的模型名。
 struct ChatHelper {
     models: Vec<String>,
+    /// `/listen` 之后补全文件名。
+    files: FilenameCompleter,
     /// 提示符的颜色（不是终端时为空）。
     prompt_color: &'static str,
 }
 
 const COMMAND_NAMES: &[&str] = &[
     "/models", "/model ", "/ask ", "/retry", "/reset", "/think", "/search", "/tools", "/system ",
-    "/set ", "/save", "/speak", "/info", "/stats", "/help", "/exit",
+    "/set ", "/save", "/speak", "/listen ", "/info", "/stats", "/help", "/exit",
 ];
 
 impl Completer for ChatHelper {
@@ -463,9 +477,12 @@ impl Completer for ChatHelper {
         &self,
         line: &str,
         position: usize,
-        _context: &Context<'_>,
+        context: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
         let before = &line[..position];
+        if before.starts_with("/listen ") {
+            return self.files.complete(line, position, context);
+        }
         let pair = |text: &str| Pair {
             display: text.trim_end().to_string(),
             replacement: text.to_string(),
@@ -535,6 +552,36 @@ struct Interactive {
     searcher: Searcher,
     toolbox: Toolbox,
     narration: Narration,
+    listener: Listener,
+}
+
+/// 识别音频文件（第一次时先加载识别模型）；识别时 Ctrl-C 停止。
+fn listen(listener: &mut Listener, path: &Path, style: &Style) -> Result<Heard, String> {
+    if !listener.is_loaded() {
+        eprintln!("{}正在加载语音识别模型 …{}", style.dim, style.reset);
+        listener.load()?;
+    }
+    STOP.store(false, Ordering::SeqCst);
+    GENERATING.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    let result = listener.transcribe(path, &STOP);
+    GENERATING.store(false, Ordering::SeqCst);
+    if let Ok(heard) = &result {
+        eprintln!(
+            "{}已识别 {}（{:.1} s 音频{}，用时 {:.1} s）{}",
+            style.dim,
+            path.display(),
+            heard.seconds,
+            if heard.language.is_empty() {
+                String::new()
+            } else {
+                format!("，{}", heard.language)
+            },
+            started.elapsed().as_secs_f64(),
+            style.reset
+        );
+    }
+    result
 }
 
 impl Interactive {
@@ -548,6 +595,7 @@ impl Interactive {
                 .iter()
                 .map(|model| model.name.clone())
                 .collect(),
+            files: FilenameCompleter::new(),
             prompt_color: self.style.user,
         }));
         let _ = editor.load_history(HISTORY);
@@ -739,6 +787,7 @@ impl Interactive {
                 Ok(notice) => self.notice(&notice),
                 Err(error) => self.error(&error),
             },
+            Command::Listen(argument) => self.listen(&argument),
             Command::Set(None) => self.notice(&commands::settings(&self.options)),
             Command::Set(Some((key, value))) => {
                 match commands::set(&mut self.options, &key, &value) {
@@ -747,6 +796,22 @@ impl Interactive {
                 }
             }
         }
+    }
+
+    /// `/listen <文件>`：识别出的话作为这一轮的消息发出。
+    fn listen(&mut self, argument: &str) {
+        self.narration.interrupt();
+        let heard = match listen(&mut self.listener, &audio_path(argument), &self.style) {
+            Ok(heard) => heard,
+            Err(error) => return self.error(&error),
+        };
+        println!("{}你>{} {}", self.style.user, self.style.reset, heard.text);
+        let grounding = if self.search {
+            ground(&self.searcher, &heard.text, &self.style)
+        } else {
+            Grounding::default()
+        };
+        self.turn(Action::Send(&heard.text, grounding));
     }
 
     fn tools(&mut self, state: Option<bool>) {

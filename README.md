@@ -25,7 +25,7 @@ WASM 承载可移植的计算与扩展模块；LLVM 负责优化与目标代码�
 
 「枢」是门轴，也是中枢。吻灵枢想做模型的枢纽：外部模型迁移进来，自己的模型训练出来，最终都能部署出去；同时保持克制，只接管你不想写的部分，点到为止。
 
-> **项目状态**：当前仓库包含设计文档、验收工具、`nncoss-llm` 早期原型，以及基于它的本地对话界面 `nncoss-web`、文本转语音 `nncoss-tts`、外部知识库 `nncoss-knowledge` 与权重改写工具 `nncoss-edit`。`nncoss-llm` 已能构建并执行 WASM 与原生 decoder-only 推理，但尚无可安装的完整框架软件包或浏览器 JavaScript 宿主示例。公开模型与训练数据属于本地实验产物，未纳入 CI 模型验收。除[快速开始](#快速开始)、[WASM LLM 原型](#wasm-llm-推理原型)与[知识库与权重改写实验](#知识库与权重改写实验)明确列出的能力外，下文 API、平台与命令仍为设计目标或使用草案。
+> **项目状态**：当前仓库包含设计文档、验收工具、`nncoss-llm` 早期原型，以及基于它的本地对话界面 `nncoss-web`、文本转语音 `nncoss-tts`、语音识别 `nncoss-asr`、外部知识库 `nncoss-knowledge` 与权重改写工具 `nncoss-edit`。`nncoss-llm` 已能构建并执行 WASM 与原生 decoder-only 推理，但尚无可安装的完整框架软件包或浏览器 JavaScript 宿主示例。公开模型与训练数据属于本地实验产物，未纳入 CI 模型验收。除[快速开始](#快速开始)、[WASM LLM 原型](#wasm-llm-推理原型)与[知识库与权重改写实验](#知识库与权重改写实验)明确列出的能力外，下文 API、平台与命令仍为设计目标或使用草案。
 >
 > **当前优先级**：框架主线先完成可复现的最小纵向原型，以 f32 张量、标量 CPU 内核和固定结构的 MLP 为边界，验证 WASM 与原生 CPU 的数值一致性，再打通 MNIST 训练闭环。`nncoss-llm` 作为独立实验原型提前验证 LLM 会话、KV Cache 与 WASM ABI，不代表框架 v0.1 已完成；GPU、通用迁移和更多平台仍在核心链路验证后分批推进。
 
@@ -56,6 +56,7 @@ target/release/nncoss tui                                        # 全屏终端�
 target/release/nncoss web                                        # 浏览器界面
 target/release/nncoss models                                     # 列出本地的模型
 target/release/nncoss tts --play "你好"                          # 文本转语音（先下载语音模型，见下文）
+target/release/nncoss asr 录音.m4a                                # 语音识别（先下载识别模型，见下文）
 ```
 
 Python 辅助宿主的原生单次对话：
@@ -612,12 +613,13 @@ target/release/nncoss chat --gpu --think                     # GPU 上的 INT8 �
 | `/set [项 值]` | 查看或修改 temperature、top-k、top-p、decode、seed |
 | `/save [文件]` | 保存对话为 Markdown（默认 `tmp/conversations/`） |
 | `/speak [on\|off\|说话人]` | 朗读回答，或换说话人（见[文本转语音](#文本转语音nncoss-tts)） |
+| `/listen <音频文件>` | 语音输入：识别文件里的话，作为消息发出（见[语音识别](#语音识别nncoss-asr)） |
 | `/info`、`/stats [on\|off]` | 当前的模型、上下文与设置；每轮后的统计 |
 | `/help`、`/exit` | 显示命令；退出 |
 
 非交互模式下标准输出只有回答，加载信息、思考过程与 `--stats` 的统计写到标准错误。`--temperature`、`--top-k`、`--top-p`、`--seed`、`--decode` 与 `--threads` 控制采样、长度与线程数，完整参数见 `nncoss chat --help`。
 
-终端界面 `nncoss tui` 与 `nncoss chat` 的参数相同（没有 `--prompt` 与 `--stats`），需要在终端中运行：
+终端界面 `nncoss tui` 与 `nncoss chat` 的参数相同（没有 `--prompt`、`--listen` 与 `--stats`），需要在终端中运行：
 
 ```bash
 target/release/nncoss tui
@@ -728,6 +730,7 @@ target/release/nncoss-web
 - **联网**：勾选“联网”时先搜索（见[联网搜索](#联网搜索)），回答下方列出来源链接。
 - **工具**：勾选“工具”时模型可以调用工具（见[工具](#工具模型互相调用)），每次调用是回答之前可以展开的一块，生成中展开、之后收起。
 - **朗读**：`model/` 下有语音模型时，每个回答下面有一个播放器（见[文本转语音](#文本转语音nncoss-tts)）。按下播放时服务端合成整段回答，返回支持 Range 的 WAV，合成过的缓存；第一次播放要先加载语音模型。`--speak` 时刚生成完的回答自动播放。
+- **语音输入**：`model/` 下有识别模型时，输入框旁有“语音”文件选择，手机上可以直接录音（见[语音识别](#语音识别nncoss-asr)）。语音随表单上传（`multipart/form-data`，最大 32 MiB），服务端识别成文字后作为消息发出，同时输入的文字放在前面；第一次上传时加载识别模型。
 
 模型在一个推理线程中运行，一次生成一个回复，其他会话排队。默认模型与 `nncoss-chat` 相同，Q4 优先、没有时用 f32；`--gpu` 在独立显卡上运行 INT8 或 f32 模型，GPU 上同时保留的对话不超过 3 个（每个对话占一份 KV Cache 显存），被释放的对话再发消息时按历史重放。其余参数与 `nncoss-chat` 相同，另有 `--host`、`--port`、`--mock`：
 
@@ -792,7 +795,7 @@ GPU 训练、断点续训与更快的反向是后续工作。
 
 ### 通用部件（nncoss-nn 与 nncoss-audio）
 
-各个模型共用的部件放在两个通用库里，按配置与张量的形状工作，不针对某一个模型；模型的 crate（`nncoss-tts` 等）只描述部件怎样连接。
+各个模型共用的部件放在两个通用库里，按配置与张量的形状工作，不针对某一个模型；模型的 crate（`nncoss-tts`、`nncoss-asr`）只描述部件怎样连接。
 
 - `crates/nncoss-nn`：
   - 权重：safetensors（f32、f16、bf16）与 Hugging Face 的分片（`*.index.json`），按名字前缀取子模块；
@@ -800,9 +803,9 @@ GPU 训练、断点续训与更快的反向是后续工作。
   - 解码器：把 Llama／Qwen 结构的 HF 解码器逐层转成 nncoss-llm 模型（INT8 或 f32），偏置与 QK-norm 自动识别，嵌入与输出层可以换成别的表；
   - 分词器：读 `tokenizer.json`，或由 `vocab.json` 与 `merges.txt` 组装字节级 BPE；
   - 分块的 f32 矩阵乘（nncoss-train 的训练也用它）。
-- `crates/nncoss-audio`：WAV 读写（8／16／24／32 位整数与浮点，多声道混成单声道），Kaiser 窗 sinc 重采样，梅尔频谱（Slaney／HTK，含 Whisper 的对数梅尔特征），系统播放器。
+- `crates/nncoss-audio`：WAV 读写（8／16／24／32 位整数与浮点，多声道混成单声道），其他格式交给系统的 ffmpeg 或 afconvert 转换，Kaiser 窗 sinc 重采样，梅尔频谱（Slaney／HTK，含 Whisper 的对数梅尔特征），系统播放器。
 
-把 nncoss-tts 改成用这些部件组成后，声码器波形、f32 与 INT8 的码、合成的 WAV 与分词结果都与改动前逐位相同。
+把 nncoss-tts 改成用这些部件组成后，声码器波形、f32 与 INT8 的码、合成的 WAV 与分词结果都与改动前逐位相同。nncoss-asr 的音频编码器同样只由这些部件组成。
 
 ### 文本转语音（nncoss-tts）
 
@@ -857,6 +860,66 @@ tmp/tts-env/bin/python -I tools/check_tts.py
 - 用自然语言指令控制语气（`instruct`）、声音克隆与声音设计；
 - 流式解码（一句生成完才解码）；
 - WASM 与 GPU 上的语音合成。
+
+### 语音识别（nncoss-asr）
+
+`crates/nncoss-asr` 在 CPU 上运行 [Qwen3-ASR-0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B)，`nncoss asr` 是它的命令；三种对话界面也可以用语音输入。
+
+- **模型**：
+  - 30 种语言与 22 种中文方言，自动判断语言，也可以用 `--language` 指定（`nncoss asr --list` 列出）。
+  - 直接读取 Hugging Face 的模型目录，不需要转换。下载方法见[模型说明](docs/models.md#语音识别模型)。
+- **输入**：WAV 直接读取；MP3、M4A、FLAC、OGG 等格式交给系统的 ffmpeg 转换，macOS 上也可以用自带的 afconvert。读入后混成单声道，重采样到 16 kHz。
+- **计算**：
+  - 特征：Whisper 的 128 维对数梅尔特征。
+  - 音频编码器（f32）：每 100 帧一块，经三层步长 2 的二维卷积下采样，再接 18 层 Transformer，注意力限制在约 8 秒的窗口内。全部由 [nncoss-nn](#通用部件nncoss-nn-与-nncoss-audio) 的通用层组成。
+  - 文本解码器：28 层 Qwen3，加载时逐层转成 nncoss-llm 模型，默认 INT8，`--precision f32` 只用于对拍。提示中的音频占位符换成编码器的输出，贪心解码。
+- **长音频**：超过 5 分钟时在安静处切块，逐块识别后拼接。`--chunk-seconds` 改变块长。
+- **上下文**：`--context` 给出专有名词、人名等，帮助识别。例如在测试录音中，“吻灵枢”默认识别成“稳灵书”，加上 `--context 吻灵枢` 后识别正确。
+- **对话中的语音输入**：
+  - 命令行与终端界面：`/listen <音频文件>`，可以把文件拖进终端；命令行 Tab 补全文件名。识别出的话作为这一轮的消息发出。终端界面在后台识别，Esc 停止。
+  - 非交互：`nncoss chat --listen 问题.wav`，可以与 `--prompt` 交替给出。
+  - 网页：见[本地 Web 对话界面](#本地-web-对话界面)的“语音输入”，页面仍然没有 JavaScript。
+
+```bash
+cargo build --release -p nncoss-cli
+target/release/nncoss asr 录音.m4a                                  # 输出文字
+target/release/nncoss asr --verbose --language Chinese --context "吻灵枢" a.wav b.mp3
+target/release/nncoss asr --json 会议.m4a                           # 每个文件一行 JSON
+target/release/nncoss chat --listen 问题.wav                         # 用语音提问
+```
+
+实测（i7-9750H，12 线程，INT8）：
+
+- 加载约 6 s，峰值内存约 2.0 GB（加载后约 1.5 GB）。
+- 8.8 s 的中文录音用时 1.7 s，5.0 s 的英文录音用时 1.1 s，实时率约 0.2。
+
+**验证**：`tools/check_asr.py` 与 PyTorch 参考实现对拍，没有导入官方 qwen-asr 包。
+
+- 参考实现：梅尔特征用 transformers 的 WhisperFeatureExtractor；音频编码器按官方结构用 `torch.nn.functional` 另写；提示由模型目录的 chat_template 渲染；文本解码器用 transformers 的 `Qwen3Model`。
+- 测试音频：中文 8.8 s（9 块、两个注意力窗口）、英文 5.0 s、只有一块的 0.73 s，以及指定语言加上下文的一例。
+- 结果：
+  - 梅尔特征的最大误差约 3×10⁻⁵；
+  - 编码器输出的最大误差约 5×10⁻⁷；
+  - 提示的 token 相同；
+  - f32 下贪心生成的 token 完全相同，每步 logits 的最大误差约 1×10⁻⁴（logits 量级约 40）；
+  - INT8 下每步的 top-1 都与参考一致，识别出的文字相同。
+
+```bash
+tmp/tts-env/bin/python -I tools/check_asr.py --audio 录音.wav --audio 录音.m4a
+tmp/tts-env/bin/python -I tools/check_asr.py --audio 录音.wav --language Chinese --context "吻灵枢"
+```
+
+`cargo test -p nncoss-asr` 不需要模型，检查以下几项：
+
+- 编码器输出长度的公式与官方一致；
+- 输出解析、去重复与长音频切块；
+- 命令行参数。
+
+目前没有实现：
+
+- 时间戳（官方的 ForcedAligner 模型）；
+- 流式识别；
+- WASM 与 GPU 上的语音识别。
 
 ### 基准
 
@@ -1121,11 +1184,12 @@ nncoss/
 ├── Cargo.toml              # workspace
 ├── crates/
 │   ├── nncoss-llm/         # f32／Q4 decoder-only 推理原型，WASM 与原生，C ABI
-│   ├── nncoss-cli/         # 统一命令 nncoss：chat、tui、web、train、tts、models
+│   ├── nncoss-cli/         # 统一命令 nncoss：chat、tui、web、train、tts、asr、models
 │   ├── nncoss-nn/          # 通用部件：权重读取、各种层、HF 解码器加载、分词器、矩阵乘
 │   ├── nncoss-audio/       # 音频部件：WAV、重采样、梅尔频谱、播放
 │   ├── nncoss-train/       # 训练：从头训练、全参数微调与 LoRA（CPU，Rust 实现的前向与反向）
 │   ├── nncoss-tts/         # 文本转语音：Qwen3-TTS 的 talker、多码本预测器与声码器（CPU）
+│   ├── nncoss-asr/         # 语音识别：Qwen3-ASR 的音频编码器与文本解码器（CPU）
 │   ├── nncoss-chat/        # 命令行、终端界面、对话引擎、模型工作台与工具（CPU／GPU，流式输出）
 │   ├── nncoss-web/         # 本地浏览器对话界面，原生后端
 │   ├── nncoss-knowledge/   # 外部知识库、检索与笔记，命令行 nncoss-know

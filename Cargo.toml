@@ -13,6 +13,7 @@ members = [
     "crates/nncoss-audio",
     "crates/nncoss-train",
     "crates/nncoss-tts",
+    "crates/nncoss-asr",
 ]
 resolver = "3"
 

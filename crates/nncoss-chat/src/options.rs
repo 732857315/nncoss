@@ -30,8 +30,8 @@ pub struct Args {
     pub generation: GenerationOptions,
     pub system: Option<String>,
     pub threads: Option<usize>,
-    /// `--prompt`（只有命令行接受）。
-    pub prompts: Vec<String>,
+    /// `--prompt` 与 `--listen`，按给出的顺序（只有命令行接受）。
+    pub prompts: Vec<Prompt>,
     /// `--stats`（只有命令行接受）。
     pub stats: bool,
     /// `--search`：每次提问先联网搜索。
@@ -40,6 +40,14 @@ pub struct Args {
     pub tools: bool,
     /// `--speak`：朗读回答。
     pub speak: bool,
+}
+
+/// 非交互模式下的一条消息。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Prompt {
+    Text(String),
+    /// 音频文件，识别成文字后发出。
+    Audio(PathBuf),
 }
 
 fn number<T: std::str::FromStr>(text: String, name: &str) -> Result<T, String> {
@@ -77,7 +85,8 @@ pub fn parse(arguments: Vec<String>, batch: bool) -> Result<Option<Args>, String
             "--top-p" => generation.sampling.top_p = number(value()?, "--top-p")?,
             "--seed" => generation.seed = number(value()?, "--seed")?,
             "--context" => engine.gpu_context = number(value()?, "--context")?,
-            "--prompt" if batch => prompts.push(value()?),
+            "--prompt" if batch => prompts.push(Prompt::Text(value()?)),
+            "--listen" if batch => prompts.push(Prompt::Audio(PathBuf::from(value()?))),
             "--stats" if batch => stats = true,
             other => return Err(format!("未知参数：{other}（--help 查看用法）")),
         }
@@ -123,8 +132,8 @@ mod tests {
                 "--gpu",
                 "--prompt",
                 "一",
-                "--prompt",
-                "二",
+                "--listen",
+                "二.wav",
                 "--think",
                 "--decode",
                 "16",
@@ -139,7 +148,13 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.engine.model, PathBuf::from("m.nncossllm"));
         assert_eq!(parsed.engine.device, Device::Gpu);
-        assert_eq!(parsed.prompts, ["一", "二"]);
+        assert_eq!(
+            parsed.prompts,
+            [
+                Prompt::Text("一".into()),
+                Prompt::Audio(PathBuf::from("二.wav"))
+            ]
+        );
         assert!(parsed.generation.thinking);
         assert!(parsed.tools && parsed.speak && !parsed.search);
         assert_eq!(parsed.generation.max_new_tokens, 16);
@@ -157,6 +172,7 @@ mod tests {
         }
         // 终端界面不接受只对命令行有意义的参数。
         assert!(parse(args(&["--prompt", "一"]), false).is_err());
+        assert!(parse(args(&["--listen", "a.wav"]), false).is_err());
         assert!(parse(args(&["--stats"]), false).is_err());
     }
 }

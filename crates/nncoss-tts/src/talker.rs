@@ -11,7 +11,7 @@ use std::sync::Arc;
 use nncoss_llm::{Matrix, Model, Sampler, SamplingConfig, Session, WritePrecision};
 use nncoss_nn::layers::{Activation, Linear};
 use nncoss_nn::tensor::add;
-use nncoss_nn::{DecoderSpec, Weights, build_decoder};
+use nncoss_nn::{DecoderSpec, Head, Weights, build_decoder};
 
 use crate::config::{GenerationDefaults, TalkerConfig};
 
@@ -126,16 +126,15 @@ impl Talker {
         let codec_head = weights.tensor("talker.codec_head.weight", &[config.vocab, hidden])?;
         let talker = build_decoder(
             &weights.scope("talker.model"),
-            &DecoderSpec {
+            DecoderSpec {
                 shape,
                 vocab: config.vocab,
                 max_context: TALKER_CONTEXT,
-                embedding: &codec_embedding,
-                head: Some(&codec_head),
+                embedding: codec_embedding,
+                head: Head::Values(codec_head),
                 precision,
             },
         )?;
-        drop((codec_embedding, codec_head));
         let groups = config.code_groups - 1;
         let code_vocab = config.code_vocab;
         let predictor_scope = weights.scope("talker.code_predictor");
@@ -157,16 +156,15 @@ impl Talker {
         }
         let predictor = build_decoder(
             &predictor_scope.scope("model"),
-            &DecoderSpec {
+            DecoderSpec {
                 shape: &config.predictor,
                 vocab: groups * code_vocab,
                 max_context: config.code_groups,
-                embedding: &embeddings,
-                head: None,
+                embedding: embeddings,
+                head: Head::Tied,
                 precision,
             },
         )?;
-        drop(embeddings);
         let wide = config.text_hidden;
         let projection = weights.scope("talker.text_projection");
         let first = Linear::load_checked(&projection, "linear_fc1", wide, wide)?;

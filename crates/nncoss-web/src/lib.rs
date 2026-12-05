@@ -7,7 +7,11 @@
 //! - 页面带一个序号，刷新页面重新提交表单时不会再发一次（见 [`page`]）。
 //! - 勾选“工具”时模型可以调用其他模型、联网搜索、打开网页与计算，调用显示在回答之前。
 //! - model/ 下有 Qwen3-TTS 模型时，每个回答可以朗读（`/speech`，见 [`speech`]）。
+//! - model/ 下有 Qwen3-ASR 模型时，输入框旁可以选择或录一段语音，随表单上传，识别成文字后
+//!   作为消息（见 [`listen`]）。
 
+mod form;
+mod listen;
 mod markdown;
 mod page;
 mod speech;
@@ -24,6 +28,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use nncoss_chat::options::{Args, COMMON_OPTIONS};
 use nncoss_chat::{GenerationOptions, Turn};
 
+use form::Form;
+pub use listen::Hearing;
 pub use markdown::escape_html;
 use page::Streaming;
 pub use speech::Speech;
@@ -32,6 +38,8 @@ use worker::{Job, Piece};
 
 const COOKIE_NAME: &str = "nncoss_sid";
 const MAX_BODY: usize = 64 * 1024;
+/// 带语音的表单（multipart/form-data 发到 /chat）的上限。
+const MAX_UPLOAD: usize = 32 * 1024 * 1024;
 const MAX_HEADERS: usize = 16 * 1024;
 const MAX_REQUEST_LINE: usize = 8 * 1024;
 const MAX_HEADER_LINE: usize = 8 * 1024;
@@ -115,6 +123,8 @@ pub struct App {
     counter: AtomicU64,
     /// 朗读回答（有语音模型时）。
     pub speech: Option<Speech>,
+    /// 语音输入（有识别模型时）。
+    pub hearing: Option<Hearing>,
 }
 
 impl App {
@@ -136,6 +146,7 @@ impl App {
             clients: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(1),
             speech: None,
+            hearing: None,
         })
     }
 
@@ -195,6 +206,7 @@ impl App {
             state.search.unwrap_or(self.search),
             state.tools.unwrap_or(self.tools),
             false,
+            self.hearing.is_some(),
         ));
         html.push_str(page::CONVERSATION_START);
         if let Some(notice) = state.notice.take() {
@@ -333,7 +345,10 @@ impl App {
     }
 
     fn chat(&self, request: &Request, cookie: Option<&str>, out: &mut dyn Write) -> io::Result<()> {
-        let field = |name| form_value(&request.body, name);
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let field = |name| form.text(name);
         let (Ok(prompt), Ok(serial), Ok(think), Ok(search), Ok(tools)) = (
             field("prompt"),
             field("serial"),
@@ -351,9 +366,35 @@ impl App {
         }
         let (id, set_cookie, client) = self.client(cookie);
         let cookie_header = set_cookie.then(|| set_cookie_header(&id));
-        let prompt = prompt.unwrap_or_default();
-        let prompt = prompt.trim();
         let serial = serial.and_then(|serial| serial.parse::<u64>().ok());
+        let mut prompt = prompt.unwrap_or_default().trim().to_string();
+        // 语音：识别出的话接在输入的文字之后（旧页面重新提交时不识别）。
+        let mut heard_notice = None;
+        if let Some(audio) = form.file("audio") {
+            if serial.is_none_or(|serial| serial == client.lock().serial) {
+                let name = audio.filename.as_deref().unwrap_or("");
+                let heard = match &self.hearing {
+                    Some(hearing) => hearing.transcribe(name, &audio.value),
+                    None => Err("没有语音识别模型（下载方法见 docs/models.md）".into()),
+                };
+                match heard {
+                    Ok(heard) => {
+                        if !prompt.is_empty() {
+                            prompt.push('\n');
+                        }
+                        prompt.push_str(&heard.text);
+                        heard_notice = Some(heard.notice);
+                    }
+                    Err(error) => {
+                        let mut state = client.lock();
+                        state.notice = Some(format!("语音识别失败：{error}"));
+                        let html = self.page(&mut state);
+                        return Response::html(200, html, cookie_header).write(out);
+                    }
+                }
+            }
+        }
+        let prompt = prompt.as_str();
         let mut state = client.lock();
         // 空消息，或旧页面（刷新时重新提交）：只显示当前的对话。
         if prompt.is_empty() || serial.is_some_and(|serial| serial != state.serial) {
@@ -391,13 +432,23 @@ impl App {
         let history = state.turns.clone();
         let model = state.model.clone();
         let mut html = self.head(&state, true);
-        html.push_str(&page::composer(state.serial, thinking, search, tools, true));
+        html.push_str(&page::composer(
+            state.serial,
+            thinking,
+            search,
+            tools,
+            true,
+            self.hearing.is_some(),
+        ));
         html.push_str(page::CONVERSATION_START);
         for (index, turn) in state.turns.iter().enumerate() {
             html.push_str(&page::turn(turn, &self.audio(index, turn, false)));
         }
         let index = state.turns.len();
         drop(state);
+        if let Some(notice) = &heard_notice {
+            html.push_str(&page::notice(notice));
+        }
         html.push_str(&page::user(prompt));
         let (streaming, start) = Streaming::start();
         html.push_str(&start);
@@ -488,6 +539,14 @@ fn valid_session_id(value: &str) -> Option<String> {
 
 fn set_cookie_header(id: &str) -> String {
     format!("{COOKIE_NAME}={id}; Path=/; HttpOnly; SameSite=Lax")
+}
+
+/// 请求头的值（名字已是小写）。
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
 }
 
 fn request_cookie(headers: &[(String, String)]) -> Option<String> {
@@ -727,7 +786,7 @@ fn read_line_bounded<R: BufRead>(
     Ok(Some(buffer))
 }
 
-fn read_request(stream: &mut TcpStream) -> Result<Request, (u16, &'static str)> {
+fn read_request(stream: impl Read) -> Result<Request, (u16, &'static str)> {
     let mut reader = BufReader::new(stream);
     let request_line =
         read_line_bounded(&mut reader, MAX_REQUEST_LINE)?.ok_or((400, "请求为空"))?;
@@ -769,7 +828,18 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, (u16, &'static str)> 
         headers.push((name, value));
     }
 
-    if content_length > MAX_BODY {
+    // 只有发到 /chat 的 multipart 表单（带语音）可以更大。
+    let upload = method == "POST"
+        && target.split('?').next() == Some("/chat")
+        && header(&headers, "content-type").is_some_and(|value| {
+            value
+                .to_ascii_lowercase()
+                .starts_with("multipart/form-data")
+        });
+    if upload && content_length > MAX_UPLOAD {
+        return Err((413, "语音文件超过 32 MiB"));
+    }
+    if !upload && content_length > MAX_BODY {
         return Err((413, "请求体超过 64 KiB"));
     }
     let mut body = vec![0u8; content_length];
@@ -898,6 +968,15 @@ pub fn serve(options: Options) -> Result<(), String> {
                 return Err("--speak 需要 model/ 下的 Qwen3-TTS 模型（见 docs/models.md）".into());
             }
             None => {}
+        }
+        if let Some(directory) =
+            nncoss_asr::find_model(std::path::Path::new(nncoss_asr::cli::MODEL_ROOT))
+        {
+            eprintln!(
+                "nncoss-web 可以识别语音输入（{}，第一次上传时加载）",
+                directory.display()
+            );
+            app.hearing = Some(Hearing::new(&directory));
         }
     }
     let app = Arc::new(app);

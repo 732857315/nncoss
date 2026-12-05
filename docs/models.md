@@ -98,6 +98,24 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('Qw
 
 目前只支持预置说话人的 CustomVoice 模型，且没有实现模型卡中用自然语言指令控制语气（`instruct`）的用法；同系列其他模型的声音克隆与按描述设计声音也还没有实现。
 
+## 语音识别模型
+
+`nncoss asr`、对话中的 `/listen` 与网页的语音输入（见 README 的[语音识别](../README.md#语音识别nncoss-asr)）直接读取 Hugging Face 上的模型目录，不需要转换；放在 `model/` 下、目录名含 “ASR” 时自动找到（有几个时优先 0.6B）。
+
+| 目录 | 来源 | 许可 |
+|---|---|---|
+| `Qwen3-ASR-0.6B/`（约 1.9 GB） | [Qwen/Qwen3-ASR-0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B)，revision `5eb144179a02acc5e5ba31e748d22b0cf3e303b0` | Apache License 2.0 |
+
+```bash
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen3-ASR-0.6B', revision='5eb144179a02acc5e5ba31e748d22b0cf3e303b0', local_dir='model/Qwen3-ASR-0.6B')"
+```
+
+| 文件 | 字节数 | SHA-256 |
+|---|---|---|
+| `model.safetensors`（音频编码器与文本解码器，bf16） | 1,876,091,704 | `79d6cbd4c98c7bbffe9db2edac07f56cd6637d0d5944b27f6c2b8353840323ea` |
+
+目前只验证了 0.6B。同系列的 [Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) 按配置读取尺寸，但没有下载与对拍过；时间戳用的 ForcedAligner 模型没有实现。
+
 ## 导出为 nncoss 格式
 
 f32 模型直接复制权重，结果是确定的：

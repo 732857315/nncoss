@@ -79,6 +79,7 @@ blockquote { margin: 0; padding-left: 0.75rem; border-left: 3px solid var(--line
   border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); border-radius: 0.6rem;
   background: Canvas; color: inherit; }
 .think { font-size: 0.85rem; white-space: nowrap; display: flex; gap: 0.25rem; align-items: center; }
+.voice input[type=file] { max-width: 11rem; font-size: 0.75rem; }
 button { padding: 0.55rem 1rem; font: inherit; border-radius: 0.6rem; cursor: pointer;
   border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); background: var(--soft); color: inherit; }
 .send button { background: var(--accent); border-color: var(--accent); color: white; }
@@ -145,7 +146,16 @@ pub fn head(
 
 /// 输入框与按钮。`serial` 防止刷新页面时重复发送；`thinking`、`search`、`tools` 是三个选项的
 /// 当前状态。
-pub fn composer(serial: u64, thinking: bool, search: bool, tools: bool, streaming: bool) -> String {
+/// 输入区。`voice` 为 true 时表单以 multipart/form-data 提交，带一个选择（或录制）语音的文件
+/// 输入，文字可以不填。
+pub fn composer(
+    serial: u64,
+    thinking: bool,
+    search: bool,
+    tools: bool,
+    streaming: bool,
+    voice: bool,
+) -> String {
     let checked = if thinking { " checked" } else { "" };
     let searching = if search { " checked" } else { "" };
     let tooling = if tools { " checked" } else { "" };
@@ -154,12 +164,23 @@ pub fn composer(serial: u64, thinking: bool, search: bool, tools: bool, streamin
     } else {
         ""
     };
+    let (enctype, required, placeholder, upload) = if voice {
+        (
+            " enctype=\"multipart/form-data\"",
+            "",
+            "输入消息或选择语音，按 Enter 发送",
+            "<label class=\"think voice\" title=\"选择或录一段语音，识别成文字后发送（可以同时输入文字）\">\
+             语音<input type=\"file\" name=\"audio\" accept=\"audio/*\"></label>",
+        )
+    } else {
+        ("", " required", "输入消息，按 Enter 发送", "")
+    };
     format!(
         "<footer class=\"composer\">\
-         <form class=\"send\" method=\"post\" action=\"/chat\">\
+         <form class=\"send\" method=\"post\" action=\"/chat\"{enctype}>\
          <input type=\"hidden\" name=\"serial\" value=\"{serial}\">\
-         <input type=\"text\" id=\"prompt\" name=\"prompt\" required autofocus autocomplete=\"off\" \
-         maxlength=\"4096\" placeholder=\"输入消息，按 Enter 发送\" aria-label=\"输入消息\">\
+         <input type=\"text\" id=\"prompt\" name=\"prompt\"{required} autofocus autocomplete=\"off\" \
+         maxlength=\"4096\" placeholder=\"{placeholder}\" aria-label=\"输入消息\">{upload}\
          <label class=\"think\"><input type=\"checkbox\" name=\"think\"{checked}>思考</label>\
          <label class=\"think\"><input type=\"checkbox\" name=\"search\"{searching}>联网</label>\
          <label class=\"think\" title=\"模型可以调用其他模型、联网搜索、打开网页与计算\">\

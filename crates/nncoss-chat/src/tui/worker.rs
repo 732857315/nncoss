@@ -2,7 +2,7 @@
 //!
 //! 模型与 GPU 会话不能在线程之间移动（GPU 的映射内存是裸指针），所以加载与生成都在这个线程里。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::commands;
 use crate::search::{Grounding, Searcher};
+use crate::speech::Listener;
 use crate::tools::{self, Agent, Host, ToolCall, Toolbox};
 use crate::workbench::{MODEL_ROOT, ModelInfo, Workbench};
 use crate::{Conversation, EngineOptions, GenerationOptions, Turn};
@@ -22,6 +23,12 @@ pub enum Command {
         text: String,
         options: GenerationOptions,
         /// 先联网搜索。
+        search: bool,
+    },
+    /// 语音输入：识别音频文件，再像 Send 一样发出。
+    Listen {
+        path: PathBuf,
+        options: GenerationOptions,
         search: bool,
     },
     /// 重新生成最后一轮。
@@ -56,6 +63,12 @@ pub enum Event {
         tools: bool,
     },
     LoadFailed(String),
+    /// 识别出的话（随后开始这一轮）。
+    Heard {
+        text: String,
+        /// 一行说明：文件、音频长度、语言与用时。
+        notice: String,
+    },
     /// 一段新的文字；tokens 为这一轮到目前为止生成的 token 数。
     Delta {
         thinking: bool,
@@ -163,6 +176,7 @@ fn run(
         tools: conversation.tools_enabled(),
     });
     let searcher = Searcher::new();
+    let mut listener = Listener::default();
     for command in inbox {
         let event = match command {
             Command::Send {
@@ -170,39 +184,36 @@ fn run(
                 options,
                 search,
             } => {
-                let grounding = if search {
-                    let _ = outbox.send(Event::Notice(format!("正在联网搜索：{text} …")));
-                    match searcher.ground(&text) {
-                        Ok(grounding) => {
-                            let _ = outbox.send(Event::Notice(format!(
-                                "找到 {} 条资料。",
-                                grounding.sources.len()
-                            )));
-                            grounding
-                        }
-                        Err(error) => {
-                            let _ =
-                                outbox.send(Event::Error(format!("{error}；这一轮不带资料回答。")));
-                            Grounding::default()
-                        }
-                    }
-                } else {
-                    Grounding::default()
-                };
                 let helpers = (&toolbox, &mut workbench, &searcher);
-                generate(
+                send(
                     &mut conversation,
                     helpers,
+                    &text,
                     options,
+                    search,
                     outbox,
                     stop,
-                    |conversation, host| {
-                        conversation
-                            .send_with(&text, grounding, &options, host)
-                            .cloned()
-                    },
                 )
             }
+            Command::Listen {
+                path,
+                options,
+                search,
+            } => match listen(&mut listener, &path, outbox, stop) {
+                Ok(text) => {
+                    let helpers = (&toolbox, &mut workbench, &searcher);
+                    send(
+                        &mut conversation,
+                        helpers,
+                        &text,
+                        options,
+                        search,
+                        outbox,
+                        stop,
+                    )
+                }
+                Err(error) => Event::Failed(error),
+            },
             Command::Retry { options } => {
                 let helpers = (&toolbox, &mut workbench, &searcher);
                 generate(
@@ -297,6 +308,80 @@ fn run(
             return;
         }
     }
+}
+
+/// 发出一条消息（`search` 时先联网搜索），生成这一轮。
+fn send(
+    conversation: &mut Conversation,
+    helpers: (&Toolbox, &mut Workbench, &Searcher),
+    text: &str,
+    options: GenerationOptions,
+    search: bool,
+    outbox: &Sender<Event>,
+    stop: &AtomicBool,
+) -> Event {
+    let searcher = helpers.2;
+    let grounding = if search {
+        let _ = outbox.send(Event::Notice(format!("正在联网搜索：{text} …")));
+        match searcher.ground(text) {
+            Ok(grounding) => {
+                let _ = outbox.send(Event::Notice(format!(
+                    "找到 {} 条资料。",
+                    grounding.sources.len()
+                )));
+                grounding
+            }
+            Err(error) => {
+                let _ = outbox.send(Event::Error(format!("{error}；这一轮不带资料回答。")));
+                Grounding::default()
+            }
+        }
+    } else {
+        Grounding::default()
+    };
+    generate(
+        conversation,
+        helpers,
+        options,
+        outbox,
+        stop,
+        |conversation, host| {
+            conversation
+                .send_with(text, grounding, &options, host)
+                .cloned()
+        },
+    )
+}
+
+/// 识别音频文件，发出 Heard；返回识别出的话。
+fn listen(
+    listener: &mut Listener,
+    path: &Path,
+    outbox: &Sender<Event>,
+    stop: &AtomicBool,
+) -> Result<String, String> {
+    if !listener.is_loaded() {
+        let _ = outbox.send(Event::Notice("正在加载语音识别模型 …".into()));
+        listener.load()?;
+    }
+    stop.store(false, Ordering::SeqCst);
+    let started = Instant::now();
+    let heard = listener.transcribe(path, stop)?;
+    let language = if heard.language.is_empty() {
+        String::new()
+    } else {
+        format!("，{}", heard.language)
+    };
+    let _ = outbox.send(Event::Heard {
+        text: heard.text.clone(),
+        notice: format!(
+            "已识别 {}（{:.1} s 音频{language}，用时 {:.1} s）",
+            path.display(),
+            heard.seconds,
+            started.elapsed().as_secs_f64()
+        ),
+    });
+    Ok(heard.text)
 }
 
 /// 生成一轮，逐段发出文字与工具调用，最后返回 Done 或 Failed。

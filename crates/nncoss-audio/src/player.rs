@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::convert::find_program;
 use crate::wav::write_wav;
 
 /// 播放用的临时文件目录（相对当前目录）。
@@ -23,14 +24,6 @@ const PLAYERS: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
 } else {
     &[("paplay", &[]), ("pw-play", &[]), ("aplay", &["-q"])]
 };
-
-/// 在 PATH 中查找可执行文件。
-fn find_program(name: &str) -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
-        .map(|directory| directory.join(name))
-        .find(|path| path.is_file())
-}
 
 /// 找到可用的播放器：(程序路径, 参数)。
 fn find_player() -> Result<(PathBuf, Vec<String>), String> {

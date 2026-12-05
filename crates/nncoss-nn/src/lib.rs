@@ -23,6 +23,6 @@ pub mod tensor;
 pub mod tokenizer;
 pub mod weights;
 
-pub use decoder::{DecoderShape, DecoderSpec, build_causal_lm, build_decoder};
+pub use decoder::{DecoderShape, DecoderSpec, Head, build_causal_lm, build_decoder};
 pub use nncoss_llm::WritePrecision;
 pub use weights::{Scope, Tensor, Weights};

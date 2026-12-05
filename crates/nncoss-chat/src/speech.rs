@@ -1,6 +1,14 @@
-//! 对话中的朗读（`/speak` 与 `--speak`），命令行与终端界面共用：回答结束后在后台按句
-//! 合成并播放（nncoss-tts），发出下一条消息时打断。语音模型取 model/ 下的 Qwen3-TTS。
+//! 对话中的语音，命令行与终端界面共用：
+//!
+//! - 朗读（`/speak` 与 `--speak`）：回答结束后在后台按句合成并播放（nncoss-tts），发出下一条
+//!   消息时打断。语音模型取 model/ 下的 Qwen3-TTS。
+//! - 语音输入（`/listen <文件>` 与 `--listen`）：把音频文件识别成文字（nncoss-asr），作为这一轮
+//!   的消息。识别模型取 model/ 下的 Qwen3-ASR，第一次用到时加载。
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use nncoss_asr::{AsrModel, Options as AsrOptions, WritePrecision};
 use nncoss_tts::Narrator;
 use nncoss_tts::cli::resolve_model;
 
@@ -98,6 +106,101 @@ impl Narration {
         match (&self.narrator, self.enabled) {
             (Some(narrator), true) => format!("朗读 开（{}）", narrator.voice().speaker),
             _ => "朗读 关".into(),
+        }
+    }
+}
+
+/// 语音输入：识别模型在第一次用到时加载，之后一直保留。
+#[derive(Default)]
+pub struct Listener {
+    model: Option<AsrModel>,
+}
+
+/// 识别出的一段话。
+pub struct Heard {
+    pub text: String,
+    pub language: String,
+    pub seconds: f64,
+}
+
+impl Listener {
+    pub fn is_loaded(&self) -> bool {
+        self.model.is_some()
+    }
+
+    /// 加载 model/ 下的识别模型（已加载时什么也不做）。
+    pub fn load(&mut self) -> Result<&AsrModel, String> {
+        if self.model.is_none() {
+            let directory = nncoss_asr::cli::resolve_model(None)?;
+            self.model = Some(AsrModel::load(&directory, WritePrecision::Int8)?);
+        }
+        Ok(self.model.as_ref().expect("刚刚加载"))
+    }
+
+    /// 识别音频文件（WAV 直接读，其他格式需要 ffmpeg 或 afconvert；没有加载时先加载）。
+    /// `stop` 变为 true 时尽快停止并返回错误。
+    pub fn transcribe(&mut self, path: &Path, stop: &AtomicBool) -> Result<Heard, String> {
+        if !path.is_file() {
+            return Err(format!("找不到音频文件 {}", path.display()));
+        }
+        let model = self.load()?;
+        let samples = nncoss_asr::cli::load_audio(path)?;
+        let result = model.transcribe_until(&samples, &AsrOptions::default(), stop, |_| {})?;
+        if stop.load(Ordering::SeqCst) {
+            return Err("已停止识别".into());
+        }
+        let text = result.text.trim();
+        if text.is_empty() {
+            return Err(format!("{} 中没有识别出语音", path.display()));
+        }
+        Ok(Heard {
+            text: text.to_string(),
+            language: result.language,
+            seconds: result.audio_seconds,
+        })
+    }
+}
+
+/// `/listen` 的参数 → 文件路径：去掉两端的引号，还原终端拖入文件时的反斜杠转义，展开 `~/`。
+pub fn audio_path(argument: &str) -> PathBuf {
+    let argument = argument.trim();
+    let quoted = ['"', '\''].iter().any(|quote| {
+        argument.len() >= 2 && argument.starts_with(*quote) && argument.ends_with(*quote)
+    });
+    let text = if quoted {
+        argument[1..argument.len() - 1].to_string()
+    } else {
+        let mut text = String::with_capacity(argument.len());
+        let mut chars = argument.chars();
+        while let Some(char) = chars.next() {
+            match char {
+                '\\' => text.extend(chars.next()),
+                other => text.push(other),
+            }
+        }
+        text
+    };
+    match (text.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => PathBuf::from(text),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_paths_accept_quotes_and_escapes() {
+        assert_eq!(audio_path(" a.wav "), PathBuf::from("a.wav"));
+        assert_eq!(audio_path("'My Voice.m4a'"), PathBuf::from("My Voice.m4a"));
+        assert_eq!(audio_path("\"录音 1.wav\""), PathBuf::from("录音 1.wav"));
+        assert_eq!(
+            audio_path("/tmp/My\\ Voice\\ \\(1\\).m4a"),
+            PathBuf::from("/tmp/My Voice (1).m4a")
+        );
+        if let Some(home) = std::env::var_os("HOME") {
+            assert_eq!(audio_path("~/a.wav"), Path::new(&home).join("a.wav"));
         }
     }
 }

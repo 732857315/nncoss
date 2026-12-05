@@ -952,6 +952,45 @@ impl<'a> ModelWriter<'a> {
         })
     }
 
+    /// 按 `config` 与 `precision` 写出的总字节数（`config` 须有效）。边写边交给
+    /// [`ModelLoader`] 加载时需要预先知道，这样不必在内存中另存整个文件。
+    pub fn encoded_length(config: &Config, precision: WritePrecision) -> usize {
+        let int8 = precision == WritePrecision::Int8;
+        let matrix = |rows: usize, columns: usize| {
+            if int8 {
+                crate::q8::matrix_bytes(rows, columns, 32).unwrap_or(usize::MAX)
+            } else {
+                rows * columns * VALUE_LENGTH
+            }
+        };
+        let vector = |length: usize| length * VALUE_LENGTH;
+        let (vocab, hidden, inner) = (
+            config.vocab_size,
+            config.hidden_size,
+            config.intermediate_size,
+        );
+        let (q_dim, kv_dim) = (config.q_dim(), config.kv_dim());
+        let mut layer = vector(hidden)
+            + matrix(q_dim, hidden)
+            + 2 * matrix(kv_dim, hidden)
+            + matrix(hidden, q_dim)
+            + vector(hidden)
+            + 2 * matrix(inner, hidden)
+            + matrix(hidden, inner);
+        if config.qkv_bias {
+            layer += vector(q_dim) + 2 * vector(kv_dim);
+        }
+        if config.qk_norm {
+            layer += 2 * vector(config.head_dim);
+        }
+        let head = if config.tied_embeddings {
+            0
+        } else {
+            matrix(vocab, hidden)
+        };
+        HEADER_LENGTH + matrix(vocab, hidden) + config.layer_count * layer + vector(hidden) + head
+    }
+
     /// 写出下一层。
     pub fn layer(&mut self, layer: &F32Layer<'_>) -> std::io::Result<()> {
         if self.written_layers == self.config.layer_count {
@@ -1148,6 +1187,10 @@ mod tests {
             assert!(writer.layer(&views[0]).is_err());
             writer.finish(&model.final_norm, head.as_deref()).unwrap();
             assert_eq!(whole, streamed);
+            assert_eq!(
+                ModelWriter::encoded_length(&config, precision),
+                streamed.len()
+            );
             Model::from_bytes(&streamed).unwrap();
         }
         let mut short = Vec::new();

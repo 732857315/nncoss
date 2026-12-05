@@ -101,6 +101,10 @@ pub enum State {
         started: Instant,
         tokens: usize,
     },
+    /// 正在识别语音输入（之后进入 Generating）。
+    Listening {
+        started: Instant,
+    },
     /// 模型没有加载成功，只能退出。
     Broken,
 }
@@ -195,8 +199,12 @@ impl App {
         }
     }
 
+    /// 正在识别或生成（Esc 与 Ctrl+C 停止）。
     pub fn generating(&self) -> bool {
-        matches!(self.state, State::Generating { .. })
+        matches!(
+            self.state,
+            State::Generating { .. } | State::Listening { .. }
+        )
     }
 
     fn notice(&mut self, text: impl Into<String>) {
@@ -275,6 +283,11 @@ impl App {
                 self.notice(message);
             }
             Event::Notice(text) => self.notice(text),
+            Event::Heard { text, notice } => {
+                self.notice(notice);
+                self.messages.push(Message::new(Role::User, text));
+                self.start_reply();
+            }
             Event::Error(text) => {
                 if self.state == State::Loading {
                     self.state = State::Ready;
@@ -611,6 +624,7 @@ impl App {
                 let _ = self.commands.send(Command::Save(file));
             }
             Slash::Speak(setting) => self.speak(setting),
+            Slash::Listen(argument) => self.listen(&argument),
             Slash::Set(None) => self.notice(commands::settings(&self.options)),
             Slash::Set(Some((key, value))) => {
                 match commands::set(&mut self.options, &key, &value) {
@@ -627,6 +641,23 @@ impl App {
             Ok(notice) => self.notice(notice),
             Err(error) => self.error(error),
         }
+    }
+
+    /// `/listen <文件>`：后台识别，识别出的话作为这一轮的消息（见 Event::Heard）。
+    fn listen(&mut self, argument: &str) {
+        if self.state != State::Ready {
+            return;
+        }
+        self.narration.interrupt();
+        self.scroll = None;
+        self.state = State::Listening {
+            started: Instant::now(),
+        };
+        let _ = self.commands.send(Command::Listen {
+            path: crate::speech::audio_path(argument),
+            options: self.options,
+            search: self.search,
+        });
     }
 
     /// 后台朗读的错误：显示出来。返回是否有新消息。
@@ -829,6 +860,10 @@ impl App {
                 let name = call.split('(').next().unwrap_or(call);
                 format!("正在调用工具 {name} · Esc 停止")
             }
+            State::Listening { started } => format!(
+                "正在识别语音 {:.0} s · Esc 停止",
+                started.elapsed().as_secs_f64()
+            ),
             State::Generating { started, tokens } => {
                 let seconds = started.elapsed().as_secs_f64();
                 let rate = if seconds > 0.0 {
@@ -1131,6 +1166,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyEvent;
+    use std::path::PathBuf;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Duration;
 
@@ -1172,6 +1208,39 @@ mod tests {
         for character in text.chars() {
             app.handle_key(key(KeyCode::Char(character)));
         }
+    }
+
+    #[test]
+    fn listening_recognizes_in_the_background_then_starts_a_turn() {
+        let (mut app, inbox) = app();
+        app.handle_event(Event::Loaded {
+            description: "测试模型 · CPU".into(),
+            path: "m.nncossllm".into(),
+            used: 0,
+            capacity: 100,
+            models: Vec::new(),
+            tools: false,
+        });
+        typed(&mut app, "/listen '录音 1.wav'");
+        app.handle_key(key(KeyCode::Enter));
+        match inbox.try_recv().unwrap() {
+            Command::Listen { path, .. } => assert_eq!(path, PathBuf::from("录音 1.wav")),
+            _ => panic!("应当交给后台识别"),
+        }
+        assert!(app.generating(), "识别时 Esc 可以停止");
+        assert!(screen(&mut app, 60, 12).contains("正在识别语音"));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.stop.load(Ordering::SeqCst));
+        app.handle_event(Event::Heard {
+            text: "今天天气怎么样".into(),
+            notice: "已识别 录音 1.wav（2.0 s 音频）".into(),
+        });
+        assert!(matches!(app.state, State::Generating { .. }));
+        let shown = screen(&mut app, 60, 16);
+        assert!(shown.contains("今天天气怎么样"), "{shown}");
+        assert!(shown.contains("已识别"), "{shown}");
+        app.handle_event(Event::Failed("已停止".into()));
+        assert_eq!(app.state, State::Ready);
     }
 
     #[test]

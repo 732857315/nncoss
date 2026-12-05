@@ -36,6 +36,8 @@ pub enum Command {
     Set(Option<(String, String)>),
     /// 朗读回答。
     Speak(Speak),
+    /// 语音输入：识别音频文件，作为消息发出（参数为文件，未去引号与转义）。
+    Listen(String),
 }
 
 /// `/speak` 的参数。
@@ -57,6 +59,7 @@ pub const HELP: &str = "\
   /ask <模型> <问题>    直接问另一个模型（回答不进入当前对话）
   /set [项 值]          查看或修改采样设置（temperature、top-k、top-p、decode、seed）
   /speak [on|off|说话人] 朗读回答（Qwen3-TTS，说话人见 nncoss tts --list）
+  /listen <音频文件>    语音输入：识别文件里的话（Qwen3-ASR），作为消息发出
   /save [文件]          保存对话为 Markdown     /info              当前的模型、上下文与设置
   /stats [on|off]       每轮后的统计            /help              显示命令
   /exit                 退出";
@@ -102,6 +105,10 @@ pub fn parse(line: &str) -> Option<Result<Command, String>> {
             "off" | "关" => Speak::Set(false),
             speaker => Speak::Speaker(speaker.to_string()),
         })),
+        "listen" | "hear" if argument.is_empty() => {
+            Err("用法：/listen <音频文件>，例如 /listen ~/录音.m4a".into())
+        }
+        "listen" | "hear" => Ok(Command::Listen(argument.to_string())),
         "set" if argument.is_empty() => Ok(Command::Set(None)),
         "set" => match argument.split_once(char::is_whitespace) {
             Some((key, value)) => Ok(Command::Set(Some((
@@ -236,6 +243,11 @@ mod tests {
             parse("/speak Ryan"),
             Some(Ok(Command::Speak(Speak::Speaker("Ryan".into()))))
         );
+        assert_eq!(
+            parse("/listen 'My Voice.m4a'"),
+            Some(Ok(Command::Listen("'My Voice.m4a'".into())))
+        );
+        assert!(matches!(parse("/listen"), Some(Err(_))));
         assert!(matches!(parse("/bogus"), Some(Err(_))));
     }
 

@@ -559,3 +559,104 @@ fn audio_responses_honor_byte_ranges() {
     assert!(bad.starts_with("HTTP/1.1 416") && bad.contains("Content-Range: bytes */100"));
     assert!(body.is_empty());
 }
+
+/// 带语音的表单（multipart/form-data）。
+fn voice_chat(app: &App, session: Option<&str>, prompt: &str, audio: &[u8]) -> Reply {
+    let boundary = "----nncossBoundary7MA4YWxk";
+    let mut body = Vec::new();
+    let mut text = |name: &str, value: &str| {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    };
+    text("prompt", prompt);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"录音.wav\"\r\n\
+             Content-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(audio);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let mut headers = vec![(
+        "content-type".to_string(),
+        format!("multipart/form-data; boundary={boundary}"),
+    )];
+    if let Some(session) = session {
+        headers.push(("cookie".to_string(), format!("nncoss_sid={session}")));
+    }
+    let request = Request {
+        method: "POST".into(),
+        target: "/chat".into(),
+        headers,
+        body,
+    };
+    let mut out = Vec::new();
+    app.respond(&request, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    Reply {
+        status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+        headers: Vec::new(),
+        body: body.to_string(),
+    }
+}
+
+#[test]
+fn voice_input_uploads_with_the_form_and_reports_failures() {
+    let mut app = app();
+    // 没有识别模型：普通的表单，文字必填，没有文件输入。
+    let page = call(&app, "GET", "/", None, "");
+    assert!(page.body.contains(" required ") && !page.body.contains("type=\"file\""));
+    // 上传了语音也不会悄悄丢掉：提示没有模型，对话不变。
+    let wav = nncoss_audio::wav_bytes(&[0.0; 1600], 16_000);
+    let refused = voice_chat(&app, None, "", &wav);
+    assert!(refused.body.contains("语音识别失败"), "{}", refused.body);
+    assert!(refused.body.contains(page::EMPTY));
+    // multipart 表单里只有文字时照常回答。
+    let typed = voice_chat(&app, None, "你好", b"");
+    assert!(typed.body.contains("MOCK_REPLY:你好"), "{}", typed.body);
+
+    // 有识别模型（目录不存在，上传时才加载）：表单改为 multipart，带文件输入，文字可以不填。
+    app.hearing = Some(Hearing::new(std::path::Path::new("model/没有这个模型")));
+    let page = call(&app, "GET", "/", None, "");
+    assert!(page.body.contains("enctype=\"multipart/form-data\""));
+    assert!(
+        page.body
+            .contains("type=\"file\" name=\"audio\" accept=\"audio/*\"")
+    );
+    assert!(!page.body.contains(" required "));
+    let failed = voice_chat(&app, None, "", &wav);
+    assert_eq!(failed.status, 200);
+    assert!(failed.body.contains("语音识别失败"), "{}", failed.body);
+    // 不是音频的文件。
+    let garbage = voice_chat(&app, None, "", b"RIFF\x04\x00\x00\x00WAVE");
+    assert!(garbage.body.contains("语音识别失败"));
+}
+
+#[test]
+fn only_multipart_chat_forms_may_exceed_the_body_limit() {
+    let request = |target: &str, content_type: &str, length: usize| {
+        format!(
+            "POST {target} HTTP/1.1\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\n\r\n"
+        )
+        .into_bytes()
+    };
+    let big = MAX_BODY + 1;
+    let mut upload = request("/chat", "multipart/form-data; boundary=x", big);
+    upload.extend(std::iter::repeat_n(b'a', big));
+    assert_eq!(read_request(upload.as_slice()).unwrap().body.len(), big);
+    for (target, content_type) in [
+        ("/chat", "application/x-www-form-urlencoded"),
+        ("/model", "multipart/form-data; boundary=x"),
+    ] {
+        let head = request(target, content_type, big);
+        assert_eq!(read_request(head.as_slice()).err().unwrap().0, 413);
+    }
+    let head = request("/chat", "multipart/form-data; boundary=x", MAX_UPLOAD + 1);
+    assert_eq!(read_request(head.as_slice()).err().unwrap().0, 413);
+}

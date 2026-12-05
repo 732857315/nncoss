@@ -796,6 +796,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nncoss-asr"
+version = "0.1.0"
+dependencies = [
+ "nncoss-audio",
+ "nncoss-llm",
+ "nncoss-nn",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "nncoss-audio"
 version = "0.1.0"
 dependencies = [
@@ -809,6 +820,7 @@ name = "nncoss-chat"
 version = "0.1.0"
 dependencies = [
  "ctrlc",
+ "nncoss-asr",
  "nncoss-gpu",
  "nncoss-llm",
  "nncoss-tts",
@@ -825,6 +837,7 @@ dependencies = [
 name = "nncoss-cli"
 version = "0.1.0"
 dependencies = [
+ "nncoss-asr",
  "nncoss-chat",
  "nncoss-train",
  "nncoss-tts",
@@ -906,6 +919,8 @@ dependencies = [
 name = "nncoss-web"
 version = "0.1.0"
 dependencies = [
+ "nncoss-asr",
+ "nncoss-audio",
  "nncoss-chat",
  "nncoss-tts",
  "serde_json",

@@ -3,7 +3,7 @@
 //! 偏置（Qwen2）与 QK-norm（Qwen3）按张量是否存在自动识别；嵌入与输出层由调用者给出，
 //! 可以是普通的词嵌入，也可以是别的表（例如语音码本的嵌入）。
 
-use nncoss_llm::{Config, F32Layer, Model, ModelWriter, RopeMode, WritePrecision};
+use nncoss_llm::{Config, F32Layer, Model, ModelLoader, ModelWriter, RopeMode, WritePrecision};
 
 use crate::config::{Value, f32_of, usize_of};
 use crate::weights::Scope;
@@ -44,22 +44,47 @@ impl DecoderShape {
     }
 }
 
+/// 输出层（vocab × hidden）的来源。
+pub enum Head<'a> {
+    /// 与嵌入共享。
+    Tied,
+    /// 给出的矩阵。
+    Values(Vec<f32>),
+    /// 最后才读的张量（`scope` 下的名字），避免与嵌入同时占内存。
+    Tensor(Scope<'a>, String),
+}
+
 /// 要建立的解码器。
 pub struct DecoderSpec<'a> {
     pub shape: &'a DecoderShape,
     /// 嵌入表的行数（输入 token 的个数），也是输出层的行数（与嵌入共享时）。
     pub vocab: usize,
     pub max_context: usize,
-    /// vocab × hidden。
-    pub embedding: &'a [f32],
-    /// 输出层（vocab × hidden）；None 表示与嵌入共享。
-    pub head: Option<&'a [f32]>,
+    /// vocab × hidden；写出后立即释放。
+    pub embedding: Vec<f32>,
+    pub head: Head<'a>,
     pub precision: WritePrecision,
 }
 
-/// 由 `scope`（含 `layers.{i}.*` 与 `norm.weight`，例如 `model`）建立模型，不同时持有全部层的
-/// f32 权重。
-pub fn build_decoder(scope: &Scope, spec: &DecoderSpec) -> Result<Model, String> {
+/// 把写出的字节直接交给加载器，不在内存中另存整个模型文件。
+struct LoaderSink<'a>(&'a mut ModelLoader);
+
+impl std::io::Write for LoaderSink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write(bytes).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 由 `scope`（含 `layers.{i}.*` 与 `norm.weight`，例如 `model`）建立模型：逐层读出、转换并
+/// 直接加载，不同时持有全部层的 f32 权重，也不另存整个模型文件。
+pub fn build_decoder(scope: &Scope, spec: DecoderSpec) -> Result<Model, String> {
     let shape = spec.shape;
     let first = scope.scope("layers.0");
     let qkv_bias = first.contains("self_attn.q_proj.bias");
@@ -77,7 +102,7 @@ pub fn build_decoder(scope: &Scope, spec: &DecoderSpec) -> Result<Model, String>
         rope_theta: shape.rope_theta,
         // HF 的 rotate_half：前一半与后一半配对。多模态 RoPE 在各轴位置相同时与之等价。
         rope_mode: RopeMode::HalfSplit,
-        tied_embeddings: spec.head.is_none(),
+        tied_embeddings: matches!(spec.head, Head::Tied),
         qkv_bias,
         qk_norm,
         quantized: false,
@@ -88,9 +113,11 @@ pub fn build_decoder(scope: &Scope, spec: &DecoderSpec) -> Result<Model, String>
     };
     let name = scope.prefix().to_string();
     let fail = |error: std::io::Error| format!("建立 {name} 失败：{error}");
-    let mut bytes = Vec::new();
+    let mut loader = ModelLoader::new(ModelWriter::encoded_length(&config, spec.precision));
+    let mut sink = LoaderSink(&mut loader);
     let mut writer =
-        ModelWriter::new(&config, spec.precision, spec.embedding, &mut bytes).map_err(fail)?;
+        ModelWriter::new(&config, spec.precision, &spec.embedding, &mut sink).map_err(fail)?;
+    drop(spec.embedding);
     let (hidden, inner) = (shape.hidden, shape.intermediate);
     let (q_dim, kv_dim) = (
         shape.heads * shape.head_dim,
@@ -139,17 +166,26 @@ pub fn build_decoder(scope: &Scope, spec: &DecoderSpec) -> Result<Model, String>
             .map_err(fail)?;
     }
     let norm = scope.tensor("norm.weight", &[shape.hidden])?;
-    writer.finish(&norm, spec.head).map_err(fail)?;
-    Model::from_bytes(&bytes).map_err(|error| format!("加载 {name} 失败：{error}"))
+    let head = match spec.head {
+        Head::Tied => None,
+        Head::Values(values) => Some(values),
+        Head::Tensor(scope, name) => Some(scope.tensor(&name, &[spec.vocab, shape.hidden])?),
+    };
+    writer.finish(&norm, head.as_deref()).map_err(fail)?;
+    loader
+        .finish()
+        .map_err(|error| format!("加载 {name} 失败：{error}"))
 }
 
-/// 普通的因果语言模型：嵌入为 `{model}.embed_tokens.weight`，输出层为 `head`（例如
-/// `lm_head.weight`；不存在或与嵌入完全相同时共享嵌入）。
+/// 普通的因果语言模型：嵌入为 `{model}.embed_tokens.weight`，输出层为 `head` 下的 `head_name`
+/// （例如 `lm_head.weight`）。`tied`（配置的 `tie_word_embeddings`）为 true 或输出层不存在时
+/// 共享嵌入（与 transformers 加载时的处理相同）。
 pub fn build_causal_lm(
     model: &Scope,
     head: &Scope,
     head_name: &str,
     shape: &DecoderShape,
+    tied: bool,
     max_context: usize,
     precision: WritePrecision,
 ) -> Result<Model, String> {
@@ -160,20 +196,19 @@ pub fn build_causal_lm(
     if hidden != shape.hidden {
         return Err("词嵌入的宽度与 hidden_size 不同".into());
     }
-    let head = if head.contains(head_name) {
-        let weights = head.tensor(head_name, &[vocab, hidden])?;
-        (weights != embedding.data).then_some(weights)
+    let head = if !tied && head.contains(head_name) {
+        Head::Tensor(head.clone(), head_name.to_string())
     } else {
-        None
+        Head::Tied
     };
     build_decoder(
         model,
-        &DecoderSpec {
+        DecoderSpec {
             shape,
             vocab,
             max_context,
-            embedding: &embedding.data,
-            head: head.as_deref(),
+            embedding: embedding.data,
+            head,
             precision,
         },
     )

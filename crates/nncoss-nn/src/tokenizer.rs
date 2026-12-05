@@ -2,9 +2,9 @@
 //! `tokenizer_config.json`）按 Hugging Face 的 GPT-2／Qwen2 快速分词器的转换方式组装：
 //! NFC 规范化 + 正则预分词 + 字节级 BPE，特殊 token 取自 `added_tokens_decoder`。
 
-use std::path::Path;
-
 use serde_json::{Value, json};
+
+use crate::source::Source;
 
 pub use tokenizers::Tokenizer;
 
@@ -36,35 +36,35 @@ impl PreTokenizer {
     }
 }
 
-/// 加载模型目录中的分词器。`pre` 为 None 时优先用 `tokenizer.json`（没有时按 Qwen2 的正则
-/// 组装）；给了 `pre` 时总是由 `vocab.json` + `merges.txt` 组装并使用这个正则。
-pub fn load_tokenizer(dir: &Path, pre: Option<&PreTokenizer>) -> Result<Tokenizer, String> {
-    let file = dir.join("tokenizer.json");
+/// 加载模型（目录或模型包）中的分词器。`pre` 为 None 时优先用 `tokenizer.json`（没有时按
+/// Qwen2 的正则组装）；给了 `pre` 时总是由 `vocab.json` + `merges.txt` 组装并使用这个正则。
+pub fn load_tokenizer(source: &Source, pre: Option<&PreTokenizer>) -> Result<Tokenizer, String> {
     match pre {
-        None if file.is_file() => Tokenizer::from_file(&file)
-            .map_err(|error| format!("读取 {} 失败：{error}", file.display())),
-        None => byte_level_bpe(dir, &PreTokenizer::Qwen2),
-        Some(pre) => byte_level_bpe(dir, pre),
+        None if source.contains("tokenizer.json") => {
+            Tokenizer::from_bytes(source.read("tokenizer.json")?).map_err(|error| {
+                format!(
+                    "读取 {} 的 tokenizer.json 失败：{error}",
+                    source.path().display()
+                )
+            })
+        }
+        None => byte_level_bpe(source, &PreTokenizer::Qwen2),
+        Some(pre) => byte_level_bpe(source, pre),
     }
 }
 
 /// 由 `vocab.json`、`merges.txt` 与 `tokenizer_config.json` 组装字节级 BPE 分词器。
-pub fn byte_level_bpe(dir: &Path, pre: &PreTokenizer) -> Result<Tokenizer, String> {
-    let read = |name: &str| {
-        std::fs::read_to_string(dir.join(name))
-            .map_err(|error| format!("读取 {} 失败：{error}", dir.join(name).display()))
-    };
-    let vocab: Value = serde_json::from_str(&read("vocab.json")?)
-        .map_err(|error| format!("vocab.json 无效：{error}"))?;
-    let merges_text = read("merges.txt")?;
+pub fn byte_level_bpe(source: &Source, pre: &PreTokenizer) -> Result<Tokenizer, String> {
+    let vocab: Value = source.json("vocab.json")?;
+    let merges_text = source.read_string("merges.txt")?;
     let merges: Vec<&str> = merges_text
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with("#version"))
         .collect();
-    let config: Value = match read("tokenizer_config.json") {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|error| format!("tokenizer_config.json 无效：{error}"))?,
-        Err(_) => Value::Null,
+    let config: Value = if source.contains("tokenizer_config.json") {
+        source.json("tokenizer_config.json")?
+    } else {
+        Value::Null
     };
     let mut added: Vec<Value> = Vec::new();
     if let Some(tokens) = config["added_tokens_decoder"].as_object() {

@@ -30,7 +30,7 @@ struct Args {
     model: Option<PathBuf>,
     audio: PathBuf,
     out: PathBuf,
-    precision: WritePrecision,
+    precision: Option<WritePrecision>,
     seconds: Option<f64>,
     language: Option<String>,
     context: String,
@@ -43,7 +43,7 @@ fn parse() -> Result<Args, String> {
         model: None,
         audio: PathBuf::new(),
         out: PathBuf::new(),
-        precision: WritePrecision::Int8,
+        precision: None,
         seconds: None,
         language: None,
         context: String::new(),
@@ -56,11 +56,11 @@ fn parse() -> Result<Args, String> {
             "--audio" => args.audio = value()?.into(),
             "--out" => args.out = value()?.into(),
             "--precision" => {
-                args.precision = match value()?.as_str() {
-                    "int8" => WritePrecision::Int8,
-                    "f32" => WritePrecision::F32,
-                    other => return Err(format!("未知的精度 {other}")),
-                }
+                let name = value()?;
+                args.precision = Some(
+                    nncoss_nn::package::precision_from(&name)
+                        .ok_or(format!("未知的精度 {name}"))?,
+                )
             }
             "--seconds" => args.seconds = Some(value()?.parse().map_err(|_| "--seconds 需要数字")?),
             "--language" => args.language = Some(value()?),
@@ -93,14 +93,14 @@ fn write_ids(path: PathBuf, ids: &[u32]) -> Result<(), String> {
 
 fn run() -> Result<(), String> {
     let args = parse()?;
-    let directory = cli::resolve_model(args.model.as_deref())?;
+    let path = cli::resolve_model(args.model.as_deref())?;
     std::fs::create_dir_all(&args.out).map_err(|error| error.to_string())?;
     let mut samples = cli::load_audio(&args.audio)?;
     if let Some(seconds) = args.seconds {
         samples.truncate((seconds * SAMPLE_RATE as f64) as usize);
     }
     let samples = AsrModel::normalize(&samples);
-    let model = AsrModel::load(&directory, args.precision)?;
+    let model = AsrModel::load(&path, args.precision)?;
     let language = args
         .language
         .as_deref()

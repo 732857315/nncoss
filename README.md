@@ -57,6 +57,7 @@ target/release/nncoss web                                        # 浏览器界�
 target/release/nncoss models                                     # 列出本地的模型
 target/release/nncoss tts --play "你好"                          # 文本转语音（先下载语音模型，见下文）
 target/release/nncoss asr 录音.m4a                                # 语音识别（先下载识别模型，见下文）
+target/release/nncoss pack model/Qwen3-ASR-0.6B                  # 转成 nncoss 模型包，加载更快
 ```
 
 Python 辅助宿主的原生单次对话：
@@ -580,7 +581,7 @@ python3 tools/distill_q4_llm.py --model model/Qwen3-0.6B --input tmp/qwen3-0.6b-
 `crates/nncoss-chat` 提供 Rust 编写的命令行对话与全屏的终端界面，以及它们与网页界面共用的对话引擎与模型工作台；`crates/nncoss-cli` 把三者合成统一命令 `nncoss`：`nncoss chat`、`nncoss tui`、`nncoss web` 与 `nncoss models`。原来的 `nncoss-chat`、`nncoss-tui`、`nncoss-web` 仍可直接运行。
 
 - **模型工作台**：
-  - `nncoss models` 列出 `model/` 与其下一层子目录中的 `.nncossllm` 模型（只读文件头），显示格式、参数量、大小与可以运行的设备。
+  - `nncoss models` 列出 `model/` 与其下一层子目录中的 `.nncossllm` 模型（只读文件头），显示格式、参数量、大小与可以运行的设备；之后列出语音模型的模型包（`.nncoss`）。
   - `--model` 可以写文件路径，也可以写模型名或名字的一部分。
   - 对话中可以换模型，已有的对话在新模型上按文字重放后接着说；历史放不进新模型的上下文时留在原来的模型上。
 - **对话**：
@@ -798,7 +799,9 @@ GPU 训练、断点续训与更快的反向是后续工作。
 各个模型共用的部件放在两个通用库里，按配置与张量的形状工作，不针对某一个模型；模型的 crate（`nncoss-tts`、`nncoss-asr`）只描述部件怎样连接。
 
 - `crates/nncoss-nn`：
-  - 权重：safetensors（f32、f16、bf16）与 Hugging Face 的分片（`*.index.json`），按名字前缀取子模块；
+  - 模型的来源 `Source`：Hugging Face 的模型目录或 nncoss 模型包，配置、分词器与权重都经它读，两种来源用同一份加载代码；
+  - nncoss 模型包（`.nncoss`）：一个文件装下模型加载时读过的配置、分词器、张量与预先转换好的解码器。包的内容不为每个模型手写，而是记录模型正常加载一次时读过的内容，格式见 [docs/format.md](docs/format.md)；
+  - 权重：safetensors（f32、f16、bf16）、Hugging Face 的分片（`*.index.json`）与模型包中的张量，按名字前缀取子模块；
   - 层：线性层，一维卷积（步长、膨胀、两侧或因果填充、分组与深度可分离），一维转置卷积，二维卷积，LayerNorm 与 RMSNorm，激活（GELU、tanh 近似的 GELU、SiLU、ReLU），Snake／SnakeBeta，嵌入与 EMA 码本，多头注意力（分组查询、QK-norm、RoPE，全量、因果、滑动窗口与分块对角掩码），门控或两层的 MLP，Pre-norm 的 Transformer 块（Llama 与 Whisper 两种命名，层缩放与偏置自动识别），正弦位置编码；
   - 解码器：把 Llama／Qwen 结构的 HF 解码器逐层转成 nncoss-llm 模型（INT8 或 f32），偏置与 QK-norm 自动识别，嵌入与输出层可以换成别的表；
   - 分词器：读 `tokenizer.json`，或由 `vocab.json` 与 `merges.txt` 组装字节级 BPE；
@@ -813,7 +816,8 @@ GPU 训练、断点续训与更快的反向是后续工作。
 
 - **模型**：
   - 9 个预置说话人（`nncoss tts --list` 列出），10 种语言与北京话、四川话；输出 24 kHz 单声道。
-  - 直接读取 Hugging Face 的模型目录（`config.json`、`model.safetensors`、`vocab.json`、`merges.txt` 与 `speech_tokenizer/`），不需要 Python，也不需要预先转换。下载方法见[模型说明](docs/models.md#语音合成模型)。
+  - 直接读取 Hugging Face 的模型目录（`config.json`、`model.safetensors`、`vocab.json`、`merges.txt` 与 `speech_tokenizer/`），不需要 Python。下载方法见[模型说明](docs/models.md#语音合成模型)。
+  - `nncoss pack <目录>` 把它转成 nncoss 模型包（[格式](docs/format.md)）：一个 1.79 GB 的文件，talker 与预测器已经转成 INT8，加载从约 6 s 缩短到约 2.7 s，输出与从目录加载逐字节相同。`model/` 下有模型包时优先使用。
 - **计算**：
   - talker（28 层 Qwen3）与多码本预测器（5 层）在加载时逐层转成 nncoss-llm 模型，用它的 CPU 推理。默认 INT8（Q8_0 分块），`--precision f32` 只用于对拍。
   - 文本投影与声码器保持 f32。声码器包括 RVQ 还原、滑动窗口 Transformer、ConvNeXt 与 SnakeBeta 卷积上采样，全部由 [nncoss-nn](#通用部件nncoss-nn-与-nncoss-audio) 的通用层组成。
@@ -835,7 +839,7 @@ target/release/nncoss chat --speak                                 # 朗读每�
 
 实测（i7-9750H，12 线程，INT8）：
 
-- 加载约 6 s，峰值内存约 1.7 GB。
+- 从目录加载约 6 s，从模型包约 2.7 s；合成 5 s 语音时峰值内存约 1.6 GB。
 - talker 每秒生成约 14.5 帧，实时需要 12.5 帧（每帧 80 ms）。
 - 声码器每秒音频约 0.4 s。
 - 合计实时率约 1.3（计算用时 / 音频时长），所以逐句播放时句子之间偶尔会有停顿。
@@ -868,6 +872,7 @@ tmp/tts-env/bin/python -I tools/check_tts.py
 - **模型**：
   - 30 种语言与 22 种中文方言，自动判断语言，也可以用 `--language` 指定（`nncoss asr --list` 列出）。
   - 直接读取 Hugging Face 的模型目录，不需要转换。下载方法见[模型说明](docs/models.md#语音识别模型)。
+  - `nncoss pack <目录>` 把它转成 nncoss 模型包（[格式](docs/format.md)）：一个 1.05 GB 的文件，文本解码器已经转成 INT8，加载从约 6.4 s 缩短到约 2.5 s，输出与从目录加载逐字节相同。`model/` 下有模型包时优先使用。
 - **输入**：WAV 直接读取；MP3、M4A、FLAC、OGG 等格式交给系统的 ffmpeg 转换，macOS 上也可以用自带的 afconvert。读入后混成单声道，重采样到 16 kHz。
 - **计算**：
   - 特征：Whisper 的 128 维对数梅尔特征。
@@ -890,7 +895,7 @@ target/release/nncoss chat --listen 问题.wav                         # 用语�
 
 实测（i7-9750H，12 线程，INT8）：
 
-- 加载约 6 s，峰值内存约 2.0 GB（加载后约 1.5 GB）。
+- 从目录加载约 6 s，峰值内存约 2.1 GB；从模型包加载约 2.5 s，峰值内存约 1.6 GB。
 - 8.8 s 的中文录音用时 1.7 s，5.0 s 的英文录音用时 1.1 s，实时率约 0.2。
 
 **验证**：`tools/check_asr.py` 与 PyTorch 参考实现对拍，没有导入官方 qwen-asr 包。
@@ -1184,8 +1189,8 @@ nncoss/
 ├── Cargo.toml              # workspace
 ├── crates/
 │   ├── nncoss-llm/         # f32／Q4 decoder-only 推理原型，WASM 与原生，C ABI
-│   ├── nncoss-cli/         # 统一命令 nncoss：chat、tui、web、train、tts、asr、models
-│   ├── nncoss-nn/          # 通用部件：权重读取、各种层、HF 解码器加载、分词器、矩阵乘
+│   ├── nncoss-cli/         # 统一命令 nncoss：chat、tui、web、train、tts、asr、pack、models
+│   ├── nncoss-nn/          # 通用部件：模型来源与模型包、权重读取、各种层、HF 解码器加载、分词器、矩阵乘
 │   ├── nncoss-audio/       # 音频部件：WAV、重采样、梅尔频谱、播放
 │   ├── nncoss-train/       # 训练：从头训练、全参数微调与 LoRA（CPU，Rust 实现的前向与反向）
 │   ├── nncoss-tts/         # 文本转语音：Qwen3-TTS 的 talker、多码本预测器与声码器（CPU）
@@ -1198,7 +1203,7 @@ nncoss/
 │   ├── nncoss-gpuc/        # 把内核的 LLVM IR 改写为 SPIR-V 后端的形式
 │   └── nncoss-gpu/         # Vulkan 运行时与 GpuModel/GpuSession，嵌入生成的 SPIR-V
 ├── modelbook/              # 外部资料：测验题、课本清单、OI Wiki；课本 PDF 与知识库只保存在本机
-├── docs/                   # 文档：外部资料、模型、实验记录、GPU、CI/CD 验收、命名
+├── docs/                   # 文档：外部资料、模型、模型包格式、实验记录、GPU、CI/CD 验收、命名
 ├── tools/                  # 辅助脚本（Python）：导出、校验、下载、测评与测量
 ├── model/                  # 本地模型文件，不入库，来源见 docs/models.md
 └── tmp/                    # 临时数据：实验输出、日志与中间文件，不入库

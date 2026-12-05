@@ -839,6 +839,7 @@ version = "0.1.0"
 dependencies = [
  "nncoss-asr",
  "nncoss-chat",
+ "nncoss-nn",
  "nncoss-train",
  "nncoss-tts",
  "nncoss-web",

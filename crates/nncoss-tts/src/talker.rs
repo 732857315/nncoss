@@ -5,13 +5,12 @@
 //! 输出头。talker 的提示由文本投影与控制码嵌入相加而成（与官方 `generate` 的非流式文本输入
 //! 相同），因此以嵌入向量输入 Session。
 
-use std::path::Path;
 use std::sync::Arc;
 
 use nncoss_llm::{Matrix, Model, Sampler, SamplingConfig, Session, WritePrecision};
 use nncoss_nn::layers::{Activation, Linear};
 use nncoss_nn::tensor::add;
-use nncoss_nn::{DecoderSpec, Head, Weights, build_decoder};
+use nncoss_nn::{DecoderSpec, Embedding, Head, Source, Weights, build_decoder};
 
 use crate::config::{GenerationDefaults, TalkerConfig};
 
@@ -112,39 +111,34 @@ pub struct Generated {
 
 impl Talker {
     pub fn load(
-        dir: &Path,
+        source: &Source,
         config: TalkerConfig,
         precision: WritePrecision,
     ) -> Result<Self, String> {
-        let weights = Weights::open(&dir.join("model.safetensors"))?;
+        let weights = source.weights("model.safetensors")?;
         let shape = &config.shape;
         let hidden = shape.hidden;
-        let codec_embedding = weights.tensor(
-            "talker.model.codec_embedding.weight",
-            &[config.vocab, hidden],
-        )?;
-        let codec_head = weights.tensor("talker.codec_head.weight", &[config.vocab, hidden])?;
+        let model = weights.scope("talker.model");
         let talker = build_decoder(
-            &weights.scope("talker.model"),
+            &model,
             DecoderSpec {
                 shape,
                 vocab: config.vocab,
                 max_context: TALKER_CONTEXT,
-                embedding: codec_embedding,
-                head: Head::Values(codec_head),
+                embedding: Embedding::Tensors(model.clone(), vec!["codec_embedding.weight".into()]),
+                head: Head::Tensor(weights.scope("talker"), "codec_head.weight".into()),
                 precision,
             },
         )?;
         let groups = config.code_groups - 1;
         let code_vocab = config.code_vocab;
         let predictor_scope = weights.scope("talker.code_predictor");
-        let mut embeddings = Vec::with_capacity(groups * code_vocab * hidden);
+        let predictor_model = predictor_scope.scope("model");
+        let tables = (0..groups)
+            .map(|index| format!("codec_embedding.{index}.weight"))
+            .collect();
         let mut heads = Vec::with_capacity(groups);
         for index in 0..groups {
-            embeddings.extend(predictor_scope.tensor(
-                &format!("model.codec_embedding.{index}.weight"),
-                &[code_vocab, hidden],
-            )?);
             let head = predictor_scope.tensor(
                 &format!("lm_head.{index}.weight"),
                 &[code_vocab, config.predictor.hidden],
@@ -155,12 +149,12 @@ impl Talker {
             );
         }
         let predictor = build_decoder(
-            &predictor_scope.scope("model"),
+            &predictor_model,
             DecoderSpec {
                 shape: &config.predictor,
                 vocab: groups * code_vocab,
                 max_context: config.code_groups,
-                embedding: embeddings,
+                embedding: Embedding::Tensors(predictor_model.clone(), tables),
                 head: Head::Tied,
                 precision,
             },

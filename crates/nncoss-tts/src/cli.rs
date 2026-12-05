@@ -6,8 +6,12 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use nncoss_nn::Source;
+use nncoss_nn::package::{precision_from, precision_name};
+
 use crate::{
-    Player, Sampling, TalkerConfig, TtsModel, Voice, WritePrecision, find_model, text, write_wav,
+    KIND, Player, Sampling, TalkerConfig, TtsModel, Voice, WritePrecision, find_model, text,
+    write_wav,
 };
 
 /// 默认查找模型的目录。
@@ -20,8 +24,10 @@ pub const USAGE: &str = "\
 --file、命令行其余的参数，或者标准输入（管道）。较长的文本按句合成，合成完一句就可以先播放。
 
 模型:
-  --model <目录>          Hugging Face 格式的模型目录，默认 model/ 下名字含 TTS 的目录（优先 CustomVoice）
-  --precision <int8|f32>  talker 与多码本预测器的存储方式，默认 int8（f32 只用于对拍）
+  --model <路径>          nncoss 模型包（.nncoss）或 Hugging Face 格式的模型目录，默认 model/
+                          下的 TTS 模型包，其次是名字含 TTS 的目录（优先 CustomVoice）
+  --precision <int8|f32>  talker 与多码本预测器的存储方式，默认 int8，模型包按包中的
+                          （f32 只用于对拍）
   --speaker <名字>        预置说话人，默认 vivian（不区分大小写）
   --language <语言>       auto（默认）、chinese、english、japanese、korean……
   --list                  列出说话人与语言后退出
@@ -58,7 +64,7 @@ const SPEAKERS: &[(&str, &str)] = &[
 
 struct Args {
     model: Option<PathBuf>,
-    precision: WritePrecision,
+    precision: Option<WritePrecision>,
     voice: Voice,
     list: bool,
     text: Option<String>,
@@ -82,7 +88,7 @@ fn number<T: std::str::FromStr>(text: String, name: &str) -> Result<T, String> {
 fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
     let mut args = Args {
         model: None,
-        precision: WritePrecision::Int8,
+        precision: None,
         voice: Voice::default(),
         list: false,
         text: None,
@@ -109,11 +115,11 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
             "-h" | "--help" => return Ok(None),
             "--model" => args.model = Some(PathBuf::from(value()?)),
             "--precision" => {
-                args.precision = match value()?.as_str() {
-                    "int8" => WritePrecision::Int8,
-                    "f32" => WritePrecision::F32,
-                    other => return Err(format!("--precision 只接受 int8 或 f32，不是“{other}”")),
-                }
+                let name = value()?;
+                args.precision = Some(
+                    precision_from(&name)
+                        .ok_or_else(|| format!("--precision 只接受 int8 或 f32，不是“{name}”"))?,
+                );
             }
             "--speaker" => args.voice.speaker = value()?,
             "--language" => args.voice.language = value()?,
@@ -154,22 +160,22 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
     Ok(Some(args))
 }
 
-/// 模型目录：给出的路径、`model/<名字>`，或者 model/ 下找到的 TTS 模型。
+/// 模型：给出的路径（模型包或目录）、`model/<名字>`，或者 model/ 下找到的 TTS 模型。
 pub fn resolve_model(query: Option<&Path>) -> Result<PathBuf, String> {
     match query {
-        Some(path) if path.is_dir() => Ok(path.to_path_buf()),
+        Some(path) if path.exists() => Ok(path.to_path_buf()),
         Some(path) => {
             let under = Path::new(MODEL_ROOT).join(path);
-            if under.is_dir() {
+            if under.exists() {
                 Ok(under)
             } else {
-                Err(format!("找不到模型目录 {}", path.display()))
+                Err(format!("找不到模型 {}", path.display()))
             }
         }
         None => find_model(Path::new(MODEL_ROOT)).ok_or_else(|| {
             format!(
                 "{MODEL_ROOT}/ 下没有 TTS 模型；下载方法见 docs/models.md\
-                 （Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice），或用 --model 指定目录"
+                 （Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice），或用 --model 指定模型包或目录"
             )
         }),
     }
@@ -252,8 +258,10 @@ fn preview(sentence: &str) -> String {
 }
 
 fn run(args: Args) -> Result<(), String> {
-    let directory = resolve_model(args.model.as_deref())?;
-    let config = TalkerConfig::load(&directory)?;
+    let path = resolve_model(args.model.as_deref())?;
+    let source = Source::open(&path)?;
+    source.expect_kind(KIND)?;
+    let config = TalkerConfig::load(&source)?;
     if args.list {
         println!("{}", voice_list(&config));
         return Ok(());
@@ -270,14 +278,12 @@ fn run(args: Args) -> Result<(), String> {
     };
 
     let started = Instant::now();
-    let model = TtsModel::load(&directory, args.precision)?;
+    let model = TtsModel::from_source(&source, args.precision)?;
+    drop(source);
     eprintln!(
         "已加载 {}（{}），用时 {:.1} s",
-        directory.display(),
-        match args.precision {
-            WritePrecision::F32 => "f32",
-            _ => "INT8",
-        },
+        path.display(),
+        precision_name(model.precision()),
         started.elapsed().as_secs_f64()
     );
     let sampling = sampling(&args, &model);

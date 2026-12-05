@@ -2,10 +2,14 @@
 //! `mlp.*`、`norm`）逐层写成 nncoss-llm 模型，用它的 KV 缓存、INT8 与多线程推理。
 //! 偏置（Qwen2）与 QK-norm（Qwen3）按张量是否存在自动识别；嵌入与输出层由调用者给出，
 //! 可以是普通的词嵌入，也可以是别的表（例如语音码本的嵌入）。
+//!
+//! 权重来自 nncoss 模型包时，直接读入包中预先转换好的模型；为生成模型包而加载时，写出的
+//! 模型交给包，这期间读的张量只算解码器用的（见 [`crate::package`]）。
 
 use nncoss_llm::{Config, F32Layer, Model, ModelLoader, ModelWriter, RopeMode, WritePrecision};
 
 use crate::config::{Value, f32_of, usize_of};
+use crate::package::precision_name;
 use crate::weights::Scope;
 
 /// 解码器的尺寸。
@@ -44,13 +48,21 @@ impl DecoderShape {
     }
 }
 
+/// 嵌入表（vocab × hidden）的来源。
+pub enum Embedding<'a> {
+    /// 给出的表。
+    Values(Vec<f32>),
+    /// `scope` 下的这些张量按行依次拼接；建立解码器时才读，从模型包加载时不读。
+    Tensors(Scope<'a>, Vec<String>),
+}
+
 /// 输出层（vocab × hidden）的来源。
 pub enum Head<'a> {
     /// 与嵌入共享。
     Tied,
     /// 给出的矩阵。
     Values(Vec<f32>),
-    /// 最后才读的张量（`scope` 下的名字），避免与嵌入同时占内存。
+    /// 最后才读的张量（`scope` 下的名字），避免与嵌入同时占内存；从模型包加载时不读。
     Tensor(Scope<'a>, String),
 }
 
@@ -60,8 +72,8 @@ pub struct DecoderSpec<'a> {
     /// 嵌入表的行数（输入 token 的个数），也是输出层的行数（与嵌入共享时）。
     pub vocab: usize,
     pub max_context: usize,
-    /// vocab × hidden；写出后立即释放。
-    pub embedding: Vec<f32>,
+    /// 写出后立即释放。
+    pub embedding: Embedding<'a>,
     pub head: Head<'a>,
     pub precision: WritePrecision,
 }
@@ -82,13 +94,52 @@ impl std::io::Write for LoaderSink<'_> {
     }
 }
 
+/// 模型包中 `scope` 处预先转换好的解码器（检查精度与尺寸）；不是模型包或没有时为 None。
+fn prebuilt(
+    scope: &Scope,
+    shape: &DecoderShape,
+    vocab: Option<usize>,
+    precision: WritePrecision,
+) -> Result<Option<Model>, String> {
+    let Some((package, entry)) = scope.weights().prebuilt(scope.prefix()) else {
+        return Ok(None);
+    };
+    let place = format!("{} 中的 {}", package.path().display(), scope.prefix());
+    if entry.precision != precision {
+        return Err(format!(
+            "{place} 是 {}，不能按 {} 加载（{} 请用 Hugging Face 模型目录，或生成对应的模型包）",
+            precision_name(entry.precision),
+            precision_name(precision),
+            precision_name(precision)
+        ));
+    }
+    let model = package.load_decoder(entry)?;
+    let config = model.config();
+    let matches = config.hidden_size == shape.hidden
+        && config.intermediate_size == shape.intermediate
+        && config.layer_count == shape.layers
+        && config.head_count == shape.heads
+        && config.kv_head_count == shape.kv_heads
+        && config.head_dim == shape.head_dim
+        && config.norm_eps == shape.norm_eps
+        && config.rope_theta == shape.rope_theta
+        && vocab.is_none_or(|vocab| vocab == config.vocab_size);
+    if !matches {
+        return Err(format!("{place} 与模型的配置不符"));
+    }
+    Ok(Some(model))
+}
+
 /// 由 `scope`（含 `layers.{i}.*` 与 `norm.weight`，例如 `model`）建立模型：逐层读出、转换并
 /// 直接加载，不同时持有全部层的 f32 权重，也不另存整个模型文件。
 pub fn build_decoder(scope: &Scope, spec: DecoderSpec) -> Result<Model, String> {
+    if let Some(model) = prebuilt(scope, spec.shape, Some(spec.vocab), spec.precision)? {
+        return Ok(model);
+    }
+    let weights = scope.weights();
+    let _phase = weights.decoder_phase();
     let shape = spec.shape;
     let first = scope.scope("layers.0");
-    let qkv_bias = first.contains("self_attn.q_proj.bias");
-    let qk_norm = first.contains("self_attn.q_norm.weight");
     let config = Config {
         vocab_size: spec.vocab,
         hidden_size: shape.hidden,
@@ -103,21 +154,81 @@ pub fn build_decoder(scope: &Scope, spec: DecoderSpec) -> Result<Model, String> 
         // HF 的 rotate_half：前一半与后一半配对。多模态 RoPE 在各轴位置相同时与之等价。
         rope_mode: RopeMode::HalfSplit,
         tied_embeddings: matches!(spec.head, Head::Tied),
-        qkv_bias,
-        qk_norm,
+        qkv_bias: first.contains("self_attn.q_proj.bias"),
+        qk_norm: first.contains("self_attn.q_norm.weight"),
         quantized: false,
         int8: false,
         int8_block: 0,
         int8_embeddings: false,
         bf16_embeddings: false,
     };
+    let embedding = match spec.embedding {
+        Embedding::Values(values) => values,
+        Embedding::Tensors(table, names) => {
+            let mut values = Vec::new();
+            for name in &names {
+                let tensor = table.load(name)?;
+                if tensor.shape.len() != 2 || tensor.shape[1] != shape.hidden {
+                    return Err(format!("{} 不是宽度为 hidden 的二维表", table.name(name)));
+                }
+                values.extend(tensor.data);
+            }
+            values
+        }
+    };
+    if embedding.len() != spec.vocab * shape.hidden {
+        return Err(format!(
+            "{} 的嵌入表大小与 vocab × hidden 不符",
+            scope.prefix()
+        ));
+    }
     let name = scope.prefix().to_string();
+    let length = ModelWriter::encoded_length(&config, spec.precision);
+    if let Some(recorder) = weights.recorder() {
+        let mut bytes = Vec::with_capacity(length);
+        write(
+            scope,
+            &config,
+            shape,
+            embedding,
+            spec.head,
+            spec.precision,
+            &mut bytes,
+        )?;
+        let model =
+            Model::from_bytes(&bytes).map_err(|error| format!("加载 {name} 失败：{error}"))?;
+        recorder.decoder(weights.key(), &name, spec.precision, bytes);
+        return Ok(model);
+    }
+    let mut loader = ModelLoader::new(length);
+    write(
+        scope,
+        &config,
+        shape,
+        embedding,
+        spec.head,
+        spec.precision,
+        &mut LoaderSink(&mut loader),
+    )?;
+    loader
+        .finish()
+        .map_err(|error| format!("加载 {name} 失败：{error}"))
+}
+
+/// 写出 `.nncossllm`：头部与嵌入、逐层的权重、最后的 norm 与输出层。
+fn write(
+    scope: &Scope,
+    config: &Config,
+    shape: &DecoderShape,
+    embedding: Vec<f32>,
+    head: Head,
+    precision: WritePrecision,
+    out: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    let name = scope.prefix();
     let fail = |error: std::io::Error| format!("建立 {name} 失败：{error}");
-    let mut loader = ModelLoader::new(ModelWriter::encoded_length(&config, spec.precision));
-    let mut sink = LoaderSink(&mut loader);
-    let mut writer =
-        ModelWriter::new(&config, spec.precision, &spec.embedding, &mut sink).map_err(fail)?;
-    drop(spec.embedding);
+    let mut writer = ModelWriter::new(config, precision, &embedding, out).map_err(fail)?;
+    drop(embedding);
     let (hidden, inner) = (shape.hidden, shape.intermediate);
     let (q_dim, kv_dim) = (
         shape.heads * shape.head_dim,
@@ -127,10 +238,13 @@ pub fn build_decoder(scope: &Scope, spec: DecoderSpec) -> Result<Model, String> 
         let layer = scope.scope(&format!("layers.{index}"));
         let read = |local: &str, dims: &[usize]| layer.tensor(local, dims);
         let bias = |local: &str, size: usize| -> Result<Option<Vec<f32>>, String> {
-            qkv_bias.then(|| read(local, &[size])).transpose()
+            config.qkv_bias.then(|| read(local, &[size])).transpose()
         };
         let norm = |local: &str| -> Result<Option<Vec<f32>>, String> {
-            qk_norm.then(|| read(local, &[shape.head_dim])).transpose()
+            config
+                .qk_norm
+                .then(|| read(local, &[shape.head_dim]))
+                .transpose()
         };
         let attn_norm = read("input_layernorm.weight", &[hidden])?;
         let q = read("self_attn.q_proj.weight", &[q_dim, hidden])?;
@@ -166,15 +280,12 @@ pub fn build_decoder(scope: &Scope, spec: DecoderSpec) -> Result<Model, String> 
             .map_err(fail)?;
     }
     let norm = scope.tensor("norm.weight", &[shape.hidden])?;
-    let head = match spec.head {
+    let head = match head {
         Head::Tied => None,
         Head::Values(values) => Some(values),
-        Head::Tensor(scope, name) => Some(scope.tensor(&name, &[spec.vocab, shape.hidden])?),
+        Head::Tensor(scope, name) => Some(scope.tensor(&name, &[config.vocab_size, hidden])?),
     };
-    writer.finish(&norm, head.as_deref()).map_err(fail)?;
-    loader
-        .finish()
-        .map_err(|error| format!("加载 {name} 失败：{error}"))
+    writer.finish(&norm, head.as_deref()).map_err(fail)
 }
 
 /// 普通的因果语言模型：嵌入为 `{model}.embed_tokens.weight`，输出层为 `head` 下的 `head_name`
@@ -189,8 +300,11 @@ pub fn build_causal_lm(
     max_context: usize,
     precision: WritePrecision,
 ) -> Result<Model, String> {
-    let embedding = model.load("embed_tokens.weight")?;
-    let [vocab, hidden] = embedding.shape[..] else {
+    if let Some(built) = prebuilt(model, shape, None, precision)? {
+        return Ok(built);
+    }
+    let _phase = model.weights().decoder_phase();
+    let [vocab, hidden] = model.shape("embed_tokens.weight")?[..] else {
         return Err("词嵌入不是二维的".into());
     };
     if hidden != shape.hidden {
@@ -207,7 +321,7 @@ pub fn build_causal_lm(
             shape,
             vocab,
             max_context,
-            embedding: embedding.data,
+            embedding: Embedding::Tensors(model.clone(), vec!["embed_tokens.weight".into()]),
             head,
             precision,
         },

@@ -1,5 +1,7 @@
 //! nncoss：统一的命令入口。对话的三种界面共用 `nncoss-chat` 的引擎与模型工作台。
 
+mod pack;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -18,6 +20,7 @@ nncoss：基于 WASM 与 LLVM 的跨平台神经网络框架（早期原型）
   train     训练模型：从头训练、全参数微调或 LoRA，写出的模型可以直接对话
   tts       文本转语音：写成 WAV 文件或直接播放（Qwen3-TTS，CPU）
   asr       语音识别：把音频文件识别成文字（Qwen3-ASR，CPU）
+  pack      把 Hugging Face 模型目录转换成 nncoss 模型包（.nncoss），加载更快
   models    列出本地的模型（默认 model/ 目录）
   help      显示本帮助；nncoss <命令> --help 查看各命令的选项
 
@@ -31,7 +34,8 @@ fn models(arguments: &[String]) -> ExitCode {
     {
         println!(
             "用法: nncoss models [目录]\n\n列出目录（默认 {MODEL_ROOT}/）与其下一层子目录中的 .nncossllm 模型：\n\
-             名字、格式、参数量、大小与可以运行的设备。对话中用 /model <名字> 换模型。"
+             名字、格式、参数量、大小与可以运行的设备。对话中用 /model <名字> 换模型。\n\
+             之后列出其中的 nncoss 模型包（.nncoss，由 nncoss pack 生成）：种类、精度与大小。"
         );
         return ExitCode::SUCCESS;
     }
@@ -41,6 +45,10 @@ fn models(arguments: &[String]) -> ExitCode {
         .unwrap_or_else(|| PathBuf::from(MODEL_ROOT));
     let models = scan(&root);
     println!("{}", model_table(&models, None));
+    let packages = pack::table(&root);
+    if !packages.is_empty() {
+        println!("\n{packages}");
+    }
     ExitCode::SUCCESS
 }
 
@@ -64,6 +72,7 @@ fn main() -> ExitCode {
         "train" => nncoss_train::cli::main(rest),
         "tts" => nncoss_tts::cli::main(rest),
         "asr" => nncoss_asr::cli::main(rest),
+        "pack" => pack::main(rest),
         "models" => models(&rest),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");

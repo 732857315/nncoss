@@ -1,6 +1,6 @@
 //! 只读一个 safetensors 文件：解析头部，按名字读出张量（bf16、f16 或 f32，统一还原成 f32），
 //! 或只读张量中的若干行。按需定位读取，不把整个文件读进内存。多个文件（分片）见
-//! [`crate::weights::Weights`]。
+//! [`crate::weights::Weights`]；nncoss 模型包中的张量也用同样的表读取（见 [`crate::package`]）。
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -19,10 +19,28 @@ pub enum Dtype {
 }
 
 impl Dtype {
-    fn size(self) -> usize {
+    pub fn size(self) -> usize {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
+        }
+    }
+
+    /// safetensors 中的名字（F32、F16、BF16）。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "F32",
+            Self::F16 => "F16",
+            Self::BF16 => "BF16",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "F32" => Some(Self::F32),
+            "F16" => Some(Self::F16),
+            "BF16" => Some(Self::BF16),
+            _ => None,
         }
     }
 }
@@ -32,8 +50,8 @@ pub struct TensorInfo {
     pub dtype: Dtype,
     pub shape: Vec<usize>,
     /// 数据在文件中的起始位置（已加上头部长度）。
-    offset: u64,
-    bytes: usize,
+    pub(crate) offset: u64,
+    pub bytes: usize,
 }
 
 #[derive(Debug)]
@@ -72,12 +90,9 @@ impl SafeTensors {
             if name == "__metadata__" {
                 continue;
             }
-            let dtype = match entry["dtype"].as_str() {
-                Some("F32") => Dtype::F32,
-                Some("F16") => Dtype::F16,
-                Some("BF16") => Dtype::BF16,
-                // 其他类型的张量（例如整数缓冲区）用不到，跳过。
-                _ => continue,
+            // 其他类型的张量（例如整数缓冲区）用不到，跳过。
+            let Some(dtype) = entry["dtype"].as_str().and_then(Dtype::from_name) else {
+                continue;
             };
             let shape: Vec<usize> = entry["shape"]
                 .as_array()
@@ -118,8 +133,32 @@ impl SafeTensors {
         })
     }
 
+    /// 已知位置的张量表（例如 nncoss 模型包中的一组张量）。
+    pub(crate) fn from_table(
+        path: &Path,
+        tensors: HashMap<String, TensorInfo>,
+    ) -> Result<Self, String> {
+        let file = File::open(path).map_err(|error| format!("{}：{error}", path.display()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            file: Mutex::new(file),
+            tensors,
+        })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// 张量的原始字节（不转换类型）。
+    pub fn raw(&self, name: &str) -> Result<Vec<u8>, String> {
+        let info = self.info(name)?;
+        let mut bytes = vec![0; info.bytes];
+        let mut file = self.file.lock().unwrap_or_else(|error| error.into_inner());
+        file.seek(SeekFrom::Start(info.offset))
+            .and_then(|_| file.read_exact(&mut bytes))
+            .map_err(|error| format!("读取张量 {name} 失败：{error}"))?;
+        Ok(bytes)
     }
 
     pub fn contains(&self, name: &str) -> bool {

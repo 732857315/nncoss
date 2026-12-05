@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use nncoss_asr::{AsrModel, Options as AsrOptions, WritePrecision};
+use nncoss_asr::{AsrModel, Options as AsrOptions};
 use nncoss_tts::Narrator;
 use nncoss_tts::cli::resolve_model;
 
@@ -28,8 +28,8 @@ impl Narration {
     /// 第一次用到时找语音模型与播放器（模型本身在第一次朗读时才加载）。
     fn narrator(&mut self) -> Result<&mut Narrator, String> {
         if self.narrator.is_none() {
-            let directory = resolve_model(None)?;
-            self.narrator = Some(Narrator::new(&directory)?);
+            let path = resolve_model(None)?;
+            self.narrator = Some(Narrator::new(&path)?);
         }
         Ok(self.narrator.as_mut().expect("刚刚建立"))
     }
@@ -131,8 +131,8 @@ impl Listener {
     /// 加载 model/ 下的识别模型（已加载时什么也不做）。
     pub fn load(&mut self) -> Result<&AsrModel, String> {
         if self.model.is_none() {
-            let directory = nncoss_asr::cli::resolve_model(None)?;
-            self.model = Some(AsrModel::load(&directory, WritePrecision::Int8)?);
+            let path = nncoss_asr::cli::resolve_model(None)?;
+            self.model = Some(AsrModel::load(&path, None)?);
         }
         Ok(self.model.as_ref().expect("刚刚加载"))
     }

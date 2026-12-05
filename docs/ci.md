@@ -24,12 +24,13 @@
 - 在 debug 与 release 下执行 `cargo test -p nncoss-llm`，覆盖模型解析与非法头字段、分块加载在各特性组合、每个二分切点、每个截断长度与各错误路径上同整块加载的一致性、手算 RoPE 与 GQA 头映射、采样、KV Cache 扩容失败与回退、prefill／decode 失败后的状态保持，以及多层 GQA 模型各特性组合上的增量解码与无缓存参考前向对拍；int8 KV Cache 的按行缩放与扩容、注意力在 f32／f16／int8 三种缓存上与标量参考逐位一致、Hadamard 旋转的正交性，以及 int8 缓存下的 logits 与参考前向的偏差；输入通道稀疏化的按列副本在全保留时与稠密 Q4 内核一致、丢弃通道时等于把这些输入置零后的稠密结果，标量与 AVX2 路径一致，拼接矩阵与多任务分行正确，会话中全保留时与稠密 decode 一致、各部分可单独启用，非 Q4 模型与非法比例被拒绝，并验证 release 的原生 ABI panic 映射、分配错误回归和测试模型与已提交夹具逐字节一致。
 - 执行 `cargo test -p nncoss-web`，覆盖表单解码（含 multipart 与上传的文件）、HTML 转义、Cookie、mock 对话历史和重置，朗读的播放器、`/speech` 的会话与摘要检查和 Range 响应，以及语音输入的表单、只有发到 /chat 的 multipart 表单可以超过 64 KiB、识别失败时的提示（不加载语音与识别模型）。
 - 执行 `cargo test -p nncoss-knowledge`，覆盖中英文检索分词与 BM25 排序、段落导入与笔记持久化、笔记去重与依据检查、工具调用解析（含 LaTeX 反斜杠的容错）、Qwen 工具模板、资料写进提问的提示格式、追问把握的选项概率归一化和网页正文提取，不加载模型、不访问网络。
-- 执行 `cargo test -p nncoss-chat` 与 `cargo test -p nncoss-cli`：对话引擎的流式输出、停止、多轮的 KV Cache、上下文上限、换模型与重放、重新生成；模型列表与查找；共用的命令与参数（含 `/listen` 与 `--listen`，以及拖入终端的文件路径的引号与转义）；终端界面的输入框、排版、按键、选模型与后台识别语音（在 `TestBackend` 上绘制）。GPU 的对比在没有 Vulkan 时跳过，在 `gpu-acceptance` 中运行。
+- 执行 `cargo test -p nncoss-chat` 与 `cargo test -p nncoss-cli`：对话引擎的流式输出、停止、多轮的 KV Cache、上下文上限、换模型与重放、重新生成；模型列表与查找；共用的命令与参数（含 `/listen` 与 `--listen`，以及拖入终端的文件路径的引号与转义）；`nncoss pack` 的参数、默认输出路径与拒绝不支持的模型；终端界面的输入框、排版、按键、选模型与后台识别语音（在 `TestBackend` 上绘制）。GPU 的对比在没有 Vulkan 时跳过，在 `gpu-acceptance` 中运行。
 - 执行 `cargo test -p nncoss-nn`（不需要模型）：
   - 矩阵乘的各种转置与形状与朴素乘法一致；
   - safetensors 的 f32、f16 与 bf16 读取，分片索引与前缀的名字解析（拒绝指向别的目录的分片）；
   - 一维卷积（步长、膨胀、两侧与因果填充、深度可分离与分组）、跨块边界的一维转置卷积（各种裁剪）与二维卷积（含交换空间轴）与按定义逐项求和一致；
-  - 线性层与输入重排、LayerNorm／RMSNorm、各种激活、SnakeBeta 用的 sin² 与 GELU 用的 erf 近似、嵌入与码本、注意力的四种掩码与两种 RoPE 配对、正弦位置编码、维度重排、HF 配置的读取。
+  - 线性层与输入重排、LayerNorm／RMSNorm、各种激活、SnakeBeta 用的 sin² 与 GELU 用的 erf 近似、嵌入与码本、注意力的四种掩码与两种 RoPE 配对、正弦位置编码、维度重排、HF 配置的读取；
+  - nncoss 模型包（[format.md](format.md)）：用一个很小的 Qwen3 结构目录生成 f32 与 INT8 的包，从包加载的 logits 与从目录加载完全相同，没有读过的文件不进包、只在解码器中用到的张量不另存，精度与种类不符时报错，查找模型包，两次生成逐字节相同，截断或改坏的文件报错；模型中的文件名不能指向包外。
 - 执行 `cargo test -p nncoss-audio`：WAV 的各种位深与 WAVE_FORMAT_EXTENSIBLE、多声道混合与写回；重采样保留通带内的正弦并滤掉会混叠的高频；梅尔刻度的往返、单音的能量落在对应的梅尔带、Whisper 对数梅尔的帧数与动态范围。
 - 执行 `cargo test -p nncoss-train`（用合成模型，不需要下载）：
   - 训练的前向与推理的 logits 逐位置一致；
@@ -40,7 +41,7 @@
 - 执行 `cargo test -p nncoss-tts`（不需要语音模型）：Markdown 转朗读文本与句子切分，`nncoss tts` 的参数解析。
 - 执行 `cargo test -p nncoss-asr`（不需要识别模型）：编码器输出长度与官方公式一致，输出中语言与文字的解析、失控重复的去除、各块语言的合并，长音频在安静处切块，argmax 取第一个最大值，`nncoss asr` 的参数解析。
 
-  `nncoss-llm` 的测试另外覆盖以嵌入为输入的 prefill／decode 与以 token 为输入逐位相同、隐藏状态乘输出层等于 logits、关闭 logits，以及流式写出的模型与 `write_model` 逐字节相同、`encoded_length` 等于写出的长度。与 PyTorch 参考实现的对拍（`tools/check_tts.py` 与 `tools/check_asr.py`）需要本地的模型（约 2.3 GB 与 1.9 GB），只在本地执行，不构成 GitHub 验收。
+  `nncoss-llm` 的测试另外覆盖以嵌入为输入的 prefill／decode 与以 token 为输入逐位相同、隐藏状态乘输出层等于 logits、关闭 logits，以及流式写出的模型与 `write_model` 逐字节相同、`encoded_length` 等于写出的长度。与 PyTorch 参考实现的对拍（`tools/check_tts.py` 与 `tools/check_asr.py`）需要本地的模型（约 2.3 GB 与 1.9 GB），只在本地执行，不构成 GitHub 验收；用真实模型生成的模型包与目录的输出是否逐字节相同，同样只在本地检查（结果见 [format.md](format.md#实测)）。
 - 执行 `cargo test -p nncoss-edit`，覆盖 f32 与 Q4 模型上按神经元、KV 头和 Norm 元素的缩放、删除整层后其余张量逐字节保留、越界与非法改动的拒绝，以及改动后模型仍能被加载器正确加载。
 - 使用 `python3 -m unittest discover -s tools -p "test_*.py"` 验证导出器拒绝不支持的 bias，并检查 QKV bias 与 QK norm 的跨层一致性。
 - 分别构建原生与 `wasm32-unknown-unknown` 发布产物，并构建 `nncoss-web` 原生发布产物。

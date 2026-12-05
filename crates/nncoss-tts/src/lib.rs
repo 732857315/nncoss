@@ -1,7 +1,8 @@
 //! 文本转语音（TTS）：在 CPU 上运行 Qwen3-TTS-12Hz（CustomVoice，预置说话人）。
 //!
 //! 直接读取 Hugging Face 上的模型目录（config.json、model.safetensors、vocab.json、merges.txt
-//! 与 speech_tokenizer/），不需要 Python 或预先转换：
+//! 与 speech_tokenizer/），不需要 Python；也可以先用 [`pack`] 生成 nncoss 模型包（`.nncoss`，
+//! talker 与预测器已转换好，加载更快），两者用同一份加载代码：
 //!
 //! - talker（28 层 Qwen3）与多码本预测器（5 层 Qwen3）在加载时逐层转成 nncoss-llm 模型，
 //!   默认 INT8（与 `nncoss train --save int8` 相同的 Q8_0 分块），用 nncoss-llm 的 CPU 推理；
@@ -23,6 +24,7 @@ pub mod text;
 use std::path::{Path, PathBuf};
 
 use nncoss_nn::tokenizer::{self, PreTokenizer, Tokenizer};
+use nncoss_nn::{Packed, Source};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -33,14 +35,19 @@ pub use nncoss_audio::{Player, player, read_wav, wav_bytes, write_wav};
 pub use nncoss_llm::WritePrecision;
 pub use talker::{Generated, Sampling, Talker};
 
+/// 模型包中记录的种类。
+pub const KIND: &str = "tts";
+/// 声码器在模型中的目录。
+const CODEC_FOLDER: &str = "speech_tokenizer";
+
 /// 默认的说话人（中文女声）。
 pub const DEFAULT_SPEAKER: &str = "vivian";
 
-/// 由模型目录下的 vocab.json、merges.txt 与 tokenizer_config.json 建立分词器。官方 qwen-tts
+/// 由模型中的 vocab.json、merges.txt 与 tokenizer_config.json 建立分词器。官方 qwen-tts
 /// 以 `fix_mistral_regex=True` 加载，在它固定的 transformers 4.57.3 下换成修正后的预分词正则，
 /// 官方推理与微调用的都是它，这里保持一致（见 docs/decisions.md）。
-pub fn load_tokenizer(dir: &Path) -> Result<Tokenizer, String> {
-    tokenizer::load_tokenizer(dir, Some(&PreTokenizer::MistralFixed))
+pub fn load_tokenizer(source: &Source) -> Result<Tokenizer, String> {
+    tokenizer::load_tokenizer(source, Some(&PreTokenizer::MistralFixed))
 }
 
 /// 一次合成的选项。
@@ -89,7 +96,7 @@ impl Speech {
 }
 
 pub struct TtsModel {
-    directory: PathBuf,
+    path: PathBuf,
     tokenizer: Tokenizer,
     talker: Talker,
     decoder: SpeechDecoder,
@@ -98,34 +105,42 @@ pub struct TtsModel {
 }
 
 impl TtsModel {
-    /// 加载 Hugging Face 格式的 Qwen3-TTS-12Hz 模型目录。`precision` 为 talker 与预测器的
-    /// 存储方式：`Int8`（默认，约 0.5 GB 内存）或 `F32`（与参考实现对拍用）。
-    pub fn load(directory: &Path, precision: WritePrecision) -> Result<Self, String> {
-        let config = TalkerConfig::load(directory)?;
+    /// 加载 Qwen3-TTS-12Hz：Hugging Face 的模型目录或 nncoss 模型包。`precision` 为 talker
+    /// 与预测器的存储方式：`Int8`（约 0.5 GB 内存）或 `F32`（与参考实现对拍用）；None 时模型包
+    /// 按包中的，目录按 INT8。
+    pub fn load(path: &Path, precision: Option<WritePrecision>) -> Result<Self, String> {
+        Self::from_source(&Source::open(path)?, precision)
+    }
+
+    pub fn from_source(source: &Source, precision: Option<WritePrecision>) -> Result<Self, String> {
+        source.expect_kind(KIND)?;
+        let precision = source.precision(precision);
+        let config = TalkerConfig::load(source)?;
         if !config.model_type.is_empty() && config.model_type != "custom_voice" {
             return Err(format!(
                 "目前只支持预置说话人的 CustomVoice 模型，此模型为 {}",
                 config.model_type
             ));
         }
-        let tokenizer = load_tokenizer(directory)?;
-        let decoder = SpeechDecoder::load(&directory.join("speech_tokenizer"))?;
+        let tokenizer = load_tokenizer(source)?;
+        let decoder = SpeechDecoder::load(source, CODEC_FOLDER)?;
         if decoder.quantizers() != config.code_groups {
             return Err("声码器的码本个数与 talker 不一致".into());
         }
-        let talker = Talker::load(directory, config, precision)?;
+        let talker = Talker::load(source, config, precision)?;
         Ok(Self {
-            directory: directory.to_path_buf(),
+            path: source.path().to_path_buf(),
             tokenizer,
             talker,
             decoder,
-            defaults: GenerationDefaults::load(directory),
+            defaults: GenerationDefaults::load(source),
             precision,
         })
     }
 
-    pub fn directory(&self) -> &Path {
-        &self.directory
+    /// 模型目录或模型包的路径。
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn precision(&self) -> WritePrecision {
@@ -285,26 +300,31 @@ pub struct Spoken<'a> {
     pub speech: &'a Speech,
 }
 
-/// 在常见位置查找 Qwen3-TTS 模型目录：`model/` 下名字含 “TTS” 且有 config.json 与
-/// speech_tokenizer/ 的子目录（优先 CustomVoice）。
+/// 由 Hugging Face 模型目录生成 nncoss 模型包，talker 与预测器按 `precision` 预先转换好。
+/// 包中只有加载时实际读过的内容（见 [`nncoss_nn::package`]）。
+pub fn pack(directory: &Path, output: &Path, precision: WritePrecision) -> Result<Packed, String> {
+    nncoss_nn::pack(directory, output, KIND, |source| {
+        TtsModel::from_source(source, Some(precision))
+    })
+}
+
+/// 在 `root` 下查找 Qwen3-TTS：TTS 的模型包，或名字含 “TTS”、有 config.json 与
+/// speech_tokenizer/ 的模型目录。优先 CustomVoice，同一模型优先模型包。
 pub fn find_model(root: &Path) -> Option<PathBuf> {
-    let mut found: Vec<PathBuf> = std::fs::read_dir(root)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("");
-            name.to_uppercase().contains("TTS")
-                && path.join("config.json").is_file()
-                && path.join("speech_tokenizer").is_dir()
-        })
-        .collect();
+    let mut found = nncoss_nn::find_models(root, KIND, |path| {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        name.to_uppercase().contains("TTS")
+            && path.join("config.json").is_file()
+            && path.join(CODEC_FOLDER).is_dir()
+    });
     found.sort_by_key(|path| {
-        let name = path.to_string_lossy().to_lowercase();
-        (!name.contains("customvoice"), name)
+        !path
+            .to_string_lossy()
+            .to_lowercase()
+            .contains("customvoice")
     });
     found.into_iter().next()
 }

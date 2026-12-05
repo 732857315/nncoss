@@ -1,11 +1,13 @@
 //! 模型的权重：一个或多个 safetensors 文件（Hugging Face 的分片由 `*.index.json` 列出），
-//! 按名字读张量；[`Scope`] 给名字加上前缀，层的加载代码只写相对的名字（`q_proj.weight`），
-//! 同一个层可以从任何模型的任何位置加载。
+//! 或 nncoss 模型包中的一组张量，按名字读张量；[`Scope`] 给名字加上前缀，层的加载代码只写
+//! 相对的名字（`q_proj.weight`），同一个层可以从任何模型的任何位置加载。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use crate::safetensors::SafeTensors;
+use crate::package::{DecoderEntry, Package, PhaseGuard, Recorder};
+use crate::safetensors::{SafeTensors, TensorInfo};
 
 /// 读出的张量：f32 数据与形状（PyTorch 的维度顺序）。
 #[derive(Debug, Clone, PartialEq)]
@@ -19,6 +21,19 @@ pub struct Weights {
     /// 张量名 → 所在文件。
     index: HashMap<String, usize>,
     description: String,
+    /// 在模型中的名字（例如 `model.safetensors`），模型包按它分组。
+    key: String,
+    link: Link,
+}
+
+/// 与模型包的关系。
+#[derive(Clone)]
+pub(crate) enum Link {
+    None,
+    /// 为生成模型包而加载：记录读过的张量，解码器写出后交给记录。
+    Recording(Arc<Recorder>),
+    /// 从模型包读：其中有预先转换好的解码器。
+    Package(Arc<Package>),
 }
 
 impl Weights {
@@ -82,11 +97,74 @@ impl Weights {
             [single] => single.display().to_string(),
             _ => format!("{} 个分片", paths.len()),
         };
+        let key = paths
+            .first()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         Ok(Self {
             files,
             index,
             description,
+            key,
+            link: Link::None,
         })
+    }
+
+    /// 模型包中的一组张量。
+    pub(crate) fn from_package(
+        package: &Arc<Package>,
+        key: &str,
+        tensors: HashMap<String, TensorInfo>,
+    ) -> Result<Self, String> {
+        let index = tensors.keys().map(|name| (name.clone(), 0)).collect();
+        Ok(Self {
+            files: vec![SafeTensors::from_table(package.path(), tensors)?],
+            index,
+            description: format!("{} 的 {key}", package.path().display()),
+            key: key.to_string(),
+            link: Link::Package(Arc::clone(package)),
+        })
+    }
+
+    pub(crate) fn with_link(mut self, key: &str, link: Link) -> Self {
+        self.key = key.to_string();
+        self.link = link;
+        self
+    }
+
+    /// 在模型中的名字（例如 `model.safetensors`）。
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// 生成模型包时的记录。
+    pub(crate) fn recorder(&self) -> Option<&Recorder> {
+        match &self.link {
+            Link::Recording(recorder) => Some(recorder),
+            _ => None,
+        }
+    }
+
+    /// 模型包中以 `prefix` 为前缀的预先转换好的解码器。
+    pub(crate) fn prebuilt(&self, prefix: &str) -> Option<(&Arc<Package>, &DecoderEntry)> {
+        match &self.link {
+            Link::Package(package) => package
+                .decoder(&self.key, prefix)
+                .map(|entry| (package, entry)),
+            _ => None,
+        }
+    }
+
+    /// 建立解码器期间：这时读的张量只给解码器用（生成模型包时不另存）。
+    pub(crate) fn decoder_phase(&self) -> Option<PhaseGuard<'_>> {
+        self.recorder().map(Recorder::enter)
+    }
+
+    fn record(&self, name: &str) {
+        if let Some(recorder) = self.recorder() {
+            recorder.tensor(&self.key, name);
+        }
     }
 
     fn file(&self, name: &str) -> Result<&SafeTensors, String> {
@@ -97,7 +175,11 @@ impl Weights {
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.index.contains_key(name)
+        let found = self.index.contains_key(name);
+        if found {
+            self.record(name);
+        }
+        found
     }
 
     /// 全部张量的名字（顺序不定）。
@@ -106,23 +188,41 @@ impl Weights {
     }
 
     pub fn shape(&self, name: &str) -> Result<&[usize], String> {
-        Ok(&self.file(name)?.info(name)?.shape)
+        let shape = &self.file(name)?.info(name)?.shape;
+        self.record(name);
+        Ok(shape)
+    }
+
+    /// 张量的类型、形状与位置。
+    pub(crate) fn info(&self, name: &str) -> Result<TensorInfo, String> {
+        Ok(self.file(name)?.info(name)?.clone())
+    }
+
+    /// 张量的类型、形状与原始字节（生成模型包时原样复制）。
+    pub(crate) fn raw(&self, name: &str) -> Result<(TensorInfo, Vec<u8>), String> {
+        let file = self.file(name)?;
+        Ok((file.info(name)?.clone(), file.raw(name)?))
     }
 
     /// 读出张量并检查形状。
     pub fn tensor(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
-        self.file(name)?.tensor(name, shape)
+        let values = self.file(name)?.tensor(name, shape)?;
+        self.record(name);
+        Ok(values)
     }
 
     /// 读出张量，形状取自文件。
     pub fn load(&self, name: &str) -> Result<Tensor, String> {
         let (data, shape) = self.file(name)?.read_tensor(name)?;
+        self.record(name);
         Ok(Tensor { data, shape })
     }
 
     /// 只读二维张量的第 `row` 行（例如大词表嵌入中的一个 token）。
     pub fn row(&self, name: &str, row: usize) -> Result<Vec<f32>, String> {
-        self.file(name)?.row(name, row)
+        let values = self.file(name)?.row(name, row)?;
+        self.record(name);
+        Ok(values)
     }
 
     /// 以 `prefix` 为前缀的视图（空前缀即全部）。

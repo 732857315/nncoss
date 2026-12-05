@@ -1,7 +1,8 @@
 //! 语音识别（ASR）：在 CPU 上运行 Qwen3-ASR（已验证 0.6B；尺寸都从配置读取）。
 //!
 //! 直接读取 Hugging Face 上的模型目录（config.json、model.safetensors、vocab.json、merges.txt、
-//! preprocessor_config.json），不需要 Python 或预先转换：
+//! preprocessor_config.json），不需要 Python；也可以先用 [`pack`] 生成 nncoss 模型包
+//! （`.nncoss`，文本解码器已转换好，加载更快），两者用同一份加载代码：
 //!
 //! - 音频：16 kHz 单声道 → Whisper 的 128 维对数梅尔特征（nncoss-audio）；
 //! - 音频编码器：卷积下采样 + 18 层 Transformer，f32，由 nncoss-nn 的通用层组成（见 [`encoder`]）；
@@ -22,14 +23,16 @@ use std::time::{Duration, Instant};
 
 use nncoss_audio::MelSpectrogram;
 use nncoss_llm::{Model, Session};
-use nncoss_nn::config::{ids_of, read_json, usize_of};
+use nncoss_nn::config::{ids_of, usize_of};
 use nncoss_nn::tokenizer::{self, PreTokenizer, Tokenizer};
-use nncoss_nn::{Weights, build_causal_lm};
+use nncoss_nn::{Packed, Source, build_causal_lm};
 
 pub use config::{AsrConfig, EncoderConfig, encoder_positions, normalize_language};
 pub use encoder::AudioEncoder;
 pub use nncoss_llm::WritePrecision;
 
+/// 模型包中记录的种类。
+pub const KIND: &str = "asr";
 /// 模型的采样率。
 pub const SAMPLE_RATE: u32 = 16_000;
 /// 默认的分块长度（秒）。官方允许 20 分钟一块；CPU 上分得短一些，内存与等待时间都更少。
@@ -90,7 +93,7 @@ impl Transcription {
 }
 
 pub struct AsrModel {
-    directory: PathBuf,
+    path: PathBuf,
     config: AsrConfig,
     tokenizer: Tokenizer,
     mel: MelSpectrogram,
@@ -101,16 +104,22 @@ pub struct AsrModel {
 }
 
 impl AsrModel {
-    /// 加载 Hugging Face 格式的 Qwen3-ASR 模型目录。`precision` 为文本解码器的存储方式：
-    /// `Int8`（默认）或 `F32`（与参考实现对拍用）。
-    pub fn load(directory: &Path, precision: WritePrecision) -> Result<Self, String> {
-        let config = AsrConfig::load(directory)?;
+    /// 加载 Qwen3-ASR：Hugging Face 的模型目录或 nncoss 模型包。`precision` 为文本解码器的
+    /// 存储方式：`Int8` 或 `F32`（与参考实现对拍用）；None 时模型包按包中的，目录按 INT8。
+    pub fn load(path: &Path, precision: Option<WritePrecision>) -> Result<Self, String> {
+        Self::from_source(&Source::open(path)?, precision)
+    }
+
+    pub fn from_source(source: &Source, precision: Option<WritePrecision>) -> Result<Self, String> {
+        source.expect_kind(KIND)?;
+        let precision = source.precision(precision);
+        let config = AsrConfig::load(source)?;
         // 官方以 fix_mistral_regex=True 加载分词器（与 Qwen3-TTS 相同）。
-        let tokenizer = tokenizer::load_tokenizer(directory, Some(&PreTokenizer::MistralFixed))?;
-        let weights = Weights::open(directory)?;
+        let tokenizer = tokenizer::load_tokenizer(source, Some(&PreTokenizer::MistralFixed))?;
+        let weights = source.weights("model.safetensors")?;
         let thinker = weights.scope("thinker");
         let encoder = AudioEncoder::load(&thinker.scope("audio_tower"), &config.encoder)?;
-        let root = read_json(&directory.join("config.json"))?;
+        let root = source.json("config.json")?;
         let text = &root["thinker_config"]["text_config"];
         let max_context = usize_of(text, "max_position_embeddings").unwrap_or(32_768);
         let decoder = build_causal_lm(
@@ -122,7 +131,8 @@ impl AsrModel {
             max_context,
             precision,
         )?;
-        let mut eos = read_json(&directory.join("generation_config.json"))
+        let mut eos = source
+            .json("generation_config.json")
             .map(|value| ids_of(&value, "eos_token_id"))
             .unwrap_or_default();
         if eos.is_empty() {
@@ -132,7 +142,7 @@ impl AsrModel {
                 .collect();
         }
         Ok(Self {
-            directory: directory.to_path_buf(),
+            path: source.path().to_path_buf(),
             mel: MelSpectrogram::new(config.mel.clone())?,
             config,
             tokenizer,
@@ -143,8 +153,9 @@ impl AsrModel {
         })
     }
 
-    pub fn directory(&self) -> &Path {
-        &self.directory
+    /// 模型目录或模型包的路径。
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn config(&self) -> &AsrConfig {
@@ -349,27 +360,27 @@ pub fn argmax(values: &[f32]) -> u32 {
     best as u32
 }
 
-/// 在常见位置查找 Qwen3-ASR 模型目录：`root` 下名字含 “ASR” 且有 config.json 的子目录
-/// （优先较小的 0.6B）。
+/// 由 Hugging Face 模型目录生成 nncoss 模型包，文本解码器按 `precision` 预先转换好。包中只有
+/// 加载时实际读过的内容（见 [`nncoss_nn::package`]）。
+pub fn pack(directory: &Path, output: &Path, precision: WritePrecision) -> Result<Packed, String> {
+    nncoss_nn::pack(directory, output, KIND, |source| {
+        AsrModel::from_source(source, Some(precision))
+    })
+}
+
+/// 在 `root` 下查找 Qwen3-ASR：ASR 的模型包，或名字含 “ASR”、有 config.json 与
+/// preprocessor_config.json 的模型目录。优先较小的 0.6B，同一模型优先模型包。
 pub fn find_model(root: &Path) -> Option<PathBuf> {
-    let mut found: Vec<PathBuf> = std::fs::read_dir(root)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("");
-            name.to_uppercase().contains("ASR")
-                && path.join("config.json").is_file()
-                && path.join("preprocessor_config.json").is_file()
-        })
-        .collect();
-    found.sort_by_key(|path| {
-        let name = path.to_string_lossy().to_lowercase();
-        (!name.contains("0.6b"), name)
+    let mut found = nncoss_nn::find_models(root, KIND, |path| {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        name.to_uppercase().contains("ASR")
+            && path.join("config.json").is_file()
+            && path.join("preprocessor_config.json").is_file()
     });
+    found.sort_by_key(|path| !path.to_string_lossy().to_lowercase().contains("0.6b"));
     found.into_iter().next()
 }
 

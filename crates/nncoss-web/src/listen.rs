@@ -8,10 +8,10 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use nncoss_asr::{AsrModel, Options, SAMPLE_RATE, WritePrecision};
+use nncoss_asr::{AsrModel, Options, SAMPLE_RATE};
 
 pub struct Hearing {
-    directory: PathBuf,
+    path: PathBuf,
     model: Mutex<Option<AsrModel>>,
 }
 
@@ -23,16 +23,16 @@ pub struct Heard {
 }
 
 impl Hearing {
-    /// `directory` 为 Qwen3-ASR 模型目录（此时不加载）。
-    pub fn new(directory: &Path) -> Self {
+    /// `path` 为 Qwen3-ASR 的模型包或模型目录（此时不加载）。
+    pub fn new(path: &Path) -> Self {
         Self {
-            directory: directory.to_path_buf(),
+            path: path.to_path_buf(),
             model: Mutex::new(None),
         }
     }
 
-    pub fn directory(&self) -> &Path {
-        &self.directory
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// 识别上传的音频（`name` 为浏览器给出的文件名，只用于说明）。
@@ -44,7 +44,7 @@ impl Hearing {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if model.is_none() {
-            *model = Some(AsrModel::load(&self.directory, WritePrecision::Int8)?);
+            *model = Some(AsrModel::load(&self.path, None)?);
         }
         let model = model.as_ref().expect("刚刚加载");
         let started = Instant::now();

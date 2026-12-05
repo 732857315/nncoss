@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nncoss_tts::{TtsModel, Voice, WritePrecision, text, wav_bytes};
+use nncoss_tts::{TtsModel, Voice, text, wav_bytes};
 
 /// 缓存的语音段数。
 const CACHE: usize = 16;
 
 pub struct Speech {
-    directory: PathBuf,
+    path: PathBuf,
     voice: Voice,
     /// 刚生成完的回答自动播放（`--speak`）。
     autoplay: bool,
@@ -41,10 +41,10 @@ fn digest(parts: &[&str]) -> u64 {
 }
 
 impl Speech {
-    /// `directory` 为 Qwen3-TTS 模型目录（此时不加载）。
-    pub fn new(directory: &Path, autoplay: bool) -> Self {
+    /// `path` 为 Qwen3-TTS 的模型包或模型目录（此时不加载）。
+    pub fn new(path: &Path, autoplay: bool) -> Self {
         Self {
-            directory: directory.to_path_buf(),
+            path: path.to_path_buf(),
             voice: Voice::default(),
             autoplay,
             model: Mutex::new(None),
@@ -52,8 +52,8 @@ impl Speech {
         }
     }
 
-    pub fn directory(&self) -> &Path {
-        &self.directory
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn autoplay(&self) -> bool {
@@ -85,7 +85,7 @@ impl Speech {
             return Ok(wav);
         }
         if model.is_none() {
-            *model = Some(TtsModel::load(&self.directory, WritePrecision::Int8)?);
+            *model = Some(TtsModel::load(&self.path, None)?);
         }
         let model = model.as_ref().expect("刚刚加载");
         let speech = model.synthesize_sentences(

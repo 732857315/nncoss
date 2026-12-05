@@ -81,7 +81,7 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('Qw
 
 ## 语音合成模型
 
-`nncoss tts`、对话中的 `/speak` 与网页的朗读（见 README 的[文本转语音](../README.md#文本转语音nncoss-tts)）直接读取 Hugging Face 上的模型目录，不需要转换；放在 `model/` 下、目录名含 “TTS” 时自动找到。
+`nncoss tts`、对话中的 `/speak` 与网页的朗读（见 README 的[文本转语音](../README.md#文本转语音nncoss-tts)）可以直接读取 Hugging Face 上的模型目录，也可以读取由它生成的 nncoss 模型包，后者加载更快（见 [format.md](format.md)）。放在 `model/` 下时会被自动找到：模型包优先，其次是目录名含 “TTS” 的目录。
 
 | 目录 | 来源 | 许可 |
 |---|---|---|
@@ -96,11 +96,21 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('Qw
 | `model.safetensors`（talker 与多码本预测器，bf16） | 1,811,626,576 | `bc3c7e785eb961179c25450d1acff03f839e0002f2f3a5aeb67b5735c0fa2adb` |
 | `speech_tokenizer/model.safetensors`（声码器） | 682,293,092 | `836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258` |
 
+生成模型包（talker 与预测器预先转成 INT8；约 10 s）：
+
+```bash
+target/release/nncoss pack model/Qwen3-TTS-12Hz-0.6B-CustomVoice
+```
+
+| 文件 | 字节数 | SHA-256 |
+|---|---|---|
+| `Qwen3-TTS-12Hz-0.6B-CustomVoice-int8.nncoss` | 1,785,280,832 | `0fa38d9e8546f44eb1d2875db9e69243e5438011201e00d1d73dad54416eac19` |
+
 目前只支持预置说话人的 CustomVoice 模型，且没有实现模型卡中用自然语言指令控制语气（`instruct`）的用法；同系列其他模型的声音克隆与按描述设计声音也还没有实现。
 
 ## 语音识别模型
 
-`nncoss asr`、对话中的 `/listen` 与网页的语音输入（见 README 的[语音识别](../README.md#语音识别nncoss-asr)）直接读取 Hugging Face 上的模型目录，不需要转换；放在 `model/` 下、目录名含 “ASR” 时自动找到（有几个时优先 0.6B）。
+`nncoss asr`、对话中的 `/listen` 与网页的语音输入（见 README 的[语音识别](../README.md#语音识别nncoss-asr)）可以直接读取 Hugging Face 上的模型目录，也可以读取由它生成的 nncoss 模型包，后者加载更快（见 [format.md](format.md)）。放在 `model/` 下时会被自动找到：有几个模型时优先 0.6B，同一模型优先模型包，其次是目录名含 “ASR” 的目录。
 
 | 目录 | 来源 | 许可 |
 |---|---|---|
@@ -113,6 +123,18 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('Qw
 | 文件 | 字节数 | SHA-256 |
 |---|---|---|
 | `model.safetensors`（音频编码器与文本解码器，bf16） | 1,876,091,704 | `79d6cbd4c98c7bbffe9db2edac07f56cd6637d0d5944b27f6c2b8353840323ea` |
+
+生成模型包（文本解码器预先转成 INT8；约 9 s）：
+
+```bash
+target/release/nncoss pack model/Qwen3-ASR-0.6B
+```
+
+| 文件 | 字节数 | SHA-256 |
+|---|---|---|
+| `Qwen3-ASR-0.6B-int8.nncoss` | 1,048,001,152 | `c0dfb3e59b819131ff24496ce264a8e4512ad2829dfdb1b1e2c1ad1f5cf36665` |
+
+同一目录、同样的精度生成的模型包逐字节相同。
 
 目前只验证了 0.6B。同系列的 [Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) 按配置读取尺寸，但没有下载与对拍过；时间戳用的 ForcedAligner 模型没有实现。
 

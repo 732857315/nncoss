@@ -9,7 +9,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::{Player, TalkerConfig, TtsModel, Voice, WritePrecision, text};
+use nncoss_nn::Source;
+
+use crate::{KIND, Player, TalkerConfig, TtsModel, Voice, text};
 
 struct Job {
     text: String,
@@ -28,7 +30,7 @@ struct Shared {
 }
 
 pub struct Narrator {
-    directory: PathBuf,
+    path: PathBuf,
     config: TalkerConfig,
     voice: Voice,
     player: Arc<Player>,
@@ -37,14 +39,16 @@ pub struct Narrator {
 }
 
 impl Narrator {
-    /// 检查模型目录与播放器并启动后台线程（模型此时还不加载）。
-    pub fn new(directory: &Path) -> Result<Self, String> {
-        let config = TalkerConfig::load(directory)?;
+    /// 检查模型（目录或模型包）与播放器并启动后台线程（模型此时还不加载）。
+    pub fn new(path: &Path) -> Result<Self, String> {
+        let source = Source::open(path)?;
+        source.expect_kind(KIND)?;
+        let config = TalkerConfig::load(&source)?;
         let player = Arc::new(Player::new()?);
         let shared = Arc::new(Shared::default());
         let (jobs, receiver) = channel();
         let worker = Worker {
-            directory: directory.to_path_buf(),
+            source,
             player: Arc::clone(&player),
             shared: Arc::clone(&shared),
             model: None,
@@ -54,7 +58,7 @@ impl Narrator {
             .spawn(move || worker.run(receiver))
             .map_err(|error| format!("无法启动朗读线程：{error}"))?;
         Ok(Self {
-            directory: directory.to_path_buf(),
+            path: path.to_path_buf(),
             config,
             voice: Voice::default(),
             player,
@@ -63,8 +67,9 @@ impl Narrator {
         })
     }
 
-    pub fn directory(&self) -> &Path {
-        &self.directory
+    /// 模型目录或模型包的路径。
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn voice(&self) -> &Voice {
@@ -157,7 +162,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 struct Worker {
-    directory: PathBuf,
+    source: Source,
     player: Arc<Player>,
     shared: Arc<Shared>,
     model: Option<TtsModel>,
@@ -177,7 +182,7 @@ impl Worker {
 
     fn speak(&mut self, job: &Job) -> Result<(), String> {
         if self.model.is_none() {
-            self.model = Some(TtsModel::load(&self.directory, WritePrecision::Int8)?);
+            self.model = Some(TtsModel::from_source(&self.source, None)?);
             self.shared.loaded.store(true, Ordering::SeqCst);
         }
         let model = self.model.as_ref().expect("刚刚加载");

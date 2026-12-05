@@ -5,14 +5,12 @@
 //! 反卷积上采样（×480），每帧 1920 个采样点。各个层都是 nncoss-nn 的通用层，这里只描述
 //! 它们怎样连接。
 
-use std::path::Path;
-
 use nncoss_nn::layers::{
     Activation, Block, BlockConfig, BlockNames, Conv1d, ConvTranspose1d, Embedding, LayerNorm,
     Linear, Mask, NormKind, Padding, RmsNorm, Rope, RopeTable, Snake,
 };
 use nncoss_nn::tensor::{add, add_parallel, add_scaled};
-use nncoss_nn::{Scope, Weights};
+use nncoss_nn::{Scope, Source};
 
 use crate::config::CodecConfig;
 
@@ -166,9 +164,10 @@ pub struct SpeechDecoder {
 }
 
 impl SpeechDecoder {
-    pub fn load(dir: &Path) -> Result<Self, String> {
-        let config = CodecConfig::load(dir)?;
-        let weights = Weights::open(&dir.join("model.safetensors"))?;
+    /// 由模型中的 `folder`（例如 speech_tokenizer）下的 config.json 与 model.safetensors 加载。
+    pub fn load(source: &Source, folder: &str) -> Result<Self, String> {
+        let config = CodecConfig::load(source, folder)?;
+        let weights = source.weights(&format!("{folder}/model.safetensors"))?;
         let decoder = weights.scope("decoder");
         let quantizer = decoder.scope("quantizer");
         let codebook = |name: &str| Embedding::load_ema_codebook(&quantizer, name, CODEBOOK_EPS);

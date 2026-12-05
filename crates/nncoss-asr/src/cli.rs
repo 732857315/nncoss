@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use crate::{AsrModel, Options, SAMPLE_RATE, WritePrecision, find_model};
+use nncoss_nn::Source;
+use nncoss_nn::package::precision_from;
+
+use crate::{AsrConfig, AsrModel, Options, SAMPLE_RATE, WritePrecision, find_model};
 
 /// 默认查找模型的目录。
 pub const MODEL_ROOT: &str = "model";
@@ -18,8 +21,9 @@ pub const USAGE: &str = "\
 （MP3、M4A、FLAC、OGG 等）需要 ffmpeg，macOS 上也可以用系统自带的 afconvert。
 
 模型:
-  --model <目录>          Hugging Face 格式的模型目录，默认 model/ 下名字含 ASR 的目录
-  --precision <int8|f32>  文本解码器的存储方式，默认 int8（f32 只用于对拍）
+  --model <路径>          nncoss 模型包（.nncoss）或 Hugging Face 格式的模型目录，默认
+                          model/ 下的 ASR 模型包，其次是名字含 ASR 的目录
+  --precision <int8|f32>  文本解码器的存储方式，默认 int8，模型包按包中的（f32 只用于对拍）
   --list                  列出可以指定的语言后退出
 
 识别:
@@ -36,7 +40,7 @@ pub const USAGE: &str = "\
 #[derive(Debug)]
 struct Args {
     model: Option<PathBuf>,
-    precision: WritePrecision,
+    precision: Option<WritePrecision>,
     options: Options,
     list: bool,
     json: bool,
@@ -51,7 +55,7 @@ fn number<T: std::str::FromStr>(text: String, name: &str) -> Result<T, String> {
 fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
     let mut args = Args {
         model: None,
-        precision: WritePrecision::Int8,
+        precision: None,
         options: Options::default(),
         list: false,
         json: false,
@@ -69,11 +73,11 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
             "-h" | "--help" => return Ok(None),
             "--model" => args.model = Some(PathBuf::from(value()?)),
             "--precision" => {
-                args.precision = match value()?.as_str() {
-                    "int8" => WritePrecision::Int8,
-                    "f32" => WritePrecision::F32,
-                    other => return Err(format!("--precision 只接受 int8 或 f32，不是“{other}”")),
-                }
+                let name = value()?;
+                args.precision = Some(
+                    precision_from(&name)
+                        .ok_or_else(|| format!("--precision 只接受 int8 或 f32，不是“{name}”"))?,
+                );
             }
             "--list" => args.list = true,
             "--language" => args.options.language = Some(value()?),
@@ -100,22 +104,22 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
     Ok(Some(args))
 }
 
-/// 模型目录：给出的路径、`model/<名字>`，或者 model/ 下找到的 ASR 模型。
+/// 模型：给出的路径（模型包或目录）、`model/<名字>`，或者 model/ 下找到的 ASR 模型。
 pub fn resolve_model(query: Option<&Path>) -> Result<PathBuf, String> {
     match query {
-        Some(path) if path.is_dir() => Ok(path.to_path_buf()),
+        Some(path) if path.exists() => Ok(path.to_path_buf()),
         Some(path) => {
             let under = Path::new(MODEL_ROOT).join(path);
-            if under.is_dir() {
+            if under.exists() {
                 Ok(under)
             } else {
-                Err(format!("找不到模型目录 {}", path.display()))
+                Err(format!("找不到模型 {}", path.display()))
             }
         }
         None => find_model(Path::new(MODEL_ROOT)).ok_or_else(|| {
             format!(
                 "{MODEL_ROOT}/ 下没有 ASR 模型；下载方法见 docs/models.md\
-                 （Qwen/Qwen3-ASR-0.6B），或用 --model 指定目录"
+                 （Qwen/Qwen3-ASR-0.6B），或用 --model 指定模型包或目录"
             )
         }),
     }
@@ -127,21 +131,24 @@ pub fn load_audio(path: &Path) -> Result<Vec<f32>, String> {
 }
 
 fn run(args: Args) -> Result<(), String> {
-    let directory = resolve_model(args.model.as_deref())?;
+    let path = resolve_model(args.model.as_deref())?;
+    let source = Source::open(&path)?;
+    source.expect_kind(crate::KIND)?;
     if args.list {
-        let config = crate::AsrConfig::load(&directory)?;
+        let config = AsrConfig::load(&source)?;
         println!("可以指定的语言：{}", config.languages.join("、"));
         return Ok(());
     }
     if let Some(language) = &args.options.language {
-        crate::AsrConfig::load(&directory)?.language(language)?;
+        AsrConfig::load(&source)?.language(language)?;
     }
     let started = Instant::now();
-    let model = AsrModel::load(&directory, args.precision)?;
+    let model = AsrModel::from_source(&source, args.precision)?;
+    drop(source);
     if args.verbose {
         eprintln!(
             "已加载 {}（{:.1} s）",
-            directory.display(),
+            path.display(),
             started.elapsed().as_secs_f64()
         );
     }

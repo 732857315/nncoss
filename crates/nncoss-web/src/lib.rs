@@ -957,26 +957,26 @@ pub fn serve(options: Options) -> Result<(), String> {
     app.tools = options.chat.tools;
     if !options.mock {
         match nncoss_tts::find_model(std::path::Path::new(nncoss_tts::cli::MODEL_ROOT)) {
-            Some(directory) => {
+            Some(path) => {
                 eprintln!(
                     "nncoss-web 可以朗读回答（{}，第一次播放时加载）",
-                    directory.display()
+                    path.display()
                 );
-                app.speech = Some(Speech::new(&directory, options.chat.speak));
+                app.speech = Some(Speech::new(&path, options.chat.speak));
             }
             None if options.chat.speak => {
                 return Err("--speak 需要 model/ 下的 Qwen3-TTS 模型（见 docs/models.md）".into());
             }
             None => {}
         }
-        if let Some(directory) =
+        if let Some(path) =
             nncoss_asr::find_model(std::path::Path::new(nncoss_asr::cli::MODEL_ROOT))
         {
             eprintln!(
                 "nncoss-web 可以识别语音输入（{}，第一次上传时加载）",
-                directory.display()
+                path.display()
             );
-            app.hearing = Some(Hearing::new(&directory));
+            app.hearing = Some(Hearing::new(&path));
         }
     }
     let app = Arc::new(app);

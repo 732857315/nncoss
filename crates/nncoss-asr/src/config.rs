@@ -1,12 +1,10 @@
 //! Qwen3-ASR 模型目录中的配置：config.json（音频编码器、文本解码器与特殊 id）与
 //! preprocessor_config.json（梅尔特征）。
 
-use std::path::Path;
-
 use nncoss_audio::MelConfig;
-use nncoss_nn::DecoderShape;
-use nncoss_nn::config::{Value, read_json, str_of, u32_of, usize_of};
+use nncoss_nn::config::{Value, str_of, u32_of, usize_of};
 use nncoss_nn::layers::Activation;
+use nncoss_nn::{DecoderShape, Source};
 
 /// 音频编码器的尺寸。
 #[derive(Debug, Clone, PartialEq)]
@@ -37,10 +35,11 @@ pub struct AsrConfig {
 }
 
 impl AsrConfig {
-    pub fn load(dir: &Path) -> Result<Self, String> {
-        let root = read_json(&dir.join("config.json"))?;
+    /// 读 config.json 与 preprocessor_config.json（没有时用 Whisper 的默认梅尔参数）。
+    pub fn load(source: &Source) -> Result<Self, String> {
+        let root = source.json("config.json")?;
         if root["model_type"].as_str() != Some("qwen3_asr") {
-            return Err(format!("{} 不是 Qwen3-ASR 模型", dir.display()));
+            return Err(format!("{} 不是 Qwen3-ASR 模型", source.path().display()));
         }
         let thinker = &root["thinker_config"];
         let audio = &thinker["audio_config"];
@@ -72,9 +71,10 @@ impl AsrConfig {
                     .collect()
             })
             .unwrap_or_default();
-        let mel = match read_json(&dir.join("preprocessor_config.json")) {
-            Ok(value) => MelConfig::from_whisper_preprocessor(&value)?,
-            Err(_) => MelConfig::whisper(encoder.mels),
+        let mel = if source.contains("preprocessor_config.json") {
+            MelConfig::from_whisper_preprocessor(&source.json("preprocessor_config.json")?)?
+        } else {
+            MelConfig::whisper(encoder.mels)
         };
         if mel.mels != encoder.mels {
             return Err("梅尔特征的维数与音频编码器不同".into());

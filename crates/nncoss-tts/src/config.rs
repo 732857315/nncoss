@@ -2,12 +2,9 @@
 //! generation_config.json（默认采样参数）与 speech_tokenizer/config.json（声码器）。
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use nncoss_nn::DecoderShape;
-use nncoss_nn::config::{
-    f32_of as float, read_json, u32_of as id, usize_of as number, usizes_of as usizes,
-};
+use nncoss_nn::config::{f32_of as float, u32_of as id, usize_of as number, usizes_of as usizes};
+use nncoss_nn::{DecoderShape, Source};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TalkerConfig {
@@ -77,8 +74,8 @@ pub struct CodecConfig {
 }
 
 impl TalkerConfig {
-    pub fn load(dir: &Path) -> Result<Self, String> {
-        let root = read_json(&dir.join("config.json"))?;
+    pub fn load(source: &Source) -> Result<Self, String> {
+        let root = source.json("config.json")?;
         if root["tokenizer_type"].as_str() != Some("qwen3_tts_tokenizer_12hz") {
             return Err(format!(
                 "只支持 12Hz 声码器的 Qwen3-TTS 模型，此模型的 tokenizer_type 为 {}",
@@ -251,7 +248,8 @@ impl TalkerConfig {
 }
 
 impl GenerationDefaults {
-    pub fn load(dir: &Path) -> Self {
+    /// 读 generation_config.json；没有或无效时用官方的默认值。
+    pub fn load(source: &Source) -> Self {
         let defaults = Self {
             temperature: 0.9,
             top_k: 50,
@@ -262,7 +260,7 @@ impl GenerationDefaults {
             sub_top_p: 1.0,
             max_new_tokens: 2048,
         };
-        let Ok(value) = read_json(&dir.join("generation_config.json")) else {
+        let Ok(value) = source.json("generation_config.json") else {
             return defaults;
         };
         let sample = value["do_sample"].as_bool().unwrap_or(true);
@@ -291,10 +289,14 @@ impl GenerationDefaults {
 }
 
 impl CodecConfig {
-    pub fn load(dir: &Path) -> Result<Self, String> {
-        let root = read_json(&dir.join("config.json"))?;
+    /// 读 `{folder}/config.json`（例如 speech_tokenizer/config.json）。
+    pub fn load(source: &Source, folder: &str) -> Result<Self, String> {
+        let root = source.json(&format!("{folder}/config.json"))?;
         if root["model_type"].as_str() != Some("qwen3_tts_tokenizer_12hz") {
-            return Err(format!("{} 不是 12Hz 的 Qwen3-TTS 声码器", dir.display()));
+            return Err(format!(
+                "{} 的 {folder} 不是 12Hz 的 Qwen3-TTS 声码器",
+                source.path().display()
+            ));
         }
         let decoder = &root["decoder_config"];
         let heads = number(decoder, "num_attention_heads")?;

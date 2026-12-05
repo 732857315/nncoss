@@ -28,7 +28,7 @@ struct Args {
     model: PathBuf,
     text: String,
     voice: Voice,
-    precision: WritePrecision,
+    precision: Option<WritePrecision>,
     greedy: bool,
     frames: Option<usize>,
     seed: u64,
@@ -44,7 +44,7 @@ fn parse() -> Result<Args, String> {
         model: PathBuf::from("model/Qwen3-TTS-12Hz-0.6B-CustomVoice"),
         text: String::new(),
         voice: Voice::default(),
-        precision: WritePrecision::Int8,
+        precision: None,
         greedy: false,
         frames: None,
         seed: 0,
@@ -59,11 +59,11 @@ fn parse() -> Result<Args, String> {
             "--speaker" => args.voice.speaker = value()?,
             "--language" => args.voice.language = value()?,
             "--precision" => {
-                args.precision = match value()?.as_str() {
-                    "int8" => WritePrecision::Int8,
-                    "f32" => WritePrecision::F32,
-                    other => return Err(format!("未知的精度 {other}")),
-                }
+                let name = value()?;
+                args.precision = Some(
+                    nncoss_nn::package::precision_from(&name)
+                        .ok_or(format!("未知的精度 {name}"))?,
+                )
             }
             "--greedy" => args.greedy = true,
             "--frames" => args.frames = Some(value()?.parse().map_err(|_| "--frames 需要整数")?),
@@ -109,7 +109,7 @@ fn write_f32(path: &Path, values: &[f32]) -> Result<(), String> {
 fn run() -> Result<(), String> {
     let args = parse()?;
     if args.command == "tokens" {
-        let tokenizer = nncoss_tts::load_tokenizer(&args.model)?;
+        let tokenizer = nncoss_tts::load_tokenizer(&nncoss_nn::Source::open(&args.model)?)?;
         for line in args.text.split('\n') {
             let ids = tokenizer
                 .encode(line, false)

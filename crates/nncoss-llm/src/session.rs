@@ -15,6 +15,24 @@ use crate::{Error, Result, SamplingConfig};
 const PREFILL_BLOCK: usize = 32;
 const DRAFT_NGRAM: usize = 3;
 const DRAFT_MIN_NGRAM: usize = 2;
+/// 以嵌入向量输入的位置在 token 历史中的占位值（不会与真实 token 相同，推测解码也不会选中它）。
+const EMBEDDING_POSITION: u32 = u32::MAX;
+
+/// 一次前向的输入：token（查嵌入表）或直接给出的嵌入向量（每个位置 hidden_size 个值）。
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Tokens(&'a [u32]),
+    Embeddings(&'a [f32]),
+}
+
+impl Input<'_> {
+    fn count(self, hidden: usize) -> usize {
+        match self {
+            Self::Tokens(tokens) => tokens.len(),
+            Self::Embeddings(values) => values.len() / hidden,
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct Scratch {
@@ -77,6 +95,10 @@ pub struct Session {
     sampler: Sampler,
     scratch: Scratch,
     history: Vec<u32>,
+    /// 为 false 时 prefill／decode 不计算 logits（调用方用 [`Session::hidden_state`] 自己算输出）。
+    compute_logits: bool,
+    /// `scratch.hidden` 中最后一个位置所在的行；尚未前向时为 None。
+    hidden_row: Option<usize>,
     speculation: bool,
     /// decode 时各部分矩阵输入丢弃的通道比例（见 sparse.rs）。
     sparsity: InputSparsity,
@@ -118,6 +140,8 @@ impl Session {
             has_logits: false,
             sampler: Sampler::new(SamplingConfig::default(), 0)?,
             history: Vec::new(),
+            compute_logits: true,
+            hidden_row: None,
             speculation: true,
             sparsity: InputSparsity::NONE,
             drafted: 0,
@@ -139,6 +163,25 @@ impl Session {
         self.cache.reset();
         self.history.clear();
         self.has_logits = false;
+        self.hidden_row = None;
+    }
+
+    /// 关闭后 prefill／decode 只更新 KV Cache 与隐藏状态，不再用 LM Head 计算 logits
+    /// （[`Session::last_logits`] 返回 `NoLogits`）。输出头在模型之外、或只需要隐藏状态时使用，
+    /// 例如 TTS 的多码本预测器每一步换一个输出头。默认开启。
+    pub fn set_compute_logits(&mut self, enabled: bool) {
+        self.compute_logits = enabled;
+        if !enabled {
+            self.has_logits = false;
+        }
+    }
+
+    /// 最近一次 prefill／decode 最后一个位置的隐藏状态：经过最终 RMSNorm、尚未乘 LM Head，
+    /// 长度为 hidden_size。
+    pub fn hidden_state(&self) -> Result<&[f32]> {
+        let hidden = self.model.config.hidden_size;
+        let row = self.hidden_row.ok_or(Error::NoLogits)?;
+        Ok(&self.scratch.hidden[row * hidden..(row + 1) * hidden])
     }
 
     /// 更换 KV Cache 的存储精度并清空会话。Q4 模型默认 f16，f32 模型默认 f32。
@@ -193,7 +236,7 @@ impl Session {
         self.validate_tokens(tokens)?;
         let start = self.cache.len();
         for block in tokens.chunks(PREFILL_BLOCK) {
-            if let Err(error) = self.forward(block, false) {
+            if let Err(error) = self.forward(Input::Tokens(block), false) {
                 self.rewind_to(start);
                 return Err(error);
             }
@@ -204,7 +247,35 @@ impl Session {
 
     pub fn decode(&mut self, token: u32) -> Result<()> {
         self.validate_tokens(&[token])?;
-        self.forward(&[token], false)?;
+        self.forward(Input::Tokens(&[token]), false)?;
+        self.commit_hidden(true);
+        Ok(())
+    }
+
+    /// 与 [`Session::prefill`] 相同，但每个位置的输入直接是嵌入向量（`embeddings` 按位置依次排列，
+    /// 每个位置 hidden_size 个值），不查模型的嵌入表。用于输入由多路嵌入相加而成的模型，
+    /// 例如 TTS 把文本投影与多个码本的嵌入相加后送入 Transformer。之后可与 token 输入混用。
+    pub fn prefill_embeddings(&mut self, embeddings: &[f32]) -> Result<()> {
+        let hidden = self.model.config.hidden_size;
+        self.validate_embeddings(embeddings)?;
+        let start = self.cache.len();
+        for block in embeddings.chunks(PREFILL_BLOCK * hidden) {
+            if let Err(error) = self.forward(Input::Embeddings(block), false) {
+                self.rewind_to(start);
+                return Err(error);
+            }
+        }
+        self.commit_hidden(false);
+        Ok(())
+    }
+
+    /// 以一个嵌入向量（hidden_size 个值）为输入解码一个位置，见 [`Session::prefill_embeddings`]。
+    pub fn decode_embedding(&mut self, embedding: &[f32]) -> Result<()> {
+        if embedding.len() != self.model.config.hidden_size {
+            return Err(Error::InvalidArgument("嵌入向量的长度必须等于 hidden_size"));
+        }
+        self.validate_embeddings(embedding)?;
+        self.forward(Input::Embeddings(embedding), false)?;
         self.commit_hidden(true);
         Ok(())
     }
@@ -303,12 +374,12 @@ impl Session {
         if !self.speculation || self.position() + 2 > self.max_context {
             return None;
         }
-        draft_token(&self.history, last)
+        draft_token(&self.history, last).filter(|token| *token != EMBEDDING_POSITION)
     }
 
     fn verify(&mut self, token: u32, draft: u32) -> Result<()> {
         self.validate_tokens(&[token, draft])?;
-        self.forward(&[token, draft], true)?;
+        self.forward(Input::Tokens(&[token, draft]), true)?;
         let vocab = self.model.config.vocab_size;
         let hidden = self.model.config.hidden_size;
         let Scratch {
@@ -337,6 +408,7 @@ impl Session {
         self.logits
             .extend_from_slice(&self.scratch.block_logits[row * vocab..(row + 1) * vocab]);
         self.has_logits = true;
+        self.hidden_row = Some(row);
     }
 
     fn rewind_to(&mut self, length: usize) {
@@ -344,10 +416,23 @@ impl Session {
         self.history.truncate(length);
     }
 
-    fn validate_tokens(&self, tokens: &[u32]) -> Result<()> {
+    fn validate_embeddings(&self, embeddings: &[f32]) -> Result<()> {
+        let hidden = self.model.config.hidden_size;
+        if embeddings.is_empty() || embeddings.len() % hidden != 0 {
+            return Err(Error::InvalidArgument(
+                "嵌入向量的长度必须是 hidden_size 的正整数倍",
+            ));
+        }
+        if embeddings.iter().any(|value| !value.is_finite()) {
+            return Err(Error::InvalidArgument("嵌入向量包含非有限值"));
+        }
+        self.validate_length(embeddings.len() / hidden)
+    }
+
+    fn validate_length(&self, count: usize) -> Result<()> {
         let requested = self
             .position()
-            .checked_add(tokens.len())
+            .checked_add(count)
             .ok_or(Error::ContextLength {
                 requested: usize::MAX,
                 maximum: self.max_context,
@@ -358,6 +443,11 @@ impl Session {
                 maximum: self.max_context,
             });
         }
+        Ok(())
+    }
+
+    fn validate_tokens(&self, tokens: &[u32]) -> Result<()> {
+        self.validate_length(tokens.len())?;
         for token in tokens {
             if *token as usize >= self.model.config.vocab_size {
                 return Err(Error::TokenOutOfRange(*token));
@@ -367,6 +457,10 @@ impl Session {
     }
 
     fn commit_hidden(&mut self, decoding: bool) {
+        if !self.compute_logits {
+            self.has_logits = false;
+            return;
+        }
         let config = &self.model.config;
         self.logits.clear();
         self.logits.resize(config.vocab_size, 0.0);
@@ -395,7 +489,7 @@ impl Session {
         self.has_logits = true;
     }
 
-    fn forward(&mut self, tokens: &[u32], every: bool) -> Result<()> {
+    fn forward(&mut self, input: Input<'_>, every: bool) -> Result<()> {
         #[cfg(test)]
         let fail_at_position = self.fail_at_position;
         let Self {
@@ -405,10 +499,11 @@ impl Session {
             max_context,
             history,
             sparsity,
+            hidden_row,
             ..
         } = self;
         let config = &model.config;
-        let count = tokens.len();
+        let count = input.count(config.hidden_size);
         let sparsity = *sparsity;
         let columns = if count == 1 && sparsity.is_enabled() {
             model.column_weights()
@@ -433,8 +528,13 @@ impl Session {
             rope_table(&scratch.rope_frequencies, start + offset, &mut table);
             scratch.rope.extend_from_slice(&table);
         }
-        for (token, state) in tokens.iter().zip(scratch.state.chunks_exact_mut(hidden)) {
-            model.token_embedding.row_into(*token as usize, state);
+        match input {
+            Input::Tokens(tokens) => {
+                for (token, state) in tokens.iter().zip(scratch.state.chunks_exact_mut(hidden)) {
+                    model.token_embedding.row_into(*token as usize, state);
+                }
+            }
+            Input::Embeddings(values) => scratch.state[..count * hidden].copy_from_slice(values),
         }
         for (layer_index, layer) in model.layers.iter().enumerate() {
             let layer_columns = columns.map(|columns| &columns.layers[layer_index]);
@@ -666,7 +766,10 @@ impl Session {
             }
         }
         cache.finish_tokens(count);
-        history.extend_from_slice(tokens);
+        match input {
+            Input::Tokens(tokens) => history.extend_from_slice(tokens),
+            Input::Embeddings(_) => history.resize(history.len() + count, EMBEDDING_POSITION),
+        }
         let first = if every { 0 } else { count - 1 };
         scratch.hidden.resize((count - first).max(1) * hidden, 0.0);
         normalize(
@@ -676,6 +779,7 @@ impl Session {
             &mut scratch.hidden,
             hidden,
         );
+        *hidden_row = Some(count - 1 - first);
         Ok(())
     }
 }
@@ -774,6 +878,90 @@ mod tests {
         for (actual, expected) in actual.iter().zip(expected) {
             assert!((actual - expected).abs() < 2e-4, "{actual} != {expected}");
         }
+    }
+
+    #[test]
+    fn embedding_inputs_match_token_inputs_bit_for_bit() {
+        for model in [TinySpec::BASE.model(), TinySpec::WIDE.quantized_model()] {
+            let model = Arc::new(model);
+            let hidden = model.config.hidden_size;
+            let tokens = [1, 2, 3, 0, 4];
+            let rows: Vec<f32> = tokens
+                .iter()
+                .flat_map(|token| {
+                    let mut row = vec![0.0; hidden];
+                    model.embedding_into(*token, &mut row).unwrap();
+                    row
+                })
+                .collect();
+            let mut by_token = Session::new(model.clone(), 0).unwrap();
+            by_token.prefill(&tokens[..3]).unwrap();
+            by_token.decode(tokens[3]).unwrap();
+            by_token.decode(tokens[4]).unwrap();
+            let mut by_embedding = Session::new(model.clone(), 0).unwrap();
+            by_embedding
+                .prefill_embeddings(&rows[..3 * hidden])
+                .unwrap();
+            by_embedding
+                .decode_embedding(&rows[3 * hidden..4 * hidden])
+                .unwrap();
+            // 嵌入输入之后仍可接 token 输入。
+            by_embedding.decode(tokens[4]).unwrap();
+            assert_eq!(
+                by_token.last_logits().unwrap(),
+                by_embedding.last_logits().unwrap()
+            );
+            assert_eq!(
+                by_token.hidden_state().unwrap(),
+                by_embedding.hidden_state().unwrap()
+            );
+            assert_eq!(by_embedding.position(), tokens.len());
+        }
+    }
+
+    #[test]
+    fn hidden_state_times_head_gives_logits_and_logits_can_be_skipped() {
+        let model = Arc::new(tiny_model());
+        let config = model.config.clone();
+        let mut session = Session::new(model.clone(), 0).unwrap();
+        assert_eq!(session.hidden_state().unwrap_err(), Error::NoLogits);
+        session.prefill(&[1, 2, 3]).unwrap();
+        let logits = linear(
+            model.head(),
+            config.vocab_size,
+            config.hidden_size,
+            session.hidden_state().unwrap(),
+            None,
+        );
+        assert_eq!(session.last_logits().unwrap(), &logits[..]);
+        let mut silent = Session::new(model, 0).unwrap();
+        silent.set_compute_logits(false);
+        silent.prefill(&[1, 2, 3]).unwrap();
+        assert_eq!(silent.last_logits().unwrap_err(), Error::NoLogits);
+        assert_eq!(
+            silent.hidden_state().unwrap(),
+            session.hidden_state().unwrap()
+        );
+        silent.reset();
+        assert_eq!(silent.hidden_state().unwrap_err(), Error::NoLogits);
+    }
+
+    #[test]
+    fn embedding_inputs_are_validated() {
+        let model = Arc::new(tiny_model());
+        let hidden = model.config.hidden_size;
+        let mut session = Session::new(model, 3).unwrap();
+        assert!(session.prefill_embeddings(&[]).is_err());
+        assert!(session.prefill_embeddings(&vec![0.5; hidden + 1]).is_err());
+        assert!(session.decode_embedding(&vec![0.5; 2 * hidden]).is_err());
+        let mut bad = vec![0.5; hidden];
+        bad[1] = f32::NAN;
+        assert!(session.decode_embedding(&bad).is_err());
+        assert!(matches!(
+            session.prefill_embeddings(&vec![0.5; 4 * hidden]),
+            Err(Error::ContextLength { .. })
+        ));
+        assert_eq!(session.position(), 0);
     }
 
     #[test]

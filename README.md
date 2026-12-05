@@ -25,7 +25,7 @@ WASM 承载可移植的计算与扩展模块；LLVM 负责优化与目标代码�
 
 「枢」是门轴，也是中枢。吻灵枢想做模型的枢纽：外部模型迁移进来，自己的模型训练出来，最终都能部署出去；同时保持克制，只接管你不想写的部分，点到为止。
 
-> **项目状态**：当前仓库包含设计文档、验收工具、`nncoss-llm` 早期原型，以及基于它的本地对话界面 `nncoss-web`、外部知识库 `nncoss-knowledge` 与权重改写工具 `nncoss-edit`。`nncoss-llm` 已能构建并执行 WASM 与原生 decoder-only 推理，但尚无可安装的完整框架软件包或浏览器 JavaScript 宿主示例。公开模型与训练数据属于本地实验产物，未纳入 CI 模型验收。除[快速开始](#快速开始)、[WASM LLM 原型](#wasm-llm-推理原型)与[知识库与权重改写实验](#知识库与权重改写实验)明确列出的能力外，下文 API、平台与命令仍为设计目标或使用草案。
+> **项目状态**：当前仓库包含设计文档、验收工具、`nncoss-llm` 早期原型，以及基于它的本地对话界面 `nncoss-web`、文本转语音 `nncoss-tts`、外部知识库 `nncoss-knowledge` 与权重改写工具 `nncoss-edit`。`nncoss-llm` 已能构建并执行 WASM 与原生 decoder-only 推理，但尚无可安装的完整框架软件包或浏览器 JavaScript 宿主示例。公开模型与训练数据属于本地实验产物，未纳入 CI 模型验收。除[快速开始](#快速开始)、[WASM LLM 原型](#wasm-llm-推理原型)与[知识库与权重改写实验](#知识库与权重改写实验)明确列出的能力外，下文 API、平台与命令仍为设计目标或使用草案。
 >
 > **当前优先级**：框架主线先完成可复现的最小纵向原型，以 f32 张量、标量 CPU 内核和固定结构的 MLP 为边界，验证 WASM 与原生 CPU 的数值一致性，再打通 MNIST 训练闭环。`nncoss-llm` 作为独立实验原型提前验证 LLM 会话、KV Cache 与 WASM ABI，不代表框架 v0.1 已完成；GPU、通用迁移和更多平台仍在核心链路验证后分批推进。
 
@@ -55,6 +55,7 @@ target/release/nncoss chat                                       # 交互对话
 target/release/nncoss tui                                        # 全屏终端界面
 target/release/nncoss web                                        # 浏览器界面
 target/release/nncoss models                                     # 列出本地的模型
+target/release/nncoss tts --play "你好"                          # 文本转语音（先下载语音模型，见下文）
 ```
 
 Python 辅助宿主的原生单次对话：
@@ -610,6 +611,7 @@ target/release/nncoss chat --gpu --think                     # GPU 上的 INT8 �
 | `/ask <模型> <问题>` | 直接问另一个模型，回答不进入当前对话 |
 | `/set [项 值]` | 查看或修改 temperature、top-k、top-p、decode、seed |
 | `/save [文件]` | 保存对话为 Markdown（默认 `tmp/conversations/`） |
+| `/speak [on\|off\|说话人]` | 朗读回答，或换说话人（见[文本转语音](#文本转语音nncoss-tts)） |
 | `/info`、`/stats [on\|off]` | 当前的模型、上下文与设置；每轮后的统计 |
 | `/help`、`/exit` | 显示命令；退出 |
 
@@ -627,7 +629,7 @@ target/release/nncoss tui --gpu --think
 - 发送与输入：Enter 发送；Alt+Enter 或 Ctrl+J 换行；↑↓ 在输入中移动，在首行或末行时翻看输入历史。
 - 模型：F2 打开模型列表，↑↓ 选择、Enter 换模型，对话接着用；也可以输入上表的命令。
 - 联网与工具：Ctrl+S 切换联网搜索，来源列在回答下方；F3 切换工具，工具调用与结果显示在回答之前。
-- 生成与对话：Esc 停止生成；Ctrl+R 重新生成上一轮；Ctrl+L 清空对话；Ctrl+T 切换思考模式；Ctrl+O 展开或收起思考过程。
+- 生成与对话：Esc 停止生成，空闲时停止朗读；Ctrl+R 重新生成上一轮；Ctrl+L 清空对话；Ctrl+T 切换思考模式；Ctrl+O 展开或收起思考过程。
 - 翻看与退出：PgUp、PgDn 翻看对话；Ctrl+C 停止生成，空闲且输入为空时退出。
 
 F1 显示全部按键。标题栏显示模型、设备与已用的上下文，状态栏显示生成中的 token 数与速度。
@@ -725,6 +727,7 @@ target/release/nncoss-web
 - **换模型**：标题栏可以选本地的模型（`--gpu` 时只列 GPU 能运行的），每个会话可以用不同的模型，换模型后对话接着用。
 - **联网**：勾选“联网”时先搜索（见[联网搜索](#联网搜索)），回答下方列出来源链接。
 - **工具**：勾选“工具”时模型可以调用工具（见[工具](#工具模型互相调用)），每次调用是回答之前可以展开的一块，生成中展开、之后收起。
+- **朗读**：`model/` 下有语音模型时，每个回答下面有一个播放器（见[文本转语音](#文本转语音nncoss-tts)）。按下播放时服务端合成整段回答，返回支持 Range 的 WAV，合成过的缓存；第一次播放要先加载语音模型。`--speak` 时刚生成完的回答自动播放。
 
 模型在一个推理线程中运行，一次生成一个回复，其他会话排队。默认模型与 `nncoss-chat` 相同，Q4 优先、没有时用 f32；`--gpu` 在独立显卡上运行 INT8 或 f32 模型，GPU 上同时保留的对话不超过 3 个（每个对话占一份 KV Cache 显存），被释放的对话再发消息时按历史重放。其余参数与 `nncoss-chat` 相同，另有 `--host`、`--port`、`--mock`：
 
@@ -786,6 +789,60 @@ target/release/nncoss train --init tiny --data corpus.txt --length 256 --steps 1
 - **从头训练**：tiny（42M 参数，大部分是 15 万词的嵌入）在 README 文本上约 450 token/s，40 步后损失从 12.0 降到 6.4。
 
 GPU 训练、断点续训与更快的反向是后续工作。
+
+### 文本转语音（nncoss-tts）
+
+`crates/nncoss-tts` 在 CPU 上运行 [Qwen3-TTS-12Hz-0.6B-CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice)，`nncoss tts` 是它的命令；三种对话界面也可以朗读回答。
+
+- **模型**：
+  - 9 个预置说话人（`nncoss tts --list` 列出），10 种语言与北京话、四川话；输出 24 kHz 单声道。
+  - 直接读取 Hugging Face 的模型目录（`config.json`、`model.safetensors`、`vocab.json`、`merges.txt` 与 `speech_tokenizer/`），不需要 Python，也不需要预先转换。下载方法见[模型说明](docs/models.md#语音合成模型)。
+- **计算**：
+  - talker（28 层 Qwen3）与多码本预测器（5 层）在加载时逐层转成 nncoss-llm 模型，用它的 CPU 推理。默认 INT8（Q8_0 分块），`--precision f32` 只用于对拍。
+  - 文本投影与声码器保持 f32。声码器包括 RVQ 还原、滑动窗口 Transformer、ConvNeXt 与 SnakeBeta 卷积上采样，用 nncoss-train 的分块矩阵乘计算。
+  - 采样与官方实现相同：重复惩罚、温度、top-k、top-p，参数取自模型的 `generation_config.json`。声码器按官方方式解码，每块 300 帧，带 25 帧上下文。
+- **长文本**：按句切开逐句合成，每合成完一句就可以先播放；`--markdown` 时先略去代码块、链接地址、表格线与强调符号。
+- **对话中朗读**：
+  - 命令行与终端界面：`/speak on|off|说话人` 或启动时加 `--speak`。回答结束后在后台合成并播放，发出下一条消息时停止；终端界面空闲时按 Esc 也会停止。
+  - 网页：`model/` 下有语音模型时，每个回答下面有一个播放器，按下播放才合成，页面仍然没有 JavaScript。`nncoss web --speak` 让刚生成完的回答自动播放；浏览器可能要求先与页面交互过。
+- **播放**：`--play` 用系统的播放器，macOS 为 afplay，Linux 为 paplay、pw-play 或 aplay；其他系统请用 `--out` 写成 WAV。
+
+```bash
+cargo build --release -p nncoss-cli
+target/release/nncoss tts --list                                   # 说话人与语言
+target/release/nncoss tts --play "你好，我是吻灵枢。"                  # 边合成边播放
+target/release/nncoss tts --speaker ryan --language english --out tmp/hello.wav "Hello from nncoss."
+target/release/nncoss tts --markdown --file README.md --out tmp/readme.wav
+target/release/nncoss chat --speak                                 # 朗读每次的回答
+```
+
+实测（i7-9750H，12 线程，INT8）：
+
+- 加载约 6 s，峰值内存约 1.7 GB。
+- talker 每秒生成约 14.5 帧，实时需要 12.5 帧（每帧 80 ms）。
+- 声码器每秒音频约 0.4 s。
+- 合计实时率约 1.3（计算用时 / 音频时长），所以逐句播放时句子之间偶尔会有停顿。
+
+**验证**：`tools/check_tts.py` 用 PyTorch 另写了一份参考实现，与 Rust 版对拍。参考实现中，声码器用 `torch.nn.functional`，talker 与预测器用 transformers 的 `Qwen3Model`；没有导入官方 qwen-tts 包。
+
+- 分词：与官方的加载方式（`fix_mistral_regex=True`）相同。
+- f32：贪心生成 40 帧，逐帧的码完全相同；teacher forcing 下 talker 与预测器 logits 的最大误差分别为 2.7×10⁻⁵ 与 1.2×10⁻⁴。
+- INT8：top-1 与参考一致的比例，talker 为 100%，预测器为 90.5%。
+- 声码器：同一组码的波形信噪比 112 dB。
+
+```bash
+python3.11 -m venv tmp/tts-env
+tmp/tts-env/bin/python -m pip install torch==2.2.2 transformers==4.57.3 safetensors "numpy<2"
+tmp/tts-env/bin/python -I tools/check_tts.py
+```
+
+`cargo test -p nncoss-tts` 不需要模型，检查卷积分块、转置卷积、SnakeBeta 与 erf 的近似、句子切分与 WAV 读写。
+
+目前没有实现：
+
+- 用自然语言指令控制语气（`instruct`）、声音克隆与声音设计；
+- 流式解码（一句生成完才解码）；
+- WASM 与 GPU 上的语音合成。
 
 ### 基准
 
@@ -1050,8 +1107,9 @@ nncoss/
 ├── Cargo.toml              # workspace
 ├── crates/
 │   ├── nncoss-llm/         # f32／Q4 decoder-only 推理原型，WASM 与原生，C ABI
-│   ├── nncoss-cli/         # 统一命令 nncoss：chat、tui、web、train、models
+│   ├── nncoss-cli/         # 统一命令 nncoss：chat、tui、web、train、tts、models
 │   ├── nncoss-train/       # 训练：从头训练、全参数微调与 LoRA（CPU，Rust 实现的前向与反向）
+│   ├── nncoss-tts/         # 文本转语音：Qwen3-TTS 的 talker、多码本预测器与声码器（CPU）
 │   ├── nncoss-chat/        # 命令行、终端界面、对话引擎、模型工作台与工具（CPU／GPU，流式输出）
 │   ├── nncoss-web/         # 本地浏览器对话界面，原生后端
 │   ├── nncoss-knowledge/   # 外部知识库、检索与笔记，命令行 nncoss-know

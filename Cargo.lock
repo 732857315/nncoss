@@ -802,6 +802,7 @@ dependencies = [
  "ctrlc",
  "nncoss-gpu",
  "nncoss-llm",
+ "nncoss-tts",
  "ratatui",
  "rustyline",
  "serde_json",
@@ -817,6 +818,7 @@ version = "0.1.0"
 dependencies = [
  "nncoss-chat",
  "nncoss-train",
+ "nncoss-tts",
  "nncoss-web",
 ]
 
@@ -872,10 +874,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nncoss-tts"
+version = "0.1.0"
+dependencies = [
+ "nncoss-llm",
+ "nncoss-train",
+ "rayon",
+ "serde_json",
+ "tokenizers",
+]
+
+[[package]]
 name = "nncoss-web"
 version = "0.1.0"
 dependencies = [
  "nncoss-chat",
+ "nncoss-tts",
  "serde_json",
 ]
 

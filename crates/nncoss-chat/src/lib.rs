@@ -26,6 +26,7 @@ pub mod cli;
 pub mod commands;
 pub mod options;
 pub mod search;
+pub mod speech;
 pub mod tools;
 pub mod tui;
 pub mod workbench;

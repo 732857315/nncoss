@@ -15,4 +15,5 @@ path = "src/main.rs"
 
 [dependencies]
 nncoss-chat = { path = "../nncoss-chat" }
+nncoss-tts = { path = "../nncoss-tts" }
 serde_json = "1"

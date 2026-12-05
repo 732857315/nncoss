@@ -6,9 +6,11 @@
 //!   浏览器断开（停止加载、离开页面）时停止生成。
 //! - 页面带一个序号，刷新页面重新提交表单时不会再发一次（见 [`page`]）。
 //! - 勾选“工具”时模型可以调用其他模型、联网搜索、打开网页与计算，调用显示在回答之前。
+//! - model/ 下有 Qwen3-TTS 模型时，每个回答可以朗读（`/speech`，见 [`speech`]）。
 
 mod markdown;
 mod page;
+mod speech;
 mod worker;
 
 use std::collections::HashMap;
@@ -24,6 +26,7 @@ use nncoss_chat::{GenerationOptions, Turn};
 
 pub use markdown::escape_html;
 use page::Streaming;
+pub use speech::Speech;
 pub use worker::{Backend, ModelChoice};
 use worker::{Job, Piece};
 
@@ -33,7 +36,7 @@ const MAX_HEADERS: usize = 16 * 1024;
 const MAX_REQUEST_LINE: usize = 8 * 1024;
 const MAX_HEADER_LINE: usize = 8 * 1024;
 const MAX_PROMPT_BYTES: usize = 4096;
-const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 /// 等上一轮停下来的最长时间（新消息、停止与清空都会等）。
 const WAIT_IDLE: Duration = Duration::from_secs(30);
 
@@ -110,6 +113,8 @@ pub struct App {
     options: GenerationOptions,
     clients: Mutex<HashMap<String, Arc<Client>>>,
     counter: AtomicU64,
+    /// 朗读回答（有语音模型时）。
+    pub speech: Option<Speech>,
 }
 
 impl App {
@@ -130,6 +135,7 @@ impl App {
             options,
             clients: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(1),
+            speech: None,
         })
     }
 
@@ -171,6 +177,15 @@ impl App {
         page::head(description, state.context, &self.models, path, streaming)
     }
 
+    /// 第 `index` 轮回答的语音播放器（没有语音模型或没有可读的文字时为空）。
+    fn audio(&self, index: usize, turn: &Turn, autoplay: bool) -> String {
+        self.speech
+            .as_ref()
+            .and_then(|speech| speech.source(index, &turn.reply))
+            .map(|source| page::audio(&source, autoplay))
+            .unwrap_or_default()
+    }
+
     /// 完整的页面（不在生成）。显示一次换模型的提示。
     fn page(&self, state: &mut ClientState) -> String {
         let mut html = self.head(state, false);
@@ -188,8 +203,8 @@ impl App {
         if state.turns.is_empty() {
             html.push_str(page::EMPTY);
         }
-        for turn in &state.turns {
-            html.push_str(&page::turn(turn));
+        for (index, turn) in state.turns.iter().enumerate() {
+            html.push_str(&page::turn(turn, &self.audio(index, turn, false)));
         }
         html.push_str(page::PAGE_END);
         html
@@ -208,6 +223,7 @@ impl App {
                 Response::html(200, html, set_cookie.then(|| set_cookie_header(&id))).write(out)
             }
             ("POST", "/chat") => self.chat(request, cookie.as_deref(), out),
+            ("GET", "/speech") => self.speech(request, cookie.as_deref(), out),
             ("POST", "/model") => {
                 let (id, set_cookie, client) = self.client(cookie.as_deref());
                 let cookie = set_cookie.then(|| set_cookie_header(&id));
@@ -256,11 +272,64 @@ impl App {
                     .with_allow("POST")
                     .write(out)
             }
-            (_, "/" | "/healthz") => Response::text(405, "method not allowed")
+            (_, "/" | "/healthz" | "/speech") => Response::text(405, "method not allowed")
                 .with_allow("GET")
                 .write(out),
             _ => Response::text(404, "not found").write(out),
         }
+    }
+
+    /// `/speech?turn=序号&key=摘要`：这个会话第几轮回答的语音（WAV，支持 Range）。
+    fn speech(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let Some(speech) = &self.speech else {
+            return Response::text(404, "没有语音模型").write(out);
+        };
+        let query = request
+            .target
+            .split_once('?')
+            .map_or("", |(_, query)| query);
+        let field = |name| form_value(query.as_bytes(), name);
+        let (Ok(Some(turn)), Ok(Some(key))) = (field("turn"), field("key")) else {
+            return Response::text(400, "需要 turn 与 key").write(out);
+        };
+        let Ok(index) = turn.parse::<usize>() else {
+            return Response::text(400, "turn 无效").write(out);
+        };
+        // 只读已有的会话，不新建。
+        let client = cookie.and_then(valid_session_id).and_then(|id| {
+            self.clients
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&id)
+                .cloned()
+        });
+        let reply = client
+            .and_then(|client| {
+                client
+                    .lock()
+                    .turns
+                    .get(index)
+                    .map(|turn| turn.reply.clone())
+            })
+            .filter(|reply| format!("{:016x}", speech.key(reply)) == key);
+        let Some(reply) = reply else {
+            return Response::text(404, "这段回答已经不在对话中").write(out);
+        };
+        let wav = match speech.wav(&reply) {
+            Ok(wav) => wav,
+            Err(error) => return Response::text(500, &format!("朗读失败：{error}")).write(out),
+        };
+        let range = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("range"))
+            .map(|(_, value)| value.as_str());
+        Response::audio(&wav, range).write(out)
     }
 
     fn chat(&self, request: &Request, cookie: Option<&str>, out: &mut dyn Write) -> io::Result<()> {
@@ -324,9 +393,10 @@ impl App {
         let mut html = self.head(&state, true);
         html.push_str(&page::composer(state.serial, thinking, search, tools, true));
         html.push_str(page::CONVERSATION_START);
-        for turn in &state.turns {
-            html.push_str(&page::turn(turn));
+        for (index, turn) in state.turns.iter().enumerate() {
+            html.push_str(&page::turn(turn, &self.audio(index, turn, false)));
         }
+        let index = state.turns.len();
         drop(state);
         html.push_str(&page::user(prompt));
         let (streaming, start) = Streaming::start();
@@ -381,9 +451,12 @@ impl App {
                     used,
                     capacity,
                 }) => {
-                    write(&streaming.finish(&turn));
-                    write(page::PAGE_END);
+                    let autoplay = self.speech.as_ref().is_some_and(Speech::autoplay);
+                    let end = streaming.finish(&turn, &self.audio(index, &turn, autoplay));
+                    // 先记进历史：页面上的语音（可能自动播放）随后就会来取这一轮。
                     client.finish(Some((*turn, used, capacity)));
+                    write(&end);
+                    write(page::PAGE_END);
                     break;
                 }
                 Ok(Piece::Failed(error)) => {
@@ -534,6 +607,36 @@ impl Response {
         response
     }
 
+    /// WAV 语音；`range` 为请求的 Range 头（只返回其中第一段）。
+    fn audio(wav: &[u8], range: Option<&str>) -> Self {
+        let total = wav.len();
+        let (status, body, content_range) =
+            match range.map(|range| speech::byte_range(range, total)) {
+                None => (200, wav.to_vec(), None),
+                Some(Ok((start, end))) => (
+                    206,
+                    wav[start..=end].to_vec(),
+                    Some(format!("bytes {start}-{end}/{total}")),
+                ),
+                Some(Err(())) => (416, Vec::new(), Some(format!("bytes */{total}"))),
+            };
+        let mut response = Self::new(status, "audio/wav", body);
+        response
+            .headers
+            .push(("Accept-Ranges".to_string(), "bytes".to_string()));
+        // 地址中带着内容的摘要，同一个地址的内容不变。
+        response.headers.push((
+            "Cache-Control".to_string(),
+            "private, max-age=86400".to_string(),
+        ));
+        if let Some(content_range) = content_range {
+            response
+                .headers
+                .push(("Content-Range".to_string(), content_range));
+        }
+        response
+    }
+
     /// 边生成边发的页面：响应头之后的内容由调用方写，以关闭连接结束。
     fn stream_head(cookie: Option<String>) -> Self {
         Self::html(200, String::new(), cookie)
@@ -593,11 +696,13 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         204 => "No Content",
+        206 => "Partial Content",
         303 => "See Other",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
         431 => "Request Header Fields Too Large",
         _ => "Internal Server Error",
     }
@@ -780,6 +885,21 @@ pub fn serve(options: Options) -> Result<(), String> {
     )?;
     app.search = options.chat.search;
     app.tools = options.chat.tools;
+    if !options.mock {
+        match nncoss_tts::find_model(std::path::Path::new(nncoss_tts::cli::MODEL_ROOT)) {
+            Some(directory) => {
+                eprintln!(
+                    "nncoss-web 可以朗读回答（{}，第一次播放时加载）",
+                    directory.display()
+                );
+                app.speech = Some(Speech::new(&directory, options.chat.speak));
+            }
+            None if options.chat.speak => {
+                return Err("--speak 需要 model/ 下的 Qwen3-TTS 模型（见 docs/models.md）".into());
+            }
+            None => {}
+        }
+    }
     let app = Arc::new(app);
     let listener = TcpListener::bind((options.host.as_str(), options.port))
         .map_err(|error| format!("无法绑定 {}:{}：{error}", options.host, options.port))?;

@@ -1,0 +1,18 @@
+[package]
+name = "nncoss-tts"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "文本转语音：Qwen3-TTS（12Hz）的 Rust 推理，talker 与多码本预测器复用 nncoss-llm，声码器为 CPU 卷积与 Transformer"
+
+[lib]
+name = "nncoss_tts"
+path = "src/lib.rs"
+
+[dependencies]
+nncoss-llm = { path = "../nncoss-llm" }
+nncoss-train = { path = "../nncoss-train" }
+rayon = "1"
+serde_json = "1"
+tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }

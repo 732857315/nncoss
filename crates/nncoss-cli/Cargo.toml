@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 publish = false
-description = "nncoss 的统一命令：chat、tui、web、train、models"
+description = "nncoss 的统一命令：chat、tui、web、train、tts、models"
 
 [[bin]]
 name = "nncoss"
@@ -13,4 +13,5 @@ path = "src/main.rs"
 [dependencies]
 nncoss-chat = { path = "../nncoss-chat" }
 nncoss-train = { path = "../nncoss-train" }
+nncoss-tts = { path = "../nncoss-tts" }
 nncoss-web = { path = "../nncoss-web" }

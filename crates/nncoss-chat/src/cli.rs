@@ -25,6 +25,7 @@ use serde_json::json;
 use crate::commands::{self, Command, HELP};
 use crate::options::{Args, COMMON_OPTIONS, parse};
 use crate::search::{Grounding, Searcher};
+use crate::speech::Narration;
 use crate::tools::{self, Agent, Event, ToolCall, Toolbox};
 use crate::workbench::{MODEL_ROOT, ModelInfo, Workbench};
 use crate::{ChatError, Conversation, Finish, GenerationOptions, Turn};
@@ -362,6 +363,11 @@ fn run(args: Args) -> Result<(), String> {
         .conversation(args.system.as_deref())
         .map_err(|error| error.to_string())?;
     let toolbox = Toolbox::standard(&workbench);
+    let mut narration = Narration::default();
+    if args.speak {
+        let notice = narration.enable()?;
+        eprintln!("{}{notice}{}", note.dim, note.reset);
+    }
     if args.tools {
         conversation
             .set_tools(Some(&toolbox))
@@ -377,6 +383,7 @@ fn run(args: Args) -> Result<(), String> {
             search: args.search,
             searcher: Searcher::new(),
             toolbox,
+            narration,
         }
         .run();
     }
@@ -423,6 +430,13 @@ fn run(args: Args) -> Result<(), String> {
         if args.stats {
             eprintln!("{}（{}）{}", note.dim, summary(&turn), note.reset);
         }
+        if narration.is_enabled() {
+            narration.reply(&turn.reply);
+            narration.wait();
+            if let Some(error) = narration.take_error() {
+                eprintln!("{}朗读出错：{error}{}", note.error, note.reset);
+            }
+        }
         if turn.finish == Finish::Stopped {
             break;
         }
@@ -439,7 +453,7 @@ struct ChatHelper {
 
 const COMMAND_NAMES: &[&str] = &[
     "/models", "/model ", "/ask ", "/retry", "/reset", "/think", "/search", "/tools", "/system ",
-    "/set ", "/save", "/info", "/stats", "/help", "/exit",
+    "/set ", "/save", "/speak", "/info", "/stats", "/help", "/exit",
 ];
 
 impl Completer for ChatHelper {
@@ -520,6 +534,7 @@ struct Interactive {
     search: bool,
     searcher: Searcher,
     toolbox: Toolbox,
+    narration: Narration,
 }
 
 impl Interactive {
@@ -542,6 +557,9 @@ impl Interactive {
         );
         let mut interrupted = false;
         loop {
+            if let Some(error) = self.narration.take_error() {
+                self.error(&format!("朗读出错：{error}"));
+            }
             let message = match self.read_message(&mut editor) {
                 Ok(message) => message,
                 Err(ReadlineError::Interrupted) => {
@@ -606,6 +624,7 @@ impl Interactive {
     }
 
     fn turn(&mut self, action: Action<'_>) {
+        self.narration.interrupt();
         print!("{}助手>{} ", self.style.assistant, self.style.reset);
         let _ = io::stdout().flush();
         let (mut stdout, mut thinking) = (io::stdout(), io::stdout());
@@ -625,6 +644,7 @@ impl Interactive {
         ) {
             Ok(turn) => {
                 println!();
+                self.narration.reply(&turn.reply);
                 if let Some(sources) = sources(&turn) {
                     self.notice(&sources);
                 }
@@ -655,7 +675,7 @@ impl Interactive {
             Command::Info => {
                 let (used, capacity) = self.conversation.context();
                 self.notice(&format!(
-                    "模型：{}\n上下文：{used}/{capacity}，{} 轮\n设置：{} · 联网 {} · 工具 {}{}",
+                    "模型：{}\n上下文：{used}/{capacity}，{} 轮\n设置：{} · 联网 {} · 工具 {} · {}{}",
                     self.conversation.engine().description(),
                     self.conversation.turns().len(),
                     commands::settings(&self.options),
@@ -665,6 +685,7 @@ impl Interactive {
                     } else {
                         "关"
                     },
+                    self.narration.status(),
                     self.conversation
                         .system()
                         .map(|system| format!("\n系统提示：{system}"))
@@ -714,6 +735,10 @@ impl Interactive {
                     Err(error) => self.error(&error),
                 }
             }
+            Command::Speak(setting) => match self.narration.command(setting) {
+                Ok(notice) => self.notice(&notice),
+                Err(error) => self.error(&error),
+            },
             Command::Set(None) => self.notice(&commands::settings(&self.options)),
             Command::Set(Some((key, value))) => {
                 match commands::set(&mut self.options, &key, &value) {

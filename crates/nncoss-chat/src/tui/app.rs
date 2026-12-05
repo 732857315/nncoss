@@ -6,6 +6,7 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use crate::commands::{self, Command as Slash};
+use crate::speech::Narration;
 use crate::tools::truncate;
 use crate::workbench::ModelInfo;
 use crate::{Finish, GenerationOptions, Turn};
@@ -113,6 +114,8 @@ pub struct App {
     pub search: bool,
     /// 模型可以调用工具。
     pub tools: bool,
+    /// 朗读回答（/speak）。
+    pub narration: Narration,
     pub quit: bool,
     description: String,
     /// 当前模型的文件。
@@ -139,7 +142,7 @@ const HELP: &[(&str, &str)] = &[
     ("Alt+Enter / Ctrl+J", "换行"),
     ("↑ / ↓", "在输入中上下移动；首行／末行时翻输入历史"),
     ("PgUp / PgDn", "翻看对话（Shift+↑↓ 逐行）"),
-    ("Esc / Ctrl+C", "停止生成"),
+    ("Esc / Ctrl+C", "停止生成；空闲时 Esc 停止朗读"),
     ("F2", "选模型（换模型后对话接着用）"),
     ("Ctrl+R", "重新生成上一轮的回复"),
     ("Ctrl+L", "清空对话"),
@@ -152,6 +155,7 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+O", "展开／收起思考过程"),
     ("Ctrl+U", "删除光标前的内容"),
     ("Ctrl+C / Ctrl+D", "空闲且输入为空时退出"),
+    ("/speak", "朗读回答（Qwen3-TTS）：/speak on|off|说话人"),
     (
         "/model /ask /tools /save",
         "也可以输入命令（/help 列出全部）；/exit 退出",
@@ -172,6 +176,7 @@ impl App {
             options,
             search: false,
             tools: false,
+            narration: Narration::default(),
             quit: false,
             description: "正在加载模型…".into(),
             model: String::new(),
@@ -327,6 +332,7 @@ impl App {
                         })
                         .collect();
                 }
+                self.narration.reply(&turn.reply);
             }
             Event::Failed(error) => {
                 self.state = State::Ready;
@@ -451,6 +457,8 @@ impl App {
             KeyCode::Esc => {
                 if self.generating() {
                     self.stop.store(true, Ordering::SeqCst);
+                } else {
+                    self.narration.interrupt();
                 }
             }
             KeyCode::F(1) => self.help = !self.help,
@@ -546,6 +554,7 @@ impl App {
     }
 
     fn start_labelled(&mut self, label: Option<String>) {
+        self.narration.interrupt();
         let mut reply = Message::new(Role::Assistant, "");
         reply.label = label;
         reply.streaming = true;
@@ -564,11 +573,12 @@ impl App {
             "—".into()
         };
         self.notice(format!(
-            "模型：{}\n上下文：{context}\n设置：{} · 联网 {} · 工具 {}",
+            "模型：{}\n上下文：{context}\n设置：{} · 联网 {} · 工具 {} · {}",
             self.description,
             commands::settings(&self.options),
             if self.search { "开" } else { "关" },
-            if self.tools { "开" } else { "关" }
+            if self.tools { "开" } else { "关" },
+            self.narration.status()
         ));
     }
 
@@ -600,6 +610,7 @@ impl App {
             Slash::Save(file) => {
                 let _ = self.commands.send(Command::Save(file));
             }
+            Slash::Speak(setting) => self.speak(setting),
             Slash::Set(None) => self.notice(commands::settings(&self.options)),
             Slash::Set(Some((key, value))) => {
                 match commands::set(&mut self.options, &key, &value) {
@@ -607,6 +618,25 @@ impl App {
                     Err(error) => self.error(error),
                 }
             }
+        }
+    }
+
+    /// `/speak`（以及 `--speak`）：打开、关闭朗读或者换说话人。
+    pub fn speak(&mut self, setting: commands::Speak) {
+        match self.narration.command(setting) {
+            Ok(notice) => self.notice(notice),
+            Err(error) => self.error(error),
+        }
+    }
+
+    /// 后台朗读的错误：显示出来。返回是否有新消息。
+    pub fn poll_speech(&mut self) -> bool {
+        match self.narration.take_error() {
+            Some(error) => {
+                self.error(format!("朗读出错：{error}"));
+                true
+            }
+            None => false,
         }
     }
 
@@ -810,6 +840,9 @@ impl App {
             }
             State::Ready if self.scroll.is_some() => {
                 "正在翻看之前的对话 · PgDn 回到最新".to_string()
+            }
+            State::Ready if self.narration.is_active() => {
+                "正在朗读 · Esc 停止朗读 · /speak off 关闭朗读".to_string()
             }
             State::Ready => {
                 "Enter 发送 · F2 换模型 · F3 工具 · Ctrl+R 重新生成 · Ctrl+L 清空 · Ctrl+T 思考 · F1 帮助 · Ctrl+C 退出"

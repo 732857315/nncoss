@@ -16,6 +16,7 @@ nncoss：基于 WASM 与 LLVM 的跨平台神经网络框架（早期原型）
   tui       全屏的终端对话界面
   web       本地浏览器对话界面（默认 http://127.0.0.1:8765/）
   train     训练模型：从头训练、全参数微调或 LoRA，写出的模型可以直接对话
+  tts       文本转语音：写成 WAV 文件或直接播放（Qwen3-TTS，CPU）
   models    列出本地的模型（默认 model/ 目录）
   help      显示本帮助；nncoss <命令> --help 查看各命令的选项
 
@@ -60,6 +61,7 @@ fn main() -> ExitCode {
             }
         },
         "train" => nncoss_train::cli::main(rest),
+        "tts" => nncoss_tts::cli::main(rest),
         "models" => models(&rest),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");

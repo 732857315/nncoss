@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use crate::commands::HELP;
+use crate::commands::{HELP, Speak};
 use crate::options::{COMMON_OPTIONS, parse};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
@@ -44,8 +44,10 @@ fn run(
             app.handle_event(event);
             dirty = true;
         }
-        // 生成时也定期重绘，更新速度。
-        if dirty || (app.generating() && last_draw.elapsed() > Duration::from_millis(250)) {
+        dirty |= app.poll_speech();
+        // 生成与朗读时也定期重绘，更新速度与状态。
+        let busy = app.generating() || app.narration.is_active();
+        if dirty || (busy && last_draw.elapsed() > Duration::from_millis(250)) {
             terminal.draw(|frame| app.draw(frame))?;
             dirty = false;
             last_draw = Instant::now();
@@ -88,6 +90,9 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
     let (commands, events) = worker::spawn(args.engine, args.system, args.tools, Arc::clone(&stop));
     let mut app = App::new(args.generation, commands, Arc::clone(&stop));
     app.search = args.search;
+    if args.speak {
+        app.speak(Speak::Set(true));
+    }
     let mut terminal = ratatui::init();
     let _ = execute!(io::stdout(), EnableBracketedPaste);
     let result = run(&mut terminal, &mut app, &events);

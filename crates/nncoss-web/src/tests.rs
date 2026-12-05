@@ -406,7 +406,7 @@ fn search_sources_are_listed_as_safe_links() {
         },
         steps: Vec::new(),
     };
-    let html = page::turn(&turn);
+    let html = page::turn(&turn, "");
     assert!(html.contains(
         "<li><a href=\"https://example.com/a?b=1&amp;c=&quot;2&quot;\" target=\"_blank\" rel=\"noopener noreferrer\">&lt;标题&gt;</a></li>"
     ));
@@ -476,4 +476,86 @@ fn streaming_closes_steps_and_tool_blocks_in_order() {
     assert!(partial.ends_with(
         "</div></details><p class=\"error\">已停止</p></section>\n<div id=\"done\"></div>\n"
     ));
+}
+
+#[test]
+fn replies_get_audio_players_that_fetch_their_own_speech() {
+    let mut app = app();
+    // 没有语音模型：没有播放器，/speech 为 404。
+    let plain = chat(&app, None, "你好");
+    assert!(!plain.body.contains("<audio"));
+    assert_eq!(
+        call(&app, "GET", "/speech?turn=0&key=0", None, "").status,
+        404
+    );
+
+    // 模型目录不存在：页面照样有播放器（第一次播放时才加载），合成时报错。
+    app.speech = Some(Speech::new(
+        std::path::Path::new("model/没有这个模型"),
+        true,
+    ));
+    let streamed = chat(&app, None, "你好");
+    let session = streamed.session().unwrap();
+    let policy = streamed.header("Content-Security-Policy").unwrap();
+    assert!(policy.contains("media-src 'self'"));
+    let start = streamed.body.find("<audio").expect("回答下面有播放器");
+    let tag = &streamed.body[start..start + streamed.body[start..].find('>').unwrap()];
+    assert!(tag.contains("autoplay") && tag.contains("preload=\"none\""));
+    let source = tag
+        .split("src=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .replace("&amp;", "&");
+    assert!(source.starts_with("/speech?turn=0&key="));
+    // 历史中的播放器不自动播放。
+    let page = call(&app, "GET", "/", Some(&session), "");
+    assert!(page.body.contains("<audio") && !page.body.contains("autoplay"));
+
+    let failed = call(&app, "GET", &source, Some(&session), "");
+    assert_eq!(failed.status, 500);
+    assert!(failed.body.contains("朗读失败"));
+    // 别的会话、过期的摘要、不存在的轮次与错误的参数。
+    assert_eq!(call(&app, "GET", &source, None, "").status, 404);
+    assert_eq!(
+        call(&app, "GET", "/speech?turn=0&key=1", Some(&session), "").status,
+        404
+    );
+    assert_eq!(
+        call(&app, "GET", "/speech?turn=9&key=1", Some(&session), "").status,
+        404
+    );
+    assert_eq!(
+        call(&app, "GET", "/speech?turn=x&key=1", Some(&session), "").status,
+        400
+    );
+    assert_eq!(call(&app, "GET", "/speech", Some(&session), "").status, 400);
+    assert_eq!(call(&app, "POST", &source, Some(&session), "").status, 405);
+}
+
+#[test]
+fn audio_responses_honor_byte_ranges() {
+    let wav: Vec<u8> = (0..100).collect();
+    let head = |range: Option<&str>| {
+        let mut out = Vec::new();
+        Response::audio(&wav, range).write(&mut out).unwrap();
+        let split = out
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap();
+        (
+            String::from_utf8(out[..split].to_vec()).unwrap(),
+            out[split + 4..].to_vec(),
+        )
+    };
+    let (full, body) = head(None);
+    assert!(full.starts_with("HTTP/1.1 200") && full.contains("Accept-Ranges: bytes"));
+    assert!(full.contains("Content-Type: audio/wav"));
+    assert_eq!(body, wav);
+    let (part, body) = head(Some("bytes=0-1"));
+    assert!(part.starts_with("HTTP/1.1 206") && part.contains("Content-Range: bytes 0-1/100"));
+    assert_eq!(body, [0, 1]);
+    let (bad, body) = head(Some("bytes=200-"));
+    assert!(bad.starts_with("HTTP/1.1 416") && bad.contains("Content-Range: bytes */100"));
+    assert!(body.is_empty());
 }

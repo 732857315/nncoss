@@ -7,7 +7,7 @@
 use crate::cache::KvPrecision;
 use crate::math::Bf16;
 use crate::model::{Config, LayerWeights, Model};
-pub use crate::model::{F32Layer, WritePrecision, write_f32_model, write_model};
+pub use crate::model::{F32Layer, ModelWriter, WritePrecision, write_f32_model, write_model};
 use crate::ops::{rope_frequencies, rope_table as cpu_rope_table};
 use crate::q4::{Q4Matrix, Weight};
 use crate::q8::Q8Matrix;

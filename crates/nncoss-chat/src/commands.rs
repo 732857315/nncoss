@@ -34,6 +34,17 @@ pub enum Command {
     Save(Option<String>),
     /// None 为显示当前设置。
     Set(Option<(String, String)>),
+    /// 朗读回答。
+    Speak(Speak),
+}
+
+/// `/speak` 的参数。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Speak {
+    Toggle,
+    Set(bool),
+    /// 换说话人（同时打开朗读）。
+    Speaker(String),
 }
 
 /// 命令说明（每行一个）。
@@ -45,6 +56,7 @@ pub const HELP: &str = "\
   /tools [on|off]       工具：模型可以调用其他模型、联网搜索、打开网页与计算
   /ask <模型> <问题>    直接问另一个模型（回答不进入当前对话）
   /set [项 值]          查看或修改采样设置（temperature、top-k、top-p、decode、seed）
+  /speak [on|off|说话人] 朗读回答（Qwen3-TTS，说话人见 nncoss tts --list）
   /save [文件]          保存对话为 Markdown     /info              当前的模型、上下文与设置
   /stats [on|off]       每轮后的统计            /help              显示命令
   /exit                 退出";
@@ -84,6 +96,12 @@ pub fn parse(line: &str) -> Option<Result<Command, String>> {
         "model" if argument.is_empty() => Ok(Command::Models),
         "model" => Ok(Command::Model(argument.to_string())),
         "save" => Ok(Command::Save(optional(argument))),
+        "speak" | "voice" => Ok(Command::Speak(match argument {
+            "" => Speak::Toggle,
+            "on" | "开" => Speak::Set(true),
+            "off" | "关" => Speak::Set(false),
+            speaker => Speak::Speaker(speaker.to_string()),
+        })),
         "set" if argument.is_empty() => Ok(Command::Set(None)),
         "set" => match argument.split_once(char::is_whitespace) {
             Some((key, value)) => Ok(Command::Set(Some((
@@ -209,6 +227,15 @@ mod tests {
             Some(Ok(Command::Set(Some(("temperature".into(), "0.3".into())))))
         );
         assert!(matches!(parse("/set temperature"), Some(Err(_))));
+        assert_eq!(parse("/speak"), Some(Ok(Command::Speak(Speak::Toggle))));
+        assert_eq!(
+            parse("/speak off"),
+            Some(Ok(Command::Speak(Speak::Set(false))))
+        );
+        assert_eq!(
+            parse("/speak Ryan"),
+            Some(Ok(Command::Speak(Speak::Speaker("Ryan".into()))))
+        );
         assert!(matches!(parse("/bogus"), Some(Err(_))));
     }
 

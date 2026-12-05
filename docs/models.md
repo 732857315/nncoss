@@ -79,6 +79,25 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('Qw
 
 测试机使用的 Qwen3-0.6B 权重 `model.safetensors` 的 SHA-256 为 `f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b`。
 
+## 语音合成模型
+
+`nncoss tts`、对话中的 `/speak` 与网页的朗读（见 README 的[文本转语音](../README.md#文本转语音nncoss-tts)）直接读取 Hugging Face 上的模型目录，不需要转换；放在 `model/` 下、目录名含 “TTS” 时自动找到。
+
+| 目录 | 来源 | 许可 |
+|---|---|---|
+| `Qwen3-TTS-12Hz-0.6B-CustomVoice/`（约 2.3 GB） | [Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice) | Apache License 2.0 |
+
+```bash
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice', local_dir='model/Qwen3-TTS-12Hz-0.6B-CustomVoice')"
+```
+
+| 文件 | 字节数 | SHA-256 |
+|---|---|---|
+| `model.safetensors`（talker 与多码本预测器，bf16） | 1,811,626,576 | `bc3c7e785eb961179c25450d1acff03f839e0002f2f3a5aeb67b5735c0fa2adb` |
+| `speech_tokenizer/model.safetensors`（声码器） | 682,293,092 | `836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258` |
+
+目前只支持预置说话人的 CustomVoice 模型，且没有实现模型卡中用自然语言指令控制语气（`instruct`）的用法；同系列其他模型的声音克隆与按描述设计声音也还没有实现。
+
 ## 导出为 nncoss 格式
 
 f32 模型直接复制权重，结果是确定的：

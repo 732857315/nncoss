@@ -8,14 +8,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use nncoss_llm::{
-    Config, F32Layer, Matrix, Model, ModelWriter, RopeMode, Sampler, SamplingConfig, Session,
-    WritePrecision,
-};
-use nncoss_train::gemm::{Matrix as GemmMatrix, gemm};
+use nncoss_llm::{Matrix, Model, Sampler, SamplingConfig, Session, WritePrecision};
+use nncoss_nn::layers::{Activation, Linear};
+use nncoss_nn::tensor::add;
+use nncoss_nn::{DecoderSpec, Weights, build_decoder};
 
-use crate::config::{DecoderShape, GenerationDefaults, TalkerConfig};
-use crate::safetensors::SafeTensors;
+use crate::config::{GenerationDefaults, TalkerConfig};
 
 /// talker 的上下文上限（位置数）：提示加上生成的帧数。
 const TALKER_CONTEXT: usize = 32_768;
@@ -67,163 +65,25 @@ impl Sampling {
     }
 }
 
-/// 一个 Qwen3 解码器层的张量名前缀，例如 `talker.model.layers.3`。
-fn read_layer(
-    file: &SafeTensors,
-    prefix: &str,
-    shape: &DecoderShape,
-) -> Result<[Vec<f32>; 11], String> {
-    let (hidden, inner) = (shape.hidden, shape.intermediate);
-    let (q_dim, kv_dim) = (
-        shape.heads * shape.head_dim,
-        shape.kv_heads * shape.head_dim,
-    );
-    let read = |name: &str, dims: &[usize]| file.tensor(&format!("{prefix}.{name}.weight"), dims);
-    Ok([
-        read("input_layernorm", &[hidden])?,
-        read("self_attn.q_proj", &[q_dim, hidden])?,
-        read("self_attn.k_proj", &[kv_dim, hidden])?,
-        read("self_attn.v_proj", &[kv_dim, hidden])?,
-        read("self_attn.q_norm", &[shape.head_dim])?,
-        read("self_attn.k_norm", &[shape.head_dim])?,
-        read("self_attn.o_proj", &[hidden, q_dim])?,
-        read("post_attention_layernorm", &[hidden])?,
-        read("mlp.gate_proj", &[inner, hidden])?,
-        read("mlp.up_proj", &[inner, hidden])?,
-        read("mlp.down_proj", &[hidden, inner])?,
-    ])
-}
-
-/// 把 safetensors 中的 Qwen3 解码器逐层写成 nncoss-llm 模型（不同时持有全部层的 f32 权重）。
-#[allow(clippy::too_many_arguments)]
-fn build_decoder(
-    file: &SafeTensors,
-    prefix: &str,
-    shape: &DecoderShape,
-    vocab: usize,
-    max_context: usize,
-    embedding: &[f32],
-    head: Option<&[f32]>,
-    precision: WritePrecision,
-) -> Result<Model, String> {
-    let config = Config {
-        vocab_size: vocab,
-        hidden_size: shape.hidden,
-        intermediate_size: shape.intermediate,
-        layer_count: shape.layers,
-        head_count: shape.heads,
-        kv_head_count: shape.kv_heads,
-        head_dim: shape.head_dim,
-        max_context,
-        norm_eps: shape.norm_eps,
-        rope_theta: shape.rope_theta,
-        // HF 的 rotate_half：前一半与后一半配对。talker 的多模态 RoPE 在三个位置相同时与之等价。
-        rope_mode: RopeMode::HalfSplit,
-        tied_embeddings: head.is_none(),
-        qkv_bias: false,
-        qk_norm: true,
-        quantized: false,
-        int8: false,
-        int8_block: 0,
-        int8_embeddings: false,
-        bf16_embeddings: false,
-    };
-    let fail = |error: std::io::Error| format!("建立 {prefix} 失败：{error}");
-    let mut bytes = Vec::new();
-    let mut writer = ModelWriter::new(&config, precision, embedding, &mut bytes).map_err(fail)?;
-    for index in 0..shape.layers {
-        let [
-            attn_norm,
-            q,
-            k,
-            v,
-            q_norm,
-            k_norm,
-            o,
-            ffn_norm,
-            gate,
-            up,
-            down,
-        ] = read_layer(file, &format!("{prefix}.layers.{index}"), shape)?;
-        writer
-            .layer(&F32Layer {
-                attn_norm: &attn_norm,
-                q: &q,
-                k: &k,
-                v: &v,
-                q_bias: None,
-                k_bias: None,
-                v_bias: None,
-                q_norm: Some(&q_norm),
-                k_norm: Some(&k_norm),
-                o: &o,
-                ffn_norm: &ffn_norm,
-                gate: &gate,
-                up: &up,
-                down: &down,
-            })
-            .map_err(fail)?;
-    }
-    let norm = file.tensor(&format!("{prefix}.norm.weight"), &[shape.hidden])?;
-    writer.finish(&norm, head).map_err(fail)?;
-    Model::from_bytes(&bytes).map_err(|error| format!("加载 {prefix} 失败：{error}"))
-}
-
-/// 文本嵌入（按需从文件读行）与文本投影（两层 MLP：text_hidden → text_hidden → hidden）。
+/// 文本嵌入（按需从文件读行）与文本投影（两层 MLP：text_hidden → text_hidden → hidden，SiLU）。
 struct TextProjection {
-    file: SafeTensors,
-    first: Vec<f32>,
-    first_bias: Vec<f32>,
-    second: Vec<f32>,
-    second_bias: Vec<f32>,
-    text_hidden: usize,
-    hidden: usize,
+    weights: Weights,
+    first: Linear,
+    second: Linear,
 }
+
+const TEXT_EMBEDDING: &str = "talker.model.text_embedding.weight";
 
 impl TextProjection {
     /// 每个 token 一行投影后的向量（hidden 个值）。
     fn project(&self, tokens: &[u32]) -> Result<Vec<f32>, String> {
-        let (wide, hidden) = (self.text_hidden, self.hidden);
-        let mut embedded = Vec::with_capacity(tokens.len() * wide);
+        let mut embedded = Vec::with_capacity(tokens.len() * self.first.inputs());
         for token in tokens {
-            embedded.extend(
-                self.file
-                    .row("talker.model.text_embedding.weight", *token as usize)?,
-            );
+            embedded.extend(self.weights.row(TEXT_EMBEDDING, *token as usize)?);
         }
-        let rows = tokens.len();
-        let mut middle = vec![0.0; rows * wide];
-        for row in middle.chunks_exact_mut(wide) {
-            row.copy_from_slice(&self.first_bias);
-        }
-        gemm(
-            rows,
-            wide,
-            wide,
-            GemmMatrix::rows(&embedded, wide),
-            GemmMatrix::transposed(&self.first, wide),
-            &mut middle,
-            wide,
-            true,
-        );
-        for value in &mut middle {
-            *value /= 1.0 + (-*value).exp();
-        }
-        let mut out = vec![0.0; rows * hidden];
-        for row in out.chunks_exact_mut(hidden) {
-            row.copy_from_slice(&self.second_bias);
-        }
-        gemm(
-            rows,
-            hidden,
-            wide,
-            GemmMatrix::rows(&middle, wide),
-            GemmMatrix::transposed(&self.second, wide),
-            &mut out,
-            hidden,
-            true,
-        );
-        Ok(out)
+        let mut middle = self.first.forward(&embedded);
+        Activation::Silu.apply(&mut middle);
+        Ok(self.second.forward(&middle))
     }
 }
 
@@ -256,36 +116,38 @@ impl Talker {
         config: TalkerConfig,
         precision: WritePrecision,
     ) -> Result<Self, String> {
-        let file = SafeTensors::open(&dir.join("model.safetensors"))?;
+        let weights = Weights::open(&dir.join("model.safetensors"))?;
         let shape = &config.shape;
         let hidden = shape.hidden;
-        let codec_embedding = file.tensor(
+        let codec_embedding = weights.tensor(
             "talker.model.codec_embedding.weight",
             &[config.vocab, hidden],
         )?;
-        let codec_head = file.tensor("talker.codec_head.weight", &[config.vocab, hidden])?;
+        let codec_head = weights.tensor("talker.codec_head.weight", &[config.vocab, hidden])?;
         let talker = build_decoder(
-            &file,
-            "talker.model",
-            shape,
-            config.vocab,
-            TALKER_CONTEXT,
-            &codec_embedding,
-            Some(&codec_head),
-            precision,
+            &weights.scope("talker.model"),
+            &DecoderSpec {
+                shape,
+                vocab: config.vocab,
+                max_context: TALKER_CONTEXT,
+                embedding: &codec_embedding,
+                head: Some(&codec_head),
+                precision,
+            },
         )?;
         drop((codec_embedding, codec_head));
         let groups = config.code_groups - 1;
         let code_vocab = config.code_vocab;
+        let predictor_scope = weights.scope("talker.code_predictor");
         let mut embeddings = Vec::with_capacity(groups * code_vocab * hidden);
         let mut heads = Vec::with_capacity(groups);
         for index in 0..groups {
-            embeddings.extend(file.tensor(
-                &format!("talker.code_predictor.model.codec_embedding.{index}.weight"),
+            embeddings.extend(predictor_scope.tensor(
+                &format!("model.codec_embedding.{index}.weight"),
                 &[code_vocab, hidden],
             )?);
-            let head = file.tensor(
-                &format!("talker.code_predictor.lm_head.{index}.weight"),
+            let head = predictor_scope.tensor(
+                &format!("lm_head.{index}.weight"),
                 &[code_vocab, config.predictor.hidden],
             )?;
             heads.push(
@@ -294,30 +156,35 @@ impl Talker {
             );
         }
         let predictor = build_decoder(
-            &file,
-            "talker.code_predictor.model",
-            &config.predictor,
-            groups * code_vocab,
-            config.code_groups,
-            &embeddings,
-            None,
-            precision,
+            &predictor_scope.scope("model"),
+            &DecoderSpec {
+                shape: &config.predictor,
+                vocab: groups * code_vocab,
+                max_context: config.code_groups,
+                embedding: &embeddings,
+                head: None,
+                precision,
+            },
         )?;
         drop(embeddings);
         let wide = config.text_hidden;
-        let text = TextProjection {
-            first: file.tensor("talker.text_projection.linear_fc1.weight", &[wide, wide])?,
-            first_bias: file.tensor("talker.text_projection.linear_fc1.bias", &[wide])?,
-            second: file.tensor("talker.text_projection.linear_fc2.weight", &[hidden, wide])?,
-            second_bias: file.tensor("talker.text_projection.linear_fc2.bias", &[hidden])?,
-            text_hidden: wide,
-            hidden,
-            file,
-        };
-        let info = text.file.info("talker.model.text_embedding.weight")?;
-        if info.shape != [config.text_vocab, wide] {
-            return Err(format!("文本嵌入的形状为 {:?}，与配置不一致", info.shape));
+        let projection = weights.scope("talker.text_projection");
+        let first = Linear::load_checked(&projection, "linear_fc1", wide, wide)?;
+        let second = Linear::load_checked(&projection, "linear_fc2", hidden, wide)?;
+        if weights.shape(TEXT_EMBEDDING)? != [config.text_vocab, wide] {
+            return Err(format!(
+                "文本嵌入的形状为 {:?}，与配置不一致",
+                weights.shape(TEXT_EMBEDDING)?
+            ));
         }
+        if first.bias().is_none() || second.bias().is_none() {
+            return Err("文本投影缺少偏置".into());
+        }
+        let text = TextProjection {
+            weights,
+            first,
+            second,
+        };
         let specials = text.project(&[config.tts_bos, config.tts_eos, config.tts_pad])?;
         Ok(Self {
             tts_bos: specials[..hidden].to_vec(),
@@ -509,12 +376,6 @@ impl Talker {
             session.decode_embedding(&input).map_err(error)?;
         }
         Ok(Generated { codes, truncated })
-    }
-}
-
-fn add(target: &mut [f32], source: &[f32]) {
-    for (target, source) in target.iter_mut().zip(source) {
-        *target += source;
     }
 }
 

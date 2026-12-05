@@ -6,7 +6,10 @@
 //! - talker（28 层 Qwen3）与多码本预测器（5 层 Qwen3）在加载时逐层转成 nncoss-llm 模型，
 //!   默认 INT8（与 `nncoss train --save int8` 相同的 Q8_0 分块），用 nncoss-llm 的 CPU 推理；
 //! - 文本投影与声码器（RVQ 还原、滑动窗口 Transformer、ConvNeXt 与 SnakeBeta 卷积上采样）
-//!   保持 f32，用 nncoss-train 的分块矩阵乘。
+//!   保持 f32，由 nncoss-nn 的通用层组成。
+//!
+//! 权重读取、分词器、各种层与 HF 解码器的加载都在 nncoss-nn，WAV 与播放在 nncoss-audio；
+//! 这里只描述 Qwen3-TTS 的各部分怎样连接。
 //!
 //! 输出 24 kHz 单声道波形；[`write_wav`] 写成 16 位 PCM 的 WAV 文件。
 
@@ -14,92 +17,30 @@ pub mod cli;
 mod codec;
 mod config;
 mod narrator;
-pub mod player;
-mod safetensors;
 mod talker;
 pub mod text;
-mod wav;
 
 use std::path::{Path, PathBuf};
+
+use nncoss_nn::tokenizer::{self, PreTokenizer, Tokenizer};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub use codec::{CHUNK_FRAMES, CONTEXT_FRAMES, SpeechDecoder};
 pub use config::{CodecConfig, GenerationDefaults, TalkerConfig};
 pub use narrator::Narrator;
+pub use nncoss_audio::{Player, player, read_wav, wav_bytes, write_wav};
 pub use nncoss_llm::WritePrecision;
-pub use player::Player;
 pub use talker::{Generated, Sampling, Talker};
-pub use wav::{read_wav, wav_bytes, write_wav};
 
 /// 默认的说话人（中文女声）。
 pub const DEFAULT_SPEAKER: &str = "vivian";
 
-/// 预分词的正则。官方 qwen-tts 以 `fix_mistral_regex=True` 加载分词器，在它固定的
-/// transformers 4.57.3 下会把 Qwen2 原来的正则换成这一个（大小写交替处切开、不单列英文缩写），
+/// 由模型目录下的 vocab.json、merges.txt 与 tokenizer_config.json 建立分词器。官方 qwen-tts
+/// 以 `fix_mistral_regex=True` 加载，在它固定的 transformers 4.57.3 下换成修正后的预分词正则，
 /// 官方推理与微调用的都是它，这里保持一致（见 docs/decisions.md）。
-const PRE_TOKENIZER_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-
-/// 由模型目录下的 vocab.json、merges.txt 与 tokenizer_config.json 建立分词器，与官方的
-/// Qwen2 快速分词器转换方式相同：NFC 规范化 + 正则预分词 + 字节级 BPE。
-pub fn load_tokenizer(dir: &Path) -> Result<tokenizers::Tokenizer, String> {
-    let read = |name: &str| {
-        std::fs::read_to_string(dir.join(name))
-            .map_err(|error| format!("读取 {} 失败：{error}", dir.join(name).display()))
-    };
-    let vocab: serde_json::Value = serde_json::from_str(&read("vocab.json")?)
-        .map_err(|error| format!("vocab.json 无效：{error}"))?;
-    let merges_text = read("merges.txt")?;
-    let merges: Vec<&str> = merges_text
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with("#version"))
-        .collect();
-    let config: serde_json::Value = serde_json::from_str(&read("tokenizer_config.json")?)
-        .map_err(|error| format!("tokenizer_config.json 无效：{error}"))?;
-    let mut added: Vec<serde_json::Value> = Vec::new();
-    if let Some(tokens) = config["added_tokens_decoder"].as_object() {
-        for (id, token) in tokens {
-            let id: u64 = id
-                .parse()
-                .map_err(|_| format!("tokenizer_config.json 的 token id {id} 无效"))?;
-            added.push(serde_json::json!({
-                "id": id,
-                "content": token["content"],
-                "single_word": token["single_word"].as_bool().unwrap_or(false),
-                "lstrip": token["lstrip"].as_bool().unwrap_or(false),
-                "rstrip": token["rstrip"].as_bool().unwrap_or(false),
-                "normalized": token["normalized"].as_bool().unwrap_or(false),
-                "special": token["special"].as_bool().unwrap_or(false),
-            }));
-        }
-    }
-    added.sort_by_key(|token| token["id"].as_u64());
-    let byte_level = serde_json::json!({
-        "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false
-    });
-    let definition = serde_json::json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": added,
-        "normalizer": {"type": "NFC"},
-        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-            {"type": "Split", "pattern": {"Regex": PRE_TOKENIZER_REGEX},
-             "behavior": "Isolated", "invert": false},
-            byte_level,
-        ]},
-        "post_processor": byte_level,
-        "decoder": byte_level,
-        "model": {
-            "type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": "",
-            "end_of_word_suffix": "", "fuse_unk": false, "byte_fallback": false,
-            "ignore_merges": false, "vocab": vocab, "merges": merges,
-        },
-    });
-    definition
-        .to_string()
-        .parse()
-        .map_err(|error| format!("建立分词器失败：{error}"))
+pub fn load_tokenizer(dir: &Path) -> Result<Tokenizer, String> {
+    tokenizer::load_tokenizer(dir, Some(&PreTokenizer::MistralFixed))
 }
 
 /// 一次合成的选项。
@@ -149,7 +90,7 @@ impl Speech {
 
 pub struct TtsModel {
     directory: PathBuf,
-    tokenizer: tokenizers::Tokenizer,
+    tokenizer: Tokenizer,
     talker: Talker,
     decoder: SpeechDecoder,
     defaults: GenerationDefaults,

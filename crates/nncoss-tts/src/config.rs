@@ -4,20 +4,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde_json::Value;
-
-/// 一个 Qwen3 解码器（talker 或多码本预测器）的尺寸。
-#[derive(Debug, Clone, PartialEq)]
-pub struct DecoderShape {
-    pub hidden: usize,
-    pub intermediate: usize,
-    pub layers: usize,
-    pub heads: usize,
-    pub kv_heads: usize,
-    pub head_dim: usize,
-    pub norm_eps: f32,
-    pub rope_theta: f32,
-}
+use nncoss_nn::DecoderShape;
+use nncoss_nn::config::{
+    f32_of as float, read_json, u32_of as id, usize_of as number, usizes_of as usizes,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TalkerConfig {
@@ -86,63 +76,6 @@ pub struct CodecConfig {
     pub upsampling_ratios: Vec<usize>,
 }
 
-fn read_json(path: &Path) -> Result<Value, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("读取 {} 失败：{error}", path.display()))?;
-    serde_json::from_str(&text)
-        .map_err(|error| format!("{} 不是有效的 JSON：{error}", path.display()))
-}
-
-fn number(value: &Value, key: &str) -> Result<usize, String> {
-    value[key]
-        .as_u64()
-        .map(|value| value as usize)
-        .ok_or_else(|| format!("配置缺少整数 {key}"))
-}
-
-fn id(value: &Value, key: &str) -> Result<u32, String> {
-    value[key]
-        .as_u64()
-        .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| format!("配置缺少 id {key}"))
-}
-
-fn float(value: &Value, key: &str) -> Result<f32, String> {
-    value[key]
-        .as_f64()
-        .map(|value| value as f32)
-        .ok_or_else(|| format!("配置缺少数值 {key}"))
-}
-
-fn usizes(value: &Value, key: &str) -> Result<Vec<usize>, String> {
-    value[key]
-        .as_array()
-        .and_then(|values| {
-            values
-                .iter()
-                .map(|value| value.as_u64().map(|value| value as usize))
-                .collect()
-        })
-        .ok_or_else(|| format!("配置缺少整数数组 {key}"))
-}
-
-fn decoder_shape(value: &Value) -> Result<DecoderShape, String> {
-    let hidden = number(value, "hidden_size")?;
-    let heads = number(value, "num_attention_heads")?;
-    Ok(DecoderShape {
-        hidden,
-        intermediate: number(value, "intermediate_size")?,
-        layers: number(value, "num_hidden_layers")?,
-        heads,
-        kv_heads: number(value, "num_key_value_heads")?,
-        head_dim: value["head_dim"]
-            .as_u64()
-            .map_or(hidden / heads.max(1), |value| value as usize),
-        norm_eps: float(value, "rms_norm_eps")?,
-        rope_theta: float(value, "rope_theta")?,
-    })
-}
-
 impl TalkerConfig {
     pub fn load(dir: &Path) -> Result<Self, String> {
         let root = read_json(&dir.join("config.json"))?;
@@ -182,8 +115,8 @@ impl TalkerConfig {
             })
             .unwrap_or_default();
         let config = Self {
-            shape: decoder_shape(talker)?,
-            predictor: decoder_shape(predictor)?,
+            shape: DecoderShape::from_hf(talker)?,
+            predictor: DecoderShape::from_hf(predictor)?,
             vocab: number(talker, "vocab_size")?,
             code_vocab: number(predictor, "vocab_size")?,
             code_groups: number(talker, "num_code_groups")?,

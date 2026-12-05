@@ -1,0 +1,102 @@
+//! 张量的小工具：维度重排（加载时把 PyTorch 的权重排成计算需要的顺序）与逐元素运算。
+
+use rayon::prelude::*;
+
+/// 维度重排：`data` 的形状为 `shape`（行主序），返回 `order` 指定的维度顺序的副本，
+/// 即结果的第 i 维是原来的第 `order[i]` 维（与 PyTorch 的 `permute` 相同）。
+pub fn permute(data: &[f32], shape: &[usize], order: &[usize]) -> Vec<f32> {
+    assert_eq!(shape.len(), order.len(), "permute 的维数不一致");
+    assert_eq!(
+        data.len(),
+        shape.iter().product::<usize>(),
+        "permute 的数据长度不符"
+    );
+    let rank = shape.len();
+    let mut strides = vec![1; rank];
+    for axis in (0..rank.saturating_sub(1)).rev() {
+        strides[axis] = strides[axis + 1] * shape[axis + 1];
+    }
+    let new_shape: Vec<usize> = order.iter().map(|axis| shape[*axis]).collect();
+    let new_strides: Vec<usize> = order.iter().map(|axis| strides[*axis]).collect();
+    let mut out = Vec::with_capacity(data.len());
+    let mut index = vec![0usize; rank];
+    let mut source = 0;
+    for _ in 0..data.len() {
+        out.push(data[source]);
+        // 结果按行主序推进，原数据中的位置随之加减。
+        for axis in (0..rank).rev() {
+            index[axis] += 1;
+            source += new_strides[axis];
+            if index[axis] < new_shape[axis] {
+                break;
+            }
+            source -= new_strides[axis] * new_shape[axis];
+            index[axis] = 0;
+        }
+    }
+    out
+}
+
+/// 二维转置：`[rows][columns]` → `[columns][rows]`。
+pub fn transpose(data: &[f32], rows: usize, columns: usize) -> Vec<f32> {
+    permute(data, &[rows, columns], &[1, 0])
+}
+
+/// target += source（逐元素）。
+pub fn add(target: &mut [f32], source: &[f32]) {
+    for (target, source) in target.iter_mut().zip(source) {
+        *target += source;
+    }
+}
+
+/// target += source（逐元素，并行）。
+pub fn add_parallel(target: &mut [f32], source: &[f32]) {
+    target
+        .par_iter_mut()
+        .zip(source.par_iter())
+        .for_each(|(target, source)| *target += source);
+}
+
+/// 每一行（`scale.len()` 个值）：target += scale ⊙ update（层缩放的残差连接）。
+pub fn add_scaled(target: &mut [f32], update: &[f32], scale: &[f32]) {
+    let width = scale.len();
+    target
+        .par_chunks_mut(width)
+        .zip(update.par_chunks(width))
+        .for_each(|(target, update)| {
+            for ((target, update), scale) in target.iter_mut().zip(update).zip(scale) {
+                *target += scale * update;
+            }
+        });
+}
+
+/// 每一行加上同一个向量（例如位置编码之外的偏置）。
+pub fn add_rows(target: &mut [f32], row: &[f32]) {
+    for target in target.chunks_exact_mut(row.len()) {
+        add(target, row);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permute_matches_index_definition() {
+        let shape = [2, 3, 4];
+        let data: Vec<f32> = (0..24).map(|value| value as f32).collect();
+        let out = permute(&data, &shape, &[2, 0, 1]);
+        for a in 0..2 {
+            for b in 0..3 {
+                for c in 0..4 {
+                    assert_eq!(out[(c * 2 + a) * 3 + b], data[(a * 3 + b) * 4 + c]);
+                }
+            }
+        }
+        assert_eq!(
+            transpose(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3),
+            [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+        );
+        assert_eq!(permute(&[5.0], &[], &[]), [5.0]);
+    }
+}

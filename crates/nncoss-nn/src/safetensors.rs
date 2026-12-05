@@ -1,5 +1,6 @@
-//! 只读 safetensors 文件：解析头部，按名字读出张量（bf16、f16 或 f32，统一还原成 f32），
-//! 或只读张量中的若干行。按需定位读取，不把整个文件读进内存。
+//! 只读一个 safetensors 文件：解析头部，按名字读出张量（bf16、f16 或 f32，统一还原成 f32），
+//! 或只读张量中的若干行。按需定位读取，不把整个文件读进内存。多个文件（分片）见
+//! [`crate::weights::Weights`]。
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -117,6 +118,28 @@ impl SafeTensors {
         })
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    /// 全部浮点张量的名字（顺序不定）。
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+
+    /// 读出整个张量（还原成 f32），形状取自文件。
+    pub fn read_tensor(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>), String> {
+        let info = self.info(name)?;
+        let values = self
+            .read(info, 0, info.bytes)
+            .map_err(|error| format!("读取张量 {name} 失败：{error}"))?;
+        Ok((values, info.shape.clone()))
+    }
+
     pub fn info(&self, name: &str) -> Result<&TensorInfo, String> {
         self.tensors
             .get(name)
@@ -201,10 +224,10 @@ fn f16_to_f32(bits: u16) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn write(path: &Path, header: &str, data: &[u8]) {
+    pub(crate) fn write(path: &Path, header: &str, data: &[u8]) {
         let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
         bytes.extend_from_slice(header.as_bytes());
         bytes.extend_from_slice(data);
@@ -214,7 +237,7 @@ mod tests {
     #[test]
     fn reads_tensors_rows_and_dtypes() {
         let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp"))
-            .join(format!("nncoss-tts-st-{}", std::process::id()));
+            .join(format!("nncoss-nn-st-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.safetensors");
         let mut data = Vec::new();

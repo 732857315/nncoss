@@ -796,6 +796,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nncoss-audio"
+version = "0.1.0"
+dependencies = [
+ "nncoss-nn",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "nncoss-chat"
 version = "0.1.0"
 dependencies = [
@@ -863,11 +872,22 @@ name = "nncoss-llm"
 version = "0.1.0"
 
 [[package]]
+name = "nncoss-nn"
+version = "0.1.0"
+dependencies = [
+ "nncoss-llm",
+ "rayon",
+ "serde_json",
+ "tokenizers",
+]
+
+[[package]]
 name = "nncoss-train"
 version = "0.1.0"
 dependencies = [
  "ctrlc",
  "nncoss-llm",
+ "nncoss-nn",
  "rayon",
  "serde_json",
  "tokenizers",
@@ -877,11 +897,9 @@ dependencies = [
 name = "nncoss-tts"
 version = "0.1.0"
 dependencies = [
+ "nncoss-audio",
  "nncoss-llm",
- "nncoss-train",
- "rayon",
- "serde_json",
- "tokenizers",
+ "nncoss-nn",
 ]
 
 [[package]]

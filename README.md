@@ -790,6 +790,20 @@ target/release/nncoss train --init tiny --data corpus.txt --length 256 --steps 1
 
 GPU 训练、断点续训与更快的反向是后续工作。
 
+### 通用部件（nncoss-nn 与 nncoss-audio）
+
+各个模型共用的部件放在两个通用库里，按配置与张量的形状工作，不针对某一个模型；模型的 crate（`nncoss-tts` 等）只描述部件怎样连接。
+
+- `crates/nncoss-nn`：
+  - 权重：safetensors（f32、f16、bf16）与 Hugging Face 的分片（`*.index.json`），按名字前缀取子模块；
+  - 层：线性层，一维卷积（步长、膨胀、两侧或因果填充、分组与深度可分离），一维转置卷积，二维卷积，LayerNorm 与 RMSNorm，激活（GELU、tanh 近似的 GELU、SiLU、ReLU），Snake／SnakeBeta，嵌入与 EMA 码本，多头注意力（分组查询、QK-norm、RoPE，全量、因果、滑动窗口与分块对角掩码），门控或两层的 MLP，Pre-norm 的 Transformer 块（Llama 与 Whisper 两种命名，层缩放与偏置自动识别），正弦位置编码；
+  - 解码器：把 Llama／Qwen 结构的 HF 解码器逐层转成 nncoss-llm 模型（INT8 或 f32），偏置与 QK-norm 自动识别，嵌入与输出层可以换成别的表；
+  - 分词器：读 `tokenizer.json`，或由 `vocab.json` 与 `merges.txt` 组装字节级 BPE；
+  - 分块的 f32 矩阵乘（nncoss-train 的训练也用它）。
+- `crates/nncoss-audio`：WAV 读写（8／16／24／32 位整数与浮点，多声道混成单声道），Kaiser 窗 sinc 重采样，梅尔频谱（Slaney／HTK，含 Whisper 的对数梅尔特征），系统播放器。
+
+把 nncoss-tts 改成用这些部件组成后，声码器波形、f32 与 INT8 的码、合成的 WAV 与分词结果都与改动前逐位相同。
+
 ### 文本转语音（nncoss-tts）
 
 `crates/nncoss-tts` 在 CPU 上运行 [Qwen3-TTS-12Hz-0.6B-CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice)，`nncoss tts` 是它的命令；三种对话界面也可以朗读回答。
@@ -799,7 +813,7 @@ GPU 训练、断点续训与更快的反向是后续工作。
   - 直接读取 Hugging Face 的模型目录（`config.json`、`model.safetensors`、`vocab.json`、`merges.txt` 与 `speech_tokenizer/`），不需要 Python，也不需要预先转换。下载方法见[模型说明](docs/models.md#语音合成模型)。
 - **计算**：
   - talker（28 层 Qwen3）与多码本预测器（5 层）在加载时逐层转成 nncoss-llm 模型，用它的 CPU 推理。默认 INT8（Q8_0 分块），`--precision f32` 只用于对拍。
-  - 文本投影与声码器保持 f32。声码器包括 RVQ 还原、滑动窗口 Transformer、ConvNeXt 与 SnakeBeta 卷积上采样，用 nncoss-train 的分块矩阵乘计算。
+  - 文本投影与声码器保持 f32。声码器包括 RVQ 还原、滑动窗口 Transformer、ConvNeXt 与 SnakeBeta 卷积上采样，全部由 [nncoss-nn](#通用部件nncoss-nn-与-nncoss-audio) 的通用层组成。
   - 采样与官方实现相同：重复惩罚、温度、top-k、top-p，参数取自模型的 `generation_config.json`。声码器按官方方式解码，每块 300 帧，带 25 帧上下文。
 - **长文本**：按句切开逐句合成，每合成完一句就可以先播放；`--markdown` 时先略去代码块、链接地址、表格线与强调符号。
 - **对话中朗读**：
@@ -836,7 +850,7 @@ tmp/tts-env/bin/python -m pip install torch==2.2.2 transformers==4.57.3 safetens
 tmp/tts-env/bin/python -I tools/check_tts.py
 ```
 
-`cargo test -p nncoss-tts` 不需要模型，检查卷积分块、转置卷积、SnakeBeta 与 erf 的近似、句子切分与 WAV 读写。
+`cargo test -p nncoss-tts` 不需要模型，检查句子切分与命令行参数；声码器用到的层由 `cargo test -p nncoss-nn` 检查。
 
 目前没有实现：
 
@@ -1108,6 +1122,8 @@ nncoss/
 ├── crates/
 │   ├── nncoss-llm/         # f32／Q4 decoder-only 推理原型，WASM 与原生，C ABI
 │   ├── nncoss-cli/         # 统一命令 nncoss：chat、tui、web、train、tts、models
+│   ├── nncoss-nn/          # 通用部件：权重读取、各种层、HF 解码器加载、分词器、矩阵乘
+│   ├── nncoss-audio/       # 音频部件：WAV、重采样、梅尔频谱、播放
 │   ├── nncoss-train/       # 训练：从头训练、全参数微调与 LoRA（CPU，Rust 实现的前向与反向）
 │   ├── nncoss-tts/         # 文本转语音：Qwen3-TTS 的 talker、多码本预测器与声码器（CPU）
 │   ├── nncoss-chat/        # 命令行、终端界面、对话引擎、模型工作台与工具（CPU／GPU，流式输出）

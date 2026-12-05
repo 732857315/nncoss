@@ -12,7 +12,7 @@
 
 pub mod cli;
 pub mod data;
-pub mod gemm;
+pub use nncoss_nn::gemm;
 pub mod network;
 pub mod optim;
 pub mod params;

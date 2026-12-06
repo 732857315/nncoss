@@ -23,3 +23,7 @@ nncoss-gpu = { path = "../nncoss-gpu" }
 # wasm32-unknown-unknown 没有随机数来源，由 src/wasm_random.rs 提供 getrandom 的自定义后端。
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = "0.3"
+
+[dev-dependencies]
+# 会话的测试用合成的解码器。
+nncoss-llm = { path = "../nncoss-llm", features = ["synthetic"] }

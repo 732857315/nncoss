@@ -27,6 +27,7 @@ use nncoss_llm::export::{
 use nncoss_llm::{Config, KvPrecision, Model, RopeMode};
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::{
     ATTENTION, ATTENTION_F32, BF16_MATVEC, Buffer, DENSE_GEMM, DENSE_GEMM_ADD, DENSE_GEMM_SWIGLU,
@@ -1043,12 +1044,28 @@ struct Scratch {
     indices: Indices,
     step: Buffer,
     logits_host: Buffer,
+    /// 以嵌入为输入时这一步的输入（hidden 个 f32）。
+    input_host: Buffer,
+    /// 最后的 RMSNorm 的输出（LM Head 之前的隐藏状态）。
+    hidden_host: Buffer,
     chunks: usize,
 }
 
+/// 一次前向的输入与输出：输入是 token 还是嵌入，是否算 logits，是否读回隐藏状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Io {
+    embedded: bool,
+    logits: bool,
+    hidden: bool,
+}
+
+/// [`GpuSession`] 最多的位置数：o_proj 合并各段注意力时，每个头的系数放在共享内存里，最多
+/// 16 段。
+pub const MAX_CONTEXT: usize = 16 * ATTENTION_CHUNK;
+
 /// 一个上下文：KV Cache、中间缓冲区与录制好的一个 token 的前向。
-pub struct GpuSession<'m> {
-    model: &'m GpuModel,
+pub struct GpuSession {
+    model: Arc<GpuModel>,
     capacity: usize,
     position: usize,
     logits: Vec<f32>,
@@ -1058,24 +1075,28 @@ pub struct GpuSession<'m> {
     scratch: Scratch,
     /// 第一次批量 prefill 时建立。
     prefill: Option<Prefill>,
+    /// 其他输入与输出组合的一个 token 的前向（第一次用到时录制）。
+    variants: HashMap<Io, Recording>,
+    /// prefill 之后只算 LM Head 与／或隐藏状态的命令。
+    finishers: HashMap<Io, Recording>,
+    compute_logits: bool,
+    capture_hidden: bool,
+    hidden: Vec<f32>,
+    has_hidden: bool,
 }
 
-impl<'m> GpuSession<'m> {
+impl GpuSession {
     /// 最多 `max_context` 个位置（不超过模型的 max_context）。
-    pub fn new(model: &'m GpuModel, max_context: usize) -> Result<Self> {
+    pub fn new(model: Arc<GpuModel>, max_context: usize) -> Result<Self> {
         let config = &model.config;
-        // o_proj 合并各段时，每个头的系数放在共享内存里，最多 16 段。
-        if max_context == 0
-            || max_context > config.max_context
-            || max_context > 16 * ATTENTION_CHUNK
-        {
+        if max_context == 0 || max_context > config.max_context || max_context > MAX_CONTEXT {
             return Err(Error(format!(
                 "上下文长度 {max_context} 超出模型的 {}",
                 config.max_context
             )));
         }
-        let scratch = Scratch::new(model, max_context)?;
-        let recording = scratch.record(model, &|_| true)?;
+        let scratch = Scratch::new(&model, max_context)?;
+        let recording = scratch.record(&model, &|_| true, DEFAULT_IO)?;
         Ok(Self {
             model,
             capacity: max_context,
@@ -1086,17 +1107,153 @@ impl<'m> GpuSession<'m> {
             recording,
             scratch,
             prefill: None,
+            variants: HashMap::new(),
+            finishers: HashMap::new(),
+            compute_logits: true,
+            capture_hidden: false,
+            hidden: Vec::new(),
+            has_hidden: false,
         })
+    }
+
+    /// 是否计算 logits（默认计算）。只需要隐藏状态时关掉，省去 LM Head。
+    pub fn set_compute_logits(&mut self, enabled: bool) {
+        self.compute_logits = enabled;
+    }
+
+    /// 是否在每一步同时读回隐藏状态（默认不读，[`GpuSession::hidden_state`] 需要时另行计算）。
+    /// 每一步都要用隐藏状态时打开，省去额外的一次提交。
+    pub fn set_capture_hidden(&mut self, enabled: bool) {
+        self.capture_hidden = enabled;
+    }
+
+    fn io(&self, embedded: bool) -> Io {
+        Io {
+            embedded,
+            logits: self.compute_logits,
+            hidden: self.capture_hidden,
+        }
+    }
+
+    /// 一个 token 的前向（按输入与输出的组合）。
+    fn step_recording(&mut self, io: Io) -> Result<&Recording> {
+        if io == DEFAULT_IO {
+            return Ok(&self.recording);
+        }
+        if !self.variants.contains_key(&io) {
+            let recording = self.scratch.record(&self.model, &|_| true, io)?;
+            self.variants.insert(io, recording);
+        }
+        Ok(&self.variants[&io])
+    }
+
+    /// 读回这一步的结果（logits 与隐藏状态）。
+    fn collect(&mut self, io: Io) {
+        let config = &self.model.config;
+        self.has_logits = io.logits;
+        if io.logits {
+            let mut bytes = vec![0; config.vocab_size * 4];
+            self.scratch.logits_host.read(0, &mut bytes);
+            self.logits = floats(&bytes);
+        }
+        self.has_hidden = io.hidden;
+        if io.hidden {
+            let mut bytes = vec![0; config.hidden_size * 4];
+            self.scratch.hidden_host.read(0, &mut bytes);
+            self.hidden = floats(&bytes);
+        }
+    }
+
+    /// 处理一个嵌入向量（hidden 个值）代替 token，之后同 [`GpuSession::decode`]。
+    pub fn decode_embedding(&mut self, embedding: &[f32]) -> Result<()> {
+        let config = &self.model.config;
+        if embedding.len() != config.hidden_size {
+            return Err(Error(format!(
+                "嵌入的长度 {} 不是 hidden {}",
+                embedding.len(),
+                config.hidden_size
+            )));
+        }
+        if self.position >= self.capacity {
+            return Err(Error(format!("上下文已满（{} 个位置）", self.capacity)));
+        }
+        self.scratch
+            .step
+            .write(0, bytes_of(&[self.position as u32, 0]));
+        self.scratch.input_host.write(0, bytes_of(embedding));
+        let (io, model) = (self.io(true), self.model.clone());
+        let recording = self.step_recording(io)?;
+        self.seconds = model.gpu.run(recording)?;
+        self.position += 1;
+        self.collect(io);
+        Ok(())
+    }
+
+    /// 依次处理若干个嵌入向量（每个 hidden 个值）代替 token，之后同 [`GpuSession::prefill`]。
+    pub fn prefill_embeddings(&mut self, embeddings: &[f32]) -> Result<()> {
+        let hidden = self.model.config.hidden_size;
+        if embeddings.is_empty() || !embeddings.len().is_multiple_of(hidden) {
+            return Err(Error(format!(
+                "嵌入的长度 {} 不是 hidden {} 的正整数倍",
+                embeddings.len(),
+                hidden
+            )));
+        }
+        let count = embeddings.len() / hidden;
+        if count == 1 {
+            return self.decode_embedding(embeddings);
+        }
+        if self.position + count > self.capacity {
+            return Err(Error(format!("上下文已满（{} 个位置）", self.capacity)));
+        }
+        self.run_prefill(count, true, |prefill, first, batch| {
+            prefill.input.write(
+                0,
+                bytes_of(&embeddings[first * hidden..(first + batch) * hidden]),
+            );
+            vec![]
+        })
+    }
+
+    /// 最后的 RMSNorm 的输出（LM Head 之前的隐藏状态），与 CPU 的 `Session::hidden_state` 相同。
+    /// 没有打开 [`GpuSession::set_capture_hidden`] 时另行提交一次计算。
+    pub fn hidden_state(&mut self) -> Result<&[f32]> {
+        if self.position == 0 {
+            return Err(Error("还没有隐藏状态".into()));
+        }
+        if !self.has_hidden {
+            let io = Io {
+                embedded: false,
+                logits: false,
+                hidden: true,
+            };
+            if !self.finishers.contains_key(&io) {
+                let recording = self.scratch.record(&self.model, &|_| false, io)?;
+                self.finishers.insert(io, recording);
+            }
+            self.model.gpu.run(&self.finishers[&io])?;
+            let mut bytes = vec![0; self.model.config.hidden_size * 4];
+            self.scratch.hidden_host.read(0, &mut bytes);
+            self.hidden = floats(&bytes);
+            self.has_hidden = true;
+        }
+        Ok(&self.hidden)
     }
 
     pub fn position(&self) -> usize {
         self.position
     }
 
+    /// 最多的位置数。
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// 回到空上下文（KV Cache 中旧的内容不会再被读到）。
     pub fn reset(&mut self) {
         self.position = 0;
         self.has_logits = false;
+        self.has_hidden = false;
     }
 
     /// 处理一个 token，之后 [`GpuSession::last_logits`] 是下一个 token 的 logits。
@@ -1111,12 +1268,11 @@ impl<'m> GpuSession<'m> {
         self.scratch
             .step
             .write(0, bytes_of(&[self.position as u32, token]));
-        self.seconds = self.model.gpu.run(&self.recording)?;
-        let mut bytes = vec![0; config.vocab_size * 4];
-        self.scratch.logits_host.read(0, &mut bytes);
-        self.logits = floats(&bytes);
+        let (io, model) = (self.io(false), self.model.clone());
+        let recording = self.step_recording(io)?;
+        self.seconds = model.gpu.run(recording)?;
         self.position += 1;
-        self.has_logits = true;
+        self.collect(io);
         Ok(())
     }
 
@@ -1138,25 +1294,50 @@ impl<'m> GpuSession<'m> {
         if tokens.len() == 1 {
             return self.decode(tokens[0]);
         }
+        self.run_prefill(tokens.len(), false, |_, first, batch| {
+            tokens[first..first + batch].to_vec()
+        })
+    }
+
+    /// 按批 prefill `count` 个位置：`fill(prefill, 第一个, 个数)` 写入这一批的输入（嵌入写进
+    /// prefill.input），返回这一批的 token（以嵌入为输入时为空）。最后按需算出 logits 与隐藏状态。
+    fn run_prefill(
+        &mut self,
+        count: usize,
+        embedded: bool,
+        mut fill: impl FnMut(&Prefill, usize, usize) -> Vec<u32>,
+    ) -> Result<()> {
         if self.prefill.is_none() {
-            self.prefill = Some(Prefill::new(self.model, &self.scratch, self.capacity)?);
+            self.prefill = Some(Prefill::new(&self.model, self.capacity)?);
         }
         let started = std::time::Instant::now();
-        for batch in tokens.chunks(PREFILL_BATCH) {
+        let mut first = 0;
+        while first < count {
+            let batch = PREFILL_BATCH.min(count - first);
             let prefill = self.prefill.as_mut().expect("刚建立");
             let mut step = vec![self.position as u32];
-            step.extend_from_slice(batch);
+            step.extend(fill(prefill, first, batch));
             prefill.step.write(0, bytes_of(&step));
-            let recording = prefill.recording(self.model, &self.scratch, batch.len())?;
+            let recording = prefill.recording(&self.model, &self.scratch, batch, embedded)?;
             self.model.gpu.run(recording)?;
-            self.position += batch.len();
+            self.position += batch;
+            first += batch;
         }
-        let prefill = self.prefill.as_ref().expect("刚建立");
-        self.model.gpu.run(&prefill.head)?;
-        let mut bytes = vec![0; config.vocab_size * 4];
-        self.scratch.logits_host.read(0, &mut bytes);
-        self.logits = floats(&bytes);
-        self.has_logits = true;
+        let io = Io {
+            embedded: false,
+            logits: self.compute_logits,
+            hidden: self.capture_hidden,
+        };
+        if io.logits || io.hidden {
+            if !self.finishers.contains_key(&io) {
+                let recording =
+                    self.scratch
+                        .record(&self.model, &|stage| stage == Stage::Head, io)?;
+                self.finishers.insert(io, recording);
+            }
+            self.model.gpu.run(&self.finishers[&io])?;
+        }
+        self.collect(io);
         self.seconds = started.elapsed().as_secs_f64();
         Ok(())
     }
@@ -1185,7 +1366,7 @@ impl<'m> GpuSession<'m> {
             return Err(Error("profile_prefill：token 太多".into()));
         }
         if self.prefill.is_none() {
-            self.prefill = Some(Prefill::new(self.model, &self.scratch, self.capacity)?);
+            self.prefill = Some(Prefill::new(&self.model, self.capacity)?);
         }
         let prefill = self.prefill.as_ref().expect("刚建立");
         let mut step = vec![self.position as u32];
@@ -1193,10 +1374,13 @@ impl<'m> GpuSession<'m> {
         prefill.step.write(0, bytes_of(&step));
         let mut result = Vec::new();
         for stage in Stage::ALL {
-            let (recording, _params) =
-                prefill.record(self.model, &self.scratch, tokens.len(), &|other| {
-                    other == stage
-                })?;
+            let (recording, _params) = prefill.record(
+                &self.model,
+                &self.scratch,
+                tokens.len(),
+                &|other| other == stage,
+                false,
+            )?;
             self.model.gpu.run(&recording)?;
             let mut total = 0.0;
             for _ in 0..repeat.max(1) {
@@ -1215,7 +1399,9 @@ impl<'m> GpuSession<'m> {
         self.scratch.step.write(0, bytes_of(&[position as u32, 0]));
         let mut result = Vec::new();
         for stage in Stage::ALL {
-            let recording = self.scratch.record(self.model, &|other| other == stage)?;
+            let recording =
+                self.scratch
+                    .record(&self.model, &|other| other == stage, DEFAULT_IO)?;
             self.model.gpu.run(&recording)?;
             let mut total = 0.0;
             for _ in 0..repeat.max(1) {
@@ -1474,12 +1660,17 @@ impl Scratch {
             },
             step: gpu.host_buffer(8)?,
             logits_host: gpu.readback_buffer(config.vocab_size * 4)?,
+            input_host: gpu.host_buffer(hidden * 4)?,
+            hidden_host: gpu.readback_buffer(hidden * 4)?,
             chunks,
         })
     }
 
-    /// 录制一个 token 的前向中 `keep` 选中的调度。
-    fn record(&self, model: &GpuModel, keep: &dyn Fn(Stage) -> bool) -> Result<Recording> {
+    /// 录制一个 token 的前向中 `keep` 选中的调度。`io.embedded` 时输入是 `input_host` 中的嵌入
+    /// （代替嵌入一步），`io.logits` 为 false 时不算 LM Head，`io.hidden` 时最后另算 RMSNorm 并读回
+    /// 隐藏状态（不受 `keep` 影响）。
+    fn record(&self, model: &GpuModel, keep: &dyn Fn(Stage) -> bool, io: Io) -> Result<Recording> {
+        let keep = |stage: Stage| keep(stage) && (stage != Stage::Head || io.logits);
         let config = &model.config;
         let pipelines = &model.pipelines;
         let hidden = config.hidden_size;
@@ -1499,12 +1690,15 @@ impl Scratch {
             params: p(params),
             step,
         };
-        // 嵌入、LM Head（另有一次 RMSNorm 或量化），每层最多 9 次（f32 模型；INT8 模型 6 次）。
-        let capacity = 3 + model.layers.len() * 9;
+        // 嵌入、LM Head（另有一次 RMSNorm 或量化）、隐藏状态，每层最多 9 次（f32 模型；INT8 模型 6 次）。
+        let capacity = 4 + model.layers.len() * 9;
         model.gpu.record(capacity, |r| {
+            if io.embedded && keep(Stage::Embed) {
+                r.copy(&self.input_host, state, hidden * 4);
+            }
             let mut dispatch =
                 |stage: Stage, pipeline: &Pipeline, buffers: &[&Buffer], groups: [u32; 3]| {
-                    if keep(stage) {
+                    if keep(stage) && !(io.embedded && stage == Stage::Embed) {
                         r.dispatch(pipeline, buffers, groups)
                     } else {
                         Ok(())
@@ -1852,10 +2046,25 @@ impl Scratch {
             if keep(Stage::Head) {
                 r.copy(&self.logits, &self.logits_host, config.vocab_size * 4);
             }
+            if io.hidden {
+                r.dispatch(
+                    &pipelines.rms_norm,
+                    &[state, &model.final_norm, &self.normalized, p(indices.norm)],
+                    [1, 1, 1],
+                )?;
+                r.copy(&self.normalized, &self.hidden_host, hidden * 4);
+            }
             Ok(())
         })
     }
 }
+
+/// 默认的一步：输入 token，算 logits，不读回隐藏状态。
+const DEFAULT_IO: Io = Io {
+    embedded: false,
+    logits: true,
+    hidden: false,
+};
 
 /// 录制时的一次调度（按阶段筛选）。
 type Dispatch<'a> = dyn FnMut(Stage, &Pipeline, &[&Buffer], [u32; 3]) -> Result<()> + 'a;
@@ -1875,13 +2084,15 @@ struct Prefill {
     /// Q4 模型：激活的码（每个 token 一行，每组 8 个 u32）。
     words: Buffer,
     step: Buffer,
-    /// 只算 LM Head（读 decode 的 state，最后一批会把最后一个 token 复制过去）。
-    head: Recording,
-    batches: HashMap<usize, (Recording, Vec<Buffer>)>,
+    /// 以嵌入为输入时这一批的输入（每个位置 hidden 个 f32）。
+    input: Buffer,
+    /// 按（批大小, 是否以嵌入为输入）录制的命令。最后一批会把最后一个位置的 state 复制到 decode
+    /// 的 state，再由 [`GpuSession`] 算 LM Head 与隐藏状态。
+    batches: HashMap<(usize, bool), (Recording, Vec<Buffer>)>,
 }
 
 impl Prefill {
-    fn new(model: &GpuModel, scratch: &Scratch, capacity: usize) -> Result<Self> {
+    fn new(model: &GpuModel, capacity: usize) -> Result<Self> {
         let config = &model.config;
         let gpu = &model.gpu;
         let batch = PREFILL_BATCH;
@@ -1916,31 +2127,35 @@ impl Prefill {
                 gpu.zeroed(16)?
             },
             step: gpu.host_buffer((1 + batch) * 4)?,
-            head: scratch.record(model, &|stage| stage == Stage::Head)?,
+            input: gpu.host_buffer(batch * hidden * 4)?,
             batches: HashMap::new(),
         })
     }
 
-    /// `tokens` 个 token 一批的命令（第一次用到时录制）。
+    /// `tokens` 个位置一批的命令（第一次用到时录制）。
     fn recording(
         &mut self,
         model: &GpuModel,
         scratch: &Scratch,
         tokens: usize,
+        embedded: bool,
     ) -> Result<&Recording> {
-        if !self.batches.contains_key(&tokens) {
-            let batch = self.record(model, scratch, tokens, &|_| true)?;
-            self.batches.insert(tokens, batch);
+        let key = (tokens, embedded);
+        if !self.batches.contains_key(&key) {
+            let batch = self.record(model, scratch, tokens, &|_| true, embedded)?;
+            self.batches.insert(key, batch);
         }
-        Ok(&self.batches[&tokens].0)
+        Ok(&self.batches[&key].0)
     }
 
+    /// `embedded` 时输入是 `input` 中的嵌入，代替嵌入一步。
     fn record(
         &self,
         model: &GpuModel,
         scratch: &Scratch,
         tokens: usize,
         keep: &dyn Fn(Stage) -> bool,
+        embedded: bool,
     ) -> Result<(Recording, Vec<Buffer>)> {
         let config = &model.config;
         let gpu = &model.gpu;
@@ -2080,10 +2295,13 @@ impl Prefill {
         // Q4 模型每层最多 13 次调度。
         let capacity = 2 + model.layers.len() * 13;
         let recording = gpu.record(capacity, |r| {
+            if embedded && keep(Stage::Embed) {
+                r.copy(&self.input, &self.state, tokens * hidden * 4);
+            }
             let p = |index: usize| &params[index];
             let mut dispatch =
                 |stage: Stage, pipeline: &Pipeline, buffers: &[&Buffer], groups: [u32; 3]| {
-                    if keep(stage) {
+                    if keep(stage) && !(embedded && stage == Stage::Embed) {
                         r.dispatch(pipeline, buffers, groups)
                     } else {
                         Ok(())

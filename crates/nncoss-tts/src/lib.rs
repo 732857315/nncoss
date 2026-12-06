@@ -1,13 +1,15 @@
-//! 文本转语音（TTS）：在 CPU 上运行 Qwen3-TTS-12Hz（CustomVoice，预置说话人）。
+//! 文本转语音（TTS）：在 CPU、GPU 或 WASM 上运行 Qwen3-TTS-12Hz（CustomVoice，预置说话人）。
 //!
 //! 直接读取 Hugging Face 上的模型目录（config.json、model.safetensors、vocab.json、merges.txt
 //! 与 speech_tokenizer/），不需要 Python；也可以先用 [`pack`] 生成 nncoss 模型包（`.nncoss`，
 //! talker 与预测器已转换好，加载更快），两者用同一份加载代码：
 //!
 //! - talker（28 层 Qwen3）与多码本预测器（5 层 Qwen3）在加载时逐层转成 nncoss-llm 模型，
-//!   默认 INT8（与 `nncoss train --save int8` 相同的 Q8_0 分块），用 nncoss-llm 的 CPU 推理；
+//!   默认 INT8（与 `nncoss train --save int8` 相同的 Q8_0 分块），经 nncoss-nn 的解码器会话推理；
 //! - 文本投影与声码器（RVQ 还原、滑动窗口 Transformer、ConvNeXt 与 SnakeBeta 卷积上采样）
 //!   保持 f32，由 nncoss-nn 的通用层组成。
+//!
+//! 设备（[`TtsModel::on_device`]）只影响在哪里计算，这里没有针对设备的代码。
 //!
 //! 权重读取、分词器、各种层与 HF 解码器的加载都在 nncoss-nn，WAV 与播放在 nncoss-audio；
 //! 这里只描述 Qwen3-TTS 的各部分怎样连接。
@@ -19,14 +21,16 @@ mod codec;
 mod config;
 mod narrator;
 mod talker;
+mod task;
 pub mod text;
 
 use std::path::{Path, PathBuf};
 
+use nncoss_nn::clock::Stopwatch;
 use nncoss_nn::tokenizer::{self, PreTokenizer, Tokenizer};
-use nncoss_nn::{Packed, Source};
+use nncoss_nn::{Device, Packed, Source};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub use codec::{CHUNK_FRAMES, CONTEXT_FRAMES, SpeechDecoder};
 pub use config::{CodecConfig, GenerationDefaults, TalkerConfig};
@@ -34,6 +38,7 @@ pub use narrator::Narrator;
 pub use nncoss_audio::{Player, player, read_wav, wav_bytes, write_wav};
 pub use nncoss_llm::WritePrecision;
 pub use talker::{Generated, Sampling, Talker};
+pub use task::load_task;
 
 /// 模型包中记录的种类。
 pub const KIND: &str = "tts";
@@ -74,6 +79,8 @@ pub struct Speech {
     pub samples: Vec<f32>,
     pub sample_rate: u32,
     pub frames: usize,
+    /// 生成的码，按帧排列，每帧 code_groups 个。
+    pub codes: Vec<u32>,
     /// 达到帧数上限而截断。
     pub truncated: bool,
     pub generate_time: Duration,
@@ -102,6 +109,7 @@ pub struct TtsModel {
     decoder: SpeechDecoder,
     defaults: GenerationDefaults,
     precision: WritePrecision,
+    device: Device,
 }
 
 impl TtsModel {
@@ -135,7 +143,25 @@ impl TtsModel {
             decoder,
             defaults: GenerationDefaults::load(source),
             precision,
+            device: Device::Cpu,
         })
+    }
+
+    /// 在 `device` 上计算（默认 CPU）：talker、预测器与声码器都在上面。权重在第一次用到时上传。
+    pub fn on_device(mut self, device: Device) -> Self {
+        self.talker.set_device(device.clone());
+        self.decoder.set_device(device.clone());
+        self.device = device;
+        self
+    }
+
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// talker 或预测器 GPU 不支持时的原因（这时它在 CPU 上运行）。
+    pub fn gpu_unsupported(&self) -> Option<String> {
+        self.talker.gpu_unsupported()
     }
 
     /// 模型目录或模型包的路径。
@@ -227,7 +253,7 @@ impl TtsModel {
         sampling: &Sampling,
         stop: &AtomicBool,
     ) -> Result<Speech, String> {
-        let started = Instant::now();
+        let started = Stopwatch::start();
         let generated = self.generate_until(text, voice, sampling, stop)?;
         let generate_time = started.elapsed();
         if stop.load(Ordering::Relaxed) {
@@ -237,10 +263,11 @@ impl TtsModel {
                 ..Speech::default()
             });
         }
-        let started = Instant::now();
+        let started = Stopwatch::start();
         let samples = self.decoder.decode(&generated.codes)?;
         Ok(Speech {
             frames: generated.codes.len() / self.decoder.quantizers(),
+            codes: generated.codes,
             samples,
             sample_rate: self.sample_rate(),
             truncated: generated.truncated,
@@ -274,6 +301,7 @@ impl TtsModel {
             }
             total.samples.extend_from_slice(&speech.samples);
             total.frames += speech.frames;
+            total.codes.extend_from_slice(&speech.codes);
             total.truncated |= speech.truncated;
             total.generate_time += speech.generate_time;
             total.decode_time += speech.decode_time;

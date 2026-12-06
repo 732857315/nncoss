@@ -168,23 +168,20 @@ fn run() -> Result<(), String> {
             let talker = model.talker();
             let tokens = model.tokenize(&args.text)?;
             let prompt = talker.prompt(&tokens, Some(&args.voice.speaker), &args.voice.language)?;
-            let mut session = talker.new_session()?;
+            let mut session = talker.new_session(0)?;
             let mut predictor = talker.new_predictor()?;
-            let error = |error: nncoss_llm::Error| error.to_string();
-            session.prefill_embeddings(&prompt).map_err(error)?;
+            session.prefill_embeddings(&prompt)?;
             let mut values = Vec::new();
             for frame in codes.chunks(groups) {
-                values.extend_from_slice(session.last_logits().map_err(error)?);
-                let hidden = session.hidden_state().map_err(error)?.to_vec();
+                values.extend_from_slice(session.last_logits()?);
+                let hidden = session.hidden_state()?.to_vec();
                 let mut next = 1;
                 talker.predict_frame(&mut predictor, &hidden, frame[0], |_, logits| {
                     values.extend_from_slice(logits);
                     next += 1;
                     Ok(frame[next - 1])
                 })?;
-                session
-                    .decode_embedding(&talker.frame_embedding(frame)?)
-                    .map_err(error)?;
+                session.decode_embedding(&talker.frame_embedding(frame)?)?;
             }
             eprintln!(
                 "提示 {} 个位置，{} 帧",

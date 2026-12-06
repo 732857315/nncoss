@@ -8,6 +8,7 @@ use std::f64::consts::PI;
 
 use nncoss_nn::config::{Value, f32_of, usize_of};
 use nncoss_nn::gemm::{Matrix, gemm};
+use nncoss_nn::math::{cos64, exp64, ln64, log10_64, pow64, sin_cos64};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MelScale {
@@ -74,12 +75,12 @@ impl MelConfig {
 
 fn hertz_to_mel(frequency: f64, scale: MelScale) -> f64 {
     match scale {
-        MelScale::Htk => 2595.0 * (1.0 + frequency / 700.0).log10(),
+        MelScale::Htk => 2595.0 * log10_64(1.0 + frequency / 700.0),
         MelScale::Slaney => {
             let (min_log_hertz, min_log_mel) = (1000.0, 15.0);
-            let logstep = 27.0 / 6.4f64.ln();
+            let logstep = 27.0 / ln64(6.4);
             if frequency >= min_log_hertz {
-                min_log_mel + (frequency / min_log_hertz).ln() * logstep
+                min_log_mel + ln64(frequency / min_log_hertz) * logstep
             } else {
                 3.0 * frequency / 200.0
             }
@@ -89,12 +90,12 @@ fn hertz_to_mel(frequency: f64, scale: MelScale) -> f64 {
 
 fn mel_to_hertz(mel: f64, scale: MelScale) -> f64 {
     match scale {
-        MelScale::Htk => 700.0 * (10f64.powf(mel / 2595.0) - 1.0),
+        MelScale::Htk => 700.0 * (pow64(10.0, mel / 2595.0) - 1.0),
         MelScale::Slaney => {
             let (min_log_hertz, min_log_mel) = (1000.0, 15.0);
-            let logstep = 6.4f64.ln() / 27.0;
+            let logstep = ln64(6.4) / 27.0;
             if mel >= min_log_mel {
-                min_log_hertz * (logstep * (mel - min_log_mel)).exp()
+                min_log_hertz * exp64(logstep * (mel - min_log_mel))
             } else {
                 200.0 * mel / 3.0
             }
@@ -158,12 +159,13 @@ impl MelSpectrogram {
         let mut basis = vec![0.0; n_fft * 2 * bins];
         for sample in 0..n_fft {
             // 周期 Hann 窗（torch.hann_window 的默认）。
-            let window = 0.5 - 0.5 * (2.0 * PI * sample as f64 / n_fft as f64).cos();
+            let window = 0.5 - 0.5 * cos64(2.0 * PI * sample as f64 / n_fft as f64);
             for bin in 0..bins {
                 let angle = 2.0 * PI * ((bin * sample) % n_fft) as f64 / n_fft as f64;
                 let row = &mut basis[sample * 2 * bins..(sample + 1) * 2 * bins];
-                row[bin] = (window * angle.cos()) as f32;
-                row[bins + bin] = (-window * angle.sin()) as f32;
+                let (sine, cosine) = sin_cos64(angle);
+                row[bin] = (window * cosine) as f32;
+                row[bins + bin] = (-window * sine) as f32;
             }
         }
         let filters = filter_bank(&config, bins)
@@ -275,7 +277,7 @@ impl MelSpectrogram {
         let mut values = self.power(samples);
         values.truncate(values.len().saturating_sub(mels));
         for value in &mut values {
-            *value = value.max(1e-10).log10();
+            *value = log10_64(f64::from(value.max(1e-10))) as f32;
         }
         let maximum = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         for value in &mut values {

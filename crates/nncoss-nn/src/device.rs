@@ -1,0 +1,445 @@
+//! 计算设备与设备上的数组：同一份模型代码在 CPU、GPU（Vulkan）与 WASM 上运行。
+//!
+//! 各种层的 `run` 接受 [`Array`]：数组在主机内存中（[`Array::Host`]）时用 CPU 计算（WASM 上只有
+//! 这条路径），在显存中（`Array::Gpu`）时调用 nncoss-gpu 的内核，结果留在显存中，直到
+//! [`Array::to_vec`] 读回。两条路径的运算顺序相同，在除法、开方与乘加逐位相同的 GPU 上结果与
+//! CPU 逐位相同。权重（[`Param`]）第一次在 GPU 上用到时上传并缓存。
+//!
+//! 模型的 crate 用 `Array` 与各层的 `run` 写一次前向，就同时支持所有设备；新加的层只要在
+//! 这里的两条路径上各实现一次。
+
+use std::fmt;
+use std::ops::Deref;
+#[cfg(nncoss_gpu)]
+use std::sync::{Arc, OnceLock};
+
+#[cfg(nncoss_gpu)]
+pub use nncoss_gpu::nn::{Context, DeviceArray};
+
+use crate::tensor;
+
+/// 设备的种类：加载选项与命令行中的 `cpu`、`gpu`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DeviceKind {
+    #[default]
+    Cpu,
+    Gpu,
+}
+
+impl DeviceKind {
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "cpu" => Ok(Self::Cpu),
+            "gpu" => Ok(Self::Gpu),
+            other => Err(format!("未知的设备 {other}（可用：cpu、gpu）")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
+/// 计算设备。
+#[derive(Clone)]
+pub enum Device {
+    Cpu,
+    #[cfg(nncoss_gpu)]
+    Gpu(Arc<Context>),
+}
+
+impl fmt::Debug for Device {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.name())
+    }
+}
+
+#[cfg(nncoss_gpu)]
+static GPU: OnceLock<Result<Arc<Context>, String>> = OnceLock::new();
+
+impl Device {
+    pub fn open(kind: DeviceKind) -> Result<Self, String> {
+        match kind {
+            DeviceKind::Cpu => Ok(Self::Cpu),
+            DeviceKind::Gpu => Self::gpu(),
+        }
+    }
+
+    /// 进程共用的 GPU：第一次调用时打开（优先用独立显卡）。
+    pub fn gpu() -> Result<Self, String> {
+        #[cfg(nncoss_gpu)]
+        {
+            GPU.get_or_init(|| {
+                nncoss_gpu::Gpu::new(nncoss_gpu::Preference::Discrete)
+                    .map(Context::new)
+                    .map_err(|error| {
+                        format!(
+                            "没有可用的 GPU：{error}（macOS 上经 MoltenVK 运行，环境变量见 docs/gpu.md）"
+                        )
+                    })
+            })
+            .clone()
+            .map(Self::Gpu)
+        }
+        #[cfg(not(nncoss_gpu))]
+        Err("这个平台（WASM）没有 GPU".into())
+    }
+
+    pub fn kind(&self) -> DeviceKind {
+        match self {
+            Self::Cpu => DeviceKind::Cpu,
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(_) => DeviceKind::Gpu,
+        }
+    }
+
+    /// 显示用的名字：`CPU` 或 `GPU（设备名）`。
+    pub fn name(&self) -> String {
+        match self {
+            Self::Cpu => "CPU".into(),
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(context) => format!("GPU（{}）", context.gpu().name()),
+        }
+    }
+
+    pub fn is_gpu(&self) -> bool {
+        self.kind() == DeviceKind::Gpu
+    }
+
+    /// 把主机的数据放到这个设备上。
+    pub fn array(&self, data: Vec<f32>) -> Result<Array, String> {
+        match self {
+            Self::Cpu => Ok(Array::Host(data)),
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(context) => context.upload(&data).map(Array::Gpu).map_err(gpu_error),
+        }
+    }
+}
+
+#[cfg(nncoss_gpu)]
+pub(crate) fn gpu_error(error: nncoss_gpu::Error) -> String {
+    format!("GPU：{error}")
+}
+
+/// 某个设备上的一维 f32 数组（形状由使用者解释，与 CPU 上的 `Vec<f32>` 相同）。
+#[derive(Clone, Debug)]
+pub enum Array {
+    Host(Vec<f32>),
+    #[cfg(nncoss_gpu)]
+    Gpu(DeviceArray),
+}
+
+impl From<Vec<f32>> for Array {
+    fn from(data: Vec<f32>) -> Self {
+        Self::Host(data)
+    }
+}
+
+impl Array {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Host(data) => data.len(),
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(array) => array.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn device(&self) -> Device {
+        match self {
+            Self::Host(_) => Device::Cpu,
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(array) => Device::Gpu(array.context().clone()),
+        }
+    }
+
+    /// 读回主机（在 GPU 上时提交排队的运算并等待）。
+    pub fn to_vec(&self) -> Result<Vec<f32>, String> {
+        match self {
+            Self::Host(data) => Ok(data.clone()),
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(array) => array.download().map_err(gpu_error),
+        }
+    }
+
+    pub fn into_vec(self) -> Result<Vec<f32>, String> {
+        match self {
+            Self::Host(data) => Ok(data),
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(array) => array.download().map_err(gpu_error),
+        }
+    }
+
+    /// 放到 `device` 上（已经在上面时不复制）。
+    pub fn on(&self, device: &Device) -> Result<Array, String> {
+        match device {
+            Device::Cpu => self.to_vec().map(Self::Host),
+            #[cfg(nncoss_gpu)]
+            Device::Gpu(context) => self.on_gpu(context).map(Self::Gpu),
+        }
+    }
+
+    /// 在 GPU 上时的数组（在主机上时上传到 `context`）。
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn on_gpu(&self, context: &Arc<Context>) -> Result<DeviceArray, String> {
+        match self {
+            Self::Gpu(array) if Arc::ptr_eq(array.context(), context) => Ok(array.clone()),
+            Self::Gpu(array) => context
+                .upload(&array.download().map_err(gpu_error)?)
+                .map_err(gpu_error),
+            Self::Host(data) => context.upload(data).map_err(gpu_error),
+        }
+    }
+
+    /// 在主机上计算（设备上没有对应内核的运算）：读回、计算、放回原来的设备。
+    pub fn map_on_host(&self, compute: impl FnOnce(&[f32]) -> Vec<f32>) -> Result<Array, String> {
+        match self {
+            Self::Host(data) => Ok(Self::Host(compute(data))),
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(array) => {
+                let result = compute(&array.download().map_err(gpu_error)?);
+                array
+                    .context()
+                    .upload(&result)
+                    .map(Self::Gpu)
+                    .map_err(gpu_error)
+            }
+        }
+    }
+
+    /// self + other：other 与 self 等长时逐元素相加，较短时（长度整除 self 的）按行重复。
+    /// 在主机上时原地计算。
+    // 不实现 std::ops::Add：长度不符与 GPU 的错误要作为 Result 返回。
+    #[allow(clippy::should_implement_trait)]
+    pub fn add(self, other: &Array) -> Result<Array, String> {
+        let period = other.len();
+        if period == 0 || self.len() % period != 0 {
+            return Err(format!("相加的长度 {} 与 {} 不符", self.len(), period));
+        }
+        match self {
+            Self::Host(mut data) => {
+                match other {
+                    Self::Host(other) => add_host(&mut data, other),
+                    #[cfg(nncoss_gpu)]
+                    other => add_host(&mut data, &other.to_vec()?),
+                }
+                Ok(Self::Host(data))
+            }
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(array) => {
+                let context = array.context();
+                let other = other.on_gpu(context)?;
+                context
+                    .add(&array, &other)
+                    .map(Self::Gpu)
+                    .map_err(gpu_error)
+            }
+        }
+    }
+
+    /// 每一行（`scale.len()` 个）：self + scale ⊙ update（层缩放的残差连接）。在主机上时原地计算。
+    pub fn add_scaled(self, update: &Array, scale: &Param) -> Result<Array, String> {
+        if update.len() != self.len() || scale.is_empty() || self.len() % scale.len() != 0 {
+            return Err("层缩放残差的长度不符".into());
+        }
+        match self {
+            Self::Host(mut data) => {
+                match update {
+                    Self::Host(update) => tensor::add_scaled(&mut data, update, scale),
+                    #[cfg(nncoss_gpu)]
+                    update => tensor::add_scaled(&mut data, &update.to_vec()?, scale),
+                }
+                Ok(Self::Host(data))
+            }
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(array) => {
+                let context = array.context();
+                let update = update.on_gpu(context)?;
+                let scale = scale.on(context)?;
+                context
+                    .add_scaled(&array, &update, &scale)
+                    .map(Self::Gpu)
+                    .map_err(gpu_error)
+            }
+        }
+    }
+
+    /// 限制在 [low, high] 之间（`f32::clamp`）。在主机上时原地计算。
+    pub fn clamp(self, low: f32, high: f32) -> Result<Array, String> {
+        match self {
+            Self::Host(mut data) => {
+                for value in &mut data {
+                    *value = value.clamp(low, high);
+                }
+                Ok(Self::Host(data))
+            }
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(array) => array
+                .context()
+                .clamp(&array, low, high)
+                .map(Self::Gpu)
+                .map_err(gpu_error),
+        }
+    }
+
+    /// 只留前 len 个（在主机上时不复制）。
+    pub fn truncate(self, len: usize) -> Result<Array, String> {
+        match self {
+            Self::Host(mut data) => {
+                data.truncate(len);
+                Ok(Self::Host(data))
+            }
+            #[cfg(nncoss_gpu)]
+            gpu => gpu.slice(0, len.min(gpu.len())),
+        }
+    }
+
+    /// 第 offset 个起的 len 个。
+    pub fn slice(&self, offset: usize, len: usize) -> Result<Array, String> {
+        if offset + len > self.len() {
+            return Err(format!(
+                "取第 {offset} 个起的 {len} 个超出长度 {}",
+                self.len()
+            ));
+        }
+        match self {
+            Self::Host(data) => Ok(Self::Host(data[offset..offset + len].to_vec())),
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(array) => array
+                .context()
+                .slice(array, offset, len)
+                .map(Self::Gpu)
+                .map_err(gpu_error),
+        }
+    }
+
+    /// 依次接起来，放在第一个数组所在的设备上。
+    pub fn concat(parts: &[Array]) -> Result<Array, String> {
+        match parts.first() {
+            None => Ok(Self::Host(Vec::new())),
+            Some(Self::Host(_)) => {
+                let mut out = Vec::with_capacity(parts.iter().map(Array::len).sum());
+                for part in parts {
+                    match part {
+                        Self::Host(data) => out.extend_from_slice(data),
+                        #[cfg(nncoss_gpu)]
+                        other => out.extend(other.to_vec()?),
+                    }
+                }
+                Ok(Self::Host(out))
+            }
+            #[cfg(nncoss_gpu)]
+            Some(Self::Gpu(first)) => {
+                let context = first.context();
+                let arrays = parts
+                    .iter()
+                    .map(|part| part.on_gpu(context))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let views: Vec<&DeviceArray> = arrays.iter().collect();
+                context.concat(&views).map(Self::Gpu).map_err(gpu_error)
+            }
+        }
+    }
+}
+
+/// target + other（other 等长时逐元素，较短时按行重复），与 CPU 上原来的写法相同。
+fn add_host(target: &mut [f32], other: &[f32]) {
+    if other.len() == target.len() {
+        tensor::add_parallel(target, other);
+    } else {
+        tensor::add_rows(target, other);
+    }
+}
+
+/// 可选的权重在显存中的副本。
+#[cfg(nncoss_gpu)]
+pub(crate) fn optional_on(
+    param: Option<&Param>,
+    context: &Arc<Context>,
+) -> Result<Option<DeviceArray>, String> {
+    param.map(|param| param.on(context)).transpose()
+}
+
+/// 权重：主机上的数据，加上第一次在 GPU 上用到时上传的副本。
+#[derive(Clone, Default)]
+pub struct Param {
+    data: Vec<f32>,
+    #[cfg_attr(not(nncoss_gpu), allow(dead_code))]
+    gpu: GpuCache,
+}
+
+impl fmt::Debug for Param {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Param({} 个)", self.data.len())
+    }
+}
+
+impl From<Vec<f32>> for Param {
+    fn from(data: Vec<f32>) -> Self {
+        Self {
+            data,
+            gpu: GpuCache::default(),
+        }
+    }
+}
+
+impl Deref for Param {
+    type Target = [f32];
+
+    fn deref(&self) -> &[f32] {
+        &self.data
+    }
+}
+
+impl Param {
+    pub fn into_inner(self) -> Vec<f32> {
+        self.data
+    }
+
+    /// 显存中的副本（第一次用到时上传）。
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn on(&self, context: &Arc<Context>) -> Result<DeviceArray, String> {
+        self.gpu
+            .get(context, || std::borrow::Cow::Borrowed(&self.data))
+    }
+}
+
+/// 一份按需上传到 GPU 的常量（第一次用到时由 `make` 生成并上传，之后直接用）。在没有 GPU 的
+/// 平台上不占空间。
+#[derive(Clone, Default)]
+pub struct GpuCache {
+    #[cfg(nncoss_gpu)]
+    cell: OnceLock<(usize, DeviceArray)>,
+}
+
+impl fmt::Debug for GpuCache {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("GpuCache")
+    }
+}
+
+#[cfg(nncoss_gpu)]
+impl GpuCache {
+    pub(crate) fn get<'a>(
+        &self,
+        context: &Arc<Context>,
+        make: impl FnOnce() -> std::borrow::Cow<'a, [f32]>,
+    ) -> Result<DeviceArray, String> {
+        let key = Arc::as_ptr(context) as usize;
+        if let Some((cached, array)) = self.cell.get()
+            && *cached == key
+        {
+            return Ok(array.clone());
+        }
+        let array = context.constant(&make()).map_err(gpu_error)?;
+        // 别的线程先存了，或缓存的是另一个 GPU 的：这次的结果照样可用。
+        let _ = self.cell.set((key, array.clone()));
+        Ok(array)
+    }
+}

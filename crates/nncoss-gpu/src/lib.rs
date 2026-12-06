@@ -6,6 +6,7 @@
 //!
 //! - [`GpuModel`]／[`GpuSession`]：在 GPU 上运行 INT8 与 f32 模型的 prefill 与 decode，逐位复现
 //!   nncoss-llm 的 CPU 推理；
+//! - [`nn`]：nncoss-nn 各种层（矩阵乘、卷积、归一化、激活、注意力……）的 GPU 执行，供所有模型共用；
 //! - [`Q8Matvec`]：单独的 INT8 矩阵乘向量，用于测速。
 
 use std::fmt;
@@ -13,13 +14,14 @@ use std::fmt;
 mod device;
 mod llm;
 mod matvec;
+pub mod nn;
 #[cfg(test)]
 mod tests;
 
 pub use device::{
     Buffer, Gpu, Pipeline, Precision, Preference, Recorder, Recording, bytes_of, floats, words,
 };
-pub use llm::{GpuModel, GpuSession, PREFILL_BATCH, Stage, supports};
+pub use llm::{GpuModel, GpuSession, MAX_CONTEXT, PREFILL_BATCH, Stage, supports};
 pub use matvec::{Q8Matvec, q8_matvec_reference};
 
 /// 嵌入的内核：入口名、SPIR-V、每组线程数与绑定数。
@@ -114,6 +116,28 @@ kernels! {
     GEMM_Q4_DOT = "gemm_q4_dot", 64, 7;
     GEMM_Q4_ADD_DOT = "gemm_q4_add_dot", 64, 7;
     GEMM_Q4_SWIGLU_DOT = "gemm_q4_swiglu_dot", 64, 7;
+    NN_GEMM = "nn_gemm", 256, 5;
+    NN_GEMM_CONV1D = "nn_gemm_conv1d", 256, 5;
+    NN_GEMM_CONV2D = "nn_gemm_conv2d", 256, 5;
+    NN_LAYER_NORM = "nn_layer_norm", 64, 5;
+    NN_RMS_NORM = "nn_rms_norm", 64, 5;
+    NN_RELU = "nn_relu", 256, 5;
+    NN_GELU = "nn_gelu", 256, 5;
+    NN_GELU_TANH = "nn_gelu_tanh", 256, 5;
+    NN_SILU = "nn_silu", 256, 5;
+    NN_GATED_RELU = "nn_gated_relu", 256, 5;
+    NN_GATED_GELU = "nn_gated_gelu", 256, 5;
+    NN_GATED_GELU_TANH = "nn_gated_gelu_tanh", 256, 5;
+    NN_GATED_SILU = "nn_gated_silu", 256, 5;
+    NN_ADD = "nn_add", 256, 5;
+    NN_ADD_SCALED = "nn_add_scaled", 256, 5;
+    NN_SNAKE = "nn_snake", 256, 5;
+    NN_CLAMP = "nn_clamp", 256, 5;
+    NN_ROPE = "nn_rope", 256, 4;
+    NN_ATTENTION = "nn_attention", 64, 6;
+    NN_CONV1D_SINGLE = "nn_conv1d_single", 256, 5;
+    NN_DEPTHWISE1D = "nn_depthwise1d", 256, 5;
+    NN_OVERLAP_ADD = "nn_overlap_add", 256, 4;
 }
 
 #[derive(Debug)]

@@ -14,3 +14,4 @@ path = "src/lib.rs"
 nncoss-audio = { path = "../nncoss-audio" }
 nncoss-llm = { path = "../nncoss-llm" }
 nncoss-nn = { path = "../nncoss-nn" }
+serde_json = "1"

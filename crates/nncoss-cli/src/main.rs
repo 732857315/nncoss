@@ -1,6 +1,7 @@
 //! nncoss：统一的命令入口。对话的三种界面共用 `nncoss-chat` 的引擎与模型工作台。
 
 mod pack;
+mod run;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -21,6 +22,7 @@ nncoss：基于 WASM 与 LLVM 的跨平台神经网络框架（早期原型）
   tts       文本转语音：写成 WAV 文件或直接播放（Qwen3-TTS，CPU）
   asr       语音识别：把音频文件识别成文字（Qwen3-ASR，CPU）
   pack      把 Hugging Face 模型目录转换成 nncoss 模型包（.nncoss），加载更快
+  run       用统一的接口运行任意模型（对话、语音识别、语音合成），请求与结果是 JSON
   models    列出本地的模型（默认 model/ 目录）
   help      显示本帮助；nncoss <命令> --help 查看各命令的选项
 
@@ -73,6 +75,7 @@ fn main() -> ExitCode {
         "tts" => nncoss_tts::cli::main(rest),
         "asr" => nncoss_asr::cli::main(rest),
         "pack" => pack::main(rest),
+        "run" => run::main(rest),
         "models" => models(&rest),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");

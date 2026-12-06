@@ -4,14 +4,17 @@ nncoss 的 GPU 推理原型。内核用普通 Rust 编写，经 rustc、`nncoss-
 
 `GpuModel`／`GpuSession` 在 GPU 上运行 nncoss-llm 的 INT8、Q4 与 f32 模型（prefill 与 decode），**logits 与 CPU 推理逐位相同**。只针对 AMD Radeon Pro 555X 优化；在 555X 与 Windows 上的 RTX 4060 Laptop、Iris Xe 上验证，范围见[已验证的范围](#已验证的范围)。
 
+nncoss-nn 的各种层（线性、归一化、激活、注意力、一维与二维卷积、转置卷积……）也都有 GPU 内核，与 CPU 同样逐位相同。由这些层组成的模型（语音识别、语音合成，以及以后新增的模型）不需要另写 GPU 代码，加载时选择设备即可，见[各种层与所有模型](#各种层与所有模型)。
+
 ## 组成
 
 | 位置 | 作用 |
 |---|---|
-| [`crates/nncoss-gpu-kernels`](../crates/nncoss-gpu-kernels) | 内核源码（`no_std` Rust）：`gpu` 模块（缓冲区、共享内存、线程编号、屏障、数学与子组函数）、`math`（与 CPU 逐位相同的 exp、silu、f16 转换等）、`llm`（decode）、`prefill`（INT8 模型的多个 token）、`q4`（Q4 模型的矩阵乘向量、矩阵乘、激活量化与嵌入）、`dense`（f32 权重的矩阵乘向量与矩阵乘） |
+| [`crates/nncoss-gpu-kernels`](../crates/nncoss-gpu-kernels) | 内核源码（`no_std` Rust）：`gpu` 模块（缓冲区、共享内存、线程编号、屏障、数学与子组函数）、`math`（与 CPU 逐位相同的 exp、silu、erf、tanh、sin、f16 转换等）、`llm`（decode）、`prefill`（INT8 模型的多个 token）、`q4`（Q4 模型的矩阵乘向量、矩阵乘、激活量化与嵌入）、`dense`（f32 权重的矩阵乘向量与矩阵乘）、`nn`（nncoss-nn 各种层） |
 | [`crates/nncoss-gpuc`](../crates/nncoss-gpuc) | 把 rustc 生成的 wasm32 LLVM IR 改写成 SPIR-V 后端能接受的形式，并修正后端生成的 SPIR-V |
 | [`tools/build_gpu_kernels.py`](../tools/build_gpu_kernels.py) | 串起整条编译流程，生成 `crates/nncoss-gpu/kernels/*.spv` 与哈希清单 |
-| [`crates/nncoss-gpu`](../crates/nncoss-gpu) | Vulkan 运行时（[ash](https://crates.io/crates/ash) 0.38）：设备、显存、预先录制的命令缓冲、`GpuModel`／`GpuSession`；单独的 `Q8Matvec` 测速 |
+| [`crates/nncoss-gpu`](../crates/nncoss-gpu) | Vulkan 运行时（[ash](https://crates.io/crates/ash) 0.38）：设备、显存、预先录制的命令缓冲、`GpuModel`／`GpuSession`；`nn::Context`（各种层的运算）；单独的 `Q8Matvec` 测速 |
+| `nncoss_nn::{Device, Array, Param, Decoder}` | 模型代码用的设备抽象：激活在主机或显存中，各层的 `run` 在激活所在的设备上计算；解码器在 GPU 上用 `GpuSession` |
 | `nncoss_llm::export` | 只读访问已加载模型的权重（INT8 按文件中的行主序还原，Q4 给出行系数、组码与半字节）与 RoPE 表，供 GPU 上传 |
 | `nncoss_llm::synthetic`（feature `synthetic`） | 测试用的合成模型（f32、INT8 与 Q4），nncoss-gpu 的测试用它与 CPU 对拍 |
 
@@ -28,8 +31,8 @@ use nncoss_nn::{Source, llm};
 let source = Source::open(Path::new("model/Qwen3-0.6B/qwen3-0.6b-ncnn-int8.nncoss"))?;
 let model = Arc::new(llm::load_decoder(&source, None)?);
 let gpu = Gpu::new(Preference::Discrete)?;
-let gpu_model = GpuModel::new(&gpu, &model)?;
-let mut session = GpuSession::new(&gpu_model, 2048)?;
+let gpu_model = Arc::new(GpuModel::new(&gpu, &model)?);
+let mut session = GpuSession::new(gpu_model.clone(), 2048)?; // 会话共享同一份显存中的权重
 session.prefill(&prompt)?;
 let logits = session.last_logits()?; // 与 nncoss_llm::Session 逐位相同
 ```
@@ -90,6 +93,10 @@ LLVM 23 与 SPIRV-Tools 的取得方式不限，需要 `llc --version` 列出 `s
 | `OpUnordered requires Kernel` | `x != x` 被 opt 改成 `fcmp uno` | 改成 `fcmp une x, x` 等与自身比较 |
 | `OpSelectionMerge must immediately precede ...` | 后端把普通指令排在合并指令与分支之间 | `nncoss-gpuc merges` 在 SPIR-V 中移动合并指令 |
 | 结构化控制流不合法、指针 phi | 多个提前返回、嵌套的短路条件、按条件选择两个缓冲区 | 内核写成“先算出所有值再选择”、不提前返回；两种数据放进同一个缓冲区按偏移区分 |
+| llc 在 `select(条件, fneg x, x)` 上崩溃 | erf、tanh 中的 `if x < 0.0 { -r } else { r }` | 用整数把 x 的符号位异或到结果上（`math::with_sign_of`），结果相同 |
+| 后端不支持 `llvm.usub.sat` | opt 把“大于时相减、否则为 0”合并成饱和减法 | 由主机保证不会小于 0，直接相减 |
+| `SPIRVLegalizePointerCast` 崩溃 | 循环里读共享内存再写出；循环体里有分支 | 展开成固定次数的相加（顺序不变）；循环的起止事先算好，循环体里不再判断 |
+| 内核里出现无法编译的 panic 路径 | 除数在运行时才知道时，rustc 为 `/`、`%` 插入除数为零的检查 | `gpu::udiv`／`gpu::urem`，由 `nncoss-gpuc` 换成不检查的 `udiv`／`urem` |
 
 ### 内核写法
 
@@ -156,6 +163,51 @@ prefill 每批最多 256 个 token：每个 token 的 RMSNorm、RoPE、注意力
 Q4 模型 decode 的调度与 INT8 相同（每层 6 次，激活的计算与量化融合在矩阵乘向量里）；LM Head 前 RMSNorm、量化各调度一次。权重每 64 行一个行块，每项（行块 × 组 × 行）16 字节的半字节连续存放，256 个线程一次读 1 KB；组码每项一个字节，之后是每行的系数（布局见内核 `q4` 模块）。gate/up 每 16 行交错（8 行 gate、8 行 up），decode 与 prefill 都在同一组里算出 SwiGLU。prefill 读同一份权重（不像 INT8 另存一份）：每层 RMSNorm（f32）、量化（每个线程一组）、GEMM（每组 16 行 × 16 个 token，每行 4 个线程，每 4 组的激活先读进共享内存），注意力各段的合并用 f32 模型的 `merge_rows`。
 
 f32 模型每层 9 次调度：RMSNorm、Q/K/V、RoPE、注意力、各段合并（`merge_rows`）、o_proj、RMSNorm、gate/up + SwiGLU、down_proj。RMSNorm 与合并单独调度，矩阵乘直接从显存读 f32 的输入；与 INT8 模型相比，每个矩阵是 4 倍大，多出的调度开销所占比例很小。权重为每 16 行一组、每步 16 行 × 16 列（1 KB）连续的布局，decode 的矩阵乘向量与 prefill 的 GEMM 读同一份，不另存；共享的 f32 嵌入也只存一份，嵌入按行读、LM Head 按矩阵读。prefill 的 GEMM 每组 16 行 × 16 个 token，每 256 列把 16 个 token 的激活读进共享内存；网格的第一维是 token，同一组行的各组同时运行，权重多从 L2 缓存读到。Qwen3-0.6B f32 约占 2.4 GB 显存（不含 KV Cache）。
+
+## 各种层与所有模型
+
+`GpuModel` 是为解码器专门录制的流水线。模型的其余部分（语音识别的音频编码器、语音合成的文本投影与声码器，以及以后新增的模型）由 nncoss-nn 的通用层组成，这些层也都在 GPU 上实现，所以模型的前向只写一次，加载时选择设备即可：`nncoss run --device gpu`，或 C ABI 的加载选项 `"device": "gpu"`（见[统一运行接口](runtime.md)）。
+
+| 部分 | 作用 |
+|---|---|
+| `nncoss_gpu::nn::Context` | 一块 GPU 上的执行环境。激活放在显存里（`DeviceArray`），每个运算是一次调度，按顺序记进队列，读回结果时才录制成一个命令缓冲提交，中间结果不回到主机。显存按大小分档复用；队列超过 512 次调度或新分配超过 512 MB 时先提交一次，限制峰值占用。 |
+| `nncoss_nn::Device` | `Cpu` 或 `Gpu`。`Device::open(DeviceKind::Gpu)` 打开进程共用的 GPU（优先独显），没有 Vulkan 设备时报错。 |
+| `nncoss_nn::Array` | 激活：主机上的 `Vec<f32>` 或显存中的 `DeviceArray`。各层的 `run` 在输入所在的设备上计算，`into_vec` 读回。 |
+| `nncoss_nn::Param` | 权重：主机上的数据，加上第一次在某块 GPU 上用到时上传的副本，之后复用。 |
+| `nncoss_nn::Decoder`／`DecoderSession` | 解码器：设备是 GPU 且 `GpuModel` 支持时用 `GpuSession`，否则用 nncoss-llm 的 `Session`；两者的接口相同（prefill、decode、以嵌入为输入、logits 与隐藏状态）。`prepare` 在加载模型时上传权重。 |
+
+各层的内核在 `nncoss-gpu-kernels` 的 `nn` 模块（22 个）：
+
+| 层 | 内核 | 在 CPU 上计算的情况 |
+|---|---|---|
+| `Linear`、`Mlp` | `nn_gemm`（每组 64 × 64 个输出，k 方向每 16 个读进共享内存）；门控的 `nn_gated_*` | 门控 MLP 不带激活 |
+| `LayerNorm`、`RmsNorm` | `nn_layer_norm`、`nn_rms_norm`（每组一行） | 行宽超过 4096 |
+| `Activation`（ReLU、GELU、tanh 近似的 GELU、SiLU）、`Snake` | `nn_relu`、`nn_gelu`、`nn_gelu_tanh`、`nn_silu`、`nn_snake` | — |
+| `Attention`（RoPE、QK 归一化、四种掩码） | `nn_rope`、`nn_attention`（每组一个 (头, 位置)） | 一个位置看到的范围超过 4096 个位置 |
+| `Conv1d` | 普通卷积 `nn_gemm_conv1d`（隐式 im2col）、深度可分离 `nn_depthwise1d`、只有一个输出通道的 `nn_conv1d_single` | 分组卷积 |
+| `ConvTranspose1d` | 分块用 `nn_gemm` 算出每个输入时刻的贡献，再由 `nn_overlap_add` 重叠相加 | — |
+| `Conv2d` | `nn_gemm_conv2d`（隐式 im2col） | — |
+| `Array` 的相加、缩放相加、限幅、切片、拼接、截断 | `nn_add`、`nn_add_scaled`、`nn_clamp`；切片与拼接是显存内的复制 | — |
+
+在 CPU 上计算时读回输入，用 CPU 的实现算完再上传，结果相同，只是慢。
+
+与 CPU 逐位相同的做法与解码器相同，内核照抄 CPU 的运算顺序：
+
+- **矩阵乘**：每个输出在 k 方向每 256 个（CPU 矩阵乘的 KC）一段，段内从 +0 起依次加上乘积（先乘后加），第一段直接写出（有偏置时加在偏置上），之后的段加到结果上。这个顺序与 CPU 的分块和线程数无关。为此 CPU 的 AVX2 微内核不再用 FMA，与通用代码、WASM 相同。
+- **求和的起点**：`Iterator::sum` 从 −0 起，`fill(0.0)` 之后的累加从 +0 起；归一化的均值与方差、注意力的最大值与权重之和，都由一个线程依次求出。
+- **数学函数**：exp、erf、tanh、sin 等用 `nncoss_nn::math` 中只含加减乘除与开方的实现，CPU、WASM 与 GPU 是同一个算法，不用平台的数学库。WASM 上标准库的 exp 与原生不同，最后一位的差别曾让语音合成在原生与 WASM 上生成不同的码（108 帧与 104 帧）。
+
+`cargo test -p nncoss-nn --release --lib gpu_tests` 在 GPU 上逐一检查这些层与回到 CPU 的情况（需要 `NNCOSS_GPU_REQUIRED=1`，否则跳过）。`Gpu::bit_exact()` 为真时逐位比较，555X 上全部逐位相同；CI 在 lavapipe 上运行。
+
+真实模型（2026-12-06，555X；`tools/check_wasm_models.py --gpu`，请求与 [benchmarks.md](benchmarks.md#统一接口的-wasm-与原生对拍) 相同）：
+
+| 模型 | 在 GPU 上的部分 | 与 CPU 比较 | CPU 运行（s） | GPU 运行（s） |
+|---|---|---|---|---|
+| Qwen3-0.6B Q4，生成 24 个 token | 解码器（`GpuSession`） | token 相同 | 0.40–0.44 | 0.89 |
+| Qwen3-TTS INT8，58 帧 | talker、码本预测器（`GpuSession`），文本投影与声码器（各种层） | 码与波形逐位相同 | 6.10–6.25 | 9.46–10.26 |
+| Qwen3-ASR INT8，4.6 s 的语音 | 音频编码器（各种层），文本解码器（`GpuSession`） | 语言与文字相同 | 0.98–0.99 | 1.40–1.41（第一次 2.84） |
+
+运行时间是同一个请求连续 3 次的范围，不含加载；GPU 的加载多出上传解码器的时间（对话 0.86 → 1.77 s，语音合成 2.71 → 7.17 s，语音识别 2.83 → 7.14 s）。这些请求都短，主要是逐个 token 的 decode，555X 上比 6 核 CPU 慢；声码器（约 1.9 s 对 2.3 s）在 GPU 上更快。语音合成每帧 16 步、58 帧约一千个很小的串行步骤，每步读回 logits 的固定开销是主要的代价。三个模型的 WASM 结果也与之相同，见 [benchmarks.md](benchmarks.md#统一接口的-wasm-与原生对拍)。
 
 ## 已验证的范围
 
@@ -270,4 +322,11 @@ Q4 模型（12-02，555X，256 个 token 的 prefill 与 64 步贪心 decode，�
 - **Metal**：目前经 MoltenVK 运行 Vulkan，没有直接生成 Metal 代码。
 - **CubeCL**：曾试过用 CubeCL 0.11.4 写内核，最后改用现在的流程。它自己生成的 SPIR-V 在 MoltenVK 上编译失败（缺少 `gl_WorkGroupID` 的声明），只能经 WGSL 转换，引入约 500 个依赖，内核也要用 CubeCL 的专用写法。现在的流程只用 rustc 与 LLVM，与 nncoss 其他代码共用同一套编译器，符合 [README](../README.md#编译流水线) 中 Rust → LLVM IR → GPU 内核的设计。
 
-支持范围：投影矩阵为 INT8（块长 32 或 64）；嵌入为 bf16、f32 或 INT8，LM Head 为 bf16 或 INT8；f16 KV Cache；head_dim 为 16 的倍数、2 的幂且不超过 256；hidden 与 q_dim ≤ 2048，intermediate ≤ 6144；上下文 ≤ 4096。Q4 与 f32 模型、采样（目前由调用方按 logits 采样）、投机解码尚未支持。
+`GpuModel` 的支持范围（`nncoss_gpu::supports`，超出时 `Decoder` 在 CPU 上运行，原因在 `gpu_unsupported` 中）：
+
+- INT8 模型：投影矩阵为 INT8（块长 32 或 64），f16 KV Cache；hidden ≤ 2048，补齐后的 q_dim 与 intermediate ≤ 6144，Q 头不超过 32 个。
+- Q4 模型：全部矩阵为 Q4，f16 KV Cache；hidden 与 q_dim ≤ 2048，intermediate ≤ 6144，Q 头不超过 32 个。
+- f32 模型：f32 KV Cache；hidden、q_dim、intermediate 是 16 的倍数，hidden ≤ 8192。
+- 嵌入为 bf16、f32、INT8 或 Q4（INT8、Q4 只用于同类模型），LM Head 为 bf16、f32、INT8 或 Q4，f32 表的列数是 16 的倍数；head_dim 为 16 的倍数、2 的幂且不超过 256；上下文 ≤ 4096（`nncoss_gpu::MAX_CONTEXT`）。
+
+采样（目前由调用方按 logits 采样）与投机解码尚未在 GPU 上实现。

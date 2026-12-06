@@ -9,13 +9,17 @@
 
 use std::path::Path;
 
-use nncoss_llm::{Config, Model, WritePrecision};
+use nncoss_llm::{Config, Model, Sampler, SamplingConfig, WritePrecision};
+use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
 use crate::config::usize_of;
 use crate::decoder::{DecoderShape, build_causal_lm, prebuilt_decoder};
-use crate::package::{self, Content, Package, Packed};
+use crate::device::Device;
+use crate::package::{self, Content, Package, Packed, decoder_format};
+use crate::session::Decoder;
 use crate::source::Source;
+use crate::task::{Options, Output, Request, Task, describe_fields};
 use crate::tokenizer::load_tokenizer;
 
 /// 模型包的种类。
@@ -65,6 +69,137 @@ pub fn load_decoder(source: &Source, precision: Option<WritePrecision>) -> Resul
         usize_of(&config, "max_position_embeddings").unwrap_or(32_768),
         source.precision(precision),
     )
+}
+
+/// 常见的结束符：分词器中有哪个就用哪个（Qwen、Llama 等）。
+const END_TOKENS: [&str; 5] = [
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<|eot_id|>",
+    "<|end_of_text|>",
+    "</s>",
+];
+
+/// 请求的字段。
+const FIELDS: [(&str, &str); 8] = [
+    (
+        "prompt",
+        "要续写的文本（与 tokens 二选一）；对话要自己套上模型的模板",
+    ),
+    ("tokens", "提示的 token 编号"),
+    ("max_tokens", "最多生成的 token 数，默认 64"),
+    ("temperature", "温度，默认 0（贪心）"),
+    ("top_k", "只在概率最高的 k 个中采样，默认 0（不限）"),
+    ("top_p", "核采样的累计概率，默认 1"),
+    ("seed", "随机种子，默认 0"),
+    ("stop", "生成结束符时停止，默认 true"),
+];
+
+/// 对话模型作为 [`Task`]：续写文本（或 token）。
+pub struct TextModel {
+    decoder: Decoder,
+    device: Device,
+    tokenizer: Tokenizer,
+    eos: Vec<u32>,
+}
+
+impl TextModel {
+    pub fn load(source: &Source, options: &Options) -> Result<Self, String> {
+        let device = Device::open(options.device)?;
+        let (model, tokenizer) = load(source, options.precision)?;
+        let eos = END_TOKENS
+            .iter()
+            .filter_map(|token| tokenizer.token_to_id(token))
+            .collect();
+        let decoder = Decoder::from(model);
+        decoder.prepare(&device);
+        Ok(Self {
+            decoder,
+            device,
+            tokenizer,
+            eos,
+        })
+    }
+}
+
+impl Task for TextModel {
+    fn kind(&self) -> &str {
+        KIND
+    }
+
+    fn info(&self) -> Value {
+        let config = self.decoder.config();
+        json!({
+            "kind": KIND,
+            "device": self.device.name(),
+            "gpu_unsupported": self.decoder.gpu_unsupported(&self.device),
+            "format": decoder_format(config),
+            "vocab": config.vocab_size,
+            "layers": config.layer_count,
+            "hidden": config.hidden_size,
+            "max_context": config.max_context,
+            "request": describe_fields(&FIELDS),
+            "input": "不用",
+            "output": {"text": "生成的文本", "tokens": "生成的 token", "prompt_tokens": "提示的 token 数",
+                       "finish": "eos（生成了结束符）或 length（达到 max_tokens）"},
+        })
+    }
+
+    fn run(&self, request: &Value, _input: &[u8]) -> Result<Output, String> {
+        let names = FIELDS.map(|(name, _)| name);
+        let request = Request::new(request, &names)?;
+        let prompt = match (request.string("prompt")?, request.tokens("tokens")?) {
+            (Some(_), Some(_)) => return Err("prompt 与 tokens 只能给一个".into()),
+            (Some(text), None) => self
+                .tokenizer
+                .encode(text, false)
+                .map_err(|error| format!("分词失败：{error}"))?
+                .get_ids()
+                .to_vec(),
+            (None, Some(tokens)) => tokens,
+            (None, None) => return Err("缺少 prompt 或 tokens".into()),
+        };
+        if prompt.is_empty() {
+            return Err("提示为空".into());
+        }
+        let error = |error: nncoss_llm::Error| error.to_string();
+        let max_tokens = request.usize("max_tokens")?.unwrap_or(64);
+        let config = SamplingConfig {
+            temperature: request.f32("temperature")?.unwrap_or(0.0),
+            top_k: request.usize("top_k")?.unwrap_or(0),
+            top_p: request.f32("top_p")?.unwrap_or(1.0),
+        };
+        let mut sampler = Sampler::new(config, request.u64("seed")?.unwrap_or(0)).map_err(error)?;
+        let stop = request.bool("stop")?.unwrap_or(true);
+        // 上下文只留这次要用的（GPU 上 KV Cache 按它分配）。
+        let needed =
+            (prompt.len().saturating_add(max_tokens)).min(self.decoder.config().max_context);
+        let mut session = self.decoder.session(&self.device, needed)?;
+        session.prefill(&prompt)?;
+        let mut tokens = Vec::new();
+        let mut finish = "length";
+        while tokens.len() < max_tokens {
+            let token = sampler.sample(session.last_logits()?).map_err(error)?;
+            if stop && self.eos.contains(&token) {
+                finish = "eos";
+                break;
+            }
+            tokens.push(token);
+            if tokens.len() < max_tokens {
+                session.decode(token)?;
+            }
+        }
+        let text = self
+            .tokenizer
+            .decode(&tokens, false)
+            .map_err(|error| format!("解码 token 失败：{error}"))?;
+        Ok(Output::json(json!({
+            "text": text,
+            "tokens": tokens,
+            "prompt_tokens": prompt.len(),
+            "finish": finish,
+        })))
+    }
 }
 
 /// 由 Hugging Face 目录生成对话模型的模型包，解码器按 `precision` 预先转换好。

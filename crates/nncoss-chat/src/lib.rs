@@ -151,8 +151,7 @@ struct Special {
 
 enum Backend {
     Cpu(Arc<Model>),
-    /// 模型在进程结束前不释放（对话借用它）。
-    Gpu(&'static GpuModel),
+    Gpu(Arc<GpuModel>),
 }
 
 /// 加载好的模型与分词器。
@@ -209,7 +208,7 @@ impl Engine {
                 })?;
                 // 权重已在显存中，释放内存中的一份。
                 drop(model);
-                (Backend::Gpu(Box::leak(Box::new(uploaded))), name)
+                (Backend::Gpu(Arc::new(uploaded)), name)
             }
         };
         Ok(Self {
@@ -277,7 +276,7 @@ impl Engine {
                 let capacity = self.gpu_context.min(self.config.max_context);
                 Backed::Gpu(
                     Box::new(
-                        GpuSession::new(model, capacity)
+                        GpuSession::new(model.clone(), capacity)
                             .map_err(|error| ChatError::Generation(error.to_string()))?,
                     ),
                     capacity,
@@ -298,7 +297,7 @@ impl Engine {
 enum Backed {
     Cpu(Box<Session>),
     /// GPU 会话与它的位置上限。
-    Gpu(Box<GpuSession<'static>>, usize),
+    Gpu(Box<GpuSession>, usize),
 }
 
 impl Backed {
@@ -932,7 +931,7 @@ fn assistant_text(thinking: &str, text: &str) -> String {
 
 /// GPU 上的生成：每个 token 先回调再写入 KV Cache；停止时这个 token 也已写入。
 fn generate_gpu(
-    session: &mut GpuSession<'_>,
+    session: &mut GpuSession,
     sampler: &mut Sampler,
     prompt: &[u32],
     limit: usize,

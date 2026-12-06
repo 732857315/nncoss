@@ -2,12 +2,19 @@
 
 use rayon::prelude::*;
 
+use crate::device::{Array, Param};
+#[cfg(nncoss_gpu)]
+use crate::device::{DeviceArray, gpu_error, optional_on};
 use crate::weights::Scope;
+
+/// 归一化在 GPU 上一行最多的宽度（更宽时在 CPU 上计算）。
+#[cfg(nncoss_gpu)]
+const GPU_ROW: usize = nncoss_gpu::nn::MAX_ROW;
 
 #[derive(Debug, Clone)]
 pub struct LayerNorm {
-    weight: Option<Vec<f32>>,
-    bias: Option<Vec<f32>>,
+    weight: Option<Param>,
+    bias: Option<Param>,
     width: usize,
     eps: f32,
 }
@@ -27,8 +34,8 @@ impl LayerNorm {
             return Err("LayerNorm 的权重长度不符".into());
         }
         Ok(Self {
-            weight,
-            bias,
+            weight: weight.map(Param::from),
+            bias: bias.map(Param::from),
             width,
             eps,
         })
@@ -58,12 +65,14 @@ impl LayerNorm {
             let scale = 1.0 / (variance + self.eps).sqrt();
             match (&self.weight, &self.bias) {
                 (Some(weight), Some(bias)) => {
-                    for ((value, weight), bias) in row.iter_mut().zip(weight).zip(bias) {
+                    for ((value, weight), bias) in
+                        row.iter_mut().zip(weight.iter()).zip(bias.iter())
+                    {
                         *value = (*value - mean) * scale * weight + bias;
                     }
                 }
                 (Some(weight), None) => {
-                    for (value, weight) in row.iter_mut().zip(weight) {
+                    for (value, weight) in row.iter_mut().zip(weight.iter()) {
                         *value = (*value - mean) * scale * weight;
                     }
                 }
@@ -81,11 +90,42 @@ impl LayerNorm {
         self.forward_in_place(&mut out);
         out
     }
+
+    /// 在 `x` 所在的设备上计算（在主机上时原地）。
+    pub fn run(&self, x: Array) -> Result<Array, String> {
+        match x {
+            Array::Host(mut data) => {
+                self.forward_in_place(&mut data);
+                Ok(Array::Host(data))
+            }
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => self.gpu(&x).map(Array::Gpu),
+        }
+    }
+
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn gpu(&self, x: &DeviceArray) -> Result<DeviceArray, String> {
+        let context = x.context();
+        if self.width > GPU_ROW {
+            let data = self.forward(&x.download().map_err(gpu_error)?);
+            return context.upload(&data).map_err(gpu_error);
+        }
+        context
+            .norm(
+                x,
+                self.width,
+                optional_on(self.weight.as_ref(), context)?.as_ref(),
+                optional_on(self.bias.as_ref(), context)?.as_ref(),
+                self.eps,
+                false,
+            )
+            .map_err(gpu_error)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct RmsNorm {
-    weight: Vec<f32>,
+    weight: Param,
     eps: f32,
 }
 
@@ -94,7 +134,10 @@ impl RmsNorm {
         if weight.is_empty() {
             return Err("RMSNorm 的权重为空".into());
         }
-        Ok(Self { weight, eps })
+        Ok(Self {
+            weight: weight.into(),
+            eps,
+        })
     }
 
     /// 读 `{name}.weight`。
@@ -120,7 +163,7 @@ impl RmsNorm {
         let width = self.weight.len();
         let mean = row.iter().map(|value| value * value).sum::<f32>() / width as f32;
         let scale = 1.0 / (mean + self.eps).sqrt();
-        for (value, weight) in row.iter_mut().zip(&self.weight) {
+        for (value, weight) in row.iter_mut().zip(self.weight.iter()) {
             *value = weight * (*value * scale);
         }
     }
@@ -129,6 +172,37 @@ impl RmsNorm {
         let mut out = x.to_vec();
         self.forward_in_place(&mut out);
         out
+    }
+
+    /// 在 `x` 所在的设备上计算（在主机上时原地）。
+    pub fn run(&self, x: Array) -> Result<Array, String> {
+        match x {
+            Array::Host(mut data) => {
+                self.forward_in_place(&mut data);
+                Ok(Array::Host(data))
+            }
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => self.gpu(&x).map(Array::Gpu),
+        }
+    }
+
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn gpu(&self, x: &DeviceArray) -> Result<DeviceArray, String> {
+        let context = x.context();
+        if self.weight.len() > GPU_ROW {
+            let data = self.forward(&x.download().map_err(gpu_error)?);
+            return context.upload(&data).map_err(gpu_error);
+        }
+        context
+            .norm(
+                x,
+                self.weight.len(),
+                Some(&self.weight.on(context)?),
+                None,
+                self.eps,
+                true,
+            )
+            .map_err(gpu_error)
     }
 }
 
@@ -171,6 +245,14 @@ impl Norm {
         match self {
             Self::Layer(norm) => norm.width(),
             Self::Rms(norm) => norm.width(),
+        }
+    }
+
+    /// 在 `x` 所在的设备上计算（在主机上时原地）。
+    pub fn run(&self, x: Array) -> Result<Array, String> {
+        match self {
+            Self::Layer(norm) => norm.run(x),
+            Self::Rms(norm) => norm.run(x),
         }
     }
 }

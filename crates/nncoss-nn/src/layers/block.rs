@@ -6,6 +6,7 @@ use super::activation::Activation;
 use super::attention::{Attention, AttentionNames, Mask, RopeTable};
 use super::mlp::Mlp;
 use super::norm::{Norm, NormKind};
+use crate::device::{Array, Param};
 use crate::tensor::{add_parallel, add_scaled};
 use crate::weights::Scope;
 
@@ -66,10 +67,10 @@ pub struct BlockConfig {
 pub struct Block {
     attention_norm: Norm,
     attention: Attention,
-    attention_scale: Option<Vec<f32>>,
+    attention_scale: Option<Param>,
     mlp_norm: Norm,
     mlp: Mlp,
-    mlp_scale: Option<Vec<f32>>,
+    mlp_scale: Option<Param>,
 }
 
 impl Block {
@@ -87,8 +88,12 @@ impl Block {
         let mlp_norm = Norm::load(scope, &names.mlp_norm, config.norm, config.norm_eps)?;
         let mlp = Mlp::load(&scope.scope(&names.mlp), config.activation)?;
         Ok(Self {
-            attention_scale: scope.optional(&names.attention_scale, &[hidden])?,
-            mlp_scale: scope.optional(&names.mlp_scale, &[hidden])?,
+            attention_scale: scope
+                .optional(&names.attention_scale, &[hidden])?
+                .map(Param::from),
+            mlp_scale: scope
+                .optional(&names.mlp_scale, &[hidden])?
+                .map(Param::from),
             attention_norm,
             attention,
             mlp_norm,
@@ -108,6 +113,47 @@ impl Block {
         let normalized = self.mlp_norm.forward(state);
         let projected = self.mlp.forward(&normalized);
         residual(state, &projected, self.mlp_scale.as_deref());
+    }
+
+    /// 同 [`forward`](Self::forward)，在 `state` 所在的设备上计算（在主机上时原地）。
+    pub fn run(
+        &self,
+        state: Array,
+        mask: &Mask,
+        rope: Option<&RopeTable>,
+    ) -> Result<Array, String> {
+        match state {
+            Array::Host(mut data) => {
+                self.forward(&mut data, mask, rope);
+                Ok(Array::Host(data))
+            }
+            #[cfg(nncoss_gpu)]
+            state => self.run_on_device(state, mask, rope),
+        }
+    }
+
+    /// 用数组的运算组合各部分（GPU 上，数组的克隆不复制数据）。
+    #[cfg(nncoss_gpu)]
+    fn run_on_device(
+        &self,
+        state: Array,
+        mask: &Mask,
+        rope: Option<&RopeTable>,
+    ) -> Result<Array, String> {
+        let normalized = self.attention_norm.run(state.clone())?;
+        let projected = self.attention.run(&normalized, mask, rope)?;
+        let state = residual_on(state, &projected, self.attention_scale.as_ref())?;
+        let normalized = self.mlp_norm.run(state.clone())?;
+        let projected = self.mlp.run(&normalized)?;
+        residual_on(state, &projected, self.mlp_scale.as_ref())
+    }
+}
+
+#[cfg(nncoss_gpu)]
+fn residual_on(state: Array, update: &Array, scale: Option<&Param>) -> Result<Array, String> {
+    match scale {
+        Some(scale) => state.add_scaled(update, scale),
+        None => state.add(update),
     }
 }
 

@@ -69,8 +69,8 @@ fn agree(gpu: &Gpu, cpu: &[f32], other: &[f32]) -> Result<(), String> {
 fn compare(gpu: &Gpu, spec: SyntheticSpec, weights: SyntheticWeights, steps: usize) {
     let gpu_device = gpu;
     let model = Arc::new(spec.model(weights));
-    let gpu_model = GpuModel::new(gpu, &model).unwrap();
-    let mut on_gpu = GpuSession::new(&gpu_model, spec.max_context).unwrap();
+    let gpu_model = std::sync::Arc::new(GpuModel::new(gpu, &model).unwrap());
+    let mut on_gpu = GpuSession::new(gpu_model.clone(), spec.max_context).unwrap();
     let mut on_cpu = Session::new(model.clone(), spec.max_context).unwrap();
     let mut state = spec.seed;
     for position in 0..steps {
@@ -305,8 +305,8 @@ fn int8_with_tied_f32_embeddings_matches_the_cpu_bit_for_bit() {
 /// 逐位相同，之后的 decode 也相同。
 fn compare_prefill(gpu: &Gpu, spec: SyntheticSpec, weights: SyntheticWeights, prompt: usize) {
     let model = Arc::new(spec.model(weights));
-    let gpu_model = GpuModel::new(gpu, &model).unwrap();
-    let mut on_gpu = GpuSession::new(&gpu_model, spec.max_context).unwrap();
+    let gpu_model = std::sync::Arc::new(GpuModel::new(gpu, &model).unwrap());
+    let mut on_gpu = GpuSession::new(gpu_model.clone(), spec.max_context).unwrap();
     let mut on_cpu = Session::new(model.clone(), spec.max_context).unwrap();
     let tokens: Vec<u32> = (0..prompt)
         .map(|i| ((i * 7919 + 13) % spec.vocab) as u32)
@@ -356,4 +356,95 @@ fn batched_prefill_matches_the_cpu_bit_for_bit() {
         embeddings: SyntheticEmbeddings::Int8,
     };
     compare_prefill(&gpu, spec, weights, 150);
+}
+
+/// 一步之后 logits（或关闭 logits 时没有 logits）与隐藏状态与 CPU 一致。
+fn check_step(
+    gpu: &Gpu,
+    label: &str,
+    what: &str,
+    on_cpu: &Session,
+    on_gpu: &mut GpuSession,
+    logits: bool,
+) {
+    if logits {
+        if let Err(message) = agree(
+            gpu,
+            on_cpu.last_logits().unwrap(),
+            on_gpu.last_logits().unwrap(),
+        ) {
+            panic!("{label} {what}的 logits 不一致：{message}");
+        }
+    } else {
+        assert!(
+            on_gpu.last_logits().is_err(),
+            "{what}：关闭 logits 后不应有 logits"
+        );
+    }
+    let cpu = on_cpu.hidden_state().unwrap().to_vec();
+    if let Err(message) = agree(gpu, &cpu, on_gpu.hidden_state().unwrap()) {
+        panic!("{label} {what}的隐藏状态不一致：{message}");
+    }
+}
+
+/// 以嵌入为输入的 prefill 与 decode、读回隐藏状态与关闭 logits（语音识别与语音合成的解码器这样用）
+/// 与 CPU 逐位相同；每一步都读回隐藏状态与需要时另算两种方式都检查。
+fn compare_embeddings(gpu: &Gpu, spec: SyntheticSpec, weights: SyntheticWeights, prompt: usize) {
+    let model = Arc::new(spec.model(weights));
+    let gpu_model = std::sync::Arc::new(GpuModel::new(gpu, &model).unwrap());
+    let hidden = spec.hidden;
+    let embedding = |index: usize| -> Vec<f32> {
+        (0..hidden)
+            .map(|i| (((index * 131 + i * 17) % 97) as f32 / 48.5 - 1.0) * 0.05)
+            .collect()
+    };
+    let rows: Vec<f32> = (0..prompt).flat_map(embedding).collect();
+    for capture in [false, true] {
+        let mut on_gpu = GpuSession::new(gpu_model.clone(), spec.max_context).unwrap();
+        let mut on_cpu = Session::new(model.clone(), spec.max_context).unwrap();
+        on_gpu.set_capture_hidden(capture);
+        let label = format!("{weights:?}（capture {capture}）");
+        on_cpu.prefill_embeddings(&rows).unwrap();
+        on_gpu.prefill_embeddings(&rows).unwrap();
+        check_step(gpu, &label, "嵌入 prefill 之后", &on_cpu, &mut on_gpu, true);
+        on_cpu.decode_embedding(&embedding(prompt)).unwrap();
+        on_gpu.decode_embedding(&embedding(prompt)).unwrap();
+        check_step(gpu, &label, "嵌入 decode 之后", &on_cpu, &mut on_gpu, true);
+        on_cpu.set_compute_logits(false);
+        on_gpu.set_compute_logits(false);
+        on_cpu.decode(7).unwrap();
+        on_gpu.decode(7).unwrap();
+        check_step(
+            gpu,
+            &label,
+            "关闭 logits 的 decode 之后",
+            &on_cpu,
+            &mut on_gpu,
+            false,
+        );
+        on_cpu.reset();
+        on_gpu.reset();
+        on_cpu.prefill_embeddings(&rows[..2 * hidden]).unwrap();
+        on_gpu.prefill_embeddings(&rows[..2 * hidden]).unwrap();
+        check_step(
+            gpu,
+            &label,
+            "reset 后关闭 logits 的 prefill 之后",
+            &on_cpu,
+            &mut on_gpu,
+            false,
+        );
+    }
+}
+
+#[test]
+fn embedding_inputs_and_hidden_states_match_the_cpu_bit_for_bit() {
+    let Some(gpu) = gpu() else { return };
+    let int8 = SyntheticWeights::Int8 {
+        block: 64,
+        embeddings: SyntheticEmbeddings::Bf16,
+    };
+    compare_embeddings(&gpu, BASE, int8, 40);
+    compare_embeddings(&gpu, BASE, SyntheticWeights::Q4, 20);
+    compare_embeddings(&gpu, BASE, SyntheticWeights::F32, 20);
 }

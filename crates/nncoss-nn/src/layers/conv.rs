@@ -5,6 +5,9 @@
 use rayon::prelude::*;
 
 use super::{MAX_TILE_ROWS, tile_rows};
+use crate::device::{Array, GpuCache, Param};
+#[cfg(nncoss_gpu)]
+use crate::device::{DeviceArray, gpu_error, optional_on};
 use crate::gemm::{Matrix, gemm, gemm_serial};
 use crate::tensor::permute;
 use crate::weights::Scope;
@@ -40,9 +43,9 @@ fn read_bias(scope: &Scope, name: &str, outputs: usize) -> Result<Option<Vec<f32
 #[derive(Debug, Clone)]
 enum Kind {
     /// 权重 [outputs][kernel][inputs]：im2col 一行依次是 kernel 个时间步的输入。
-    Dense(Vec<f32>),
+    Dense(Param),
     /// 每个通道单独卷积（groups = inputs = outputs），权重 [kernel][channels]。
-    Depthwise(Vec<f32>),
+    Depthwise(Param),
     /// 其他分组：每组一个普通卷积。
     Grouped(Vec<Conv1d>),
 }
@@ -51,7 +54,7 @@ enum Kind {
 #[derive(Debug, Clone)]
 pub struct Conv1d {
     kind: Kind,
-    bias: Option<Vec<f32>>,
+    bias: Option<Param>,
     inputs: usize,
     outputs: usize,
     kernel: usize,
@@ -84,9 +87,9 @@ impl Conv1d {
             return Err("卷积偏置的长度与输出通道数不符".into());
         }
         let kind = if groups == 1 {
-            Kind::Dense(permute(weight, &[outputs, inputs, kernel], &[0, 2, 1]))
+            Kind::Dense(permute(weight, &[outputs, inputs, kernel], &[0, 2, 1]).into())
         } else if per_group == 1 && outputs == inputs {
-            Kind::Depthwise(permute(weight, &[outputs, kernel], &[1, 0]))
+            Kind::Depthwise(permute(weight, &[outputs, kernel], &[1, 0]).into())
         } else {
             let outputs_per_group = outputs / groups;
             let size = outputs_per_group * per_group * kernel;
@@ -109,7 +112,7 @@ impl Conv1d {
         };
         Ok(Self {
             kind,
-            bias,
+            bias: bias.map(Param::from),
             inputs,
             outputs,
             kernel,
@@ -263,6 +266,64 @@ impl Conv1d {
         out
     }
 
+    /// 同 [`forward`](Self::forward)，在 `x` 所在的设备上计算。
+    pub fn run(&self, x: &Array) -> Result<Array, String> {
+        match x {
+            Array::Host(x) => Ok(Array::Host(self.forward(x))),
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => self.gpu(x).map(Array::Gpu),
+        }
+    }
+
+    #[cfg(nncoss_gpu)]
+    fn gpu(&self, x: &DeviceArray) -> Result<DeviceArray, String> {
+        let context = x.context();
+        let (inputs, outputs, kernel) = (self.inputs, self.outputs, self.kernel);
+        let frames = x.len() / inputs;
+        let (left, _) = self.padding.amounts(kernel, self.dilation);
+        let count = self.output_frames(frames);
+        let bias = optional_on(self.bias.as_ref(), context)?;
+        let geometry = (self.stride, self.dilation, left);
+        match &self.kind {
+            Kind::Dense(weight) if outputs == 1 => context.conv1d_single(
+                x,
+                &weight.on(context)?,
+                bias.as_ref(),
+                (frames, inputs, kernel),
+                geometry,
+                count,
+            ),
+            Kind::Dense(weight) => context.gemm(
+                x,
+                nncoss_gpu::nn::Input::Conv1d {
+                    offset: 0,
+                    frames,
+                    inputs,
+                    stride: self.stride,
+                    dilation: self.dilation,
+                    left,
+                },
+                &weight.on(context)?,
+                bias.as_ref(),
+                (count, outputs, kernel * inputs),
+            ),
+            Kind::Depthwise(weight) => context.depthwise1d(
+                x,
+                &weight.on(context)?,
+                bias.as_ref(),
+                (frames, outputs, kernel),
+                geometry,
+                count,
+            ),
+            // 其他分组没有内核：在 CPU 上算。
+            Kind::Grouped(_) => {
+                let result = self.forward(&x.download().map_err(gpu_error)?);
+                context.upload(&result)
+            }
+        }
+        .map_err(gpu_error)
+    }
+
     fn dense(&self, weight: &[f32], x: &[f32], frames: usize, left: usize, out: &mut [f32]) {
         let (inputs, outputs, kernel) = (self.inputs, self.outputs, self.kernel);
         let width = kernel * inputs;
@@ -321,7 +382,10 @@ impl Conv1d {
 pub struct ConvTranspose1d {
     /// [inputs][kernel][outputs]（PyTorch 的 [inputs][outputs][kernel] 重排）。
     weight: Vec<f32>,
-    bias: Option<Vec<f32>>,
+    /// GPU 上的权重：[kernel][outputs][inputs]（矩阵乘的 B 按 [列][k] 存放）。
+    #[cfg_attr(not(nncoss_gpu), allow(dead_code))]
+    gpu_weight: GpuCache,
+    bias: Option<Param>,
     inputs: usize,
     outputs: usize,
     kernel: usize,
@@ -345,7 +409,8 @@ impl ConvTranspose1d {
         }
         Ok(Self {
             weight: permute(weight, &[inputs, outputs, kernel], &[0, 2, 1]),
-            bias,
+            gpu_weight: GpuCache::default(),
+            bias: bias.map(Param::from),
             inputs,
             outputs,
             kernel,
@@ -400,6 +465,38 @@ impl ConvTranspose1d {
         }
         let (left, right) = self.trims();
         ((frames - 1) * self.stride + self.kernel).saturating_sub(left + right)
+    }
+
+    /// 同 [`forward`](Self::forward)，在 `x` 所在的设备上计算。
+    pub fn run(&self, x: &Array) -> Result<Array, String> {
+        match x {
+            Array::Host(x) => Ok(Array::Host(self.forward(x))),
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => {
+                let context = x.context();
+                let frames = x.len() / self.inputs;
+                let (trim, _) = self.trims();
+                let width = self.kernel * self.outputs;
+                let weight = self.gpu_weight.get(context, || {
+                    std::borrow::Cow::Owned(crate::tensor::transpose(
+                        &self.weight,
+                        self.inputs,
+                        width,
+                    ))
+                })?;
+                context
+                    .conv_transpose1d(
+                        x,
+                        &weight,
+                        optional_on(self.bias.as_ref(), context)?.as_ref(),
+                        (frames, self.inputs, self.outputs, self.kernel, self.stride),
+                        trim,
+                        self.output_frames(frames),
+                    )
+                    .map(Array::Gpu)
+                    .map_err(gpu_error)
+            }
+        }
     }
 
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {
@@ -482,8 +579,8 @@ impl ConvTranspose1d {
 #[derive(Debug, Clone)]
 pub struct Conv2d {
     /// [outputs][kh][kw][inputs]。
-    weight: Vec<f32>,
-    bias: Option<Vec<f32>>,
+    weight: Param,
+    bias: Option<Param>,
     inputs: usize,
     outputs: usize,
     kernel: (usize, usize),
@@ -511,8 +608,9 @@ impl Conv2d {
                 weight,
                 &[outputs, inputs, kernel.0, kernel.1],
                 &[0, 2, 3, 1],
-            ),
-            bias,
+            )
+            .into(),
+            bias: bias.map(Param::from),
             inputs,
             outputs,
             kernel,
@@ -560,7 +658,8 @@ impl Conv2d {
             &self.weight,
             &[self.outputs, kh, kw, self.inputs],
             &[0, 2, 1, 3],
-        );
+        )
+        .into();
         let swap = |(a, b): (usize, usize)| (b, a);
         self.kernel = swap(self.kernel);
         self.stride = swap(self.stride);
@@ -604,6 +703,49 @@ impl Conv2d {
                 self.dilation.1,
             ),
         )
+    }
+
+    /// 同 [`forward`](Self::forward)，在 `x` 所在的设备上计算。
+    pub fn run(
+        &self,
+        x: &Array,
+        height: usize,
+        width: usize,
+    ) -> Result<(Array, usize, usize), String> {
+        match x {
+            Array::Host(x) => {
+                let (out, h, w) = self.forward(x, height, width);
+                Ok((Array::Host(out), h, w))
+            }
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => {
+                if x.len() != height * width * self.inputs {
+                    return Err("二维卷积的输入尺寸不符".into());
+                }
+                let context = x.context();
+                let (out_height, out_width) = self.output_size(height, width);
+                let (kh, kw) = self.kernel;
+                let out = context
+                    .gemm(
+                        x,
+                        nncoss_gpu::nn::Input::Conv2d {
+                            height,
+                            width,
+                            out_width,
+                            inputs: self.inputs,
+                            kw,
+                            stride: self.stride,
+                            padding: self.padding,
+                            dilation: self.dilation,
+                        },
+                        &self.weight.on(context)?,
+                        optional_on(self.bias.as_ref(), context)?.as_ref(),
+                        (out_height * out_width, self.outputs, kh * kw * self.inputs),
+                    )
+                    .map_err(gpu_error)?;
+                Ok((Array::Gpu(out), out_height, out_width))
+            }
+        }
     }
 
     /// 输入 `[height][width][inputs]`，返回 (`[H'][W'][outputs]`, H', W')。

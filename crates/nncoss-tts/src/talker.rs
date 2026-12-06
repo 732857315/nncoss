@@ -1,16 +1,17 @@
-//! talker 与多码本预测器：两个 Qwen3 解码器，用 nncoss-llm 的 CPU 推理（INT8 或 f32）。
+//! talker 与多码本预测器：两个 Qwen3 解码器（INT8 或 f32），经 nncoss-nn 的 [`Decoder`] 在
+//! CPU 或 GPU 上推理。
 //!
 //! 每一帧（80 ms）：talker 由上一帧的 16 个码的嵌入之和（加上文本侧的 tts_pad）预测第 0 个
 //! 码本；预测器以 talker 的隐藏状态与第 0 个码开头，依次预测其余 15 个码本，每一步换一个
 //! 输出头。talker 的提示由文本投影与控制码嵌入相加而成（与官方 `generate` 的非流式文本输入
 //! 相同），因此以嵌入向量输入 Session。
 
-use std::sync::Arc;
-
-use nncoss_llm::{Matrix, Model, Sampler, SamplingConfig, Session, WritePrecision};
+use nncoss_llm::{Matrix, Sampler, SamplingConfig, WritePrecision};
 use nncoss_nn::layers::{Activation, Linear};
 use nncoss_nn::tensor::add;
-use nncoss_nn::{DecoderSpec, Embedding, Head, Source, Weights, build_decoder};
+use nncoss_nn::{
+    Decoder, DecoderSession, DecoderSpec, Device, Embedding, Head, Source, Weights, build_decoder,
+};
 
 use crate::config::{GenerationDefaults, TalkerConfig};
 
@@ -88,10 +89,10 @@ impl TextProjection {
 
 pub struct Talker {
     config: TalkerConfig,
-    talker: Arc<Model>,
+    talker: Decoder,
     /// 多码本预测器：词表为 15 个码本首尾相接（第 g 个码本的码 c 记为 (g−1)·2048 + c），
     /// 嵌入表就是 15 个码本嵌入拼起来，输入可以直接用 token。
-    predictor: Arc<Model>,
+    predictor: Decoder,
     /// 预测器的 15 个输出头，第 i 个预测第 i + 1 个码本。
     heads: Vec<Matrix>,
     text: TextProjection,
@@ -99,6 +100,7 @@ pub struct Talker {
     tts_bos: Vec<f32>,
     tts_eos: Vec<f32>,
     tts_pad: Vec<f32>,
+    device: Device,
 }
 
 /// 一句话的生成结果。
@@ -183,11 +185,33 @@ impl Talker {
             tts_eos: specials[hidden..2 * hidden].to_vec(),
             tts_pad: specials[2 * hidden..].to_vec(),
             config,
-            talker: Arc::new(talker),
-            predictor: Arc::new(predictor),
+            talker: Decoder::from(talker),
+            predictor: Decoder::from(predictor),
             heads,
             text,
+            device: Device::Cpu,
         })
+    }
+
+    /// 在 `device` 上推理（默认 CPU），talker 与预测器现在上传。
+    pub fn set_device(&mut self, device: Device) {
+        self.talker.prepare(&device);
+        self.predictor.prepare(&device);
+        self.device = device;
+    }
+
+    /// talker 或预测器 GPU 不支持时的原因（这时它在 CPU 上运行）。
+    pub fn gpu_unsupported(&self) -> Option<String> {
+        let talker = self.talker.gpu_unsupported(&self.device);
+        let predictor = self.predictor.gpu_unsupported(&self.device);
+        match (talker, predictor) {
+            (None, None) => None,
+            (talker, predictor) => Some(format!(
+                "talker：{}；预测器：{}",
+                talker.unwrap_or_else(|| "支持".into()),
+                predictor.unwrap_or_else(|| "支持".into())
+            )),
+        }
     }
 
     pub fn config(&self) -> &TalkerConfig {
@@ -197,6 +221,7 @@ impl Talker {
     fn codec_embedding(&self, id: u32) -> Result<Vec<f32>, String> {
         let mut row = vec![0.0; self.config.shape.hidden];
         self.talker
+            .model()
             .embedding_into(id, &mut row)
             .map_err(|error| error.to_string())?;
         Ok(row)
@@ -244,14 +269,20 @@ impl Talker {
         Ok(prompt)
     }
 
-    pub fn new_session(&self) -> Result<Session, String> {
-        Session::new(self.talker.clone(), 0).map_err(|error| error.to_string())
+    /// talker 的会话，最多 `max_context` 个位置（0 为模型的上限）。每一步都要用隐藏状态。
+    pub fn new_session(&self, max_context: usize) -> Result<DecoderSession, String> {
+        let mut session = self.talker.session(&self.device, max_context)?;
+        session.set_capture_hidden(true);
+        Ok(session)
     }
 
-    pub fn new_predictor(&self) -> Result<Session, String> {
-        let mut session =
-            Session::new(self.predictor.clone(), 0).map_err(|error| error.to_string())?;
+    /// 预测器的会话：只用隐藏状态（输出头在模型之外，每一步换一个）。
+    pub fn new_predictor(&self) -> Result<DecoderSession, String> {
+        let mut session = self
+            .predictor
+            .session(&self.device, self.config.code_groups)?;
         session.set_compute_logits(false);
+        session.set_capture_hidden(true);
         Ok(session)
     }
 
@@ -259,7 +290,7 @@ impl Talker {
     /// `choose(码本序号, logits)` 选出该码本的码。
     pub fn predict_frame(
         &self,
-        predictor: &mut Session,
+        predictor: &mut DecoderSession,
         talker_hidden: &[f32],
         first: u32,
         mut choose: impl FnMut(usize, &[f32]) -> Result<u32, String>,
@@ -271,16 +302,16 @@ impl Talker {
         let mut input = Vec::with_capacity(2 * hidden);
         input.extend_from_slice(talker_hidden);
         input.extend(self.codec_embedding(first)?);
-        predictor.prefill_embeddings(&input).map_err(error)?;
+        predictor.prefill_embeddings(&input)?;
         let mut frame = Vec::with_capacity(self.config.code_groups);
         frame.push(first);
         let mut logits = vec![0.0; vocab];
         for (index, head) in self.heads.iter().enumerate() {
             if index > 0 {
                 let token = (index - 1) * vocab + frame[index] as usize;
-                predictor.decode(token as u32).map_err(error)?;
+                predictor.decode(token as u32)?;
             }
-            let state = predictor.hidden_state().map_err(error)?;
+            let state = predictor.hidden_state()?;
             head.multiply(state, None, &mut logits).map_err(error)?;
             frame.push(choose(index + 1, &logits)?);
         }
@@ -295,6 +326,7 @@ impl Talker {
         let mut row = vec![0.0; hidden];
         for (index, code) in frame[1..].iter().enumerate() {
             self.predictor
+                .model()
                 .embedding_into((index * vocab) as u32 + code, &mut row)
                 .map_err(|error| error.to_string())?;
             add(&mut sum, &row);
@@ -315,9 +347,14 @@ impl Talker {
         let config = &self.config;
         let error = |error: nncoss_llm::Error| error.to_string();
         let prompt = self.prompt(tokens, speaker, language)?;
-        let mut session = self.new_session()?;
+        // 上下文只留这次要用的（GPU 上 KV Cache 按它分配）：提示加上每帧一个位置。
+        let positions = prompt.len() / config.shape.hidden;
+        let needed = positions
+            .saturating_add(sampling.max_frames)
+            .min(self.talker.config().max_context);
+        let mut session = self.new_session(needed)?;
         let mut predictor = self.new_predictor()?;
-        session.prefill_embeddings(&prompt).map_err(error)?;
+        session.prefill_embeddings(&prompt)?;
         let mut first_sampler = Sampler::new(
             SamplingConfig {
                 temperature: sampling.temperature,
@@ -341,7 +378,7 @@ impl Talker {
         let mut truncated = true;
         let mut candidates = Vec::with_capacity(config.code_vocab + 1);
         while history.len() < sampling.max_frames {
-            let logits = session.last_logits().map_err(error)?;
+            let logits = session.last_logits()?;
             let first = choose_first(
                 logits,
                 config,
@@ -355,7 +392,7 @@ impl Talker {
                 break;
             }
             history.push(first);
-            let hidden = session.hidden_state().map_err(error)?.to_vec();
+            let hidden = session.hidden_state()?.to_vec();
             let frame = self.predict_frame(&mut predictor, &hidden, first, |_, logits| {
                 sub_sampler.sample(logits).map_err(error)
             })?;
@@ -364,8 +401,11 @@ impl Talker {
                 truncated = false;
                 break;
             }
+            if history.len() == sampling.max_frames {
+                break;
+            }
             let input = self.frame_embedding(&frame)?;
-            session.decode_embedding(&input).map_err(error)?;
+            session.decode_embedding(&input)?;
         }
         Ok(Generated { codes, truncated })
     }

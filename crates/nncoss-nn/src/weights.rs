@@ -119,7 +119,7 @@ impl Weights {
     ) -> Result<Self, String> {
         let index = tensors.keys().map(|name| (name.clone(), 0)).collect();
         Ok(Self {
-            files: vec![SafeTensors::from_table(package.path(), tensors)?],
+            files: vec![SafeTensors::from_table(package.storage(), tensors)],
             index,
             description: format!("{} 的 {key}", package.path().display()),
             key: key.to_string(),

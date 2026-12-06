@@ -50,6 +50,8 @@ declare! {
     fn nncoss_gpu_trunc(value: f32) -> f32;
     fn nncoss_gpu_round_even(value: f32) -> f32;
     fn nncoss_gpu_f32_to_i32(value: f32) -> i32;
+    fn nncoss_gpu_udiv(left: u32, right: u32) -> u32;
+    fn nncoss_gpu_urem(left: u32, right: u32) -> u32;
     fn nncoss_gpu_bits_to_f32(bits: u32) -> f32;
     fn nncoss_gpu_f32_to_bits(value: f32) -> u32;
     fn nncoss_gpu_unpack_half(word: u32, part: u32) -> f32;
@@ -60,6 +62,18 @@ declare! {
     fn nncoss_gpu_subgroup_max_f32(value: f32) -> f32;
     fn nncoss_gpu_subgroup_read_f32(value: f32, lane: u32) -> f32;
     fn nncoss_gpu_subgroup_read_u32(value: u32, lane: u32) -> u32;
+}
+
+/// left / right（无符号，除数在运行时才知道时用它：`/` 会带上除数为零的检查）。
+#[inline(always)]
+pub fn udiv(left: u32, right: u32) -> u32 {
+    unsafe { nncoss_gpu_udiv(left, right) }
+}
+
+/// left % right（无符号，同 [`udiv`]）。
+#[inline(always)]
+pub fn urem(left: u32, right: u32) -> u32 {
+    unsafe { nncoss_gpu_urem(left, right) }
 }
 
 /// 全局线程编号（GlobalInvocationId）。

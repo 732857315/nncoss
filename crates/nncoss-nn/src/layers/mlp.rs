@@ -4,6 +4,9 @@ use rayon::prelude::*;
 
 use super::activation::Activation;
 use super::linear::Linear;
+use crate::device::Array;
+#[cfg(nncoss_gpu)]
+use crate::device::{DeviceArray, gpu_error};
 use crate::weights::Scope;
 
 #[derive(Debug, Clone)]
@@ -98,6 +101,46 @@ impl Mlp {
                 activation.apply(&mut hidden);
                 second.forward(&hidden)
             }
+        }
+    }
+
+    /// 同 [`forward`](Self::forward)，在 `x` 所在的设备上计算。
+    pub fn run(&self, x: &Array) -> Result<Array, String> {
+        match x {
+            Array::Host(x) => Ok(Array::Host(self.forward(x))),
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => self.gpu(x).map(Array::Gpu),
+        }
+    }
+
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn gpu(&self, x: &DeviceArray) -> Result<DeviceArray, String> {
+        let context = x.context();
+        match self {
+            Self::Gated {
+                gate,
+                up,
+                down,
+                activation,
+            } => {
+                let (gate, up) = (gate.gpu(x)?, up.gpu(x)?);
+                let gated = match activation.kernel() {
+                    Some(kernel) => context.gated(&gate, &up, kernel).map_err(gpu_error)?,
+                    // 恒等的门控（只剩乘法）没有内核：在 CPU 上算。
+                    None => {
+                        let gate = gate.download().map_err(gpu_error)?;
+                        let up = up.download().map_err(gpu_error)?;
+                        let product: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| g * u).collect();
+                        context.upload(&product).map_err(gpu_error)?
+                    }
+                };
+                down.gpu(&gated)
+            }
+            Self::Plain {
+                first,
+                second,
+                activation,
+            } => second.gpu(&activation.gpu(&first.gpu(x)?)?),
         }
     }
 }

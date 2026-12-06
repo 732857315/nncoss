@@ -1,0 +1,18 @@
+[package]
+name = "nncoss-runtime"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "统一的模型运行接口：按模型包的种类加载任意模型（对话、语音识别、语音合成……），经同一套 C ABI 供原生程序与 WASM 宿主调用"
+
+[lib]
+name = "nncoss_runtime"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+nncoss-asr = { path = "../nncoss-asr" }
+nncoss-llm = { path = "../nncoss-llm" }
+nncoss-nn = { path = "../nncoss-nn" }
+nncoss-tts = { path = "../nncoss-tts" }
+serde_json = "1"

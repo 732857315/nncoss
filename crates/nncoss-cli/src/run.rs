@@ -1,0 +1,184 @@
+//! `nncoss run`：用统一的接口（nncoss-runtime）运行任意模型。
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use serde_json::Value;
+
+const USAGE: &str = "\
+用法: nncoss run --model <路径> [选项] [请求]
+
+用统一的接口运行任意种类的模型（对话 llm、语音识别 asr、语音合成 tts……）：模型包清单中的
+种类决定怎样加载；请求是 JSON，字段由模型决定（用 --info 查看）；结果的 JSON 写到标准输出，
+结果的字节（例如 WAV）写进 --out。与 nncoss-runtime 的 C ABI 及 WASM 模块是同一份代码。
+
+选项:
+  --model <路径>          nncoss 模型包（.nncoss），或 Hugging Face 目录（要给 --kind）
+  --kind <种类>           模型的种类：llm、asr、tts
+  --precision <int8|f32>  由 Hugging Face 目录加载时解码器的精度
+  --device <cpu|gpu>      在哪里计算，默认 cpu；gpu 用 Vulkan（macOS 上经 MoltenVK，见 docs/gpu.md）
+  --info                  显示模型的说明（请求的字段、输入与输出）后退出
+  --request <JSON>        请求（也可以作为最后一个参数），默认 {}
+  --input <路径>          输入的字节，例如语音识别的 WAV
+  --out <路径>            把结果的字节写进文件，例如语音合成的 WAV
+  --timing                在标准错误上显示加载与运行的用时
+  --repeat <n>            同一个请求运行 n 次（测速用，配合 --timing），输出最后一次的结果
+  -h, --help              显示帮助
+
+例子:
+  nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --input 录音.wav
+  nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --device gpu --input 录音.wav
+  nncoss run --model model/Qwen3-TTS-12Hz-0.6B-CustomVoice-int8.nncoss --out 你好.wav '{\"text\": \"你好\"}'
+  nncoss run --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss '{\"prompt\": \"天空是\", \"max_tokens\": 16}'";
+
+#[derive(Default)]
+struct Args {
+    model: Option<PathBuf>,
+    options: serde_json::Map<String, Value>,
+    info: bool,
+    request: Option<String>,
+    input: Option<PathBuf>,
+    out: Option<PathBuf>,
+    timing: bool,
+    repeat: Option<usize>,
+}
+
+fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
+    let mut args = Args::default();
+    let mut iterator = arguments.into_iter();
+    while let Some(argument) = iterator.next() {
+        let mut value = |name: &str| iterator.next().ok_or(format!("{name} 需要一个值"));
+        match argument.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--model" => args.model = Some(PathBuf::from(value("--model")?)),
+            "--kind" => {
+                args.options
+                    .insert("kind".into(), Value::String(value("--kind")?));
+            }
+            "--precision" => {
+                args.options
+                    .insert("precision".into(), Value::String(value("--precision")?));
+            }
+            "--device" => {
+                args.options
+                    .insert("device".into(), Value::String(value("--device")?));
+            }
+            "--info" => args.info = true,
+            "--request" => args.request = Some(value("--request")?),
+            "--input" => args.input = Some(PathBuf::from(value("--input")?)),
+            "--out" => args.out = Some(PathBuf::from(value("--out")?)),
+            "--timing" => args.timing = true,
+            "--repeat" => {
+                let count = value("--repeat")?;
+                args.repeat = Some(
+                    count
+                        .parse()
+                        .ok()
+                        .filter(|count| *count > 0)
+                        .ok_or(format!("--repeat 需要正整数，而不是 {count}"))?,
+                );
+            }
+            other if other.starts_with('-') => return Err(format!("未知选项 {other}")),
+            other => {
+                if args.request.is_some() {
+                    return Err(format!("多余的参数 {other}"));
+                }
+                args.request = Some(other.to_string());
+            }
+        }
+    }
+    Ok(Some(args))
+}
+
+fn run(args: Args) -> Result<(), String> {
+    let model = args.model.ok_or("需要 --model <路径>")?;
+    let (kind, options) = nncoss_runtime::parse_options(&Value::Object(args.options))?;
+    let started = Instant::now();
+    let task = nncoss_runtime::open_path(&model, kind.as_deref(), &options)?;
+    if args.timing {
+        let seconds = started.elapsed().as_secs_f64();
+        let info = task.info();
+        let device = info["device"].as_str().unwrap_or("?");
+        eprintln!(
+            "加载 {}（{}，{device}）：{seconds:.2} s",
+            model.display(),
+            task.kind()
+        );
+        if let Some(reason) = info["gpu_unsupported"].as_str() {
+            eprintln!("解码器在 CPU 上运行：{reason}");
+        }
+    }
+    if args.info {
+        let info = serde_json::to_string_pretty(&task.info()).map_err(|error| error.to_string())?;
+        println!("{info}");
+        return Ok(());
+    }
+    let request: Value = match args.request.as_deref() {
+        Some(text) => {
+            serde_json::from_str(text).map_err(|error| format!("请求不是 JSON：{error}"))?
+        }
+        None => Value::Object(Default::default()),
+    };
+    let input = match &args.input {
+        Some(path) => {
+            std::fs::read(path).map_err(|error| format!("读取 {} 失败：{error}", path.display()))?
+        }
+        None => Vec::new(),
+    };
+    let repeat = args.repeat.unwrap_or(1);
+    let mut output = None;
+    for round in 1..=repeat {
+        let started = Instant::now();
+        output = Some(task.run(&request, &input)?);
+        if args.timing {
+            let seconds = started.elapsed().as_secs_f64();
+            if repeat == 1 {
+                eprintln!("运行：{seconds:.2} s");
+            } else {
+                eprintln!("运行（第 {round} 次）：{seconds:.2} s");
+            }
+        }
+    }
+    let output = output.expect("至少运行一次");
+    println!("{}", output.json);
+    match (&args.out, output.bytes.is_empty()) {
+        (Some(path), _) => {
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("无法创建 {}：{error}", parent.display()))?;
+            }
+            std::fs::write(path, &output.bytes)
+                .map_err(|error| format!("写入 {} 失败：{error}", path.display()))?;
+        }
+        (None, false) => eprintln!(
+            "结果另有 {} 字节，用 --out <路径> 写进文件",
+            output.bytes.len()
+        ),
+        (None, true) => {}
+    }
+    Ok(())
+}
+
+pub fn main(arguments: Vec<String>) -> ExitCode {
+    match parse(arguments) {
+        Ok(None) => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Ok(Some(args)) => match run(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("nncoss run：{error}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(error) => {
+            eprintln!("nncoss run：{error}\n\n{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}

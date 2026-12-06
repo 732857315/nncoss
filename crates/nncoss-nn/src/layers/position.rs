@@ -1,19 +1,23 @@
 //! 正弦位置编码（Whisper 等编码器）。
 
+use crate::math;
+
 /// `length` 个位置、`channels` 维：前一半为 sin，后一半为 cos，频率按几何级数从 1 降到
-/// 1 / max_timescale。与 PyTorch 的 f32 计算相同（增量先换成 f32）。
+/// 1 / max_timescale。与 PyTorch 的 f32 计算相同（增量先换成 f32），exp 与正余弦用与平台
+/// 无关的函数（[`crate::math`]）。
 pub fn sinusoids(length: usize, channels: usize, max_timescale: f64) -> Vec<f32> {
     let half = channels / 2;
-    let increment = (max_timescale.ln() / (half.max(2) - 1) as f64) as f32;
+    let increment = (math::ln64(max_timescale) / (half.max(2) - 1) as f64) as f32;
     let inverse: Vec<f32> = (0..half)
-        .map(|index| (-increment * index as f32).exp())
+        .map(|index| math::exp(-increment * index as f32))
         .collect();
     let mut out = vec![0.0; length * channels];
     for (position, row) in out.chunks_exact_mut(channels).enumerate() {
         for (index, inverse) in inverse.iter().enumerate() {
             let angle = position as f32 * inverse;
-            row[index] = angle.sin();
-            row[half + index] = angle.cos();
+            let (sine, cosine) = math::sin_cos64(f64::from(angle));
+            row[index] = sine as f32;
+            row[half + index] = cosine as f32;
         }
     }
     out

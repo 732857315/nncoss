@@ -33,6 +33,7 @@
 - 对外能力通过版本化 WASM 接口、原生 C ABI 或宿主桥接开放。Rust 是 AI 编写功能实现所用的语言，调用者和人类扩展作者可以选择任意语言。
 - 扩展需声明接口版本、输入输出约束、设备能力、运行依赖和支持平台。WASM 可移植扩展、原生扩展及宿主回调分别遵守对应的生命周期与内存约定。
 - 模型共用的部件（权重读取、各种层、解码器加载、分词与音频处理）放在通用库 `nncoss-nn` 与 `nncoss-audio`，按配置与张量形状工作，不为单个模型特化；模型的 crate 只描述部件怎样连接。
+- 每个模型都要能在 CPU、GPU 与 WASM 上运行，而且由通用部件提供，不为单个模型另写：前向用 `nncoss-nn` 的 `Array` 与各层的 `run` 写一次，解码器用 `Decoder` 会话，模型实现 `Task` 并在 `nncoss-runtime` 注册。新增的层同时提供 CPU 实现与 GPU 内核（暂时没有内核时在 CPU 上计算并说明），运算顺序在各目标上保持一致。
 - LLVM 负责优化和目标代码生成；WASM 到 LLVM IR 的转换与 GPU 内核约束属于框架自身的编译器设计。
 
 ## 目录约定
@@ -44,5 +45,5 @@
 
 ## 当前阶段与验证
 
-- 当前仓库处于早期实现阶段，`nncoss-llm` 提供已经过原生与 WASM 对拍的有限 f32／Q4 推理原型；`nncoss-web`、`nncoss-tts`、`nncoss-asr`、`nncoss-knowledge` 与 `nncoss-edit` 是基于它的本地工具与实验原型，`nncoss-nn` 与 `nncoss-audio` 是它们共用的部件。其余未实现的 API、命令、绑定与平台支持仍应标为草案或规划，不描述为已经可用。
+- 当前仓库处于早期实现阶段，`nncoss-llm` 提供已经过原生与 WASM 对拍的有限 f32／Q4 推理原型；`nncoss-web`、`nncoss-tts`、`nncoss-asr`、`nncoss-knowledge` 与 `nncoss-edit` 是基于它的本地工具与实验原型，`nncoss-nn` 与 `nncoss-audio` 是它们共用的部件，`nncoss-runtime` 让这些模型经同一个接口在命令行、原生 C ABI 与 WASM 上运行，`nncoss-gpu` 在 GPU 上运行解码器与各种层。其余未实现的 API、命令、绑定与平台支持仍应标为草案或规划，不描述为已经可用。
 - 文档变更检查术语、内部链接和示例的一致性。对变更涉及的 WASM 与原生目标执行相应验证；具体模型、平台专用实现只承诺其已声明并验证的支持范围。

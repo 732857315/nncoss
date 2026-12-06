@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use crate::safetensors::{Dtype, TensorInfo};
 use crate::source::{Source, check_name};
+use crate::storage::{FileStorage, Storage};
 use crate::weights::Weights;
 
 pub const MAGIC: &[u8; 8] = b"NNCSPKG\0";
@@ -96,7 +97,7 @@ struct Group {
 }
 
 pub struct Package {
-    path: PathBuf,
+    storage: Arc<dyn Storage>,
     kind: String,
     files: BTreeMap<String, Span>,
     groups: BTreeMap<String, Group>,
@@ -105,14 +106,16 @@ pub struct Package {
 impl Package {
     /// 读文件头与清单（数据按需读取）。
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::from_storage(Arc::new(FileStorage::open(path)?))
+    }
+
+    /// 读 `storage` 中的模型包（例如 WASM 中由宿主按位置提供字节的文件）。
+    pub fn from_storage(storage: Arc<dyn Storage>) -> Result<Self, String> {
+        let path = storage.name().to_path_buf();
         let fail = |message: String| format!("{}：{message}", path.display());
-        let mut file = File::open(path).map_err(|error| fail(error.to_string()))?;
-        let total = file
-            .metadata()
-            .map_err(|error| fail(error.to_string()))?
-            .len();
+        let total = storage.len();
         let mut head = [0u8; 16];
-        if file.read_exact(&mut head).is_err() || &head[..8] != MAGIC {
+        if storage.read_at(0, &mut head).is_err() || &head[..8] != MAGIC {
             return Err(fail("不是 nncoss 模型包（.nncoss）".into()));
         }
         let version = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
@@ -123,8 +126,8 @@ impl Package {
         if length > MAX_MANIFEST || 16 + length > total {
             return Err(fail("清单长度无效".into()));
         }
-        let mut manifest = vec![0; length as usize];
-        file.read_exact(&mut manifest)
+        let manifest = storage
+            .read_vec(16, length as usize)
             .map_err(|error| fail(format!("读取清单失败：{error}")))?;
         let manifest: Value = serde_json::from_slice(&manifest)
             .map_err(|error| fail(format!("清单不是 JSON：{error}")))?;
@@ -208,15 +211,21 @@ impl Package {
             groups.insert(key, group);
         }
         Ok(Self {
-            path: path.to_path_buf(),
+            storage,
             kind,
             files,
             groups,
         })
     }
 
+    /// 文件路径（WASM 中为宿主给的名字）。
     pub fn path(&self) -> &Path {
-        &self.path
+        self.storage.name()
+    }
+
+    /// 包的字节所在。
+    pub(crate) fn storage(&self) -> Arc<dyn Storage> {
+        Arc::clone(&self.storage)
     }
 
     /// 模型的种类，例如 asr、tts（由生成它的模型 crate 给出）。
@@ -237,17 +246,13 @@ impl Package {
         let span = self
             .files
             .get(name)
-            .ok_or_else(|| format!("{} 中没有 {name}", self.path.display()))?;
+            .ok_or_else(|| format!("{} 中没有 {name}", self.path().display()))?;
         self.read_span(*span)
-            .map_err(|error| format!("读取 {} 的 {name} 失败：{error}", self.path.display()))
+            .map_err(|error| format!("读取 {} 的 {name} 失败：{error}", self.path().display()))
     }
 
-    fn read_span(&self, span: Span) -> std::io::Result<Vec<u8>> {
-        let mut file = File::open(&self.path)?;
-        file.seek(SeekFrom::Start(span.offset))?;
-        let mut bytes = vec![0; span.length as usize];
-        file.read_exact(&mut bytes)?;
-        Ok(bytes)
+    fn read_span(&self, span: Span) -> Result<Vec<u8>, String> {
+        self.storage.read_vec(span.offset, span.length as usize)
     }
 
     /// 包中解码器共同的格式（q4、int8 或 f32，见 [`decoder_format`]）；没有解码器或格式
@@ -275,24 +280,24 @@ impl Package {
     pub fn decoder_bytes(&self, key: &str, prefix: &str) -> Result<Vec<u8>, String> {
         let entry = self
             .decoder(key, prefix)
-            .ok_or_else(|| format!("{} 中没有 {key} 的解码器 {prefix}", self.path.display()))?;
+            .ok_or_else(|| format!("{} 中没有 {key} 的解码器 {prefix}", self.path().display()))?;
         self.read_span(entry.span)
-            .map_err(|error| format!("读取 {} 失败：{error}", self.path.display()))
+            .map_err(|error| format!("读取 {} 失败：{error}", self.path().display()))
     }
 
     /// `key` 组中 `prefix` 处解码器的配置（只读它的头部）。
     pub fn decoder_config(&self, key: &str, prefix: &str) -> Result<Config, String> {
         let entry = self
             .decoder(key, prefix)
-            .ok_or_else(|| format!("{} 中没有 {key} 的解码器 {prefix}", self.path.display()))?;
+            .ok_or_else(|| format!("{} 中没有 {key} 的解码器 {prefix}", self.path().display()))?;
         let length = (HEADER_BYTES as u64).min(entry.span.length);
         let header = self
             .read_span(Span {
                 offset: entry.span.offset,
                 length,
             })
-            .map_err(|error| format!("读取 {} 失败：{error}", self.path.display()))?;
-        read_header(&header).map_err(|error| format!("{} 的解码器：{error}", self.path.display()))
+            .map_err(|error| format!("读取 {} 失败：{error}", self.path().display()))?;
+        read_header(&header).map_err(|error| format!("{} 的解码器：{error}", self.path().display()))
     }
 
     /// 一组张量（`key` 为原来的权重文件名，例如 `model.safetensors`）。
@@ -300,7 +305,7 @@ impl Package {
         let group = self
             .groups
             .get(key)
-            .ok_or_else(|| format!("{} 中没有 {key} 的权重", self.path.display()))?;
+            .ok_or_else(|| format!("{} 中没有 {key} 的权重", self.path().display()))?;
         let tensors: HashMap<String, TensorInfo> = group
             .tensors
             .iter()
@@ -321,19 +326,20 @@ impl Package {
 
     /// 读入预先转换好的解码器（分块交给加载器，不在内存中另存整个文件）。
     pub(crate) fn load_decoder(&self, entry: &DecoderEntry) -> Result<Model, String> {
-        let fail = |error: String| format!("读取 {} 的解码器失败：{error}", self.path.display());
-        let mut file = File::open(&self.path).map_err(|error| fail(error.to_string()))?;
-        file.seek(SeekFrom::Start(entry.span.offset))
-            .map_err(|error| fail(error.to_string()))?;
+        let fail = |error: String| format!("读取 {} 的解码器失败：{error}", self.path().display());
         let length = usize::try_from(entry.span.length).map_err(|error| fail(error.to_string()))?;
         let mut loader = ModelLoader::new(length);
-        let copied = std::io::copy(
-            &mut BufReader::with_capacity(CHUNK, file.take(entry.span.length)),
-            &mut loader,
-        )
-        .map_err(|error| fail(error.to_string()))?;
-        if copied != entry.span.length {
-            return Err(fail("文件被截断".into()));
+        let mut chunk = vec![0; CHUNK.min(length)];
+        let mut done = 0;
+        while done < length {
+            let part = &mut chunk[..CHUNK.min(length - done)];
+            self.storage
+                .read_at(entry.span.offset + done as u64, part)
+                .map_err(fail)?;
+            loader
+                .write_all(part)
+                .map_err(|error| fail(error.to_string()))?;
+            done += part.len();
         }
         loader.finish().map_err(|error| fail(error.to_string()))
     }

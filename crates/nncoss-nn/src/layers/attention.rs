@@ -6,6 +6,10 @@ use rayon::prelude::*;
 
 use super::linear::Linear;
 use super::norm::RmsNorm;
+use crate::device::{Array, GpuCache};
+#[cfg(nncoss_gpu)]
+use crate::device::{DeviceArray, gpu_error};
+use crate::math;
 use crate::weights::Scope;
 
 /// 每个位置能看到的范围。
@@ -23,7 +27,7 @@ pub enum Mask {
 
 impl Mask {
     /// 长度为 `length` 的序列中每个位置可见的 [first, end)。
-    fn ranges(&self, length: usize) -> Vec<(usize, usize)> {
+    pub fn ranges(&self, length: usize) -> Vec<(usize, usize)> {
         match self {
             Self::Full => vec![(0, length); length],
             Self::Causal => (0..length).map(|position| (0, position + 1)).collect(),
@@ -55,36 +59,62 @@ pub enum Rope {
 }
 
 /// 位置 0..positions 的 RoPE 表：每个位置每个频率一对 (cos, sin)，与 HF 的默认 RoPE 相同
-/// （f32 计算）。
+/// （角度为 f32），幂与正余弦用与平台无关的函数（与 nncoss-llm 的 RoPE 相同）。
 #[derive(Debug, Clone)]
 pub struct RopeTable {
     table: Vec<(f32, f32)>,
     head_dim: usize,
     mode: Rope,
+    #[cfg_attr(not(nncoss_gpu), allow(dead_code))]
+    gpu: GpuCache,
 }
 
 impl RopeTable {
     pub fn new(positions: usize, head_dim: usize, theta: f32, mode: Rope) -> Self {
         let half = head_dim / 2;
         let frequencies: Vec<f32> = (0..half)
-            .map(|index| 1.0 / theta.powf((2 * index) as f32 / head_dim as f32))
+            .map(|index| {
+                let power = (2 * index) as f32 / head_dim as f32;
+                1.0 / math::pow64(f64::from(theta), f64::from(power)) as f32
+            })
             .collect();
         let mut table = Vec::with_capacity(positions * half);
         for position in 0..positions {
             for frequency in &frequencies {
                 let angle = position as f32 * frequency;
-                table.push((angle.cos(), angle.sin()));
+                let (sine, cosine) = math::sin_cos64(f64::from(angle));
+                table.push((cosine as f32, sine as f32));
             }
         }
         Self {
             table,
             head_dim,
             mode,
+            gpu: GpuCache::default(),
         }
     }
 
     pub fn positions(&self) -> usize {
         self.table.len() / (self.head_dim / 2).max(1)
+    }
+
+    /// 在 GPU 上旋转：x 为 [位置][width]，第 r 行用位置 r。
+    #[cfg(nncoss_gpu)]
+    fn gpu(&self, x: &DeviceArray, width: usize) -> Result<DeviceArray, String> {
+        let context = x.context();
+        if self.positions() < x.len() / width {
+            return Err("RoPE 表比序列短".into());
+        }
+        let table = self.gpu.get(context, || {
+            std::borrow::Cow::Owned(self.table.iter().flat_map(|(c, s)| [*c, *s]).collect())
+        })?;
+        let pairs = match self.mode {
+            Rope::HalfSplit => nncoss_gpu::nn::RopePairs::HalfSplit,
+            Rope::Interleaved => nncoss_gpu::nn::RopePairs::Interleaved,
+        };
+        context
+            .rope(x, &table, width, self.head_dim, pairs)
+            .map_err(gpu_error)
     }
 
     /// 旋转一行中的每个头（行长为 head_dim 的整数倍）。
@@ -219,7 +249,6 @@ impl Attention {
         let (heads, head_dim) = (self.heads, self.head_dim);
         let width = heads * head_dim;
         let kv_width = self.kv_heads * head_dim;
-        let group = heads / self.kv_heads;
         let mut query = self.query.forward(x);
         let mut key = self.key.forward(x);
         let value = self.value.forward(x);
@@ -242,38 +271,120 @@ impl Attention {
             }
         }
         let ranges = mask.ranges(frames);
-        let scale = 1.0 / (head_dim as f32).sqrt();
-        // 每个 (位置, 头) 独立。
-        let mut attended = vec![0.0; frames * width];
-        attended
-            .par_chunks_mut(head_dim)
-            .enumerate()
-            .for_each(|(index, out)| {
-                let (frame, head) = (index / heads, index % heads);
-                let kv_head = head / group;
-                let (first, end) = ranges[frame];
-                let query = &query[frame * width + head * head_dim..][..head_dim];
-                let scores: Vec<f32> = (first..end)
-                    .map(|source| {
-                        let key = &key[source * kv_width + kv_head * head_dim..][..head_dim];
-                        query.iter().zip(key).map(|(q, k)| q * k).sum::<f32>() * scale
-                    })
-                    .collect();
-                let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let weights: Vec<f32> =
-                    scores.iter().map(|score| (score - maximum).exp()).collect();
-                let total: f32 = weights.iter().sum();
-                out.fill(0.0);
-                for (source, weight) in (first..end).zip(&weights) {
-                    let value = &value[source * kv_width + kv_head * head_dim..][..head_dim];
-                    let weight = weight / total;
-                    for (out, value) in out.iter_mut().zip(value) {
-                        *out += weight * value;
-                    }
-                }
-            });
+        let attended = attend(
+            &query,
+            &key,
+            &value,
+            &ranges,
+            (heads, self.kv_heads, head_dim),
+        );
         self.output.forward(&attended)
     }
+
+    /// 同 [`forward`](Self::forward)，在 `x` 所在的设备上计算。
+    pub fn run(&self, x: &Array, mask: &Mask, rope: Option<&RopeTable>) -> Result<Array, String> {
+        match x {
+            Array::Host(x) => Ok(Array::Host(self.forward(x, mask, rope))),
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => self.gpu(x, mask, rope).map(Array::Gpu),
+        }
+    }
+
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn gpu(
+        &self,
+        x: &DeviceArray,
+        mask: &Mask,
+        rope: Option<&RopeTable>,
+    ) -> Result<DeviceArray, String> {
+        let context = x.context();
+        let (heads, kv_heads, head_dim) = (self.heads, self.kv_heads, self.head_dim);
+        let (width, kv_width) = (heads * head_dim, kv_heads * head_dim);
+        let mut query = self.query.gpu(x)?;
+        let mut key = self.key.gpu(x)?;
+        let value = self.value.gpu(x)?;
+        let frames = query.len() / width;
+        // QK-norm：每个头（head_dim 个一行）单独归一化。
+        if let Some(norm) = &self.query_norm {
+            query = norm.gpu(&query)?;
+        }
+        if let Some(norm) = &self.key_norm {
+            key = norm.gpu(&key)?;
+        }
+        if let Some(rope) = rope {
+            query = rope.gpu(&query, width)?;
+            key = rope.gpu(&key, kv_width)?;
+        }
+        let ranges = mask.ranges(frames);
+        let limit = nncoss_gpu::nn::MAX_ROW;
+        let attended = if ranges.iter().all(|(first, end)| end - first <= limit) {
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            context
+                .attention(
+                    &query, &key, &value, &ranges, heads, kv_heads, head_dim, scale,
+                )
+                .map_err(gpu_error)?
+        } else {
+            // 看到的范围超出内核的共享内存：在 CPU 上算这一步。
+            let download = |array: &DeviceArray| array.download().map_err(gpu_error);
+            let result = attend(
+                &download(&query)?,
+                &download(&key)?,
+                &download(&value)?,
+                &ranges,
+                (heads, kv_heads, head_dim),
+            );
+            context.upload(&result).map_err(gpu_error)?
+        };
+        self.output.gpu(&attended)
+    }
+}
+
+/// 投影（与 QK-norm、RoPE）之后的注意力：query 为 [位置][heads × head_dim]，key、value 为
+/// [位置][kv_heads × head_dim]，返回 [位置][heads × head_dim]。每个 (位置, 头) 独立。
+fn attend(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    ranges: &[(usize, usize)],
+    (heads, kv_heads, head_dim): (usize, usize, usize),
+) -> Vec<f32> {
+    let width = heads * head_dim;
+    let kv_width = kv_heads * head_dim;
+    let group = heads / kv_heads;
+    let frames = ranges.len();
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let mut attended = vec![0.0; frames * width];
+    attended
+        .par_chunks_mut(head_dim)
+        .enumerate()
+        .for_each(|(index, out)| {
+            let (frame, head) = (index / heads, index % heads);
+            let kv_head = head / group;
+            let (first, end) = ranges[frame];
+            let query = &query[frame * width + head * head_dim..][..head_dim];
+            let scores: Vec<f32> = (first..end)
+                .map(|source| {
+                    let key = &key[source * kv_width + kv_head * head_dim..][..head_dim];
+                    query.iter().zip(key).map(|(q, k)| q * k).sum::<f32>() * scale
+                })
+                .collect();
+            let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let weights: Vec<f32> = scores
+                .iter()
+                .map(|score| math::exp(score - maximum))
+                .collect();
+            let total: f32 = weights.iter().sum();
+            out.fill(0.0);
+            for (source, weight) in (first..end).zip(&weights) {
+                let value = &value[source * kv_width + kv_head * head_dim..][..head_dim];
+                let weight = weight / total;
+                for (out, value) in out.iter_mut().zip(value) {
+                    *out += weight * value;
+                }
+            }
+        });
+    attended
 }
 
 #[cfg(test)]

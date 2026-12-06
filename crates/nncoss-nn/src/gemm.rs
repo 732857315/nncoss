@@ -2,9 +2,13 @@
 //! 转置的，于是前向的 X·Wᵀ、反向的 dY·W 与 dYᵀ·X 都是同一个函数。
 //!
 //! 做法与 BLIS 相同：把 A 打包成 6 行一组、B 打包成 16 列一组的面板，6×16 的微内核在 k 方向上
-//! 累加（x86_64 上运行时检测 AVX2 与 FMA，用 12 个 256 位寄存器；其他平台用可自动向量化的
-//! 通用代码）。C 切成若干块分给 rayon 的线程，每块自己打包用到的 A 与 B（多打包的部分相对
-//! 计算量很小），各块互不重叠。
+//! 累加（x86_64 上运行时检测 AVX2，用 12 个 256 位寄存器；其他平台用可自动向量化的通用代码）。
+//! C 切成若干块分给 rayon 的线程，每块自己打包用到的 A 与 B（多打包的部分相对计算量很小），
+//! 各块互不重叠。
+//!
+//! 每个结果的运算顺序与分块、线程数和指令集无关：k 方向每 KC 个一段，段内从 +0 起依次加上
+//! 乘积（先乘后加，不合并成 FMA），段的结果再加到 C 上（不累加时第一段直接写入）。于是 AVX2、
+//! 通用代码、WASM 与 GPU 内核（nncoss-gpu-kernels 的 `nn` 模块）逐位相同。
 
 use rayon::prelude::*;
 
@@ -292,13 +296,11 @@ fn kernel_generic(kc: usize, a: &[f32], b: &[f32], block: &mut [f32; MR * NR]) {
 fn avx2() -> bool {
     use std::sync::OnceLock;
     static DETECTED: OnceLock<bool> = OnceLock::new();
-    *DETECTED.get_or_init(|| {
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-    })
+    *DETECTED.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn kernel_avx2(kc: usize, a: &[f32], b: &[f32], block: &mut [f32; MR * NR]) {
     use std::arch::x86_64::*;
     debug_assert!(a.len() >= kc * MR && b.len() >= kc * NR);
@@ -310,8 +312,8 @@ unsafe fn kernel_avx2(kc: usize, a: &[f32], b: &[f32], block: &mut [f32; MR * NR
             let high = _mm256_loadu_ps(b.add(p * NR + 8));
             for i in 0..MR {
                 let value = _mm256_broadcast_ss(&*a.add(p * MR + i));
-                acc[2 * i] = _mm256_fmadd_ps(value, low, acc[2 * i]);
-                acc[2 * i + 1] = _mm256_fmadd_ps(value, high, acc[2 * i + 1]);
+                acc[2 * i] = _mm256_add_ps(acc[2 * i], _mm256_mul_ps(value, low));
+                acc[2 * i + 1] = _mm256_add_ps(acc[2 * i + 1], _mm256_mul_ps(value, high));
             }
         }
     }

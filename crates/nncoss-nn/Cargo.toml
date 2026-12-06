@@ -15,3 +15,11 @@ nncoss-llm = { path = "../nncoss-llm" }
 rayon = "1"
 serde_json = "1"
 tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }
+
+# GPU（Vulkan）：wasm32 之外的目标，见 build.rs 与 src/device.rs。
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+nncoss-gpu = { path = "../nncoss-gpu" }
+
+# wasm32-unknown-unknown 没有随机数来源，由 src/wasm_random.rs 提供 getrandom 的自定义后端。
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = "0.3"

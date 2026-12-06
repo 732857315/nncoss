@@ -1,0 +1,718 @@
+//! nncoss-nn 各种层的 GPU 内核：矩阵乘（线性层，及隐式 im2col 的一维与二维卷积）、逐行归一化、
+//! 逐元素运算、RoPE、窗口内的多头注意力、深度可分离与单输出的一维卷积、转置卷积的重叠相加。
+//!
+//! 每个内核都照抄 nncoss-nn 在 CPU 上的运算顺序，在除法、开方与乘加都逐位相同的设备上结果与 CPU
+//! 逐位相同：
+//! - 矩阵乘的每个输出：k 方向每 256 个（CPU 的 KC）一段，段内从 +0 起依次加上乘积（先乘后加），
+//!   第一段直接写出（有偏置时加在偏置上），之后的段加到结果上。CPU 的分块与线程数不影响这个顺序。
+//! - `Iterator::sum` 从 −0 起依次相加；`fill(0.0)` 之后的累加从 +0 起。
+//!
+//! 二维的调度：组数超过 65535 时按 [groups_x, ⌈总数 / groups_x⌉] 调度，参数里给出 groups_x。
+
+use crate::gpu::{
+    F32Buffer, SharedF32, U32Buffer, barrier, from_bits, group_id, local_id, sqrt, udiv, urem,
+};
+use crate::math::{clamp, exp, gelu, gelu_tanh, max, silu, sin_squared};
+
+/// −0.0：`Iterator::sum` 的起点。
+#[inline(always)]
+fn negative_zero() -> f32 {
+    from_bits(0x8000_0000)
+}
+
+#[inline(always)]
+fn smaller(left: u32, right: u32) -> u32 {
+    if left < right { left } else { right }
+}
+
+/// 二维调度中这个组的编号。
+#[inline(always)]
+fn flat_group(groups_x: u32) -> u32 {
+    group_id(1) * groups_x + group_id(0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 矩阵乘
+
+/// C 的一块：64 行 × 64 列，每组 256 个线程，每个线程 4 行 × 4 列；k 方向每次 16 个读进共享内存。
+const DEPTH: u32 = 16;
+/// CPU 矩阵乘的 KC。
+const SEGMENT: u32 = 256;
+/// A 的一块：[k][行]；B 的一块：[k][列]。
+type TileA = SharedF32<0, 1024>;
+type TileB = SharedF32<1, 1024>;
+
+/// A 的第 (row, column) 个元素。MODE 0：行主序 x（第 a_offset 行起，每行 k 个）；1：一维卷积的
+/// 隐式 im2col（第 row 个输出时刻，column = 抽头 × inputs + 通道）；2：二维卷积的隐式 im2col
+/// （row = y × 输出宽 + x，column = (i × kw + j) × inputs + 通道）。范围之外为 0。
+#[inline(always)]
+fn load_a<const MODE: u32>(row: u32, column: u32) -> f32 {
+    let (x, params) = (F32Buffer::<0>, U32Buffer::<4>);
+    let (m, k) = (params.get(0), params.get(2));
+    let inside = (row < m) & (column < k);
+    if MODE == 0 {
+        let index = if inside {
+            (params.get(3) + row) * k + column
+        } else {
+            0
+        };
+        let value = x.get(index);
+        if inside { value } else { 0.0 }
+    } else if MODE == 1 {
+        // [frames, inputs, stride, dilation, left]
+        let (frames, inputs) = (params.get(6), params.get(7));
+        let (stride, dilation, left) = (params.get(8), params.get(9), params.get(10));
+        let tap = udiv(column, inputs);
+        let channel = column - tap * inputs;
+        let source = (params.get(3) + row) * stride + tap * dilation;
+        let valid = inside & (source >= left) & (source < left + frames);
+        let index = if valid {
+            (source - left) * inputs + channel
+        } else {
+            0
+        };
+        let value = x.get(index);
+        if valid { value } else { 0.0 }
+    } else {
+        // [height, width, 输出宽, inputs, kw, 步长 y, 步长 x, 填充 y, 填充 x, 膨胀 y, 膨胀 x]
+        let (height, width, out_width) = (params.get(6), params.get(7), params.get(8));
+        let (inputs, kw) = (params.get(9), params.get(10));
+        let (stride_y, stride_x) = (params.get(11), params.get(12));
+        let (pad_y, pad_x) = (params.get(13), params.get(14));
+        let (dilation_y, dilation_x) = (params.get(15), params.get(16));
+        let y = udiv(row, out_width);
+        let x_out = row - y * out_width;
+        let spot = udiv(column, inputs);
+        let channel = column - spot * inputs;
+        let i = udiv(spot, kw);
+        let j = spot - i * kw;
+        let source_y = y * stride_y + i * dilation_y;
+        let source_x = x_out * stride_x + j * dilation_x;
+        let valid = inside
+            & (source_y >= pad_y)
+            & (source_y < pad_y + height)
+            & (source_x >= pad_x)
+            & (source_x < pad_x + width);
+        let index = if valid {
+            ((source_y - pad_y) * width + (source_x - pad_x)) * inputs + channel
+        } else {
+            0
+        };
+        let value = x.get(index);
+        if valid { value } else { 0.0 }
+    }
+}
+
+/// 一段结束时把部分和并入结果：第一段且没有偏置时直接取部分和。
+#[inline(always)]
+fn fold(value: f32, partial: f32, first: bool) -> f32 {
+    if first { partial } else { value + partial }
+}
+
+/// 第 (row, column) 个输出写到 C（每行 n 个，第 c_offset 行起）；超出范围的不写。
+#[inline(always)]
+fn store_c(row: u32, column: u32, value: f32) {
+    let params = U32Buffer::<4>;
+    let (m, n) = (params.get(0), params.get(1));
+    if (row < m) & (column < n) {
+        F32Buffer::<3>.set((params.get(4) + row) * n + column, value);
+    }
+}
+
+/// 偏置的第 column 个（没有偏置或超出范围时为 0，结果不会用到）。
+#[inline(always)]
+fn bias_of(column: u32) -> f32 {
+    let params = U32Buffer::<4>;
+    let (n, has_bias) = (params.get(1), params.get(5));
+    let value = F32Buffer::<2>.get(smaller(column, n - 1));
+    if has_bias != 0 { value } else { 0.0 }
+}
+
+macro_rules! row_of_four {
+    ($a0:ident, $a1:ident, $a2:ident, $a3:ident, $x:expr, $w0:ident, $w1:ident, $w2:ident, $w3:ident) => {
+        let x = $x;
+        $a0 += x * $w0;
+        $a1 += x * $w1;
+        $a2 += x * $w2;
+        $a3 += x * $w3;
+    };
+}
+
+macro_rules! fold_four {
+    ($v0:ident, $v1:ident, $v2:ident, $v3:ident, $a0:ident, $a1:ident, $a2:ident, $a3:ident, $first:ident) => {
+        $v0 = fold($v0, $a0, $first);
+        $v1 = fold($v1, $a1, $first);
+        $v2 = fold($v2, $a2, $first);
+        $v3 = fold($v3, $a3, $first);
+        $a0 = 0.0;
+        $a1 = 0.0;
+        $a2 = 0.0;
+        $a3 = 0.0;
+    };
+}
+
+/// C (m × n) = A (m × k) · Bᵀ（+ 偏置），B 为 [n][k] 行主序（线性层的权重）。
+/// 缓冲区：0 A 的数据（MODE 见 [`load_a`]），1 B，2 偏置，3 C，4 参数
+/// [m, n, k, a_offset, c_offset, 有偏置, 卷积参数……]。组：[⌈n / 64⌉, ⌈m / 64⌉]。
+#[inline(always)]
+fn gemm<const MODE: u32>() {
+    let (weights, params) = (F32Buffer::<1>, U32Buffer::<4>);
+    let (tile_a, tile_b) = (TileA {}, TileB {});
+    let (n, k, has_bias) = (params.get(1), params.get(2), params.get(5));
+    let local = local_id(0);
+    let (first_row, first_column) = (group_id(1) * 64, group_id(0) * 64);
+    let (row, column) = ((local / 16) * 4, (local % 16) * 4);
+    let (b0, b1, b2, b3) = (
+        bias_of(first_column + column),
+        bias_of(first_column + column + 1),
+        bias_of(first_column + column + 2),
+        bias_of(first_column + column + 3),
+    );
+    let (mut v00, mut v01, mut v02, mut v03) = (b0, b1, b2, b3);
+    let (mut v10, mut v11, mut v12, mut v13) = (b0, b1, b2, b3);
+    let (mut v20, mut v21, mut v22, mut v23) = (b0, b1, b2, b3);
+    let (mut v30, mut v31, mut v32, mut v33) = (b0, b1, b2, b3);
+    let (mut a00, mut a01, mut a02, mut a03) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut a10, mut a11, mut a12, mut a13) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut a20, mut a21, mut a22, mut a23) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut a30, mut a31, mut a32, mut a33) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut depth = 0u32;
+    while depth < k {
+        // 每个线程读 A 与 B 各 4 个：第 q 个是块中的第 (local + 256q) / 16 行、第 (…) % 16 个 k。
+        let mut q = 0u32;
+        while q < 4 {
+            let index = local + q * 256;
+            let (line, p) = (index / 16, index % 16);
+            tile_a.set(p * 64 + line, load_a::<MODE>(first_row + line, depth + p));
+            let target = first_column + line;
+            let inside = (target < n) & (depth + p < k);
+            let weight = weights.get(if inside { target * k + depth + p } else { 0 });
+            tile_b.set(p * 64 + line, if inside { weight } else { 0.0 });
+            q += 1;
+        }
+        barrier();
+        let count = smaller(DEPTH, k - depth);
+        let mut p = 0u32;
+        while p < count {
+            let at = p * 64;
+            let (w0, w1, w2, w3) = (
+                tile_b.get(at + column),
+                tile_b.get(at + column + 1),
+                tile_b.get(at + column + 2),
+                tile_b.get(at + column + 3),
+            );
+            row_of_four!(a00, a01, a02, a03, tile_a.get(at + row), w0, w1, w2, w3);
+            row_of_four!(a10, a11, a12, a13, tile_a.get(at + row + 1), w0, w1, w2, w3);
+            row_of_four!(a20, a21, a22, a23, tile_a.get(at + row + 2), w0, w1, w2, w3);
+            row_of_four!(a30, a31, a32, a33, tile_a.get(at + row + 3), w0, w1, w2, w3);
+            p += 1;
+        }
+        barrier();
+        depth += DEPTH;
+        if (depth % SEGMENT == 0) | (depth >= k) {
+            // 刚结束的一段从 depth − 256 之前开始：它是第一段时 depth ≤ 256。
+            let first = (depth <= SEGMENT) & (has_bias == 0);
+            fold_four!(v00, v01, v02, v03, a00, a01, a02, a03, first);
+            fold_four!(v10, v11, v12, v13, a10, a11, a12, a13, first);
+            fold_four!(v20, v21, v22, v23, a20, a21, a22, a23, first);
+            fold_four!(v30, v31, v32, v33, a30, a31, a32, a33, first);
+        }
+    }
+    let (r, c) = (first_row + row, first_column + column);
+    store_c(r, c, v00);
+    store_c(r, c + 1, v01);
+    store_c(r, c + 2, v02);
+    store_c(r, c + 3, v03);
+    store_c(r + 1, c, v10);
+    store_c(r + 1, c + 1, v11);
+    store_c(r + 1, c + 2, v12);
+    store_c(r + 1, c + 3, v13);
+    store_c(r + 2, c, v20);
+    store_c(r + 2, c + 1, v21);
+    store_c(r + 2, c + 2, v22);
+    store_c(r + 2, c + 3, v23);
+    store_c(r + 3, c, v30);
+    store_c(r + 3, c + 1, v31);
+    store_c(r + 3, c + 2, v32);
+    store_c(r + 3, c + 3, v33);
+}
+
+/// 线性层：A 为行主序。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_gemm() {
+    gemm::<0>();
+}
+
+/// 一维卷积：隐式 im2col。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_gemm_conv1d() {
+    gemm::<1>();
+}
+
+/// 二维卷积：隐式 im2col。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_gemm_conv2d() {
+    gemm::<2>();
+}
+
+// ---------------------------------------------------------------------------------------------
+// 逐行归一化
+
+/// 一行（不超过 4096 个）与算出的统计量。
+type Row = SharedF32<0, 4096>;
+type Stats = SharedF32<1, 4>;
+
+/// 每组 64 个线程一行：读进共享内存后由第 0 个线程依次求和（与 CPU 的顺序相同），各线程写出。
+/// KIND 0：LayerNorm（参数 3 的第 0 位为有权重，第 1 位为有偏置）；1：RMSNorm（有权重）。
+/// 缓冲区：0 输入，1 权重，2 偏置，3 输出，4 参数 [rows, width, eps 的位, 标志, groups_x]。
+#[inline(always)]
+fn norm<const KIND: u32>() {
+    let (input, weight, bias, output, params) = (
+        F32Buffer::<0>,
+        F32Buffer::<1>,
+        F32Buffer::<2>,
+        F32Buffer::<3>,
+        U32Buffer::<4>,
+    );
+    let (row_cache, stats) = (Row {}, Stats {});
+    let (rows, width, epsilon) = (params.get(0), params.get(1), from_bits(params.get(2)));
+    let flags = params.get(3);
+    let local = local_id(0);
+    let wanted = flat_group(params.get(4));
+    // 多出的组算最后一行，不写出（屏障前不能提前返回）。
+    let row = smaller(wanted, rows - 1);
+    let base = row * width;
+    let mut c = local;
+    while c < width {
+        row_cache.set(c, input.get(base + c));
+        c += 64;
+    }
+    barrier();
+    if local == 0 {
+        let count = width as f32;
+        if KIND == 0 {
+            let mut sum = negative_zero();
+            let mut i = 0u32;
+            while i < width {
+                sum += row_cache.get(i);
+                i += 1;
+            }
+            let mean = sum / count;
+            let mut squares = negative_zero();
+            let mut i = 0u32;
+            while i < width {
+                let difference = row_cache.get(i) - mean;
+                squares += difference * difference;
+                i += 1;
+            }
+            let variance = squares / count;
+            stats.set(0, mean);
+            stats.set(1, 1.0 / sqrt(variance + epsilon));
+        } else {
+            let mut squares = negative_zero();
+            let mut i = 0u32;
+            while i < width {
+                let value = row_cache.get(i);
+                squares += value * value;
+                i += 1;
+            }
+            let mean = squares / count;
+            stats.set(0, 0.0);
+            stats.set(1, 1.0 / sqrt(mean + epsilon));
+        }
+    }
+    barrier();
+    let (mean, scale) = (stats.get(0), stats.get(1));
+    let (has_weight, has_bias) = (flags & 1 != 0, flags & 2 != 0);
+    let mut c = local;
+    while c < width {
+        let value = row_cache.get(c);
+        let result = if KIND == 0 {
+            let normalized = (value - mean) * scale;
+            // CPU：有权重时 × 权重（再按需 + 偏置）；没有权重时 + 偏置或 + 0.0。
+            if has_weight {
+                let weighted = normalized * weight.get(c);
+                if has_bias {
+                    weighted + bias.get(c)
+                } else {
+                    weighted
+                }
+            } else {
+                let addend = if has_bias { bias.get(c) } else { 0.0 };
+                normalized + addend
+            }
+        } else {
+            weight.get(c) * (value * scale)
+        };
+        if wanted < rows {
+            output.set(base + c, result);
+        }
+        c += 64;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_layer_norm() {
+    norm::<0>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_rms_norm() {
+    norm::<1>();
+}
+
+// ---------------------------------------------------------------------------------------------
+// 逐元素运算
+
+/// 激活函数（nncoss-nn `Activation::apply_one`）：1 ReLU，2 GELU，3 tanh 近似的 GELU，4 SiLU。
+#[inline(always)]
+fn activate<const ACT: u32>(x: f32) -> f32 {
+    if ACT == 1 {
+        max(x, 0.0)
+    } else if ACT == 2 {
+        gelu(x)
+    } else if ACT == 3 {
+        gelu_tanh(x)
+    } else {
+        silu(x)
+    }
+}
+
+/// 每个线程一个元素。OP 0：激活 a；1：激活(a) × b；2：a + b[i % period]；
+/// 3：a + c[i % period] × b（层缩放的残差）；4：Snake，a + c[ch] × sin²(a × b[ch])，ch = i % period；
+/// 5：限制在 [参数 3, 参数 4]（f32 的位）之间。
+/// 缓冲区：0 a，1 b，2 c，3 输出，4 参数 [count, groups_x, period, low, high]。每组 256 个线程。
+#[inline(always)]
+fn elementwise<const OP: u32, const ACT: u32>() {
+    let (a, b, c, output, params) = (
+        F32Buffer::<0>,
+        F32Buffer::<1>,
+        F32Buffer::<2>,
+        F32Buffer::<3>,
+        U32Buffer::<4>,
+    );
+    let (count, period) = (params.get(0), params.get(2));
+    let index = flat_group(params.get(1)) * 256 + local_id(0);
+    if index < count {
+        let x = a.get(index);
+        let result = if OP == 0 {
+            activate::<ACT>(x)
+        } else if OP == 1 {
+            activate::<ACT>(x) * b.get(index)
+        } else if OP == 2 {
+            x + b.get(urem(index, period))
+        } else if OP == 3 {
+            x + c.get(urem(index, period)) * b.get(index)
+        } else if OP == 4 {
+            let channel = urem(index, period);
+            x + c.get(channel) * sin_squared(x * b.get(channel))
+        } else {
+            clamp(x, from_bits(params.get(3)), from_bits(params.get(4)))
+        };
+        output.set(index, result);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_relu() {
+    elementwise::<0, 1>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_gelu() {
+    elementwise::<0, 2>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_gelu_tanh() {
+    elementwise::<0, 3>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_silu() {
+    elementwise::<0, 4>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_gated_relu() {
+    elementwise::<1, 1>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_gated_gelu() {
+    elementwise::<1, 2>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_gated_gelu_tanh() {
+    elementwise::<1, 3>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_gated_silu() {
+    elementwise::<1, 4>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_add() {
+    elementwise::<2, 0>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_add_scaled() {
+    elementwise::<3, 0>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_snake() {
+    elementwise::<4, 0>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_clamp() {
+    elementwise::<5, 0>();
+}
+
+// ---------------------------------------------------------------------------------------------
+// RoPE 与注意力
+
+/// 每个线程旋转一对：第 row 行（位置 row）、第 head 个头的第 i 对。表为 [位置][head_dim / 2] 个
+/// (cos, sin)。MODE（参数 3）0：前一半与后一半配对；1：相邻的两个配对。
+/// 缓冲区：0 输入，1 表，2 输出，3 参数 [rows, width, head_dim, mode, groups_x]。每组 256 个线程。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_rope() {
+    let (input, table, output, params) = (
+        F32Buffer::<0>,
+        F32Buffer::<1>,
+        F32Buffer::<2>,
+        U32Buffer::<3>,
+    );
+    let (rows, width, head_dim, mode) =
+        (params.get(0), params.get(1), params.get(2), params.get(3));
+    let half = head_dim / 2;
+    let pairs = width / 2;
+    let index = flat_group(params.get(4)) * 256 + local_id(0);
+    if index < rows * pairs {
+        let row = udiv(index, pairs);
+        let rest = index - row * pairs;
+        let head = udiv(rest, half);
+        let i = rest - head * half;
+        let start = row * width + head * head_dim;
+        let (first, second) = if mode == 0 {
+            (start + i, start + half + i)
+        } else {
+            (start + 2 * i, start + 2 * i + 1)
+        };
+        let at = (row * half + i) * 2;
+        let (cosine, sine) = (table.get(at), table.get(at + 1));
+        let (x, y) = (input.get(first), input.get(second));
+        output.set(first, x * cosine - y * sine);
+        output.set(second, y * cosine + x * sine);
+    }
+}
+
+/// 一个位置看到的范围最多这么多个位置。
+const MAX_SPAN: u32 = 4096;
+type Scores = SharedF32<0, 4096>;
+
+/// 组 (Q 头, 位置)，64 个线程：nncoss-nn `Attention::forward` 中一个 (位置, 头) 的计算。
+/// 得分 = (Σ q·k) × scale（每个线程算若干个来源），最大值与权重之和由第 0 个线程依次求出，
+/// 输出的每一维从 +0 起依次加上 (权重 / 总和) × v。
+/// 缓冲区：0 q（[位置][heads × head_dim]），1 k，2 v（[位置][kv_heads × head_dim]），
+/// 3 范围（[位置][first, end]，u32），4 输出，5 参数 [heads, kv_heads, head_dim, scale 的位]。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_attention() {
+    let (query, key, value, ranges, output, params) = (
+        F32Buffer::<0>,
+        F32Buffer::<1>,
+        F32Buffer::<2>,
+        U32Buffer::<3>,
+        F32Buffer::<4>,
+        U32Buffer::<5>,
+    );
+    let (scores, stats) = (Scores {}, Stats {});
+    let (heads, kv_heads, head_dim) = (params.get(0), params.get(1), params.get(2));
+    let scale = from_bits(params.get(3));
+    let local = local_id(0);
+    let (head, frame) = (group_id(0), group_id(1));
+    let kv_head = udiv(head, udiv(heads, kv_heads));
+    let (width, kv_width) = (heads * head_dim, kv_heads * head_dim);
+    let first = ranges.get(frame * 2);
+    let span = smaller(ranges.get(frame * 2 + 1) - first, MAX_SPAN);
+    let q_base = frame * width + head * head_dim;
+    let mut s = local;
+    while s < span {
+        let k_base = (first + s) * kv_width + kv_head * head_dim;
+        let mut dot = negative_zero();
+        let mut d = 0u32;
+        while d < head_dim {
+            dot += query.get(q_base + d) * key.get(k_base + d);
+            d += 1;
+        }
+        scores.set(s, dot * scale);
+        s += 64;
+    }
+    barrier();
+    if local == 0 {
+        let mut maximum = from_bits(0xff80_0000);
+        let mut s = 0u32;
+        while s < span {
+            maximum = max(maximum, scores.get(s));
+            s += 1;
+        }
+        stats.set(0, maximum);
+    }
+    barrier();
+    let maximum = stats.get(0);
+    let mut s = local;
+    while s < span {
+        scores.set(s, exp(scores.get(s) - maximum));
+        s += 64;
+    }
+    barrier();
+    if local == 0 {
+        let mut total = negative_zero();
+        let mut s = 0u32;
+        while s < span {
+            total += scores.get(s);
+            s += 1;
+        }
+        stats.set(1, total);
+    }
+    barrier();
+    let total = stats.get(1);
+    let mut d = local;
+    while d < head_dim {
+        let mut sum = 0.0f32;
+        let mut s = 0u32;
+        while s < span {
+            let weight = scores.get(s) / total;
+            sum += weight * value.get((first + s) * kv_width + kv_head * head_dim + d);
+            s += 1;
+        }
+        output.set(q_base + d, sum);
+        d += 64;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 一维卷积的特殊情形与转置卷积
+
+/// 输出只有一个通道的一维卷积（nncoss-nn 不用矩阵乘的情形）：每个线程一个输出时刻，
+/// 结果 = 偏置（或 0），每个落在输入内的抽头加上 Σ 权重 × 输入（从 −0 起依次相加）。
+/// 缓冲区：0 输入 [frames][inputs]，1 权重 [kernel][inputs]，2 偏置，3 输出，
+/// 4 参数 [count, groups_x, frames, inputs, kernel, stride, dilation, left, 有偏置]。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_conv1d_single() {
+    let (input, weight, bias, output, params) = (
+        F32Buffer::<0>,
+        F32Buffer::<1>,
+        F32Buffer::<2>,
+        F32Buffer::<3>,
+        U32Buffer::<4>,
+    );
+    let count = params.get(0);
+    let (frames, inputs, kernel) = (params.get(2), params.get(3), params.get(4));
+    let (stride, dilation, left) = (params.get(5), params.get(6), params.get(7));
+    let time = flat_group(params.get(1)) * 256 + local_id(0);
+    if time < count {
+        let start = bias.get(0);
+        let mut sum = if params.get(8) != 0 { start } else { 0.0 };
+        let mut tap = 0u32;
+        while tap < kernel {
+            let source = time * stride + tap * dilation;
+            let valid = (source >= left) & (source < left + frames);
+            let row = if valid { source - left } else { 0 };
+            let mut part = negative_zero();
+            let mut c = 0u32;
+            while c < inputs {
+                part += weight.get(tap * inputs + c) * input.get(row * inputs + c);
+                c += 1;
+            }
+            sum = if valid { sum + part } else { sum };
+            tap += 1;
+        }
+        output.set(time, sum);
+    }
+}
+
+/// 深度可分离的一维卷积（每个通道单独卷积）：每个线程一个 (时刻, 通道)，从偏置（或 0）起
+/// 依次加上落在输入内的抽头的 权重 × 输入。
+/// 缓冲区：0 输入 [frames][channels]，1 权重 [kernel][channels]，2 偏置，3 输出，
+/// 4 参数 [count, groups_x, frames, channels, kernel, stride, dilation, left, 有偏置]。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_depthwise1d() {
+    let (input, weight, bias, output, params) = (
+        F32Buffer::<0>,
+        F32Buffer::<1>,
+        F32Buffer::<2>,
+        F32Buffer::<3>,
+        U32Buffer::<4>,
+    );
+    let count = params.get(0);
+    let (frames, channels, kernel) = (params.get(2), params.get(3), params.get(4));
+    let (stride, dilation, left) = (params.get(5), params.get(6), params.get(7));
+    let index = flat_group(params.get(1)) * 256 + local_id(0);
+    if index < count {
+        let time = udiv(index, channels);
+        let channel = index - time * channels;
+        let start = bias.get(channel);
+        let mut value = if params.get(8) != 0 { start } else { 0.0 };
+        let mut tap = 0u32;
+        while tap < kernel {
+            let source = time * stride + tap * dilation;
+            let valid = (source >= left) & (source < left + frames);
+            let row = if valid { source - left } else { 0 };
+            let term = weight.get(tap * channels + channel) * input.get(row * channels + channel);
+            value = if valid { value + term } else { value };
+            tap += 1;
+        }
+        output.set(index, value);
+    }
+}
+
+/// 转置卷积的重叠相加：输出的第 n 个时刻（完整输出中的 n + trim）= 偏置（或 0）依次加上
+/// 输入帧 t, t − 1, … 的乘积中对应抽头的一段（与 CPU 的顺序相同）。乘积为
+/// [来源帧][kernel × outputs]，是第 source_first 帧起的一段。每个线程一个 (时刻, 通道)，
+/// 处理第 first 个时刻起的 count 个时刻（乘积分块计算时每块一次）。
+/// 缓冲区：0 乘积，1 偏置，2 输出 [length][outputs]，3 参数
+/// [count × outputs, groups_x, first, outputs, kernel, stride, trim, frames, source_first, 有偏置]。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_overlap_add() {
+    let (products, bias, output, params) = (
+        F32Buffer::<0>,
+        F32Buffer::<1>,
+        F32Buffer::<2>,
+        U32Buffer::<3>,
+    );
+    let total = params.get(0);
+    let (first, outputs, kernel, stride) =
+        (params.get(2), params.get(3), params.get(4), params.get(5));
+    let (trim, frames, source_first) = (params.get(6), params.get(7), params.get(8));
+    let index = flat_group(params.get(1)) * 256 + local_id(0);
+    if index < total {
+        let n = first + udiv(index, outputs);
+        let channel = urem(index, outputs);
+        let position = n + trim;
+        let time = udiv(position, stride);
+        let phase = position - time * stride;
+        let width = kernel * outputs;
+        let start = bias.get(channel);
+        let mut value = if params.get(9) != 0 { start } else { 0.0 };
+        // CPU 依次取 back = 0, 1, …（抽头 phase + back × stride < kernel），跳过来源帧不在输入中的；
+        // 这里直接从第一个来源帧 < frames 的 back 开始，到来源帧 < source_first 之前结束，
+        // 每次都有效（循环里没有分支），相加的顺序相同。
+        let low = if time >= frames { time - frames + 1 } else { 0 };
+        // 主机保证 source_first ≤ 这一块的每个时刻（写成饱和减法时 LLVM 生成 SPIR-V 后端不支持的
+        // usub.sat）。
+        let high = time - source_first;
+        let mut back = low;
+        while (phase + back * stride < kernel) & (back <= high) {
+            let source = time - back;
+            let at = (source - source_first) * width + (phase + back * stride) * outputs + channel;
+            value += products.get(at);
+            back += 1;
+        }
+        output.set(n * outputs + channel, value);
+    }
+}

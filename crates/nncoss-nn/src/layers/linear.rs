@@ -1,12 +1,15 @@
 //! 线性层：out (rows×outputs) = x (rows×inputs) · Wᵀ + b，W 为 PyTorch 的 `[outputs][inputs]`。
 
+use crate::device::{Array, Param};
+#[cfg(nncoss_gpu)]
+use crate::device::{DeviceArray, gpu_error, optional_on};
 use crate::gemm::{Matrix, gemm, gemm_serial};
 use crate::weights::Scope;
 
 #[derive(Debug, Clone)]
 pub struct Linear {
-    weight: Vec<f32>,
-    bias: Option<Vec<f32>>,
+    weight: Param,
+    bias: Option<Param>,
     inputs: usize,
     outputs: usize,
 }
@@ -28,8 +31,8 @@ impl Linear {
             return Err("线性层的偏置长度与输出个数不符".into());
         }
         Ok(Self {
-            weight,
-            bias,
+            weight: weight.into(),
+            bias: bias.map(Param::from),
             inputs,
             outputs,
         })
@@ -105,7 +108,7 @@ impl Linear {
                 *target = source[*index];
             }
         }
-        self.weight = weight;
+        self.weight = weight.into();
         Ok(())
     }
 
@@ -115,6 +118,30 @@ impl Linear {
         let mut out = vec![0.0; rows * self.outputs];
         self.forward_into(x, &mut out, false);
         out
+    }
+
+    /// 同 [`forward`](Self::forward)，在 `x` 所在的设备上计算。
+    pub fn run(&self, x: &Array) -> Result<Array, String> {
+        match x {
+            Array::Host(x) => Ok(Array::Host(self.forward(x))),
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => self.gpu(x).map(Array::Gpu),
+        }
+    }
+
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn gpu(&self, x: &DeviceArray) -> Result<DeviceArray, String> {
+        let context = x.context();
+        let rows = x.len() / self.inputs;
+        context
+            .gemm(
+                x,
+                nncoss_gpu::nn::Input::Rows { offset: 0 },
+                &self.weight.on(context)?,
+                optional_on(self.bias.as_ref(), context)?.as_ref(),
+                (rows, self.outputs, self.inputs),
+            )
+            .map_err(gpu_error)
     }
 
     /// 同 [`forward`](Self::forward)，写入 `out`（rows×outputs）。

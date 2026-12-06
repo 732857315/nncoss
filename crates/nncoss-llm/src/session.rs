@@ -159,6 +159,11 @@ impl Session {
         self.cache.len()
     }
 
+    /// 最多的位置数。
+    pub fn max_context(&self) -> usize {
+        self.max_context
+    }
+
     pub fn reset(&mut self) {
         self.cache.reset();
         self.history.clear();

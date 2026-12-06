@@ -210,3 +210,7 @@ pub const ATTENTION_CHUNK: usize = crate::ops::ATTENTION_CHUNK;
 pub fn exp(value: f32) -> f32 {
     crate::ops::exp(value)
 }
+
+/// RoPE 表用的 f64 数学函数：只用 IEEE 754 的基本运算，原生与 WASM 上的结果逐位相同
+/// （标准库的 exp、sin 等在不同平台上的实现不同）。
+pub use crate::math::{exp as exp64, ln as ln64, pow as pow64, sin_cos as sin_cos64};

@@ -37,6 +37,30 @@ pub(crate) struct Device {
     device: ash::Device,
     queue: vk::Queue,
     family: u32,
+    /// vkQueueSubmit 要求同一个队列的提交互斥（多个线程共用一块 GPU 时）。
+    submit: std::sync::Mutex<()>,
+}
+
+impl Device {
+    /// 提交一个命令缓冲（与其他线程的提交互斥），不等待完成。
+    fn submit(
+        &self,
+        command: vk::CommandBuffer,
+        fence: vk::Fence,
+    ) -> std::result::Result<(), vk::Result> {
+        let commands = [command];
+        let _guard = self
+            .submit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsafe {
+            self.device.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default().command_buffers(&commands)],
+                fence,
+            )
+        }
+    }
 }
 
 impl Drop for Device {
@@ -550,6 +574,7 @@ impl Gpu {
                     device,
                     queue,
                     family,
+                    submit: std::sync::Mutex::new(()),
                 }),
                 name,
                 exact: false,
@@ -806,14 +831,10 @@ impl Gpu {
                 let fence = device
                     .create_fence(&vk::FenceCreateInfo::default(), None)
                     .map_err(|e| error("创建栅栏", e))?;
-                let commands = [command];
                 let started = Instant::now();
-                let submitted = device
-                    .queue_submit(
-                        self.device.queue,
-                        &[vk::SubmitInfo::default().command_buffers(&commands)],
-                        fence,
-                    )
+                let submitted = self
+                    .device
+                    .submit(command, fence)
                     .and_then(|_| device.wait_for_fences(&[fence], true, u64::MAX));
                 let seconds = started.elapsed().as_secs_f64();
                 device.destroy_fence(fence, None);
@@ -989,14 +1010,9 @@ impl Gpu {
             device
                 .reset_fences(&[recording.fence])
                 .map_err(|e| error("重置栅栏", e))?;
-            let commands = [recording.command];
             let started = Instant::now();
-            device
-                .queue_submit(
-                    self.device.queue,
-                    &[vk::SubmitInfo::default().command_buffers(&commands)],
-                    recording.fence,
-                )
+            self.device
+                .submit(recording.command, recording.fence)
                 .and_then(|_| device.wait_for_fences(&[recording.fence], true, u64::MAX))
                 .map_err(|e| error("提交并等待", e))?;
             Ok(started.elapsed().as_secs_f64())

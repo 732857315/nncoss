@@ -25,6 +25,7 @@ mod dense;
 pub mod gpu;
 mod llm;
 pub mod math;
+mod nn;
 mod prefill;
 mod probe;
 mod q4;

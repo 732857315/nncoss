@@ -841,9 +841,11 @@ dependencies = [
  "nncoss-asr",
  "nncoss-chat",
  "nncoss-nn",
+ "nncoss-runtime",
  "nncoss-train",
  "nncoss-tts",
  "nncoss-web",
+ "serde_json",
 ]
 
 [[package]]
@@ -896,10 +898,23 @@ dependencies = [
 name = "nncoss-nn"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
+ "nncoss-gpu",
  "nncoss-llm",
  "rayon",
  "serde_json",
  "tokenizers",
+]
+
+[[package]]
+name = "nncoss-runtime"
+version = "0.1.0"
+dependencies = [
+ "nncoss-asr",
+ "nncoss-llm",
+ "nncoss-nn",
+ "nncoss-tts",
+ "serde_json",
 ]
 
 [[package]]
@@ -921,6 +936,7 @@ dependencies = [
  "nncoss-audio",
  "nncoss-llm",
  "nncoss-nn",
+ "serde_json",
 ]
 
 [[package]]

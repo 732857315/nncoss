@@ -3,14 +3,13 @@
 //! 结构与官方实现相同：残差向量量化还原（1 个语义码本 + 15 个声学码本）→ 因果卷积 →
 //! 8 层滑动窗口（72 帧）Transformer → 2 级 ConvNeXt 上采样（×4）→ 卷积与 4 级 SnakeBeta
 //! 反卷积上采样（×480），每帧 1920 个采样点。各个层都是 nncoss-nn 的通用层，这里只描述
-//! 它们怎样连接。
+//! 它们怎样连接；用各层的 `run` 在数组所在的设备（CPU 或 GPU）上计算。
 
 use nncoss_nn::layers::{
     Activation, Block, BlockConfig, BlockNames, Conv1d, ConvTranspose1d, Embedding, LayerNorm,
     Linear, Mask, NormKind, Padding, RmsNorm, Rope, RopeTable, Snake,
 };
-use nncoss_nn::tensor::{add, add_parallel, add_scaled};
-use nncoss_nn::{Scope, Source};
+use nncoss_nn::{Array, Device, Param, Scope, Source};
 
 use crate::config::CodecConfig;
 
@@ -40,7 +39,7 @@ struct ConvNeXt {
     norm: LayerNorm,
     expand: Linear,
     project: Linear,
-    gamma: Vec<f32>,
+    gamma: Param,
 }
 
 impl ConvNeXt {
@@ -51,19 +50,15 @@ impl ConvNeXt {
             norm: LayerNorm::load(scope, "norm", LAYER_NORM_EPS)?,
             expand: Linear::load(scope, "pwconv1")?,
             project: Linear::load(scope, "pwconv2")?,
-            gamma: scope.tensor("gamma", &[channels])?,
+            gamma: scope.tensor("gamma", &[channels])?.into(),
         })
     }
 
-    fn forward(&self, x: &[f32]) -> Vec<f32> {
-        let mut hidden = self.depthwise.forward(x);
-        self.norm.forward_in_place(&mut hidden);
-        let mut expanded = self.expand.forward(&hidden);
-        Activation::Gelu.apply(&mut expanded);
-        let update = self.project.forward(&expanded);
-        let mut out = x.to_vec();
-        add_scaled(&mut out, &update, &self.gamma);
-        out
+    fn run(&self, x: &Array) -> Result<Array, String> {
+        let hidden = self.norm.run(self.depthwise.run(x)?)?;
+        let expanded = Activation::Gelu.run(self.expand.run(&hidden)?)?;
+        let update = self.project.run(&expanded)?;
+        x.clone().add_scaled(&update, &self.gamma)
     }
 }
 
@@ -102,16 +97,15 @@ impl Transformer {
         })
     }
 
-    fn forward(&self, x: &[f32]) -> Vec<f32> {
-        let mut state = self.input.forward(x);
+    fn run(&self, x: &Array) -> Result<Array, String> {
+        let mut state = self.input.run(x)?;
         let frames = state.len() / self.norm.width();
         let rope = RopeTable::new(frames, self.head_dim, self.theta, Rope::HalfSplit);
         let mask = Mask::SlidingWindow(self.window);
         for block in &self.blocks {
-            block.forward(&mut state, &mask, Some(&rope));
+            state = block.run(state, &mask, Some(&rope))?;
         }
-        self.norm.forward_in_place(&mut state);
-        self.output.forward(&state)
+        self.output.run(&self.norm.run(state)?)
     }
 }
 
@@ -133,11 +127,9 @@ impl ResidualUnit {
         })
     }
 
-    fn forward(&self, x: &[f32]) -> Vec<f32> {
-        let hidden = self.dilated.forward(&self.first.forward(x));
-        let mut out = self.pointwise.forward(&self.second.forward(&hidden));
-        add_parallel(&mut out, x);
-        out
+    fn run(&self, x: &Array) -> Result<Array, String> {
+        let hidden = self.dilated.run(&self.first.run(x)?)?;
+        self.pointwise.run(&self.second.run(&hidden)?)?.add(x)
     }
 }
 
@@ -161,6 +153,7 @@ pub struct SpeechDecoder {
     blocks: Vec<UpsampleBlock>,
     last_snake: Snake,
     last_conv: Conv1d,
+    device: Device,
 }
 
 impl SpeechDecoder {
@@ -228,6 +221,7 @@ impl SpeechDecoder {
             last_snake: Snake::load(&layers, &tail.to_string(), true)?,
             last_conv: causal_conv(&layers, &(tail + 1).to_string(), 1)?,
             config,
+            device: Device::Cpu,
         };
         if decoder_model.last_conv.outputs() != 1 {
             return Err("声码器的最后一层应输出单声道".into());
@@ -237,6 +231,11 @@ impl SpeechDecoder {
 
     pub fn sample_rate(&self) -> u32 {
         self.config.sample_rate
+    }
+
+    /// 在 `device` 上计算（默认 CPU）。权重在第一次用到时上传。
+    pub fn set_device(&mut self, device: Device) {
+        self.device = device;
     }
 
     /// 每帧的采样点数。
@@ -309,24 +308,22 @@ impl SpeechDecoder {
                 table.add_row(*code, target)?;
             }
         }
-        let mut hidden = self.semantic_projection.forward(&semantic);
-        add(&mut hidden, &self.acoustic_projection.forward(&acoustic));
-        let hidden = self.pre_conv.forward(&hidden);
-        let mut hidden = self.transformer.forward(&hidden);
+        let device = &self.device;
+        let semantic = self.semantic_projection.run(&device.array(semantic)?)?;
+        let acoustic = self.acoustic_projection.run(&device.array(acoustic)?)?;
+        let hidden = self.pre_conv.run(&semantic.add(&acoustic)?)?;
+        let mut hidden = self.transformer.run(&hidden)?;
         for (upsample, block) in &self.upsample {
-            hidden = block.forward(&upsample.forward(&hidden));
+            hidden = block.run(&upsample.run(&hidden)?)?;
         }
-        let mut wave = self.first_conv.forward(&hidden);
+        let mut wave = self.first_conv.run(&hidden)?;
         for block in &self.blocks {
-            wave = block.upsample.forward(&block.snake.forward(&wave));
+            wave = block.upsample.run(&block.snake.run(&wave)?)?;
             for unit in &block.units {
-                wave = unit.forward(&wave);
+                wave = unit.run(&wave)?;
             }
         }
-        let mut wave = self.last_conv.forward(&self.last_snake.forward(&wave));
-        for value in &mut wave {
-            *value = value.clamp(-1.0, 1.0);
-        }
-        Ok(wave)
+        let wave = self.last_conv.run(&self.last_snake.run(&wave)?)?;
+        wave.clamp(-1.0, 1.0)?.into_vec()
     }
 }

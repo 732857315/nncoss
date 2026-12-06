@@ -1,4 +1,4 @@
-//! 语音识别（ASR）：在 CPU 上运行 Qwen3-ASR（已验证 0.6B；尺寸都从配置读取）。
+//! 语音识别（ASR）：在 CPU、GPU 或 WASM 上运行 Qwen3-ASR（已验证 0.6B；尺寸都从配置读取）。
 //!
 //! 直接读取 Hugging Face 上的模型目录（config.json、model.safetensors、vocab.json、merges.txt、
 //! preprocessor_config.json），不需要 Python；也可以先用 [`pack`] 生成 nncoss 模型包
@@ -10,26 +10,30 @@
 //!   `<|audio_pad|>` 换成编码器的输出，以嵌入向量输入，贪心解码。
 //!
 //! 输出 `language X<asr_text>文本`，解析成语言与文本；长音频在安静处切块逐块识别。
+//!
+//! 设备（[`AsrModel::on_device`]）只影响在哪里计算：编码器用 nncoss-nn 各层的 `run`，文本
+//! 解码器用 nncoss-nn 的 [`Decoder`] 会话，这里没有针对设备的代码。
 
 pub mod cli;
 mod config;
 pub mod encoder;
+mod task;
 pub mod text;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use nncoss_audio::MelSpectrogram;
-use nncoss_llm::{Model, Session};
+use nncoss_nn::clock::Stopwatch;
 use nncoss_nn::config::{ids_of, usize_of};
 use nncoss_nn::tokenizer::{self, PreTokenizer, Tokenizer};
-use nncoss_nn::{Packed, Source, build_causal_lm};
+use nncoss_nn::{Decoder, DecoderSession, Device, Packed, Source, build_causal_lm};
 
 pub use config::{AsrConfig, EncoderConfig, encoder_positions, normalize_language};
 pub use encoder::AudioEncoder;
 pub use nncoss_llm::WritePrecision;
+pub use task::load_task;
 
 /// 模型包中记录的种类。
 pub const KIND: &str = "asr";
@@ -98,9 +102,10 @@ pub struct AsrModel {
     tokenizer: Tokenizer,
     mel: MelSpectrogram,
     encoder: AudioEncoder,
-    decoder: Arc<Model>,
+    decoder: Decoder,
     eos: Vec<u32>,
     precision: WritePrecision,
+    device: Device,
 }
 
 impl AsrModel {
@@ -147,10 +152,27 @@ impl AsrModel {
             config,
             tokenizer,
             encoder,
-            decoder: Arc::new(decoder),
+            decoder: Decoder::from(decoder),
             eos,
             precision,
+            device: Device::Cpu,
         })
+    }
+
+    /// 在 `device` 上计算（默认 CPU）。文本解码器现在上传，编码器的权重在第一次用到时上传。
+    pub fn on_device(mut self, device: Device) -> Self {
+        self.decoder.prepare(&device);
+        self.device = device;
+        self
+    }
+
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// 文本解码器 GPU 不支持时的原因（这时它在 CPU 上运行）。
+    pub fn gpu_unsupported(&self) -> Option<String> {
+        self.decoder.gpu_unsupported(&self.device)
     }
 
     /// 模型目录或模型包的路径。
@@ -194,7 +216,7 @@ impl AsrModel {
 
     /// 音频编码器的输出（[位置][hidden]）。
     pub fn encode(&self, samples: &[f32]) -> Result<Vec<f32>, String> {
-        self.encoder.forward(&self.features(samples))
+        self.encoder.forward(&self.features(samples), &self.device)
     }
 
     /// 提示的 token：系统提示（上下文）、`positions` 个音频占位符与助手的开头；强制语言时
@@ -239,6 +261,7 @@ impl AsrModel {
                 row.copy_from_slice(rows.next().ok_or("音频编码器的输出少于占位符")?);
             } else {
                 self.decoder
+                    .model()
                     .embedding_into(*token, row)
                     .map_err(|error| error.to_string())?;
             }
@@ -251,8 +274,9 @@ impl AsrModel {
         self.eos.contains(&token)
     }
 
-    pub fn new_session(&self) -> Result<Session, String> {
-        Session::new(self.decoder.clone(), 0).map_err(|error| error.to_string())
+    /// 文本解码器的会话，最多 `max_context` 个位置（0 为模型的上限）。
+    pub fn new_session(&self, max_context: usize) -> Result<DecoderSession, String> {
+        self.decoder.session(&self.device, max_context)
     }
 
     /// 由提示嵌入贪心生成，直到结束符、`max_tokens` 或 `stop`。`on_token` 每得到一个 token
@@ -264,21 +288,26 @@ impl AsrModel {
         stop: &AtomicBool,
         mut on_token: impl FnMut(u32),
     ) -> Result<(Vec<u32>, bool), String> {
-        let error = |error: nncoss_llm::Error| error.to_string();
-        let mut session = self.new_session()?;
-        session.prefill_embeddings(embeddings).map_err(error)?;
+        let positions = embeddings.len() / self.config.text.hidden;
+        let needed = positions
+            .saturating_add(max_tokens)
+            .min(self.decoder.config().max_context);
+        let mut session = self.new_session(needed)?;
+        session.prefill_embeddings(embeddings)?;
         let mut tokens = Vec::new();
         while tokens.len() < max_tokens {
             if stop.load(Ordering::Relaxed) {
                 return Ok((tokens, false));
             }
-            let token = argmax(session.last_logits().map_err(error)?);
+            let token = argmax(session.last_logits()?);
             if self.is_end(token) {
                 return Ok((tokens, false));
             }
             tokens.push(token);
             on_token(token);
-            session.decode(token).map_err(error)?;
+            if tokens.len() < max_tokens {
+                session.decode(token)?;
+            }
         }
         Ok((tokens, true))
     }
@@ -322,13 +351,13 @@ impl AsrModel {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let started = Instant::now();
+            let started = Stopwatch::start();
             let audio = self.encode(&chunk)?;
             let positions = audio.len() / self.config.text.hidden;
             let tokens = self.prompt_tokens(&options.context, positions, language.as_deref())?;
             let embeddings = self.prompt_embeddings(&tokens, &audio)?;
             result.encode_time += started.elapsed();
-            let started = Instant::now();
+            let started = Stopwatch::start();
             let seconds = chunk.len() as f64 / SAMPLE_RATE as f64;
             let budget = options
                 .max_new_tokens

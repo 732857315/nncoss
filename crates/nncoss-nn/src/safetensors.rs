@@ -3,10 +3,10 @@
 //! [`crate::weights::Weights`]；nncoss 模型包中的张量也用同样的表读取（见 [`crate::package`]）。
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::storage::{FileStorage, Storage};
 
 /// 头部 JSON 的长度上限：真实文件只有几十 KB，防止损坏的文件申请过大内存。
 const MAX_HEADER: u64 = 64 << 20;
@@ -54,30 +54,31 @@ pub struct TensorInfo {
     pub bytes: usize,
 }
 
-#[derive(Debug)]
 pub struct SafeTensors {
-    path: PathBuf,
-    file: Mutex<File>,
+    storage: Arc<dyn Storage>,
     tensors: HashMap<String, TensorInfo>,
 }
 
 impl SafeTensors {
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::from_storage(Arc::new(FileStorage::open(path)?))
+    }
+
+    /// 读 `storage` 中的 safetensors（例如 WASM 中由宿主提供字节的文件）。
+    pub fn from_storage(storage: Arc<dyn Storage>) -> Result<Self, String> {
+        let path = storage.name().to_path_buf();
         let fail = |message: String| format!("{}：{message}", path.display());
-        let mut file = File::open(path).map_err(|error| fail(error.to_string()))?;
-        let total = file
-            .metadata()
-            .map_err(|error| fail(error.to_string()))?
-            .len();
+        let total = storage.len();
         let mut length = [0; 8];
-        file.read_exact(&mut length)
+        storage
+            .read_at(0, &mut length)
             .map_err(|error| fail(format!("读取头部长度失败：{error}")))?;
         let length = u64::from_le_bytes(length);
         if length > MAX_HEADER || 8 + length > total {
             return Err(fail("头部长度无效".into()));
         }
-        let mut header = vec![0; length as usize];
-        file.read_exact(&mut header)
+        let header = storage
+            .read_vec(8, length as usize)
             .map_err(|error| fail(format!("读取头部失败：{error}")))?;
         let header: serde_json::Value = serde_json::from_slice(&header)
             .map_err(|error| fail(format!("头部不是 JSON：{error}")))?;
@@ -126,39 +127,27 @@ impl SafeTensors {
                 },
             );
         }
-        Ok(Self {
-            path: path.to_path_buf(),
-            file: Mutex::new(file),
-            tensors,
-        })
+        Ok(Self { storage, tensors })
     }
 
     /// 已知位置的张量表（例如 nncoss 模型包中的一组张量）。
     pub(crate) fn from_table(
-        path: &Path,
+        storage: Arc<dyn Storage>,
         tensors: HashMap<String, TensorInfo>,
-    ) -> Result<Self, String> {
-        let file = File::open(path).map_err(|error| format!("{}：{error}", path.display()))?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            file: Mutex::new(file),
-            tensors,
-        })
+    ) -> Self {
+        Self { storage, tensors }
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        self.storage.name()
     }
 
     /// 张量的原始字节（不转换类型）。
     pub fn raw(&self, name: &str) -> Result<Vec<u8>, String> {
         let info = self.info(name)?;
-        let mut bytes = vec![0; info.bytes];
-        let mut file = self.file.lock().unwrap_or_else(|error| error.into_inner());
-        file.seek(SeekFrom::Start(info.offset))
-            .and_then(|_| file.read_exact(&mut bytes))
-            .map_err(|error| format!("读取张量 {name} 失败：{error}"))?;
-        Ok(bytes)
+        self.storage
+            .read_vec(info.offset, info.bytes)
+            .map_err(|error| format!("读取张量 {name} 失败：{error}"))
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -182,7 +171,7 @@ impl SafeTensors {
     pub fn info(&self, name: &str) -> Result<&TensorInfo, String> {
         self.tensors
             .get(name)
-            .ok_or_else(|| format!("{} 中没有张量 {name}", self.path.display()))
+            .ok_or_else(|| format!("{} 中没有张量 {name}", self.path().display()))
     }
 
     /// 读出整个张量（还原成 f32），并检查形状。
@@ -212,13 +201,8 @@ impl SafeTensors {
             .map_err(|error| format!("读取张量 {name} 失败：{error}"))
     }
 
-    fn read(&self, info: &TensorInfo, start: usize, length: usize) -> std::io::Result<Vec<f32>> {
-        let mut bytes = vec![0; length];
-        {
-            let mut file = self.file.lock().unwrap_or_else(|error| error.into_inner());
-            file.seek(SeekFrom::Start(info.offset + start as u64))?;
-            file.read_exact(&mut bytes)?;
-        }
+    fn read(&self, info: &TensorInfo, start: usize, length: usize) -> Result<Vec<f32>, String> {
+        let bytes = self.storage.read_vec(info.offset + start as u64, length)?;
         let values: Vec<f32> = match info.dtype {
             Dtype::F32 => bytes
                 .chunks_exact(4)
@@ -236,10 +220,7 @@ impl SafeTensors {
                 .collect(),
         };
         if values.iter().any(|value| !value.is_finite()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "包含非有限值",
-            ));
+            return Err("包含非有限值".into());
         }
         Ok(values)
     }

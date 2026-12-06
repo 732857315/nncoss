@@ -10,11 +10,12 @@
 
 use rayon::prelude::*;
 
-use nncoss_nn::Scope;
 use nncoss_nn::layers::{
     Activation, Block, BlockConfig, BlockNames, Conv2d, LayerNorm, Linear, Mask, NormKind,
     sinusoids,
 };
+
+use nncoss_nn::{Array, Device, Scope};
 
 use crate::config::{EncoderConfig, chunk_positions};
 
@@ -88,30 +89,30 @@ impl AudioEncoder {
 
     /// 一块梅尔特征（`frames`×mels，补零后的长度为 `padded`）→ 卷积与投影后的位置（只保留
     /// 有效的部分），已加位置编码。
-    fn embed_chunk(&self, mel: &[f32], frames: usize, padded: usize) -> Vec<f32> {
-        let mels = self.config.mels;
-        let mut x = vec![0.0; padded * mels];
-        x[..frames * mels].copy_from_slice(&mel[..frames * mels]);
+    fn embed_chunk(
+        &self,
+        mel: &[f32],
+        frames: usize,
+        padded: usize,
+        device: &Device,
+    ) -> Result<Array, String> {
+        let (mels, hidden) = (self.config.mels, self.config.hidden);
+        let mut padded_mel = vec![0.0; padded * mels];
+        padded_mel[..frames * mels].copy_from_slice(&mel[..frames * mels]);
+        let mut x = device.array(padded_mel)?;
         let (mut height, mut width) = (padded, mels);
         for conv in &self.convs {
-            let (mut out, h, w) = conv.forward(&x, height, width);
-            Activation::Gelu.apply(&mut out);
-            (x, height, width) = (out, h, w);
+            let (out, h, w) = conv.run(&x, height, width)?;
+            x = Activation::Gelu.run(out)?;
+            (height, width) = (h, w);
         }
-        let mut hidden = self.conv_out.forward(&x);
-        let valid = chunk_positions(frames);
-        hidden.truncate(valid * self.config.hidden);
-        for (row, position) in hidden
-            .chunks_exact_mut(self.config.hidden)
-            .zip(self.positions.chunks_exact(self.config.hidden))
-        {
-            nncoss_nn::tensor::add(row, position);
-        }
-        hidden
+        let valid = chunk_positions(frames) * hidden;
+        let positions = Array::Host(self.positions[..valid].to_vec());
+        self.conv_out.run(&x)?.truncate(valid)?.add(&positions)
     }
 
-    /// 梅尔特征（[帧][mels]）→ 文本解码器的输入嵌入（[位置][output]）。
-    pub fn forward(&self, mel: &[f32]) -> Result<Vec<f32>, String> {
+    /// 梅尔特征（[帧][mels]）→ 文本解码器的输入嵌入（[位置][output]），在 `device` 上计算。
+    pub fn forward(&self, mel: &[f32], device: &Device) -> Result<Vec<f32>, String> {
         let mels = self.config.mels;
         let frames = mel.len() / mels;
         if frames == 0 {
@@ -124,14 +125,16 @@ impl AudioEncoder {
         if chunk_positions(padded) > self.config.max_positions {
             return Err("梅尔块超出位置编码的长度".into());
         }
-        let pieces: Vec<Vec<f32>> = starts
+        let pieces: Vec<Array> = starts
             .par_iter()
             .map(|start| {
                 let length = chunk.min(frames - start);
-                self.embed_chunk(&mel[start * mels..(start + length) * mels], length, padded)
+                let mel = &mel[start * mels..(start + length) * mels];
+                self.embed_chunk(mel, length, padded, device)
             })
-            .collect();
-        let mut state: Vec<f32> = pieces.concat();
+            .collect::<Result<_, _>>()?;
+        let mut state = Array::concat(&pieces)?;
+        drop(pieces);
         let positions = state.len() / self.config.hidden;
         // 注意力窗口：每 n_window_infer 帧（按块的输出长度换算）一个窗口。
         let window = chunk_positions(padded) * (self.config.n_window_infer / chunk);
@@ -141,11 +144,10 @@ impl AudioEncoder {
         }
         let mask = Mask::Blocks(windows);
         for block in &self.blocks {
-            block.forward(&mut state, &mask, None);
+            state = block.run(state, &mask, None)?;
         }
-        self.ln_post.forward_in_place(&mut state);
-        let mut hidden = self.proj1.forward(&state);
-        self.config.activation.apply(&mut hidden);
-        Ok(self.proj2.forward(&hidden))
+        let state = self.ln_post.run(state)?;
+        let hidden = self.config.activation.run(self.proj1.run(&state)?)?;
+        self.proj2.run(&hidden)?.into_vec()
     }
 }

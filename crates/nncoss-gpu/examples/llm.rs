@@ -143,7 +143,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         return Err("设备不支持整数点积".into());
     }
     let started = Instant::now();
-    let gpu_model = GpuModel::new(&gpu, &model)?;
+    let gpu_model = std::sync::Arc::new(GpuModel::new(&gpu, &model)?);
     let upload = started.elapsed().as_secs_f64();
     println!(
         "GPU：{}，与 CPU 逐位相同：{}（NoContraction：{}，修正除法与开方：{}，整数点积：{}）",
@@ -161,7 +161,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     );
     let context = options.prompt.len() + options.decode + 1;
     if options.profile {
-        let mut session = GpuSession::new(&gpu_model, context)?;
+        let mut session = GpuSession::new(gpu_model.clone(), context)?;
         session.prefill(&options.prompt)?;
         let stages = session.profile(20)?;
         let total: f64 = stages.iter().map(|(_, ms)| ms).sum();
@@ -177,7 +177,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         println!("  {:<18} {total:7.3} ms", "合计");
-        let mut session = GpuSession::new(&gpu_model, context)?;
+        let mut session = GpuSession::new(gpu_model.clone(), context)?;
         let batch: Vec<u32> = options
             .prompt
             .iter()
@@ -202,7 +202,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let mut generated: Vec<u32> = Vec::new();
     // 第 0 轮预热（macOS 会给闲置的独立显卡降频），不计入结果。
     for iteration in 0..=options.iterations {
-        let mut session = GpuSession::new(&gpu_model, context)?;
+        let mut session = GpuSession::new(gpu_model.clone(), context)?;
         let mut cpu = if options.compare && iteration == 0 {
             Some(Session::new(model.clone(), context)?)
         } else {

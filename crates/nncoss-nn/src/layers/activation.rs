@@ -3,6 +3,10 @@
 use rayon::prelude::*;
 
 use super::tile_rows;
+use crate::device::{Array, Param};
+#[cfg(nncoss_gpu)]
+use crate::device::{DeviceArray, gpu_error};
+use crate::math;
 use crate::weights::Scope;
 
 const SNAKE_EPS: f32 = 1e-9;
@@ -41,7 +45,7 @@ impl Activation {
             Self::Gelu => gelu(x),
             Self::GeluTanh => {
                 const C: f32 = 0.797_884_6; // √(2/π)
-                0.5 * x * (1.0 + (C * (x + 0.044_715 * x * x * x)).tanh())
+                0.5 * x * (1.0 + math::tanh(C * (x + 0.044_715 * x * x * x)))
             }
             Self::Silu => silu(x),
         }
@@ -53,26 +57,44 @@ impl Activation {
                 .for_each(|value| *value = self.apply_one(*value));
         }
     }
+
+    /// 在 `x` 所在的设备上计算（在主机上时原地）。
+    pub fn run(self, x: Array) -> Result<Array, String> {
+        match x {
+            Array::Host(mut data) => {
+                self.apply(&mut data);
+                Ok(Array::Host(data))
+            }
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => self.gpu(&x).map(Array::Gpu),
+        }
+    }
+
+    /// GPU 内核中的激活（恒等为 None）。
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn kernel(self) -> Option<nncoss_gpu::nn::Activation> {
+        use nncoss_gpu::nn::Activation as Kernel;
+        match self {
+            Self::Identity => None,
+            Self::Relu => Some(Kernel::Relu),
+            Self::Gelu => Some(Kernel::Gelu),
+            Self::GeluTanh => Some(Kernel::GeluTanh),
+            Self::Silu => Some(Kernel::Silu),
+        }
+    }
+
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn gpu(self, x: &DeviceArray) -> Result<DeviceArray, String> {
+        match self.kernel() {
+            None => Ok(x.clone()),
+            Some(kernel) => x.context().activation(x, kernel).map_err(gpu_error),
+        }
+    }
 }
 
-/// x·σ(x)。
+pub use crate::math::{erf, silu};
+
 #[inline(always)]
-pub fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
-}
-
-/// 高斯误差函数（Abramowitz–Stegun 7.1.26，绝对误差小于 1.5e−7），供精确 GELU 使用。
-pub fn erf(x: f32) -> f32 {
-    let value = x.abs() as f64;
-    let t = 1.0 / (1.0 + 0.327_591_1 * value);
-    let polynomial = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    let result = (1.0 - polynomial * (-value * value).exp()) as f32;
-    if x < 0.0 { -result } else { result }
-}
-
 pub fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2))
 }
@@ -104,8 +126,8 @@ pub fn sin_squared(x: f32) -> f32 {
 /// Snake／SnakeBeta：x + sin²(x·α) / β，α、β 逐通道（没有 β 时用 α，即 Snake）。
 #[derive(Debug, Clone)]
 pub struct Snake {
-    alpha: Vec<f32>,
-    inverse_beta: Vec<f32>,
+    alpha: Param,
+    inverse_beta: Param,
 }
 
 impl Snake {
@@ -116,13 +138,14 @@ impl Snake {
         let beta = scope
             .optional(&format!("{name}.beta"), &[alpha.len()])?
             .unwrap_or_else(|| alpha.clone());
-        let scale = |value: &f32| if log_scale { value.exp() } else { *value };
+        let scale = |value: &f32| if log_scale { math::exp(*value) } else { *value };
         Ok(Self {
-            alpha: alpha.iter().map(scale).collect(),
+            alpha: alpha.iter().map(scale).collect::<Vec<f32>>().into(),
             inverse_beta: beta
                 .iter()
                 .map(|value| 1.0 / (scale(value) + SNAKE_EPS))
-                .collect(),
+                .collect::<Vec<f32>>()
+                .into(),
         })
     }
 
@@ -141,14 +164,29 @@ impl Snake {
                     for (((out, x), alpha), inverse_beta) in out
                         .iter_mut()
                         .zip(x)
-                        .zip(&self.alpha)
-                        .zip(&self.inverse_beta)
+                        .zip(self.alpha.iter())
+                        .zip(self.inverse_beta.iter())
                     {
                         *out = x + inverse_beta * sin_squared(x * alpha);
                     }
                 }
             });
         out
+    }
+
+    /// 同 [`forward`](Self::forward)，在 `x` 所在的设备上计算。
+    pub fn run(&self, x: &Array) -> Result<Array, String> {
+        match x {
+            Array::Host(x) => Ok(Array::Host(self.forward(x))),
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => {
+                let context = x.context();
+                context
+                    .snake(x, &self.alpha.on(context)?, &self.inverse_beta.on(context)?)
+                    .map(Array::Gpu)
+                    .map_err(gpu_error)
+            }
+        }
     }
 }
 

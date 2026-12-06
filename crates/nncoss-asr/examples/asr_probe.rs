@@ -108,21 +108,19 @@ fn run() -> Result<(), String> {
     let prompt = model.prompt_tokens(&args.context, positions, language.as_deref())?;
     let embeddings = model.prompt_embeddings(&prompt, &audio)?;
 
-    let mut session = model.new_session()?;
-    session
-        .prefill_embeddings(&embeddings)
-        .map_err(|error| error.to_string())?;
+    let mut session = model.new_session(0)?;
+    session.prefill_embeddings(&embeddings)?;
     let mut logits = Vec::new();
     let mut tokens = Vec::new();
     let vocab = loop {
-        let last = session.last_logits().map_err(|error| error.to_string())?;
+        let last = session.last_logits()?;
         logits.extend_from_slice(last);
         let token = argmax(last);
         if model.is_end(token) || tokens.len() == args.max_tokens {
             break last.len();
         }
         tokens.push(token);
-        session.decode(token).map_err(|error| error.to_string())?;
+        session.decode(token)?;
     };
     // 与 transcribe 走同一条路径，确认两边一致。
     let stop = AtomicBool::new(false);

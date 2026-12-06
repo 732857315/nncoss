@@ -53,6 +53,11 @@ KERNELS = [
     ("quantize_rows_q4", 64), ("embed_q4", 256), ("gemm_q4", 64), ("gemm_q4_add", 64),
     ("gemm_q4_swiglu", 64), ("gemm_q4_dot", 64), ("gemm_q4_add_dot", 64),
     ("gemm_q4_swiglu_dot", 64),
+    ("nn_gemm", 256), ("nn_gemm_conv1d", 256), ("nn_gemm_conv2d", 256), ("nn_layer_norm", 64),
+    ("nn_rms_norm", 64), ("nn_relu", 256), ("nn_gelu", 256), ("nn_gelu_tanh", 256), ("nn_silu", 256),
+    ("nn_gated_relu", 256), ("nn_gated_gelu", 256), ("nn_gated_gelu_tanh", 256), ("nn_gated_silu", 256),
+    ("nn_add", 256), ("nn_add_scaled", 256), ("nn_snake", 256), ("nn_clamp", 256), ("nn_rope", 256),
+    ("nn_attention", 64), ("nn_conv1d_single", 256), ("nn_depthwise1d", 256), ("nn_overlap_add", 256),
 ]
 MANIFEST = OUTPUT / "manifest.json"
 # 决定 SPIR-V 内容的源码。

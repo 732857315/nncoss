@@ -6,6 +6,8 @@ mod attention;
 mod block;
 mod conv;
 mod embedding;
+#[cfg(all(test, nncoss_gpu))]
+mod gpu_tests;
 mod linear;
 mod mlp;
 mod norm;

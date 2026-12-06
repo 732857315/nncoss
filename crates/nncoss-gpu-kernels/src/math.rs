@@ -114,3 +114,74 @@ fn clamp_shift(shift: i32) -> u32 {
         shift as u32
     }
 }
+
+/// nncoss-nn `math::erf`（Abramowitz–Stegun 7.1.26，f32 计算）。
+#[inline(always)]
+#[allow(clippy::excessive_precision)]
+pub fn erf(x: f32) -> f32 {
+    let value = abs(x);
+    let t = 1.0 / (1.0 + 0.327_591_1 * value);
+    let polynomial = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    let result = 1.0 - polynomial * exp(-value * value);
+    with_sign_of(x, result)
+}
+
+/// nncoss-nn `math::tanh`。
+#[inline(always)]
+pub fn tanh(x: f32) -> f32 {
+    let e = exp(-2.0 * abs(x));
+    let result = (1.0 - e) / (1.0 + e);
+    with_sign_of(x, result)
+}
+
+/// 把 x 的符号位加到 value（≥ 0）上：nncoss-nn 的 erf 与 tanh 按 x 的符号位取负。
+/// 用 `if x < 0.0 { -value } else { value }` 时 LLVM 23 的 SPIR-V 后端在 select(条件, fneg, 原值)
+/// 上崩溃，这里只用整数运算。
+#[inline(always)]
+fn with_sign_of(x: f32, value: f32) -> f32 {
+    from_bits(to_bits(value) ^ (to_bits(x) & 0x8000_0000))
+}
+
+/// nncoss-nn 的精确 GELU：x·Φ(x)。
+#[inline(always)]
+pub fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + erf(x * core::f32::consts::FRAC_1_SQRT_2))
+}
+
+/// nncoss-nn 的 tanh 近似 GELU。
+#[inline(always)]
+pub fn gelu_tanh(x: f32) -> f32 {
+    const C: f32 = 0.797_884_6; // √(2/π)
+    0.5 * x * (1.0 + tanh(C * (x + 0.044_715 * x * x * x)))
+}
+
+/// nncoss-nn `layers::sin_squared`：按 π 的整数倍归约后用泰勒多项式。
+#[inline(always)]
+pub fn sin_squared(x: f32) -> f32 {
+    const ROUND: f32 = 12_582_912.0;
+    const INVERSE_PI: f32 = core::f32::consts::FRAC_1_PI;
+    const PI_A: f32 = 3.140_625;
+    const PI_B: f32 = 9.670_257_6e-4;
+    const PI_C: f32 = 6.278_329_5e-7;
+    let k = (x * INVERSE_PI + ROUND) - ROUND;
+    let r = ((x - k * PI_A) - k * PI_B) - k * PI_C;
+    let r2 = r * r;
+    let s = r
+        * (1.0
+            + r2 * (-1.0 / 6.0
+                + r2 * (1.0 / 120.0
+                    + r2 * (-1.0 / 5040.0
+                        + r2 * (1.0 / 362_880.0
+                            + r2 * (-1.0 / 39_916_800.0 + r2 * (1.0 / 6_227_020_800.0)))))));
+    s * s
+}
+
+/// `f32::clamp`（NaN 保持 NaN）。
+#[inline(always)]
+pub fn clamp(value: f32, low: f32, high: f32) -> f32 {
+    let lowered = if value < low { low } else { value };
+    if lowered > high { high } else { lowered }
+}

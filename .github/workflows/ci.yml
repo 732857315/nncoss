@@ -35,9 +35,11 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all --check
       - name: Run Clippy
-        run: cargo clippy -p nncoss-llm -p nncoss-web -p nncoss-knowledge -p nncoss-edit -p nncoss-chat -p nncoss-cli -p nncoss-nn -p nncoss-audio -p nncoss-train -p nncoss-tts -p nncoss-asr --all-targets -- -D warnings
+        run: cargo clippy -p nncoss-llm -p nncoss-web -p nncoss-knowledge -p nncoss-edit -p nncoss-chat -p nncoss-cli -p nncoss-nn -p nncoss-audio -p nncoss-train -p nncoss-tts -p nncoss-asr -p nncoss-runtime --all-targets -- -D warnings
+      - name: Run Clippy on WASM layers
+        run: cargo clippy -p nncoss-nn --target wasm32-unknown-unknown -- -D warnings
       - name: Test native runtime
-        run: cargo test -p nncoss-llm && cargo test -p nncoss-llm --release && cargo test -p nncoss-web && cargo test -p nncoss-knowledge && cargo test -p nncoss-edit && cargo test -p nncoss-chat && cargo test -p nncoss-cli && cargo test -p nncoss-nn && cargo test -p nncoss-audio && cargo test -p nncoss-train && cargo test -p nncoss-tts && cargo test -p nncoss-asr
+        run: cargo test -p nncoss-llm && cargo test -p nncoss-llm --release && cargo test -p nncoss-web && cargo test -p nncoss-knowledge && cargo test -p nncoss-edit && cargo test -p nncoss-chat && cargo test -p nncoss-cli && cargo test -p nncoss-nn && cargo test -p nncoss-audio && cargo test -p nncoss-train && cargo test -p nncoss-tts && cargo test -p nncoss-asr && cargo test -p nncoss-runtime
       - name: Test model exporter validation
         run: python3 -m unittest discover -s tools -p "test_*.py"
       - name: Build native runtime
@@ -45,18 +47,20 @@ jobs:
       - name: Check local Web UI
         run: python3 tools/check_web_ui.py
       - name: Build WASM runtime
-        run: cargo build -p nncoss-llm --release --target wasm32-unknown-unknown
+        run: cargo build -p nncoss-llm --release --target wasm32-unknown-unknown && cargo build -p nncoss-runtime --release --target wasm32-unknown-unknown
       - name: Install WASM validation runtime
         run: python3 -m pip install wasmtime==50.0.1
       - name: Compare native and WASM inference
         run: python3 tools/check_wasm_llm.py
       - name: Compare native and WASM against PyTorch goldens
         run: python3 tools/check_golden_llm.py
+      - name: Compare unified runtime on native and WASM
+        run: cargo build -p nncoss-cli && python3 tools/check_wasm_models.py --tiny --nncoss target/debug/nncoss
 
   gpu-acceptance:
     name: gpu-acceptance
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,4 +88,4 @@ jobs:
           # lavapipe 在调用线程上用 LLVM 编译着色器，测试线程默认 2 MiB 的栈不够。
           RUST_MIN_STACK: "33554432"
         # 逐个运行：lavapipe 在并行的测试线程中偶尔崩溃（SIGSEGV）。
-        run: cargo test -p nncoss-gpu --release -- --nocapture --test-threads=1 && cargo test -p nncoss-chat --release --lib gpu -- --nocapture --test-threads=1
+        run: cargo test -p nncoss-gpu --release -- --nocapture --test-threads=1 && cargo test -p nncoss-chat --release --lib gpu -- --nocapture --test-threads=1 && cargo test -p nncoss-nn --release --lib gpu_tests -- --nocapture --test-threads=1

@@ -7,7 +7,7 @@ const HALF_PI_LOW: f64 = f64::from_bits(0x3dd0_b461_1a62_6331);
 const TWO_OVER_PI: f64 = std::f64::consts::FRAC_2_PI;
 const MAX_ANGLE: f64 = 1.0e6;
 
-pub(crate) fn exp(value: f64) -> f64 {
+pub fn exp(value: f64) -> f64 {
     if !value.is_finite() {
         return f64::NAN;
     }
@@ -27,7 +27,7 @@ pub(crate) fn exp(value: f64) -> f64 {
     series * power
 }
 
-pub(crate) fn ln(value: f64) -> f64 {
+pub fn ln(value: f64) -> f64 {
     if !value.is_finite() || value <= 0.0 || !value.is_normal() {
         return f64::NAN;
     }
@@ -48,11 +48,11 @@ pub(crate) fn ln(value: f64) -> f64 {
     exponent * LN2_HIGH + (2.0 * ratio * series + exponent * LN2_LOW)
 }
 
-pub(crate) fn pow(base: f64, power: f64) -> f64 {
+pub fn pow(base: f64, power: f64) -> f64 {
     exp(power * ln(base))
 }
 
-pub(crate) fn sin_cos(value: f64) -> (f64, f64) {
+pub fn sin_cos(value: f64) -> (f64, f64) {
     if !value.is_finite() || value.abs() > MAX_ANGLE {
         return (f64::NAN, f64::NAN);
     }

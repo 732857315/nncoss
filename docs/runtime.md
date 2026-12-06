@@ -1,0 +1,77 @@
+# 统一运行接口（nncoss-runtime）
+
+每种模型（对话 llm、语音识别 asr、语音合成 tts……）都在自己的 crate 里实现同一个接口 `Task`，`nncoss-runtime` 只有一张“种类 → 加载函数”的注册表。加载后的模型都用同样的方式调用：请求是 JSON 加上可选的输入字节，结果是 JSON 加上可选的输出字节。同一份代码有三种入口：
+
+| 入口 | 适用 | 模型包从哪里读 |
+|------|------|----------------|
+| 命令 `nncoss run` | 命令行、脚本 | 文件路径 |
+| 原生动态库的 C ABI（`libnncoss_runtime.dylib`／`.so`／`.dll`） | 任意语言的原生程序 | 路径，或宿主提供的读取回调 |
+| WASM 模块 `nncoss_runtime.wasm`（`wasm32-unknown-unknown`） | 任意 WASM 宿主 | 宿主实现的导入函数 `nncoss_host.read`，按位置提供字节 |
+
+新的模型 crate 实现 `Task`，在 `crates/nncoss-runtime/src/lib.rs` 的 `MODELS` 里加一行，就在这三种入口上都可用，不需要另写绑定。
+
+设备也不需要每个模型分别处理：模型的前向用 nncoss-nn 的 `Array` 与各层的 `run` 写一次，解码器用 nncoss-nn 的 `Decoder` 会话，加载选项 `device`（`cpu` 或 `gpu`）决定在哪里计算。原生入口可以选 GPU，WASM 模块只有 CPU。各层与解码器在 GPU 上的实现见 [GPU](gpu.md#各种层与所有模型)。
+
+## 构建
+
+```sh
+cargo build --release -p nncoss-cli                                          # nncoss run
+cargo build --release -p nncoss-runtime                                      # 原生动态库
+rustup target add wasm32-unknown-unknown
+cargo build --release -p nncoss-runtime --target wasm32-unknown-unknown      # WASM 模块
+```
+
+WASM 模块约 3.5 MB，唯一的导入是 `nncoss_host.read`，不依赖 JavaScript 或 WASI。`wasm32-unknown-unknown` 没有随机数来源，分词器（tokenizers 经 ahash）只用随机数给散列表选种子，`.cargo/config.toml` 为这个目标设置了 `getrandom_backend="custom"`，由 `crates/nncoss-nn/src/wasm_random.rs` 提供确定的伪随机字节；分词结果与原生相同。WASM 中没有时钟，结果里的用时都是 0，由宿主自己计时。
+
+## 命令行
+
+```sh
+nncoss run --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss '{"prompt": "The capital of France is", "max_tokens": 8}'
+nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --input 录音.wav
+nncoss run --model model/Qwen3-TTS-12Hz-0.6B-CustomVoice-int8.nncoss --out 你好.wav '{"text": "你好"}'
+nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --info      # 请求的字段、输入与输出
+nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --device gpu --input 录音.wav
+```
+
+结果的 JSON 写到标准输出，结果的字节（例如 WAV）写进 `--out`。Hugging Face 目录没有记录模型的种类，要加 `--kind llm|asr|tts`；`--precision int8|f32` 是由目录加载时解码器的精度；`--device cpu|gpu` 选择设备（默认 cpu，GPU 经 Vulkan，macOS 上需要 MoltenVK 的环境变量，见 [GPU](gpu.md#用法)）。`--info` 中的 `device` 是实际的设备，`gpu_unsupported` 不为空时解码器超出 GPU 内核的支持范围，在 CPU 上运行。
+
+## 请求与结果
+
+| 种类 | 请求的字段 | 输入字节 | 结果 |
+|------|------------|----------|------|
+| llm | `prompt`（文本，或 `tokens`）、`max_tokens`（默认 64）、`temperature`（默认 0，贪心）、`top_k`、`top_p`、`seed`、`stop`（遇到结束符停止，默认 true） | 不用 | `text`、`tokens`、`prompt_tokens`、`finish`（eos 或 length） |
+| asr | `language`（默认由模型判断）、`context`、`max_new_tokens`、`chunk_seconds` | WAV（任意采样率与声道） | `language`、`text`、`raw`、`tokens`、`audio_seconds`、`truncated` |
+| tts | `text`（必填）、`speaker`（默认 vivian）、`language`（默认 auto）、`seed`、`temperature`、`top_k`、`top_p`、`greedy`、`max_frames`、`format`（wav 或 f32）、`codes` | 不用 | 字节为 WAV（16 位 PCM）或小端 f32 采样；JSON 有 `sample_rate`、`frames`、`seconds`、`truncated`，`codes` 为 true 时附上每句的码 |
+
+字段写错或多出未知的字段时报错，不会悄悄忽略。`--info`（C ABI 为 `nncoss_runtime_model_info`）返回同样内容的说明。对话模型的 `prompt` 原样续写，对话需要自己套上模型的模板。
+
+## C ABI
+
+原生动态库与 WASM 模块导出同样的函数（接口版本 `nncoss_runtime_abi_version()` = 1）：
+
+| 函数 | 用途 |
+|------|------|
+| `nncoss_runtime_abi_version` / `nncoss_runtime_last_error` / `nncoss_runtime_kinds` | 接口版本、当前线程最近的错误（以 NUL 结尾的 UTF-8）、已注册的种类（JSON 数组） |
+| `nncoss_runtime_alloc` / `nncoss_runtime_free` | 申请与释放供宿主写入参数的内存（WASM 宿主用它在模块内存中放 JSON、输入与名字） |
+| `nncoss_runtime_open_path` | 原生：由路径加载（模型包，或 Hugging Face 目录加 `kind`） |
+| `nncoss_runtime_open_reader` | 原生：由读取回调 `read(context, offset, buffer, length) -> i32` 加载，回调在模型关闭前都可能被调用，可能来自多个线程 |
+| `nncoss_runtime_open_host` | WASM：由导入函数 `nncoss_host.read(file: i32, offset: i64, buffer: i32, length: i32) -> i32` 加载，`file` 是宿主自己的文件编号 |
+| `nncoss_runtime_open_memory` | 整个包放在内存里（复制一份，只适合小模型） |
+| `nncoss_runtime_model_info` / `nncoss_runtime_model_info_length` | 模型的说明（JSON），关闭模型前有效 |
+| `nncoss_runtime_run` | 处理一次请求：请求 JSON 与输入字节（都可以为空），失败返回空指针 |
+| `nncoss_runtime_result_json` / `_json_length` / `_bytes` / `_bytes_length` / `nncoss_runtime_result_free` | 读取与释放结果 |
+| `nncoss_runtime_close` | 关闭模型 |
+
+打开函数的加载选项是 JSON 对象（可以为空）：`kind`、`precision`、`device`（`cpu` 或 `gpu`，WASM 中只有 `cpu`）。读取函数读满返回 0，否则返回非 0，加载或运行随之失败并给出错误。宿主传入的字节只在调用期间读取。WASM 中模型包不放进模块内存：解码器分块读入，嵌入表等按行读取，读到的字节直接写进模块内存中的目标位置。
+
+## 对拍
+
+`tools/check_wasm_models.py` 用 wasmtime 运行 WASM 模块、实现 `nncoss_host.read`，与原生的 `nncoss run` 跑同一个模型包、同一个请求：对话模型比较生成的 token，语音识别比较语言与文本，语音合成比较每句的码与波形（最大逐点差不超过 1e-3，实际逐位相同）。加上 `--gpu` 时原生再以 `--device gpu` 运行一次，用同样的方法与原生 CPU 比较。
+
+```sh
+python3 tools/check_wasm_models.py --tiny          # 随机权重的小 Qwen3（f32 与 INT8），CI 用
+python3 tools/check_wasm_models.py                 # model/ 下的对话、语音合成与语音识别模型包
+python3 tools/check_wasm_models.py --gpu           # 同上，另外比较原生 GPU 与原生 CPU
+```
+
+不给模型时按顺序对拍 `model/` 下的 Qwen3-0.6B Q4、Qwen3-TTS INT8 与 Qwen3-ASR INT8；语音识别的输入是语音合成在原生上合成的语音，不需要另外的音频文件。2026-12-06 在 i7-9750H 与 Radeon Pro 555X 上，三个模型在 WASM、原生 CPU 与原生 GPU 上的结果都相同，详见 [基准](benchmarks.md#统一接口的-wasm-与原生对拍)。

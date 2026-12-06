@@ -5,6 +5,8 @@
 
 use rayon::prelude::*;
 
+use nncoss_nn::math::sin64;
+
 /// sinc 在每侧保留的过零点个数（以较低的采样率计）。
 const ZERO_CROSSINGS: usize = 24;
 /// Kaiser 窗的 β（旁瓣约 −90 dB）。
@@ -60,7 +62,7 @@ impl Filter {
         }
         let window = bessel_i0(KAISER_BETA * (1.0 - ratio * ratio).sqrt()) / self.normalizer;
         let x = std::f64::consts::PI * self.cutoff * offset;
-        let sinc = if x.abs() < 1e-12 { 1.0 } else { x.sin() / x };
+        let sinc = if x.abs() < 1e-12 { 1.0 } else { sin64(x) / x };
         self.cutoff * sinc * window
     }
 

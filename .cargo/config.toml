@@ -6,3 +6,8 @@
 # 只影响 x86-64 目标；WASM 与 ARM 不受影响。环境变量 RUSTFLAGS 会覆盖这里的设置。
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "llvm-args=-align-loops=32"]
+
+# wasm32-unknown-unknown 没有随机数来源：getrandom（分词器经 ahash 用它给散列表选种子）改用
+# nncoss-nn 提供的自定义后端（crates/nncoss-nn/src/wasm_random.rs）。
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", 'getrandom_backend="custom"']

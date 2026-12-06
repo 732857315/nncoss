@@ -8,6 +8,7 @@ use nncoss_llm::WritePrecision;
 
 use crate::config::Value;
 use crate::package::{self, Package, Recorder};
+use crate::storage::Storage;
 use crate::weights::{Link, Weights};
 
 #[derive(Clone)]
@@ -55,6 +56,18 @@ impl Source {
         Ok(Self {
             inner: Arc::new(inner),
         })
+    }
+
+    /// 存放在 `storage` 中的模型包：WASM 中由宿主按位置提供字节，原生平台上也可以是内存中的包。
+    pub fn from_storage(storage: Arc<dyn Storage>) -> Result<Self, String> {
+        Ok(Self {
+            inner: Arc::new(Inner::Package(Arc::new(Package::from_storage(storage)?))),
+        })
+    }
+
+    /// 模型的种类：模型包清单中的 kind；Hugging Face 目录没有记录，为 None。
+    pub fn kind(&self) -> Option<&str> {
+        self.package().map(Package::kind)
     }
 
     pub(crate) fn recording(root: &Path, recorder: Arc<Recorder>) -> Self {

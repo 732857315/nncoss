@@ -121,6 +121,9 @@ fn value_builtin(name: &str) -> Option<(&'static str, &'static str)> {
             "declare float @llvm.roundeven.f32(float)",
         ),
         "nncoss_gpu_f32_to_i32" => ("{r} = fptosi float {0} to i32", ""),
+        // 除数在运行时才知道的整数除法与取余：rustc 会加上除数为零时 panic 的检查，内核里没有 panic。
+        "nncoss_gpu_udiv" => ("{r} = udiv i32 {0}, {1}", ""),
+        "nncoss_gpu_urem" => ("{r} = urem i32 {0}, {1}", ""),
         "nncoss_gpu_bits_to_f32" => ("{r} = bitcast i32 {0} to float", ""),
         "nncoss_gpu_f32_to_bits" => ("{r} = bitcast float {0} to i32", ""),
         "nncoss_gpu_unpack_half" => (

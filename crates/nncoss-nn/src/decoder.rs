@@ -173,13 +173,20 @@ pub fn build_decoder(scope: &Scope, spec: DecoderSpec) -> Result<Model, String> 
     let embedding = match spec.embedding {
         Embedding::Values(values) => values,
         Embedding::Tensors(table, names) => {
-            let mut values = Vec::new();
+            let mut values: Vec<f32> = Vec::new();
             for name in &names {
                 let tensor = table.load(name)?;
                 if tensor.shape.len() != 2 || tensor.shape[1] != shape.hidden {
                     return Err(format!("{} 不是宽度为 hidden 的二维表", table.name(name)));
                 }
-                values.extend(tensor.data);
+                if values.is_empty() {
+                    // 第一张表直接用它的存储，不复制：词嵌入通常只有一张，而且很大（Qwen3 约
+                    // 600 MB），复制会让两份同时占内存。其余的表一次留够位置再接在后面。
+                    values = tensor.data;
+                    values.reserve_exact((spec.vocab * shape.hidden).saturating_sub(values.len()));
+                } else {
+                    values.extend_from_slice(&tensor.data);
+                }
             }
             values
         }
@@ -351,5 +358,47 @@ mod tests {
         let shape = DecoderShape::from_hf(&value).unwrap();
         assert_eq!((shape.kv_heads, shape.head_dim), (4, 16));
         assert_eq!(shape.rope_theta, 1e6);
+    }
+
+    #[test]
+    fn embedding_tables_read_from_tensors_match_given_values() {
+        use std::sync::Arc;
+
+        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp"))
+            .join(format!("nncoss-nn-embedding-{}", std::process::id()));
+        crate::package::tests::model_directory(&dir);
+        let source = crate::Source::open(&dir).unwrap();
+        let shape = DecoderShape::from_hf(&source.json("config.json").unwrap()).unwrap();
+        let weights = source.weights("model.safetensors").unwrap();
+        let (layers, root) = (weights.scope("model"), weights.scope(""));
+        let logits = |vocab: usize, embedding: Embedding| {
+            let spec = DecoderSpec {
+                shape: &shape,
+                vocab,
+                max_context: 16,
+                embedding,
+                head: Head::Tied,
+                precision: WritePrecision::F32,
+            };
+            let model = Arc::new(build_decoder(&layers, spec).unwrap());
+            let mut session = nncoss_llm::Session::new(model, 0).unwrap();
+            session.prefill(&[1, 5, vocab as u32 - 1, 2]).unwrap();
+            session.last_logits().unwrap().to_vec()
+        };
+        let first = root.tensor("model.embed_tokens.weight", &[16, 8]).unwrap();
+        let second = root.tensor("lm_head.weight", &[16, 8]).unwrap();
+        // 一张表：直接用读出的存储。
+        let names = vec!["model.embed_tokens.weight".to_string()];
+        assert_eq!(
+            logits(16, Embedding::Tensors(root.clone(), names)),
+            logits(16, Embedding::Values(first.clone()))
+        );
+        // 两张表按行依次拼接。
+        let names = vec!["model.embed_tokens.weight".into(), "lm_head.weight".into()];
+        assert_eq!(
+            logits(32, Embedding::Tensors(root.clone(), names)),
+            logits(32, Embedding::Values([first, second].concat()))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -30,7 +30,7 @@
   - safetensors 的 f32、f16 与 bf16 读取，分片索引与前缀的名字解析（拒绝指向别的目录的分片）；
   - 一维卷积（步长、膨胀、两侧与因果填充、深度可分离与分组）、跨块边界的一维转置卷积（各种裁剪）与二维卷积（含交换空间轴）与按定义逐项求和一致；
   - 线性层与输入重排、LayerNorm／RMSNorm、各种激活、SnakeBeta 用的 sin² 与 GELU 用的 erf 近似、嵌入与码本、注意力的四种掩码与两种 RoPE 配对、正弦位置编码、维度重排、HF 配置的读取；
-  - 统一任务接口的请求字段检查、加载选项（含 `device`）的解析与按位置读取的存储；GPU 上各种层的对拍（`gpu_tests`）在没有设置 `NNCOSS_GPU_REQUIRED` 时跳过，在 `gpu-acceptance` 中运行；
+  - 统一任务接口的请求字段检查、加载选项（含 `device`）的解析与按位置读取的存储；GPU 上各种层的对拍（`gpu_tests`）与 GPU 会话的复用在没有设置 `NNCOSS_GPU_REQUIRED` 时跳过，在 `gpu-acceptance` 中运行；
   - nncoss 模型包（[format.md](format.md)）：用一个很小的 Qwen3 结构目录生成 f32 与 INT8 的包，从包加载的 logits 与从目录加载完全相同，没有读过的文件不进包、只在解码器中用到的张量不另存，精度与种类不符时报错，查找模型包，两次生成逐字节相同，截断或改坏的文件报错；模型中的文件名不能指向包外。
 - 执行 `cargo test -p nncoss-audio`：WAV 的各种位深与 WAVE_FORMAT_EXTENSIBLE、多声道混合与写回；重采样保留通带内的正弦并滤掉会混叠的高频；梅尔刻度的往返、单音的能量落在对应的梅尔带、Whisper 对数梅尔的帧数与动态范围。
 - 执行 `cargo test -p nncoss-train`（用合成模型，不需要下载）：
@@ -62,8 +62,8 @@
 - `python3 tools/build_gpu_kernels.py --check`：入库的 SPIR-V 与内核源码、`nncoss-gpuc` 改写代码的哈希一致。CI 没有安装 LLVM 23，不重新编译内核；改动内核后需在本地运行该脚本重新生成。
 - `cargo fmt --all --check`，以及 `cargo clippy -p nncoss-gpu -p nncoss-gpuc -p nncoss-gpu-kernels --all-targets -- -D warnings`；内核 crate 另在 `wasm32-unknown-unknown` 目标上执行 Clippy，nncoss-llm 另带 `synthetic` 特性执行 Clippy。
 - `cargo test -p nncoss-gpuc`：在固定的 IR 夹具与 SPIR-V 片段上检查入口属性、缓冲区类型推断、共享内存改写、load／store 改回元素类型、NaN 判断、合并指令的移动、NoContraction 修饰与非法内核的拒绝；除法与开方的修正另用解释器执行生成的指令，设备误差在 ±6 ULP 之间时都与 CPU 的正确舍入相同。
-- 安装 Mesa 的 lavapipe 后，以 `NNCOSS_GPU_REQUIRED=1` 运行 `cargo test -p nncoss-gpu --release`：除法、开方、取整、f16 转换与 max 在设备上与 CPU 逐位相同（不计次正规数），强制修正除法与开方、并让设备的近似值偏 ±2 ULP 时也相同；设备支持整数点积时强制使用 `_dot` 内核，INT8 与 Q4 合成模型与 CPU 一致；`vector_add`、单独的 INT8 矩阵乘向量；合成模型上 GPU 的 decode 与批量 prefill 在每一步都与 nncoss-llm 的 CPU 推理一致，覆盖 INT8 的两种块长与三种嵌入、Q4 模型（hidden 与 intermediate 不是 32 的倍数）、f32 模型、共享与不共享的 LM Head、偏置、QK 归一化、两种 RoPE、不同的 GQA 分组与跨段的注意力；不支持的模型被拒绝。没有 Vulkan 设备时测试失败而不是跳过。
-- “一致”在 `Gpu::bit_exact()` 为真的设备上是逐位相同，否则是最大误差不超过最大 logit 的 5%。lavapipe 会合并乘加，`Gpu::new` 检测到后给内核加上 NoContraction，之后是逐位相同的设备，CI 中逐位比较；exp 与 SiLU 不比较非有限输入（lavapipe 把 `x × 0` 当作 0）。lavapipe 在调用线程上编译着色器，测试以 `RUST_MIN_STACK=33554432` 运行；并行的测试线程偶尔让 lavapipe 崩溃（SIGSEGV），所以用 `--test-threads=1` 逐个运行。同一步还运行 `nncoss-chat` 中 GPU 上的对话与 CPU 贪心生成相同的测试，以及 `nncoss-nn` 的 `gpu_tests`：用随机权重的各种层（线性层、两种归一化、各种激活与门控 MLP、Snake、三种卷积与转置卷积、注意力与 RoPE、Transformer 块、数组的相加、缩放相加、限幅、切片与拼接）在 GPU 与 CPU 上各算一遍，`Gpu::bit_exact()` 为真时逐位比较，否则相对误差不超过 1e-4；超出内核范围的注意力回到 CPU 计算，结果仍然相同。
+- 安装 Mesa 的 lavapipe 后，以 `NNCOSS_GPU_REQUIRED=1` 运行 `cargo test -p nncoss-gpu --release`：除法、开方、取整、f16 转换与 max 在设备上与 CPU 逐位相同（不计次正规数），强制修正除法与开方、并让设备的近似值偏 ±2 ULP 时也相同；设备支持整数点积时强制使用 `_dot` 内核，INT8 与 Q4 合成模型与 CPU 一致；`vector_add`、单独的 INT8 矩阵乘向量；合成模型上 GPU 的 decode 与批量 prefill 在每一步都与 nncoss-llm 的 CPU 推理一致，覆盖 INT8 的两种块长与三种嵌入、Q4 模型（hidden 与 intermediate 不是 32 的倍数）、f32 模型、共享与不共享的 LM Head、偏置、QK 归一化、两种 RoPE、不同的 GQA 分组与跨段的注意力；很短的 prompt（少于 `SMALL_PREFILL` 个 token，逐个按 decode 处理）在分界两侧都一致，空的 prefill 报错；不支持的模型被拒绝。没有 Vulkan 设备时测试失败而不是跳过。
+- “一致”在 `Gpu::bit_exact()` 为真的设备上是逐位相同，否则是最大误差不超过最大 logit 的 5%。lavapipe 会合并乘加，`Gpu::new` 检测到后给内核加上 NoContraction，之后是逐位相同的设备，CI 中逐位比较；exp 与 SiLU 不比较非有限输入（lavapipe 把 `x × 0` 当作 0）。lavapipe 在调用线程上编译着色器，测试以 `RUST_MIN_STACK=33554432` 运行；并行的测试线程偶尔让 lavapipe 崩溃（SIGSEGV），所以用 `--test-threads=1` 逐个运行。同一步还运行 `nncoss-chat` 中 GPU 上的对话与 CPU 贪心生成相同的测试，以及 `nncoss-nn` 中名字含 `gpu` 的测试。会话的测试检查用完的 GPU 会话留给下一次复用时从空的上下文开始、设置回到默认、结果与 CPU 相同，容量按 256 取整、最多留 2 个；`gpu_tests` 用随机权重的各种层（线性层、两种归一化、各种激活与门控 MLP、Snake、三种卷积与转置卷积、注意力与 RoPE、Transformer 块、数组的相加、缩放相加、限幅、切片与拼接）在 GPU 与 CPU 上各算一遍，`Gpu::bit_exact()` 为真时逐位比较，否则相对误差不超过 1e-4；超出内核范围的注意力回到 CPU 计算，结果仍然相同。
 
 lavapipe 在 CPU 上执行 Vulkan，只验证 SPIR-V 与主机代码；真实 GPU 上的结果与速度只在本地测量。
 

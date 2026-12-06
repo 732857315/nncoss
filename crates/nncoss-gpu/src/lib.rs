@@ -21,7 +21,7 @@ mod tests;
 pub use device::{
     Buffer, Gpu, Pipeline, Precision, Preference, Recorder, Recording, bytes_of, floats, words,
 };
-pub use llm::{GpuModel, GpuSession, MAX_CONTEXT, PREFILL_BATCH, Stage, supports};
+pub use llm::{GpuModel, GpuSession, MAX_CONTEXT, PREFILL_BATCH, SMALL_PREFILL, Stage, supports};
 pub use matvec::{Q8Matvec, q8_matvec_reference};
 
 /// 嵌入的内核：入口名、SPIR-V、每组线程数与绑定数。

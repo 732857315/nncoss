@@ -1063,6 +1063,11 @@ struct Io {
 /// 16 段。
 pub const MAX_CONTEXT: usize = 16 * ATTENTION_CHUNK;
 
+/// 位置少于这个数时 prefill 逐个按 decode 处理：批量 prefill 的 GEMM 每组 16 个 token，位置很少
+/// 时组数太少，GPU 大部分空闲。555X 上 Q4 与 INT8 的 Qwen3-0.6B 批量 prefill 至少约 0.18 s，
+/// 逐个 decode 每个 23–27 ms，分界在 7–9 个位置。两种做法的结果逐位相同。
+pub const SMALL_PREFILL: usize = 8;
+
 /// 一个上下文：KV Cache、中间缓冲区与录制好的一个 token 的前向。
 pub struct GpuSession {
     model: Arc<GpuModel>,
@@ -1177,16 +1182,10 @@ impl GpuSession {
         if self.position >= self.capacity {
             return Err(Error(format!("上下文已满（{} 个位置）", self.capacity)));
         }
-        self.scratch
-            .step
-            .write(0, bytes_of(&[self.position as u32, 0]));
-        self.scratch.input_host.write(0, bytes_of(embedding));
-        let (io, model) = (self.io(true), self.model.clone());
-        let recording = self.step_recording(io)?;
-        self.seconds = model.gpu.run(recording)?;
-        self.position += 1;
-        self.collect(io);
-        Ok(())
+        self.steps(1, true, |scratch, position, _| {
+            scratch.step.write(0, bytes_of(&[position as u32, 0]));
+            scratch.input_host.write(0, bytes_of(embedding));
+        })
     }
 
     /// 依次处理若干个嵌入向量（每个 hidden 个值）代替 token，之后同 [`GpuSession::prefill`]。
@@ -1200,11 +1199,15 @@ impl GpuSession {
             )));
         }
         let count = embeddings.len() / hidden;
-        if count == 1 {
-            return self.decode_embedding(embeddings);
-        }
         if self.position + count > self.capacity {
             return Err(Error(format!("上下文已满（{} 个位置）", self.capacity)));
+        }
+        if count < SMALL_PREFILL {
+            return self.steps(count, true, |scratch, position, index| {
+                scratch.step.write(0, bytes_of(&[position as u32, 0]));
+                let embedding = &embeddings[index * hidden..(index + 1) * hidden];
+                scratch.input_host.write(0, bytes_of(embedding));
+            });
         }
         self.run_prefill(count, true, |prefill, first, batch| {
             prefill.input.write(
@@ -1265,23 +1268,56 @@ impl GpuSession {
         if self.position >= self.capacity {
             return Err(Error(format!("上下文已满（{} 个位置）", self.capacity)));
         }
-        self.scratch
-            .step
-            .write(0, bytes_of(&[self.position as u32, token]));
-        let (io, model) = (self.io(false), self.model.clone());
-        let recording = self.step_recording(io)?;
-        self.seconds = model.gpu.run(recording)?;
-        self.position += 1;
-        self.collect(io);
+        self.steps(1, false, |scratch, position, _| {
+            scratch.step.write(0, bytes_of(&[position as u32, token]));
+        })
+    }
+
+    /// 逐个位置按 decode 处理 `count` 个位置，`write(scratch, 位置, 序号)` 写入这一步的输入。
+    /// 只有最后一步算 logits 与隐藏状态。调用方已核对上下文的容量与输入。
+    fn steps(
+        &mut self,
+        count: usize,
+        embedded: bool,
+        mut write: impl FnMut(&Scratch, usize, usize),
+    ) -> Result<()> {
+        self.has_logits = false;
+        self.has_hidden = false;
+        let mut seconds = 0.0;
+        for index in 0..count {
+            let last = index + 1 == count;
+            let io = if last {
+                self.io(embedded)
+            } else {
+                Io {
+                    embedded,
+                    logits: false,
+                    hidden: false,
+                }
+            };
+            write(&self.scratch, self.position, index);
+            let model = self.model.clone();
+            let recording = self.step_recording(io)?;
+            seconds += model.gpu.run(recording)?;
+            self.position += 1;
+            if last {
+                self.collect(io);
+            }
+        }
+        self.seconds = seconds;
         Ok(())
     }
 
     /// 依次处理 `tokens`，之后 [`GpuSession::last_logits`] 是下一个 token 的 logits。
     ///
-    /// 每次最多 [`PREFILL_BATCH`] 个 token：权重读一次用于多个 token（见内核 `prefill`）。
-    /// 每个 token 的运算与 [`GpuSession::decode`] 相同，结果逐位相同，也与 CPU 的 prefill 相同。
+    /// 每次最多 [`PREFILL_BATCH`] 个 token：权重读一次用于多个 token（见内核 `prefill`）；少于
+    /// [`SMALL_PREFILL`] 个时逐个 decode。每个 token 的运算与 [`GpuSession::decode`] 相同，结果
+    /// 逐位相同，也与 CPU 的 prefill 相同。
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
         let config = &self.model.config;
+        if tokens.is_empty() {
+            return Err(Error("prefill 的 token 不能为空".into()));
+        }
         if self.position + tokens.len() > self.capacity {
             return Err(Error(format!("上下文已满（{} 个位置）", self.capacity)));
         }
@@ -1291,8 +1327,12 @@ impl GpuSession {
         {
             return Err(Error(format!("token {token} 超出词表")));
         }
-        if tokens.len() == 1 {
-            return self.decode(tokens[0]);
+        if tokens.len() < SMALL_PREFILL {
+            return self.steps(tokens.len(), false, |scratch, position, index| {
+                scratch
+                    .step
+                    .write(0, bytes_of(&[position as u32, tokens[index]]));
+            });
         }
         self.run_prefill(tokens.len(), false, |_, first, batch| {
             tokens[first..first + batch].to_vec()

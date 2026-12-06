@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use nncoss_gpu::{Gpu, GpuModel, GpuSession, Preference};
+use nncoss_gpu::{Gpu, GpuModel, GpuSession, Preference, SMALL_PREFILL};
 use nncoss_llm::synthetic::{SyntheticEmbeddings, SyntheticSpec, SyntheticWeights};
 use nncoss_llm::{RopeMode, Session};
 
@@ -356,6 +356,26 @@ fn batched_prefill_matches_the_cpu_bit_for_bit() {
         embeddings: SyntheticEmbeddings::Int8,
     };
     compare_prefill(&gpu, spec, weights, 150);
+}
+
+/// 很短的 prompt 逐个按 decode 处理（少于 SMALL_PREFILL 个），与批量 prefill 的分界两侧都与 CPU
+/// 逐位相同。
+#[test]
+fn short_prompts_match_the_cpu_bit_for_bit() {
+    let Some(gpu) = gpu() else { return };
+    let int8 = SyntheticWeights::Int8 {
+        block: 32,
+        embeddings: SyntheticEmbeddings::Int8,
+    };
+    for weights in [int8, SyntheticWeights::Q4, SyntheticWeights::F32] {
+        for prompt in [2, SMALL_PREFILL - 1, SMALL_PREFILL] {
+            compare_prefill(&gpu, BASE, weights, prompt);
+        }
+    }
+    let model = Arc::new(BASE.model(SyntheticWeights::Q4));
+    let gpu_model = Arc::new(GpuModel::new(&gpu, &model).unwrap());
+    let mut session = GpuSession::new(gpu_model, BASE.max_context).unwrap();
+    assert!(session.prefill(&[]).is_err(), "空的 prefill 应当报错");
 }
 
 /// 一步之后 logits（或关闭 logits 时没有 logits）与隐藏状态与 CPU 一致。

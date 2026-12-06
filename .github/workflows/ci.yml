@@ -88,4 +88,4 @@ jobs:
           # lavapipe 在调用线程上用 LLVM 编译着色器，测试线程默认 2 MiB 的栈不够。
           RUST_MIN_STACK: "33554432"
         # 逐个运行：lavapipe 在并行的测试线程中偶尔崩溃（SIGSEGV）。
-        run: cargo test -p nncoss-gpu --release -- --nocapture --test-threads=1 && cargo test -p nncoss-chat --release --lib gpu -- --nocapture --test-threads=1 && cargo test -p nncoss-nn --release --lib gpu_tests -- --nocapture --test-threads=1
+        run: cargo test -p nncoss-gpu --release -- --nocapture --test-threads=1 && cargo test -p nncoss-chat --release --lib gpu -- --nocapture --test-threads=1 && cargo test -p nncoss-nn --release --lib gpu -- --nocapture --test-threads=1

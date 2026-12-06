@@ -326,7 +326,20 @@ prefill 量化内核的共享内存（12-02，555X，与之前的版本交替运
 | MNN-Pocket-0.3B Q8_0 | 338.2 / 335.2 / 332.4 | **394.0 / 383.2 / 380.5** |
 | Qwen3-0.6B INT8 | 237.5 / 237.4 | **285.2 / 287.7** |
 
-decode 不变，`greedy_checksum` 不变。UHD 630（整数点积）上 MNN-Pocket-0.3B Q8_0 的 prefill 从 19.5 提高到 22.0，logits 与 CPU 逐位相同。只改了 `swiglu_rows` 与 `finish_rows`，f32 模型不受影响；Windows 上尚未测量。
+decode 不变，`greedy_checksum` 不变。UHD 630（整数点积）上 MNN-Pocket-0.3B Q8_0 的 prefill 从 19.5 提高到 22.0，logits 与 CPU 逐位相同。只改了 `swiglu_rows` 与 `finish_rows`，f32 模型不受影响。
+
+Windows 上的结果（[#27](https://github.com/732857315/nncoss/issues/27)，机器与驱动同上；旧版为提交 6e2623e，新版为合并后的 f77792d；MNN-Pocket-0.3B Q8_0，256 个 token 的 prefill 与 64 步贪心 decode，交替运行两轮，每轮 5 次取中位数；单位 tokens/s，两个数字分别是两轮的结果，括号内为 decode 每个 token 的 GPU 时间，单位 ms）：
+
+| 设备 | 版本 | prefill | decode（GPU 时间） |
+|---|---|---|---|
+| RTX 4060 Laptop | 旧版 | 2155.0 / 2520.7 | 261.6 / 280.5（3.24 / 3.10） |
+| RTX 4060 Laptop | 新版 | 1738.3 / 2296.2 | 279.1 / 312.1（3.04 / 2.86） |
+| Iris Xe | 旧版 | 355.1 / 457.1 | 72.5 / 72.7（13.13 / 13.19） |
+| Iris Xe | 新版 | 519.1 / 382.8 | 75.1 / 73.1（12.88 / 12.95） |
+
+- 所有运行与 CPU 逐位相同，`greedy_checksum` 均为 `10593632207381849321`；`nncoss-gpu` 的 7 个与 10 个测试在 RTX 4060 上全部通过，没有 TDR。
+- 速度没有结论：同一版本两轮之间相差 17%–36%，不小于两个版本之间的差别。新版随后的 profile 运行中，RTX 4060 的 prefill 为 3014.9，高于上表的四个结果；Iris Xe 上的结果只有上面 #23 中同一模型与设置（964.6 / 967.0）的 37%–54%，两次测量时机器的状态不同。
+- Iris Xe 的 profile 中 down_proj（含 SwiGLU 输出的量化）仍占一批 256 个 token 的 41%（89.5 ms，#23 为 91.6 ms），是 gate/up（34.8 ms）的 2.6 倍；RTX 4060 上两者为 6.6 ms 与 7.4 ms。Iris Xe 上 down_proj 慢的主要原因不是共享内存，尚未确定。
 
 Q4 模型（12-02，555X，256 个 token 的 prefill 与 64 步贪心 decode，单位 tokens/s；GPU 为 3 次的中位数，CPU 为 nncoss-llm 的 `bench`，6 线程，1 次，没有交替运行）：
 
@@ -345,7 +358,7 @@ Q4 模型（12-02，555X，256 个 token 的 prefill 与 64 步贪心 decode，�
 - **串行的小步骤**：为了逐位相同，RMSNorm 的 8 路平方和、量化时的峰值等必须按 CPU 的顺序串行执行，每次几十微秒；融合进矩阵乘向量省掉了调度，但仍在每组的开头串行执行。
 - **prefill 的 GEMM 只达到 FMA 峰值的 10%–25%**：试过 4 × 4 的寄存器分块（更慢）、按存储体错开共享内存（几乎无变化）；没有 GPU 指令级的分析工具，原因未确定。
 - **没有整数点积指令的设备**：每 4 个字节的点积要拆成符号扩展、4 次乘法与加法。555X 上 INT8 与 Q4 的矩阵乘都受它限制，Q4 更明显（见上）。可以像 INT8 的 prefill 那样改用 f32 乘加（部分和都是小于 2^24 的整数，结果不变），尚未实现。
-- **共享内存占得多，同时驻留的组就少**：prefill 的两个量化内核原来都按整行（最多 2048 个数）声明共享内存，每组约 17 KB，而 `swiglu_rows` 每组只处理 64 个数，`finish_rows` 每组只处理一个头。Windows 的 profile 中 down_proj（含 SwiGLU 输出的量化）在 Iris Xe 上占一批 256 个 token 的 46%（91.6 ms），是乘加次数多一倍的 gate/up（34.0 ms）的 2.7 倍；在 555X 上把量化单独计时，`swiglu_rows` 约 105 ms、`finish_rows` 约 40 ms，去掉它们后 down_proj、o_proj 与 Q/K/V 的 GEMM 每次乘加的用时相近。改为按各内核最多处理的元素个数声明（`swiglu_rows` 552 字节，`finish_rows` 2208 字节）后，结果不变，prefill 在 555X 上快 13%–21%（见[已验证的范围](#已验证的范围)）。decode 的矩阵乘向量每组要暂存整个输入，仍占 15–22 KB；它们每次调度只有几十个组，这次没有改，影响也没有测量。
+- **共享内存占得多，同时驻留的组就少**：prefill 的两个量化内核原来都按整行（最多 2048 个数）声明共享内存，每组约 17 KB，而 `swiglu_rows` 每组只处理 64 个数，`finish_rows` 每组只处理一个头。Windows 的 profile 中 down_proj（含 SwiGLU 输出的量化）在 Iris Xe 上占一批 256 个 token 的 46%（91.6 ms），是乘加次数多一倍的 gate/up（34.0 ms）的 2.7 倍；在 555X 上把量化单独计时，`swiglu_rows` 约 105 ms、`finish_rows` 约 40 ms，去掉它们后 down_proj、o_proj 与 Q/K/V 的 GEMM 每次乘加的用时相近。改为按各内核最多处理的元素个数声明（`swiglu_rows` 552 字节，`finish_rows` 2208 字节）后，结果不变，prefill 在 555X 上快 13%–21%；Windows 上没有测出确定的变化，Iris Xe 的 down_proj 仍占 41%，那里另有原因（见[已验证的范围](#已验证的范围)）。decode 的矩阵乘向量每组要暂存整个输入，仍占 15–22 KB；它们每次调度只有几十个组，这次没有改，影响也没有测量。
 
 ## 其他接口与路线
 

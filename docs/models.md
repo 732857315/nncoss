@@ -370,18 +370,22 @@ target/release/nncoss-edit apply --input model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss \
 |---|---|---|---|
 | `Qwen3-0.6B/qwen3-0.6b-q4-lora.nncoss` | 682,177,920 | `a91abd44ca025b0d3e4bc0df72ef69e4f36a01e2dc6bf84008264d31fb14caa9` | `7c68f52264092214c9895dfc411e6a2be8293cf12166deb0acc99f09a380e0d2` |
 
-## Qwen4-MoE 原生 GGUF（本地大参数量实测）
+## Qwen4-MoE 原生 `.nncoss` 与 GGUF（本地大参数量实测）
 
-`nncoss` 通过纯 Rust 分片 GGUF 读取器直接加载 `qwen4exp`／`qwen4moe` 架构模型，无须额外转换为 `.nncoss` 或外部 `tokenizer.json`；独立 `token_embd.weight` 与 `per_layer_token_embd.weight`（PLE N-gram 表）零常驻内存按行直读，3D 专家经跨层共享有界 LRU 缓存（默认 2 GiB，可通过 `NNCOSS_EXPERT_CACHE_MB` 调整）按需分页，使 35B-A3B（56.8B 总参）可在 16 GiB 内存主机运行。
+`nncoss` 既可通过纯 Rust 分片 GGUF 读取器直接运行 `qwen4exp`／`qwen4moe` 架构模型，也推荐通过 `nncoss pack` 将其低内存流式打包为原生 `.nncoss` 模型包：包内预置序列化 `tokenizer.json` 与归一化 `config.json`、自动跳过末尾 MTP 草稿层，并将 MoE 3D 专家重排为 4 KiB 页对齐的单次 `pread` 连续专家页（`expert_pages`）；运行时配合跨层共享有界 LRU 与预映射页回收池（默认 2 GiB，可通过 `NNCOSS_EXPERT_CACHE_MB` 调整）以及零常驻内存按行直读的 `token_embd`／PLE 表，使 35B-A3B（55.5B 有效总参）在 16 GiB 内存主机以 3.76 GiB 峰值内存稳定运行。
 
-| 本地路径 | 来源 | 字节数 | 说明 |
+| 本地路径 | 来源／生成方式 | 字节数 | 说明 |
 |---|---|---:|---|
-| `model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.gguf` | ModelScope `zonqio/Qwen4-35B-A3B-Uncen-GGUF`（`Qwen4-35B-A3B-Q4_K_S.gguf`，Heretic 去审查全 256 专家版） | 34,694,258,848 | 40 主干层 + 1 MTP（自动跳过）、256 专家（top-8）、1M 上下文、248,320 词表，912 个张量（`Q4_K`/`Q5_K`/`Q6_K`/`Q5_0`/`BF16`/`F16`/`F32`） |
+| `model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.gguf` | ModelScope `zonqio/Qwen4-35B-A3B-Uncen-GGUF`（Heretic 去审查全 256 专家版） | 34,694,258,848 | 40 主干层 + 1 MTP（自动跳过）、256 专家（top-8）、1M 上下文、248,320 词表，912 个张量（`Q4_K`/`Q5_K`/`Q6_K`/`Q5_0`/`BF16`/`F16`/`F32`） |
+| `model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.nncoss` | `target/release/nncoss pack model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.gguf`（74.5 s，峰值 RSS 169 MiB） | 34,205,730,112 | 原生 `.nncoss`（`nncoss-q4_k`），40 层 4 KiB 对齐连续专家页、预置 `tokenizer.json`、剔除 MTP 层，与源 GGUF 248/248 token 逐位一致 |
 
-直接运行（`model/` 下自动发现）：
+打包与运行（同目录存在 `.nncoss` 时，`--model Qwen4-35B-A3B-Q4_K_S` 自动优先选择原生 `.nncoss`）：
 
 ```bash
-NNCOSS_EXPERT_CACHE_MB=4096 target/release/nncoss chat --model Qwen4-35B-A3B-Q4_K_S --prompt "用两句话介绍 WebAssembly 的核心优势。"
-NNCOSS_EXPERT_CACHE_MB=4096 target/release/nncoss run --model model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.gguf --stream \
-  '{"messages":[{"role":"user","content":"What is the capital of France? Answer in one sentence."}],"max_tokens":32,"temperature":0,"thinking":false}'
+target/release/nncoss pack model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.gguf
+NNCOSS_THREADS=6 target/release/nncoss chat --model Qwen4-35B-A3B-Q4_K_S --prompt "请直接计算 27 * 38，只给出最终数字。"
+NNCOSS_THREADS=6 target/release/nncoss run --model model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.nncoss --stream \
+  --request '{"messages":[{"role":"user","content":"What is the capital of France? Answer in one sentence."}],"max_tokens":32,"temperature":0,"thinking":false}'
 ```
+
+i7-9750H（6 核 12 线程、16 GiB RAM）默认 2 GiB 缓存实测：英文 22 tok 总耗时 **9.29 s**（TTFT 4.56 s、decode **4.94 tok/s**），中文 MoE 解释 97 tok decode **5.34 tok/s**（尾段 **5.59 tok/s**、TTFT 5.16 s），Rust 二分查找 129 tok decode **5.19 tok/s**（TTFT 5.20 s），三项峰值 RSS 均稳定在 **3.76 GiB**（0 swap）；开启 `NNCOSS_EXPERT_CACHE_MB=4096` 时中文热缓存尾段可达 **5.70–5.93 tok/s**（峰值 RSS 5.76 GiB）。详细优化记录见 [decisions.md](decisions.md)。

@@ -10,9 +10,12 @@
 //! 质量代价也最高（丢一半通道平均 KL 约 0.04），因此始终完整计算，不建立按列副本。
 
 use std::cell::RefCell;
+#[cfg(target_arch = "x86_64")]
+use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
 use std::ops::Range;
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use crate::model::Model;
 use crate::pool::{SharedPtr, parallel_for, threads};
@@ -28,8 +31,23 @@ const MIN_TASK_BLOCKS: usize = 4;
 const MAX_TASK_BLOCKS: usize = 64;
 const MIN_PEAK: f32 = 1.0e-30;
 
+#[derive(Default)]
+struct Accumulators {
+    wide: Vec<f32>,
+    narrow: Vec<i16>,
+    wide_second: Vec<f32>,
+    narrow_second: Vec<i16>,
+}
+
 thread_local! {
-    static SCRATCH: RefCell<(Vec<f32>, Vec<i16>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    static SCRATCH: RefCell<Accumulators> = const {
+        RefCell::new(Accumulators {
+            wide: Vec::new(),
+            narrow: Vec::new(),
+            wide_second: Vec::new(),
+            narrow_second: Vec::new(),
+        })
+    };
 }
 
 /// 64 行一块，块内第 `within` 行的半字节位置：（字节序号，是否高半字节）。
@@ -135,24 +153,131 @@ impl ColumnMatrix {
         }
     }
 
+    /// 两 token 联合稀疏乘（用于推测解码校验）：合并两者的保留列，每列权重只读一次，
+    /// 输出与各自独立调用 [`multiply`] 逐位相同。
+    pub(crate) fn multiply_pair(
+        &self,
+        first_in: &SparseInput,
+        second_in: &SparseInput,
+        out0: &mut [f32],
+        out1: &mut [f32],
+    ) {
+        assert_eq!(out0.len(), self.rows);
+        assert_eq!(out1.len(), self.rows);
+        assert_eq!(first_in.columns, self.columns);
+        assert_eq!(second_in.columns, self.columns);
+        let blocks = self.padded / BLOCK_ROWS;
+        // 两 token 同时持有双倍累加器，每任务块数上限减半以留在 L1 内。
+        let max_blocks = MAX_TASK_BLOCKS / 2;
+        let tasks = threads()
+            .min(blocks.div_ceil(MIN_TASK_BLOCKS))
+            .max(blocks.div_ceil(max_blocks))
+            .max(1);
+        let per_task = blocks.div_ceil(tasks);
+        let target0 = SharedPtr(out0.as_mut_ptr());
+        let target1 = SharedPtr(out1.as_mut_ptr());
+        let run = |task: usize| {
+            let first = task * per_task;
+            let last = ((task + 1) * per_task).min(blocks);
+            if first >= last {
+                return;
+            }
+            let rows = first * BLOCK_ROWS..(last * BLOCK_ROWS).min(self.rows);
+            let slice0 = unsafe {
+                std::slice::from_raw_parts_mut(target0.get().add(rows.start), rows.len())
+            };
+            let slice1 = unsafe {
+                std::slice::from_raw_parts_mut(target1.get().add(rows.start), rows.len())
+            };
+            self.multiply_pair_blocks(first_in, second_in, first..last, slice0, slice1);
+        };
+        if tasks == 1 {
+            run(0);
+        } else {
+            parallel_for(tasks, &run);
+        }
+    }
+
     fn multiply_blocks(&self, input: &SparseInput, blocks: Range<usize>, output: &mut [f32]) {
         SCRATCH.with(|scratch| {
-            let (wide, narrow) = &mut *scratch.borrow_mut();
+            let acc = &mut *scratch.borrow_mut();
             let count = blocks.len() * BLOCK_ROWS;
-            wide.clear();
-            wide.resize(count, 0.0);
-            narrow.resize(count, 0);
+            acc.wide.clear();
+            acc.wide.resize(count, 0.0);
+            acc.narrow.resize(count, 0);
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx2") {
-                unsafe { self.accumulate_avx2(input, blocks.clone(), wide, narrow) };
+                unsafe {
+                    self.accumulate_avx2(input, blocks.clone(), &mut acc.wide, &mut acc.narrow);
+                }
             } else {
-                self.accumulate_scalar(input, blocks.clone(), wide, narrow);
+                self.accumulate_scalar(input, blocks.clone(), &mut acc.wide, &mut acc.narrow);
             }
             #[cfg(not(target_arch = "x86_64"))]
-            self.accumulate_scalar(input, blocks.clone(), wide, narrow);
+            self.accumulate_scalar(input, blocks.clone(), &mut acc.wide, &mut acc.narrow);
             let first = blocks.start * BLOCK_ROWS;
             for (row, value) in output.iter_mut().enumerate() {
-                *value = self.scales[first + row] * wide[row];
+                *value = self.scales[first + row] * acc.wide[row];
+            }
+        });
+    }
+
+    fn multiply_pair_blocks(
+        &self,
+        first_in: &SparseInput,
+        second_in: &SparseInput,
+        blocks: Range<usize>,
+        out0: &mut [f32],
+        out1: &mut [f32],
+    ) {
+        SCRATCH.with(|scratch| {
+            let acc = &mut *scratch.borrow_mut();
+            let count = blocks.len() * BLOCK_ROWS;
+            acc.wide.clear();
+            acc.wide.resize(count, 0.0);
+            acc.narrow.resize(count, 0);
+            acc.wide_second.clear();
+            acc.wide_second.resize(count, 0.0);
+            acc.narrow_second.resize(count, 0);
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                unsafe {
+                    self.accumulate_pair_avx2(
+                        first_in,
+                        second_in,
+                        blocks.clone(),
+                        &mut acc.wide,
+                        &mut acc.narrow,
+                        &mut acc.wide_second,
+                        &mut acc.narrow_second,
+                    );
+                }
+            } else {
+                self.accumulate_pair_scalar(
+                    first_in,
+                    second_in,
+                    blocks.clone(),
+                    &mut acc.wide,
+                    &mut acc.narrow,
+                    &mut acc.wide_second,
+                    &mut acc.narrow_second,
+                );
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            self.accumulate_pair_scalar(
+                first_in,
+                second_in,
+                blocks.clone(),
+                &mut acc.wide,
+                &mut acc.narrow,
+                &mut acc.wide_second,
+                &mut acc.narrow_second,
+            );
+            let first = blocks.start * BLOCK_ROWS;
+            for row in 0..out0.len() {
+                let scale = self.scales[first + row];
+                out0[row] = scale * acc.wide[row];
+                out1[row] = scale * acc.wide_second[row];
             }
         });
     }
@@ -200,12 +325,28 @@ impl ColumnMatrix {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_pair_scalar(
+        &self,
+        first_in: &SparseInput,
+        second_in: &SparseInput,
+        blocks: Range<usize>,
+        wide0: &mut [f32],
+        narrow0: &mut [i16],
+        wide1: &mut [f32],
+        narrow1: &mut [i16],
+    ) {
+        self.accumulate_scalar(first_in, blocks.clone(), wide0, narrow0);
+        self.accumulate_scalar(second_in, blocks, wide1, narrow1);
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn accumulate_avx2(
+    unsafe fn accumulate_span_avx2(
         &self,
-        input: &SparseInput,
-        blocks: Range<usize>,
+        span: &Span,
+        entries: &[(u32, i16)],
+        blocks: &Range<usize>,
         wide: &mut [f32],
         narrow: &mut [i16],
     ) {
@@ -215,89 +356,286 @@ impl ColumnMatrix {
         let zero = _mm256_setzero_si256();
         let vectors = blocks.len() * BLOCK_ROWS / VECTOR_ROWS;
         let sums = narrow.as_mut_ptr().cast::<__m256i>();
-        for span in &input.spans {
-            for vector in 0..vectors {
-                unsafe { _mm256_storeu_si256(sums.add(vector), zero) };
+        for vector in 0..vectors {
+            unsafe { _mm256_storeu_si256(sums.add(vector), zero) };
+        }
+        // 每次取 4 列（两对）：两列的半字节交错成 (A, B) 字节对，一条 maddubs 得到 A·qa + B·qb
+        // （不超过 2·15·127，不会饱和），累加器每 4 列才读写一次。不足 4 列时用系数 0 补齐。
+        for (chunk_index, chunk) in entries.chunks(4).enumerate() {
+            let pick = |slot: usize| chunk.get(slot).copied().unwrap_or((chunk[0].0, 0));
+            let columns: [*const u8; 4] =
+                std::array::from_fn(|slot| self.column_bytes(pick(slot).0, blocks).as_ptr());
+            let factors: [__m256i; 2] = std::array::from_fn(|pair| {
+                let first = pick(2 * pair).1 as i8 as u8;
+                let second = pick(2 * pair + 1).1 as i8 as u8;
+                _mm256_set1_epi16(i16::from_le_bytes([first, second]))
+            });
+            let pairs = chunk.len().div_ceil(2);
+            if let Some(next) = entries.get((chunk_index + 1) * 4..) {
+                for &(column, _) in next.iter().take(4) {
+                    let bytes = self.column_bytes(column, blocks).as_ptr();
+                    _mm_prefetch::<_MM_HINT_T0>(bytes.cast());
+                    _mm_prefetch::<_MM_HINT_T0>(bytes.wrapping_add(64).cast());
+                }
             }
-            // 每次取 4 列（两对）：两列的半字节交错成 (A, B) 字节对，一条 maddubs 得到 A·qa + B·qb
-            // （不超过 2·15·127，不会饱和），累加器每 4 列才读写一次。不足 4 列时用系数 0 补齐。
-            let entries = &input.entries[span.entries.clone()];
-            for (chunk_index, chunk) in entries.chunks(4).enumerate() {
-                let pick = |slot: usize| chunk.get(slot).copied().unwrap_or((chunk[0].0, 0));
-                let columns: [*const u8; 4] =
-                    std::array::from_fn(|slot| self.column_bytes(pick(slot).0, &blocks).as_ptr());
-                let factors: [__m256i; 2] = std::array::from_fn(|pair| {
-                    let first = pick(2 * pair).1 as i8 as u8;
-                    let second = pick(2 * pair + 1).1 as i8 as u8;
-                    _mm256_set1_epi16(i16::from_le_bytes([first, second]))
-                });
-                let pairs = chunk.len().div_ceil(2);
-                if let Some(next) = entries.get((chunk_index + 1) * 4..) {
-                    for &(column, _) in next.iter().take(4) {
-                        let bytes = self.column_bytes(column, &blocks).as_ptr();
-                        _mm_prefetch::<_MM_HINT_T0>(bytes.cast());
-                        _mm_prefetch::<_MM_HINT_T0>(bytes.wrapping_add(64).cast());
+            for block in 0..blocks.len() {
+                unsafe {
+                    if block + 2 < blocks.len() {
+                        for &col in columns.iter().take(pairs * 2) {
+                            _mm_prefetch::<_MM_HINT_T0>(col.add((block + 2) * BLOCK_BYTES).cast());
+                        }
+                    }
+                    let target = sums.add(block * 4);
+                    let mut totals: [__m256i; 4] =
+                        std::array::from_fn(|part| _mm256_loadu_si256(target.add(part)));
+                    for pair in 0..pairs {
+                        let split = |column: *const u8| {
+                            let packed = _mm256_loadu_si256(column.add(block * BLOCK_BYTES).cast());
+                            (
+                                _mm256_and_si256(packed, mask),
+                                _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask),
+                            )
+                        };
+                        let (low_a, high_a) = split(columns[2 * pair]);
+                        let (low_b, high_b) = split(columns[2 * pair + 1]);
+                        let parts = [
+                            _mm256_unpacklo_epi8(low_a, low_b),
+                            _mm256_unpackhi_epi8(low_a, low_b),
+                            _mm256_unpacklo_epi8(high_a, high_b),
+                            _mm256_unpackhi_epi8(high_a, high_b),
+                        ];
+                        for (total, nibbles) in totals.iter_mut().zip(parts) {
+                            *total = _mm256_add_epi16(
+                                *total,
+                                _mm256_maddubs_epi16(nibbles, factors[pair]),
+                            );
+                        }
+                    }
+                    for (part, total) in totals.into_iter().enumerate() {
+                        _mm256_storeu_si256(target.add(part), total);
                     }
                 }
-                for block in 0..blocks.len() {
-                    unsafe {
-                        let target = sums.add(block * 4);
-                        let mut totals: [__m256i; 4] =
-                            std::array::from_fn(|part| _mm256_loadu_si256(target.add(part)));
-                        for pair in 0..pairs {
-                            let split = |column: *const u8| {
-                                let packed =
-                                    _mm256_loadu_si256(column.add(block * BLOCK_BYTES).cast());
-                                (
-                                    _mm256_and_si256(packed, mask),
-                                    _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask),
-                                )
-                            };
-                            let (low_a, high_a) = split(columns[2 * pair]);
-                            let (low_b, high_b) = split(columns[2 * pair + 1]);
-                            let parts = [
-                                _mm256_unpacklo_epi8(low_a, low_b),
-                                _mm256_unpackhi_epi8(low_a, low_b),
-                                _mm256_unpacklo_epi8(high_a, high_b),
-                                _mm256_unpackhi_epi8(high_a, high_b),
-                            ];
-                            for (total, nibbles) in totals.iter_mut().zip(parts) {
-                                *total = _mm256_add_epi16(
-                                    *total,
-                                    _mm256_maddubs_epi16(nibbles, factors[pair]),
-                                );
+            }
+        }
+        unsafe { self.finalize_span_avx2(span, blocks, wide, narrow) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn finalize_span_avx2(
+        &self,
+        span: &Span,
+        blocks: &Range<usize>,
+        wide: &mut [f32],
+        narrow: &[i16],
+    ) {
+        use std::arch::x86_64::*;
+
+        let vectors = blocks.len() * BLOCK_ROWS / VECTOR_ROWS;
+        let sums = narrow.as_ptr().cast::<__m256i>();
+        let offset = _mm256_set1_epi16(span.offset);
+        let scale = _mm256_set1_ps(span.scale);
+        let codes = self.group_codes(span.group, blocks).as_ptr();
+        let totals = wide.as_mut_ptr();
+        for vector in 0..vectors {
+            unsafe {
+                let sum = _mm256_sub_epi16(_mm256_loadu_si256(sums.add(vector)), offset);
+                let code = _mm_loadu_si128(codes.add(vector * VECTOR_ROWS).cast());
+                let halves = [
+                    (
+                        _mm256_cvtepi16_epi32(_mm256_castsi256_si128(sum)),
+                        _mm256_cvtepi8_epi32(code),
+                    ),
+                    (
+                        _mm256_cvtepi16_epi32(_mm256_extracti128_si256(sum, 1)),
+                        _mm256_cvtepi8_epi32(_mm_srli_si128(code, 8)),
+                    ),
+                ];
+                for (half, (sum, code)) in halves.into_iter().enumerate() {
+                    let target = totals.add(vector * VECTOR_ROWS + half * 8);
+                    let weight = _mm256_mul_ps(_mm256_cvtepi32_ps(code), scale);
+                    let value = _mm256_mul_ps(weight, _mm256_cvtepi32_ps(sum));
+                    _mm256_storeu_ps(target, _mm256_add_ps(_mm256_loadu_ps(target), value));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn accumulate_avx2(
+        &self,
+        input: &SparseInput,
+        blocks: Range<usize>,
+        wide: &mut [f32],
+        narrow: &mut [i16],
+    ) {
+        for span in &input.spans {
+            let entries = &input.entries[span.entries.clone()];
+            unsafe { self.accumulate_span_avx2(span, entries, &blocks, wide, narrow) };
+        }
+    }
+
+    /// 两 token 共享同一组的列权重读取：按列号归并两者的稀疏项，每列半字节只解包一次、
+    /// 同时乘两组因子写入 narrow0／narrow1，与分别调用 accumulate_avx2 逐位相同。
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn accumulate_pair_avx2(
+        &self,
+        first_in: &SparseInput,
+        second_in: &SparseInput,
+        blocks: Range<usize>,
+        wide0: &mut [f32],
+        narrow0: &mut [i16],
+        wide1: &mut [f32],
+        narrow1: &mut [i16],
+    ) {
+        use std::arch::x86_64::*;
+
+        let mask = _mm256_set1_epi8(0x0f);
+        let zero = _mm256_setzero_si256();
+        let vectors = blocks.len() * BLOCK_ROWS / VECTOR_ROWS;
+        let sums0 = narrow0.as_mut_ptr().cast::<__m256i>();
+        let sums1 = narrow1.as_mut_ptr().cast::<__m256i>();
+        let mut i = 0;
+        let mut j = 0;
+        let mut merged = [(0_u32, 0_i16, 0_i16); GROUP_SIZE];
+        while i < first_in.spans.len() || j < second_in.spans.len() {
+            let order = match (first_in.spans.get(i), second_in.spans.get(j)) {
+                (Some(a), Some(b)) => a.group.cmp(&b.group),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => break,
+            };
+            match order {
+                Ordering::Less => {
+                    let span = &first_in.spans[i];
+                    let entries = &first_in.entries[span.entries.clone()];
+                    unsafe { self.accumulate_span_avx2(span, entries, &blocks, wide0, narrow0) };
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    let span = &second_in.spans[j];
+                    let entries = &second_in.entries[span.entries.clone()];
+                    unsafe { self.accumulate_span_avx2(span, entries, &blocks, wide1, narrow1) };
+                    j += 1;
+                }
+                Ordering::Equal => {
+                    let span0 = &first_in.spans[i];
+                    let span1 = &second_in.spans[j];
+                    let e0 = &first_in.entries[span0.entries.clone()];
+                    let e1 = &second_in.entries[span1.entries.clone()];
+                    let (mut a, mut b, mut len) = (0, 0, 0);
+                    while a < e0.len() || b < e1.len() {
+                        merged[len] = match (e0.get(a), e1.get(b)) {
+                            (Some(&(ca, fa)), Some(&(cb, fb))) => match ca.cmp(&cb) {
+                                Ordering::Less => {
+                                    a += 1;
+                                    (ca, fa, 0)
+                                }
+                                Ordering::Greater => {
+                                    b += 1;
+                                    (cb, 0, fb)
+                                }
+                                Ordering::Equal => {
+                                    a += 1;
+                                    b += 1;
+                                    (ca, fa, fb)
+                                }
+                            },
+                            (Some(&(ca, fa)), None) => {
+                                a += 1;
+                                (ca, fa, 0)
+                            }
+                            (None, Some(&(cb, fb))) => {
+                                b += 1;
+                                (cb, 0, fb)
+                            }
+                            (None, None) => break,
+                        };
+                        len += 1;
+                    }
+                    for vector in 0..vectors {
+                        unsafe {
+                            _mm256_storeu_si256(sums0.add(vector), zero);
+                            _mm256_storeu_si256(sums1.add(vector), zero);
+                        }
+                    }
+                    for chunk in merged[..len].chunks(2) {
+                        let c0 = chunk[0];
+                        let c1 = chunk.get(1).copied().unwrap_or((c0.0, 0, 0));
+                        let col_a = self.column_bytes(c0.0, &blocks).as_ptr();
+                        let col_b = self.column_bytes(c1.0, &blocks).as_ptr();
+                        let factor0 = _mm256_set1_epi16(i16::from_le_bytes([
+                            c0.1 as i8 as u8,
+                            c1.1 as i8 as u8,
+                        ]));
+                        let factor1 = _mm256_set1_epi16(i16::from_le_bytes([
+                            c0.2 as i8 as u8,
+                            c1.2 as i8 as u8,
+                        ]));
+                        let active0 = (c0.1 | c1.1) != 0;
+                        let active1 = (c0.2 | c1.2) != 0;
+                        for block in 0..blocks.len() {
+                            unsafe {
+                                if block + 2 < blocks.len() {
+                                    _mm_prefetch::<_MM_HINT_T0>(
+                                        col_a.add((block + 2) * BLOCK_BYTES).cast(),
+                                    );
+                                    _mm_prefetch::<_MM_HINT_T0>(
+                                        col_b.add((block + 2) * BLOCK_BYTES).cast(),
+                                    );
+                                }
+                                let packed_a =
+                                    _mm256_loadu_si256(col_a.add(block * BLOCK_BYTES).cast());
+                                let packed_b =
+                                    _mm256_loadu_si256(col_b.add(block * BLOCK_BYTES).cast());
+                                let low_a = _mm256_and_si256(packed_a, mask);
+                                let high_a = _mm256_and_si256(_mm256_srli_epi16(packed_a, 4), mask);
+                                let low_b = _mm256_and_si256(packed_b, mask);
+                                let high_b = _mm256_and_si256(_mm256_srli_epi16(packed_b, 4), mask);
+                                let parts = [
+                                    _mm256_unpacklo_epi8(low_a, low_b),
+                                    _mm256_unpackhi_epi8(low_a, low_b),
+                                    _mm256_unpacklo_epi8(high_a, high_b),
+                                    _mm256_unpackhi_epi8(high_a, high_b),
+                                ];
+                                if active0 {
+                                    let target0 = sums0.add(block * 4);
+                                    for (part, nibbles) in parts.iter().enumerate() {
+                                        let cur = _mm256_loadu_si256(target0.add(part));
+                                        _mm256_storeu_si256(
+                                            target0.add(part),
+                                            _mm256_add_epi16(
+                                                cur,
+                                                _mm256_maddubs_epi16(*nibbles, factor0),
+                                            ),
+                                        );
+                                    }
+                                }
+                                if active1 {
+                                    let target1 = sums1.add(block * 4);
+                                    for (part, nibbles) in parts.iter().enumerate() {
+                                        let cur = _mm256_loadu_si256(target1.add(part));
+                                        _mm256_storeu_si256(
+                                            target1.add(part),
+                                            _mm256_add_epi16(
+                                                cur,
+                                                _mm256_maddubs_epi16(*nibbles, factor1),
+                                            ),
+                                        );
+                                    }
+                                }
                             }
                         }
-                        for (part, total) in totals.into_iter().enumerate() {
-                            _mm256_storeu_si256(target.add(part), total);
-                        }
                     }
-                }
-            }
-            let offset = _mm256_set1_epi16(span.offset);
-            let scale = _mm256_set1_ps(span.scale);
-            let codes = self.group_codes(span.group, &blocks).as_ptr();
-            let totals = wide.as_mut_ptr();
-            for vector in 0..vectors {
-                unsafe {
-                    let sum = _mm256_sub_epi16(_mm256_loadu_si256(sums.add(vector)), offset);
-                    let code = _mm_loadu_si128(codes.add(vector * VECTOR_ROWS).cast());
-                    let halves = [
-                        (
-                            _mm256_cvtepi16_epi32(_mm256_castsi256_si128(sum)),
-                            _mm256_cvtepi8_epi32(code),
-                        ),
-                        (
-                            _mm256_cvtepi16_epi32(_mm256_extracti128_si256(sum, 1)),
-                            _mm256_cvtepi8_epi32(_mm_srli_si128(code, 8)),
-                        ),
-                    ];
-                    for (half, (sum, code)) in halves.into_iter().enumerate() {
-                        let target = totals.add(vector * VECTOR_ROWS + half * 8);
-                        let weight = _mm256_mul_ps(_mm256_cvtepi32_ps(code), scale);
-                        let value = _mm256_mul_ps(weight, _mm256_cvtepi32_ps(sum));
-                        _mm256_storeu_ps(target, _mm256_add_ps(_mm256_loadu_ps(target), value));
+                    unsafe {
+                        self.finalize_span_avx2(span0, &blocks, wide0, narrow0);
+                        self.finalize_span_avx2(span1, &blocks, wide1, narrow1);
                     }
+                    i += 1;
+                    j += 1;
                 }
             }
         }
@@ -385,43 +723,58 @@ impl SparseInput {
     }
 }
 
-/// 一层中共享输入的矩阵各拼成一个按列副本。
-#[derive(Debug)]
-pub(crate) struct ColumnLayer {
-    pub qkv: ColumnMatrix,
-    pub gate_up: ColumnMatrix,
+/// 按需惰性构建的按列副本：三部分（qkv、gate/up、head）彼此独立，
+/// 例如只稀疏化 head 时不会额外分配约 235 MB 的各层副本。
+#[derive(Debug, Default)]
+pub(crate) struct ColumnWeights {
+    qkv: OnceLock<Option<Vec<ColumnMatrix>>>,
+    gate_up: OnceLock<Option<Vec<ColumnMatrix>>>,
+    head: OnceLock<Option<ColumnMatrix>>,
 }
 
-#[derive(Debug)]
-pub(crate) struct ColumnWeights {
-    pub layers: Vec<ColumnLayer>,
-    pub head: ColumnMatrix,
+fn as_q4(weight: &Weight) -> Option<&Q4Matrix> {
+    match weight {
+        Weight::Q4(matrix) => Some(matrix),
+        Weight::F32(_) | Weight::Q8(_) | Weight::BF16(_) => None,
+    }
 }
 
 impl ColumnWeights {
-    /// 全部矩阵都是 Q4 时才建立；f32 模型返回 None。
-    pub(crate) fn build(model: &Model) -> Option<Self> {
-        fn q4(weight: &Weight) -> Option<&Q4Matrix> {
-            match weight {
-                Weight::Q4(matrix) => Some(matrix),
-                Weight::F32(_) | Weight::Q8(_) | Weight::BF16(_) => None,
-            }
-        }
-        let mut layers = Vec::with_capacity(model.layers.len());
-        for layer in &model.layers {
-            layers.push(ColumnLayer {
-                qkv: ColumnMatrix::from_parts(&[
-                    q4(&layer.q_proj)?,
-                    q4(&layer.k_proj)?,
-                    q4(&layer.v_proj)?,
-                ]),
-                gate_up: ColumnMatrix::from_parts(&[q4(&layer.gate_proj)?, q4(&layer.up_proj)?]),
-            });
-        }
-        Some(Self {
-            layers,
-            head: ColumnMatrix::from_parts(&[q4(model.head())?]),
-        })
+    pub(crate) fn qkv(&self, model: &Model) -> Option<&[ColumnMatrix]> {
+        self.qkv
+            .get_or_init(|| {
+                let mut layers = Vec::with_capacity(model.layers.len());
+                for layer in &model.layers {
+                    layers.push(ColumnMatrix::from_parts(&[
+                        as_q4(&layer.q_proj)?,
+                        as_q4(&layer.k_proj)?,
+                        as_q4(&layer.v_proj)?,
+                    ]));
+                }
+                Some(layers)
+            })
+            .as_deref()
+    }
+
+    pub(crate) fn gate_up(&self, model: &Model) -> Option<&[ColumnMatrix]> {
+        self.gate_up
+            .get_or_init(|| {
+                let mut layers = Vec::with_capacity(model.layers.len());
+                for layer in &model.layers {
+                    layers.push(ColumnMatrix::from_parts(&[
+                        as_q4(&layer.gate_proj)?,
+                        as_q4(&layer.up_proj)?,
+                    ]));
+                }
+                Some(layers)
+            })
+            .as_deref()
+    }
+
+    pub(crate) fn head(&self, model: &Model) -> Option<&ColumnMatrix> {
+        self.head
+            .get_or_init(|| Some(ColumnMatrix::from_parts(&[as_q4(model.head())?])))
+            .as_ref()
     }
 }
 

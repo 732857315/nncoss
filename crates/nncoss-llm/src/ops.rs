@@ -40,6 +40,12 @@ pub(crate) unsafe fn linear_rows(
         unsafe { linear_rows_avx2(weights, columns, inputs, rows, bias, output, stride) };
         return;
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { linear_rows_wasm(weights, columns, inputs, rows, bias, output, stride) };
+        return;
+    }
+    #[allow(unreachable_code)]
     unsafe {
         linear_rows_with(
             weights,
@@ -71,6 +77,12 @@ pub(crate) unsafe fn linear_rows_bf16(
         unsafe { linear_rows_bf16_avx2(weights, columns, inputs, rows, bias, output, stride) };
         return;
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { linear_rows_bf16_wasm(weights, columns, inputs, rows, bias, output, stride) };
+        return;
+    }
+    #[allow(unreachable_code)]
     unsafe {
         linear_rows_with(
             weights,
@@ -117,6 +129,214 @@ unsafe fn linear_rows_with<W>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn linear_tile_avx2<W: KvValue, const TOKENS: usize>(
+    weights: &[W],
+    columns: usize,
+    inputs: &[f32],
+    first: usize,
+    rows: Range<usize>,
+    bias: Option<&[f32]>,
+    output: *mut f32,
+    stride: usize,
+    load_pair: &impl Fn(*const W) -> (std::arch::x86_64::__m256, std::arch::x86_64::__m256),
+    prefetch_step: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let blocks = columns / (LANES * 2);
+    let tail = blocks * LANES * 2;
+    let in_ptrs: [*const f32; TOKENS] =
+        std::array::from_fn(|t| inputs[(first + t) * columns..].as_ptr());
+    for (offset, row) in rows.clone().enumerate() {
+        if row + 1 < rows.end {
+            let base = weights[(row + 1) * columns..].as_ptr();
+            for col in (0..columns).step_by(prefetch_step) {
+                _mm_prefetch::<_MM_HINT_T0>(base.wrapping_add(col).cast());
+            }
+        }
+        let row_w = &weights[row * columns..(row + 1) * columns];
+        let mut low = [_mm256_setzero_ps(); TOKENS];
+        let mut high = [_mm256_setzero_ps(); TOKENS];
+        for block in 0..blocks {
+            unsafe {
+                let col = block * LANES * 2;
+                let (w_lo, w_hi) = load_pair(row_w.as_ptr().add(col));
+                for t in 0..TOKENS {
+                    low[t] = _mm256_add_ps(
+                        low[t],
+                        _mm256_mul_ps(_mm256_loadu_ps(in_ptrs[t].add(col)), w_lo),
+                    );
+                    high[t] = _mm256_add_ps(
+                        high[t],
+                        _mm256_mul_ps(_mm256_loadu_ps(in_ptrs[t].add(col + LANES)), w_hi),
+                    );
+                }
+            }
+        }
+        for t in 0..TOKENS {
+            let mut total = unsafe { horizontal_sum(_mm256_add_ps(low[t], high[t])) };
+            let token_in = &inputs[(first + t) * columns..(first + t + 1) * columns];
+            for index in tail..columns {
+                total += token_in[index] * row_w[index].to_f32();
+            }
+            let value = match bias {
+                Some(bias) => total + bias[row],
+                None => total,
+            };
+            unsafe { output.add((first + t) * stride + offset).write(value) };
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn linear_rows_tiled_avx2<W: KvValue>(
+    weights: &[W],
+    columns: usize,
+    inputs: &[f32],
+    rows: Range<usize>,
+    bias: Option<&[f32]>,
+    output: *mut f32,
+    stride: usize,
+    load_pair: impl Fn(*const W) -> (std::arch::x86_64::__m256, std::arch::x86_64::__m256),
+    prefetch_step: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let tokens = inputs.len().checked_div(columns).unwrap_or(0);
+    let blocks = columns / (LANES * 2);
+    let tail = blocks * LANES * 2;
+
+    if tokens == 1 {
+        let input = inputs.as_ptr();
+        let count = rows.len();
+        let mut offset = 0;
+        while offset + 4 <= count {
+            let base = rows.start + offset;
+            if base + 4 < rows.end {
+                let end = (base + 8).min(rows.end);
+                for r in base + 4..end {
+                    let row_ptr = weights[r * columns..].as_ptr();
+                    for col in (0..columns).step_by(prefetch_step) {
+                        _mm_prefetch::<_MM_HINT_T0>(row_ptr.wrapping_add(col).cast());
+                    }
+                }
+            }
+            let ptrs: [*const W; 4] =
+                std::array::from_fn(|r| weights[(base + r) * columns..].as_ptr());
+            let mut low = [_mm256_setzero_ps(); 4];
+            let mut high = [_mm256_setzero_ps(); 4];
+            for block in 0..blocks {
+                unsafe {
+                    let col = block * LANES * 2;
+                    let in_lo = _mm256_loadu_ps(input.add(col));
+                    let in_hi = _mm256_loadu_ps(input.add(col + LANES));
+                    for r in 0..4 {
+                        let (w_lo, w_hi) = load_pair(ptrs[r].add(col));
+                        low[r] = _mm256_add_ps(low[r], _mm256_mul_ps(in_lo, w_lo));
+                        high[r] = _mm256_add_ps(high[r], _mm256_mul_ps(in_hi, w_hi));
+                    }
+                }
+            }
+            for r in 0..4 {
+                let row = base + r;
+                let mut total = unsafe { horizontal_sum(_mm256_add_ps(low[r], high[r])) };
+                let row_w = &weights[row * columns..(row + 1) * columns];
+                for index in tail..columns {
+                    total += inputs[index] * row_w[index].to_f32();
+                }
+                let value = match bias {
+                    Some(bias) => total + bias[row],
+                    None => total,
+                };
+                unsafe { output.add(offset + r).write(value) };
+            }
+            offset += 4;
+        }
+        if offset < count {
+            unsafe {
+                linear_tile_avx2::<W, 1>(
+                    weights,
+                    columns,
+                    inputs,
+                    0,
+                    rows.start + offset..rows.end,
+                    bias,
+                    output.add(offset),
+                    stride,
+                    &load_pair,
+                    prefetch_step,
+                );
+            }
+        }
+        return;
+    }
+
+    let mut first = 0;
+    while first < tokens {
+        let width = (tokens - first).min(4);
+        unsafe {
+            match width {
+                1 => linear_tile_avx2::<W, 1>(
+                    weights,
+                    columns,
+                    inputs,
+                    first,
+                    rows.clone(),
+                    bias,
+                    output,
+                    stride,
+                    &load_pair,
+                    prefetch_step,
+                ),
+                2 => linear_tile_avx2::<W, 2>(
+                    weights,
+                    columns,
+                    inputs,
+                    first,
+                    rows.clone(),
+                    bias,
+                    output,
+                    stride,
+                    &load_pair,
+                    prefetch_step,
+                ),
+                3 => linear_tile_avx2::<W, 3>(
+                    weights,
+                    columns,
+                    inputs,
+                    first,
+                    rows.clone(),
+                    bias,
+                    output,
+                    stride,
+                    &load_pair,
+                    prefetch_step,
+                ),
+                _ => linear_tile_avx2::<W, 4>(
+                    weights,
+                    columns,
+                    inputs,
+                    first,
+                    rows.clone(),
+                    bias,
+                    output,
+                    stride,
+                    &load_pair,
+                    prefetch_step,
+                ),
+            }
+        }
+        first += width;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
 unsafe fn linear_rows_avx2(
     weights: &[f32],
     columns: usize,
@@ -126,8 +346,10 @@ unsafe fn linear_rows_avx2(
     output: *mut f32,
     stride: usize,
 ) {
+    use std::arch::x86_64::_mm256_loadu_ps;
+
     unsafe {
-        linear_rows_with(
+        linear_rows_tiled_avx2(
             weights,
             columns,
             inputs,
@@ -135,14 +357,9 @@ unsafe fn linear_rows_avx2(
             bias,
             output,
             stride,
-            |left, right| dot_avx2(left, right),
-            |row| {
-                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                for line in (0..row.len()).step_by(16) {
-                    _mm_prefetch::<_MM_HINT_T0>(row[line..].as_ptr().cast());
-                }
-            },
-        )
+            |ptr| (_mm256_loadu_ps(ptr), _mm256_loadu_ps(ptr.add(LANES))),
+            16,
+        );
     }
 }
 
@@ -157,8 +374,10 @@ unsafe fn linear_rows_bf16_avx2(
     output: *mut f32,
     stride: usize,
 ) {
+    use std::arch::x86_64::*;
+
     unsafe {
-        linear_rows_with(
+        linear_rows_tiled_avx2(
             weights,
             columns,
             inputs,
@@ -166,15 +385,215 @@ unsafe fn linear_rows_bf16_avx2(
             bias,
             output,
             stride,
-            |left, right| dot_bf16_avx2(left, right),
-            |row| {
-                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                // 32 个 bf16 是一条 64 字节的缓存行。
-                for line in (0..row.len()).step_by(32) {
-                    _mm_prefetch::<_MM_HINT_T0>(row[line..].as_ptr().cast());
-                }
+            |ptr| {
+                let bits = _mm256_loadu_si256(ptr.cast());
+                let lo = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(
+                    _mm256_castsi256_si128(bits),
+                )));
+                let hi = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(
+                    _mm256_extracti128_si256::<1>(bits),
+                )));
+                (lo, hi)
             },
-        )
+            32,
+        );
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn sum_lanes_wasm(lo: std::arch::wasm32::v128, hi: std::arch::wasm32::v128) -> f32 {
+    use std::arch::wasm32::*;
+    let s4 = f32x4_add(lo, hi);
+    let s2 = f32x4_add(s4, i32x4_shuffle::<2, 3, 2, 3>(s4, s4));
+    f32x4_extract_lane::<0>(s2) + f32x4_extract_lane::<1>(s2)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn linear_rows_tiled_wasm<W: KvValue>(
+    weights: &[W],
+    columns: usize,
+    inputs: &[f32],
+    rows: Range<usize>,
+    bias: Option<&[f32]>,
+    output: *mut f32,
+    stride: usize,
+    load_quad: impl Fn(*const W) -> [std::arch::wasm32::v128; 4],
+) {
+    use std::arch::wasm32::*;
+
+    let tokens = inputs.len().checked_div(columns).unwrap_or(0);
+    let blocks = columns / (LANES * 2);
+    let tail = blocks * LANES * 2;
+    let zero = f32x4_splat(0.0);
+
+    if tokens == 1 {
+        let input = inputs.as_ptr();
+        let count = rows.len();
+        let mut offset = 0;
+        while offset + 2 <= count {
+            let base = rows.start + offset;
+            let p0 = weights[base * columns..].as_ptr();
+            let p1 = weights[(base + 1) * columns..].as_ptr();
+            let mut a0 = [zero; 4];
+            let mut a1 = [zero; 4];
+            for block in 0..blocks {
+                unsafe {
+                    let col = block * LANES * 2;
+                    let iv: [v128; 4] =
+                        std::array::from_fn(|k| v128_load(input.add(col + k * 4).cast()));
+                    let w0 = load_quad(p0.add(col));
+                    let w1 = load_quad(p1.add(col));
+                    for k in 0..4 {
+                        a0[k] = f32x4_add(a0[k], f32x4_mul(iv[k], w0[k]));
+                        a1[k] = f32x4_add(a1[k], f32x4_mul(iv[k], w1[k]));
+                    }
+                }
+            }
+            for (r, acc) in [a0, a1].into_iter().enumerate() {
+                let row = base + r;
+                let mut total =
+                    sum_lanes_wasm(f32x4_add(acc[0], acc[2]), f32x4_add(acc[1], acc[3]));
+                let row_w = &weights[row * columns..(row + 1) * columns];
+                for index in tail..columns {
+                    total += inputs[index] * row_w[index].to_f32();
+                }
+                let value = match bias {
+                    Some(bias) => total + bias[row],
+                    None => total,
+                };
+                unsafe { output.add(offset + r).write(value) };
+            }
+            offset += 2;
+        }
+        while offset < count {
+            let row = rows.start + offset;
+            let row_w = &weights[row * columns..(row + 1) * columns];
+            let mut acc = [zero; 4];
+            for block in 0..blocks {
+                unsafe {
+                    let col = block * LANES * 2;
+                    let w = load_quad(row_w.as_ptr().add(col));
+                    for k in 0..4 {
+                        let iv = v128_load(input.add(col + k * 4).cast());
+                        acc[k] = f32x4_add(acc[k], f32x4_mul(iv, w[k]));
+                    }
+                }
+            }
+            let mut total = sum_lanes_wasm(f32x4_add(acc[0], acc[2]), f32x4_add(acc[1], acc[3]));
+            for index in tail..columns {
+                total += inputs[index] * row_w[index].to_f32();
+            }
+            let value = match bias {
+                Some(bias) => total + bias[row],
+                None => total,
+            };
+            unsafe { output.add(offset).write(value) };
+            offset += 1;
+        }
+        return;
+    }
+
+    let mut first = 0;
+    while first < tokens {
+        let width = (tokens - first).min(2);
+        let in_ptrs: [*const f32; 2] = std::array::from_fn(|t| {
+            let token = first + t.min(width - 1);
+            inputs[token * columns..].as_ptr()
+        });
+        for (offset, row) in rows.clone().enumerate() {
+            let row_w = &weights[row * columns..(row + 1) * columns];
+            let mut acc = [[zero; 4]; 2];
+            for block in 0..blocks {
+                unsafe {
+                    let col = block * LANES * 2;
+                    let w = load_quad(row_w.as_ptr().add(col));
+                    for t in 0..width {
+                        for k in 0..4 {
+                            let iv = v128_load(in_ptrs[t].add(col + k * 4).cast());
+                            acc[t][k] = f32x4_add(acc[t][k], f32x4_mul(iv, w[k]));
+                        }
+                    }
+                }
+            }
+            for (t, acc) in acc.iter().enumerate().take(width) {
+                let mut total =
+                    sum_lanes_wasm(f32x4_add(acc[0], acc[2]), f32x4_add(acc[1], acc[3]));
+                let token_in = &inputs[(first + t) * columns..(first + t + 1) * columns];
+                for index in tail..columns {
+                    total += token_in[index] * row_w[index].to_f32();
+                }
+                let value = match bias {
+                    Some(bias) => total + bias[row],
+                    None => total,
+                };
+                unsafe { output.add((first + t) * stride + offset).write(value) };
+            }
+        }
+        first += width;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn linear_rows_wasm(
+    weights: &[f32],
+    columns: usize,
+    inputs: &[f32],
+    rows: Range<usize>,
+    bias: Option<&[f32]>,
+    output: *mut f32,
+    stride: usize,
+) {
+    use std::arch::wasm32::v128_load;
+
+    unsafe {
+        linear_rows_tiled_wasm(
+            weights,
+            columns,
+            inputs,
+            rows,
+            bias,
+            output,
+            stride,
+            |ptr| std::array::from_fn(|k| v128_load(ptr.add(k * 4).cast())),
+        );
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn linear_rows_bf16_wasm(
+    weights: &[Bf16],
+    columns: usize,
+    inputs: &[f32],
+    rows: Range<usize>,
+    bias: Option<&[f32]>,
+    output: *mut f32,
+    stride: usize,
+) {
+    use std::arch::wasm32::*;
+
+    unsafe {
+        linear_rows_tiled_wasm(
+            weights,
+            columns,
+            inputs,
+            rows,
+            bias,
+            output,
+            stride,
+            |ptr| {
+                let b0 = v128_load(ptr.cast());
+                let b1 = v128_load(ptr.add(8).cast());
+                [
+                    u32x4_shl(u32x4_extend_low_u16x8(b0), 16),
+                    u32x4_shl(u32x4_extend_high_u16x8(b0), 16),
+                    u32x4_shl(u32x4_extend_low_u16x8(b1), 16),
+                    u32x4_shl(u32x4_extend_high_u16x8(b1), 16),
+                ]
+            },
+        );
     }
 }
 
@@ -212,36 +631,82 @@ fn sum_lanes(lanes: [f32; LANES]) -> f32 {
 
 #[inline(always)]
 fn sum(values: &[f32]) -> f32 {
-    let mut lanes = [0.0_f32; LANES];
-    let chunks = values.chunks_exact(LANES);
-    let rest = chunks.remainder();
-    for chunk in chunks {
-        for (lane, value) in lanes.iter_mut().zip(chunk) {
-            *lane += value;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use std::arch::wasm32::*;
+        let mut lo = f32x4_splat(0.0);
+        let mut hi = f32x4_splat(0.0);
+        let blocks = values.len() / LANES;
+        for block in 0..blocks {
+            unsafe {
+                let ptr = values.as_ptr().add(block * LANES);
+                lo = f32x4_add(lo, v128_load(ptr.cast()));
+                hi = f32x4_add(hi, v128_load(ptr.add(4).cast()));
+            }
         }
+        let mut total = sum_lanes_wasm(lo, hi);
+        for value in &values[blocks * LANES..] {
+            total += value;
+        }
+        return total;
     }
-    let mut total = sum_lanes(lanes);
-    for value in rest {
-        total += value;
+    #[allow(unreachable_code)]
+    {
+        let mut lanes = [0.0_f32; LANES];
+        let chunks = values.chunks_exact(LANES);
+        let rest = chunks.remainder();
+        for chunk in chunks {
+            for (lane, value) in lanes.iter_mut().zip(chunk) {
+                *lane += value;
+            }
+        }
+        let mut total = sum_lanes(lanes);
+        for value in rest {
+            total += value;
+        }
+        total
     }
-    total
 }
 
 #[inline(always)]
 fn sum_squares(values: &[f32]) -> f32 {
-    let mut lanes = [0.0_f32; LANES];
-    let chunks = values.chunks_exact(LANES);
-    let rest = chunks.remainder();
-    for chunk in chunks {
-        for (lane, value) in lanes.iter_mut().zip(chunk) {
-            *lane += value * value;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use std::arch::wasm32::*;
+        let mut lo = f32x4_splat(0.0);
+        let mut hi = f32x4_splat(0.0);
+        let blocks = values.len() / LANES;
+        for block in 0..blocks {
+            unsafe {
+                let ptr = values.as_ptr().add(block * LANES);
+                let a = v128_load(ptr.cast());
+                let b = v128_load(ptr.add(4).cast());
+                lo = f32x4_add(lo, f32x4_mul(a, a));
+                hi = f32x4_add(hi, f32x4_mul(b, b));
+            }
         }
+        let mut total = sum_lanes_wasm(lo, hi);
+        for value in &values[blocks * LANES..] {
+            total += value * value;
+        }
+        return total;
     }
-    let mut total = sum_lanes(lanes);
-    for value in rest {
-        total += value * value;
+    #[allow(unreachable_code)]
+    {
+        let mut lanes = [0.0_f32; LANES];
+        let chunks = values.chunks_exact(LANES);
+        let rest = chunks.remainder();
+        for chunk in chunks {
+            for (lane, value) in lanes.iter_mut().zip(chunk) {
+                *lane += value * value;
+            }
+        }
+        let mut total = sum_lanes(lanes);
+        for value in rest {
+            total += value * value;
+        }
+        total
     }
-    total
 }
 
 #[inline(always)]
@@ -337,11 +802,149 @@ pub(crate) fn rms_norm(input: &[f32], weight: &[f32], epsilon: f32) -> Vec<f32> 
     output
 }
 
-simd_fn! {
-    pub(crate) fn swiglu(gate: &mut [f32], up: &[f32]) {
-        for (gate, up) in gate.iter_mut().zip(up) {
-            *gate = silu(*gate) * up;
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn exp_avx2(value: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    use std::f32::consts::LOG2_E;
+
+    // _mm256_max_ps(value, -87) 在 value 为 NaN 时返回 -87（与 f32::max 相同），
+    // 末尾 + value * 0.0 再还原 NaN，对任意 f32 逐位等于标量 exp。
+    let clamped = _mm256_min_ps(
+        _mm256_max_ps(value, _mm256_set1_ps(-87.0)),
+        _mm256_set1_ps(88.0),
+    );
+    let exponent = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+        _mm256_mul_ps(clamped, _mm256_set1_ps(LOG2_E)),
+    );
+    let reduced = _mm256_sub_ps(
+        _mm256_sub_ps(
+            clamped,
+            _mm256_mul_ps(exponent, _mm256_set1_ps(0.693_359_4)),
+        ),
+        _mm256_mul_ps(exponent, _mm256_set1_ps(-2.121_944_4e-4)),
+    );
+    let mut series = _mm256_set1_ps(1.987_569_1e-4);
+    series = _mm256_add_ps(
+        _mm256_mul_ps(series, reduced),
+        _mm256_set1_ps(1.398_199_9e-3),
+    );
+    series = _mm256_add_ps(_mm256_mul_ps(series, reduced), _mm256_set1_ps(8.333_452e-3));
+    series = _mm256_add_ps(
+        _mm256_mul_ps(series, reduced),
+        _mm256_set1_ps(4.166_579_6e-2),
+    );
+    series = _mm256_add_ps(
+        _mm256_mul_ps(series, reduced),
+        _mm256_set1_ps(1.666_666_5e-1),
+    );
+    series = _mm256_add_ps(_mm256_mul_ps(series, reduced), _mm256_set1_ps(5.0e-1));
+    let result = _mm256_add_ps(
+        _mm256_add_ps(
+            _mm256_mul_ps(series, _mm256_mul_ps(reduced, reduced)),
+            reduced,
+        ),
+        _mm256_set1_ps(1.0),
+    );
+    let power = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(
+        _mm256_cvtps_epi32(exponent),
+        _mm256_set1_epi32(127),
+    )));
+    _mm256_add_ps(
+        _mm256_mul_ps(result, power),
+        _mm256_mul_ps(value, _mm256_setzero_ps()),
+    )
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn exp_wasm(value: std::arch::wasm32::v128) -> std::arch::wasm32::v128 {
+    use std::arch::wasm32::*;
+    use std::f32::consts::LOG2_E;
+
+    // f32x4_pmax(-87, value) 在 value 为 NaN 时取 -87，与 f32::max 逐位一致。
+    let clamped = f32x4_pmin(f32x4_splat(88.0), f32x4_pmax(f32x4_splat(-87.0), value));
+    let exponent = f32x4_nearest(f32x4_mul(clamped, f32x4_splat(LOG2_E)));
+    let reduced = f32x4_sub(
+        f32x4_sub(clamped, f32x4_mul(exponent, f32x4_splat(0.693_359_4))),
+        f32x4_mul(exponent, f32x4_splat(-2.121_944_4e-4)),
+    );
+    let mut series = f32x4_splat(1.987_569_1e-4);
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(1.398_199_9e-3));
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(8.333_452e-3));
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(4.166_579_6e-2));
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(1.666_666_5e-1));
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(5.0e-1));
+    let result = f32x4_add(
+        f32x4_add(f32x4_mul(series, f32x4_mul(reduced, reduced)), reduced),
+        f32x4_splat(1.0),
+    );
+    let power = u32x4_shl(
+        i32x4_add(i32x4_trunc_sat_f32x4(exponent), i32x4_splat(127)),
+        23,
+    );
+    f32x4_add(f32x4_mul(result, power), f32x4_mul(value, f32x4_splat(0.0)))
+}
+
+pub(crate) fn swiglu(gate: &mut [f32], up: &[f32]) {
+    let length = gate.len().min(up.len());
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        unsafe { swiglu_avx2(&mut gate[..length], &up[..length]) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { swiglu_wasm(&mut gate[..length], &up[..length]) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for (gate, up) in gate[..length].iter_mut().zip(&up[..length]) {
+        *gate = silu(*gate) * up;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn swiglu_avx2(gate: &mut [f32], up: &[f32]) {
+    use std::arch::x86_64::*;
+
+    let blocks = gate.len() / LANES;
+    let one = _mm256_set1_ps(1.0);
+    let sign = _mm256_set1_ps(-0.0);
+    for block in 0..blocks {
+        unsafe {
+            let g_ptr = gate.as_mut_ptr().add(block * LANES);
+            let u_ptr = up.as_ptr().add(block * LANES);
+            let g = _mm256_loadu_ps(g_ptr);
+            let neg = _mm256_xor_ps(g, sign);
+            let s = _mm256_div_ps(g, _mm256_add_ps(one, exp_avx2(neg)));
+            _mm256_storeu_ps(g_ptr, _mm256_mul_ps(s, _mm256_loadu_ps(u_ptr)));
         }
+    }
+    for index in blocks * LANES..gate.len() {
+        gate[index] = silu(gate[index]) * up[index];
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn swiglu_wasm(gate: &mut [f32], up: &[f32]) {
+    use std::arch::wasm32::*;
+
+    let blocks = gate.len() / 4;
+    let one = f32x4_splat(1.0);
+    for block in 0..blocks {
+        unsafe {
+            let g_ptr = gate.as_mut_ptr().add(block * 4);
+            let u_ptr = up.as_ptr().add(block * 4);
+            let g = v128_load(g_ptr.cast());
+            let s = f32x4_div(g, f32x4_add(one, exp_wasm(f32x4_neg(g))));
+            v128_store(g_ptr.cast(), f32x4_mul(s, v128_load(u_ptr.cast())));
+        }
+    }
+    for index in blocks * 4..gate.len() {
+        gate[index] = silu(gate[index]) * up[index];
     }
 }
 
@@ -509,6 +1112,12 @@ impl AttendValue for f32 {
             }
             return;
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            unsafe { chunk_f32_wasm(queries, rows, scores, partials) };
+            return;
+        }
+        #[allow(unreachable_code)]
         chunk_with(queries, rows, scores, partials, dot, axpy);
     }
 }
@@ -544,6 +1153,12 @@ impl AttendValue for F16 {
             }
             return;
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            unsafe { chunk_f16_wasm(queries, rows, scores, partials) };
+            return;
+        }
+        #[allow(unreachable_code)]
         chunk_with(queries, rows, scores, partials, dot, axpy);
     }
 }
@@ -571,6 +1186,12 @@ impl AttendValue for I8 {
             unsafe { chunk_blocked_i8(queries, rows, scores, partials) };
             return;
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            unsafe { chunk_i8_wasm(queries, rows, scores, partials) };
+            return;
+        }
+        #[allow(unreachable_code)]
         chunk_with(queries, rows, scores, partials, dot, axpy);
     }
 }
@@ -618,11 +1239,82 @@ fn attention_weight(value: f32) -> f32 {
 
 #[inline(always)]
 fn exponentiate(scores: &mut [f32]) -> (f32, f32) {
-    let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    for value in scores.iter_mut() {
-        *value = attention_weight(*value - maximum);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { exponentiate_avx2(scores) };
     }
-    (maximum, sum(scores))
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        return unsafe { exponentiate_wasm(scores) };
+    }
+    #[allow(unreachable_code)]
+    {
+        let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for value in scores.iter_mut() {
+            *value = attention_weight(*value - maximum);
+        }
+        (maximum, sum(scores))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn exponentiate_avx2(scores: &mut [f32]) -> (f32, f32) {
+    use std::arch::x86_64::*;
+
+    let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max_v = _mm256_set1_ps(maximum);
+    let cutoff = _mm256_set1_ps(NEGLIGIBLE_EXPONENT);
+    let blocks = scores.len() / LANES;
+    let mut sum_v = _mm256_setzero_ps();
+    for block in 0..blocks {
+        unsafe {
+            let ptr = scores.as_mut_ptr().add(block * LANES);
+            let diff = _mm256_sub_ps(_mm256_loadu_ps(ptr), max_v);
+            let small = _mm256_cmp_ps::<_CMP_LT_OQ>(diff, cutoff);
+            let weight = _mm256_andnot_ps(small, exp_avx2(diff));
+            _mm256_storeu_ps(ptr, weight);
+            sum_v = _mm256_add_ps(sum_v, weight);
+        }
+    }
+    let mut total = unsafe { horizontal_sum(sum_v) };
+    for value in &mut scores[blocks * LANES..] {
+        *value = attention_weight(*value - maximum);
+        total += *value;
+    }
+    (maximum, total)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn exponentiate_wasm(scores: &mut [f32]) -> (f32, f32) {
+    use std::arch::wasm32::*;
+
+    let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max_v = f32x4_splat(maximum);
+    let cutoff = f32x4_splat(NEGLIGIBLE_EXPONENT);
+    let blocks = scores.len() / LANES;
+    let mut lo = f32x4_splat(0.0);
+    let mut hi = f32x4_splat(0.0);
+    for block in 0..blocks {
+        unsafe {
+            let ptr = scores.as_mut_ptr().add(block * LANES);
+            let d0 = f32x4_sub(v128_load(ptr.cast()), max_v);
+            let w0 = v128_andnot(exp_wasm(d0), f32x4_lt(d0, cutoff));
+            v128_store(ptr.cast(), w0);
+            lo = f32x4_add(lo, w0);
+
+            let d1 = f32x4_sub(v128_load(ptr.add(4).cast()), max_v);
+            let w1 = v128_andnot(exp_wasm(d1), f32x4_lt(d1, cutoff));
+            v128_store(ptr.add(4).cast(), w1);
+            hi = f32x4_add(hi, w1);
+        }
+    }
+    let mut total = sum_lanes_wasm(lo, hi);
+    for value in &mut scores[blocks * LANES..] {
+        *value = attention_weight(*value - maximum);
+        total += *value;
+    }
+    (maximum, total)
 }
 
 fn merge_partial(state: &mut [f32], partial: &[f32]) {
@@ -675,43 +1367,6 @@ unsafe fn dot_avx2(left: &[f32], right: &[f32]) -> f32 {
     let mut total = sum_lanes(folded);
     for index in blocks * LANES * 2..length {
         total += left[index] * right[index];
-    }
-    total
-}
-
-/// 与 [`dot_avx2`] 逐条对应：bf16 左移 16 位就是它的 f32 值，之后的乘、加与折叠顺序完全相同。
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn dot_bf16_avx2(left: &[f32], right: &[Bf16]) -> f32 {
-    use std::arch::x86_64::*;
-
-    let length = left.len().min(right.len());
-    let blocks = length / (LANES * 2);
-    let mut low = _mm256_setzero_ps();
-    let mut high = _mm256_setzero_ps();
-    for block in 0..blocks {
-        unsafe {
-            let left = left.as_ptr().add(block * LANES * 2);
-            let bits = _mm256_loadu_si256(right.as_ptr().add(block * LANES * 2).cast());
-            let low_weights = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(
-                _mm256_castsi256_si128(bits),
-            )));
-            let high_weights = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(
-                _mm256_extracti128_si256::<1>(bits),
-            )));
-            low = _mm256_add_ps(low, _mm256_mul_ps(_mm256_loadu_ps(left), low_weights));
-            high = _mm256_add_ps(
-                high,
-                _mm256_mul_ps(_mm256_loadu_ps(left.add(LANES)), high_weights),
-            );
-        }
-    }
-    let mut folded = [0.0_f32; LANES];
-    unsafe { _mm256_storeu_ps(folded.as_mut_ptr(), _mm256_add_ps(low, high)) };
-    let mut total = sum_lanes(folded);
-    for index in blocks * LANES * 2..length {
-        total += left[index] * right[index].to_f32();
     }
     total
 }
@@ -934,6 +1589,76 @@ unsafe fn accumulate_values<K, const VECTORS: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
+unsafe fn dot_rows_2q<K>(
+    q0: *const f32,
+    q1: *const f32,
+    keys: [*const K; 2],
+    head_dim: usize,
+    load: &impl Fn(*const K) -> std::arch::x86_64::__m256,
+) -> ([f32; 2], [f32; 2]) {
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let mut lo0 = [_mm256_setzero_ps(); 2];
+        let mut hi0 = [_mm256_setzero_ps(); 2];
+        let mut lo1 = [_mm256_setzero_ps(); 2];
+        let mut hi1 = [_mm256_setzero_ps(); 2];
+        for offset in (0..head_dim).step_by(LANES * 2) {
+            let a0 = _mm256_loadu_ps(q0.add(offset));
+            let b0 = _mm256_loadu_ps(q0.add(offset + LANES));
+            let a1 = _mm256_loadu_ps(q1.add(offset));
+            let b1 = _mm256_loadu_ps(q1.add(offset + LANES));
+            for row in 0..2 {
+                let k_lo = load(keys[row].add(offset));
+                let k_hi = load(keys[row].add(offset + LANES));
+                lo0[row] = _mm256_add_ps(lo0[row], _mm256_mul_ps(a0, k_lo));
+                hi0[row] = _mm256_add_ps(hi0[row], _mm256_mul_ps(b0, k_hi));
+                lo1[row] = _mm256_add_ps(lo1[row], _mm256_mul_ps(a1, k_lo));
+                hi1[row] = _mm256_add_ps(hi1[row], _mm256_mul_ps(b1, k_hi));
+            }
+        }
+        (
+            std::array::from_fn(|r| horizontal_sum(_mm256_add_ps(lo0[r], hi0[r]))),
+            std::array::from_fn(|r| horizontal_sum(_mm256_add_ps(lo1[r], hi1[r]))),
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn accumulate_values_2q<K, const VECTORS: usize>(
+    p0: &[f32],
+    p1: &[f32],
+    values: *const K,
+    head_dim: usize,
+    out0: *mut f32,
+    out1: *mut f32,
+    load: &impl Fn(*const K) -> std::arch::x86_64::__m256,
+) {
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let mut s0 = [_mm256_setzero_ps(); VECTORS];
+        let mut s1 = [_mm256_setzero_ps(); VECTORS];
+        for (index, (&w0, &w1)) in p0.iter().zip(p1).enumerate() {
+            let f0 = _mm256_set1_ps(w0);
+            let f1 = _mm256_set1_ps(w1);
+            let row = values.add(index * head_dim);
+            for vector in 0..VECTORS {
+                let v = load(row.add(vector * LANES));
+                s0[vector] = _mm256_add_ps(s0[vector], _mm256_mul_ps(f0, v));
+                s1[vector] = _mm256_add_ps(s1[vector], _mm256_mul_ps(f1, v));
+            }
+        }
+        for vector in 0..VECTORS {
+            _mm256_storeu_ps(out0.add(vector * LANES), s0[vector]);
+            _mm256_storeu_ps(out1.add(vector * LANES), s1[vector]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
 unsafe fn chunk_blocked<K: KvValue>(
     queries: &[f32],
     rows: Rows<'_, K>,
@@ -950,36 +1675,110 @@ unsafe fn chunk_blocked<K: KvValue>(
     } = rows;
     const ROWS: usize = 4;
     const WIDE: usize = 8;
+    const PAIR_WIDE: usize = 4;
     let heads = queries.len() / head_dim;
     let width = head_dim + 2;
     assert!(head_dim % (LANES * 2) == 0);
     assert!(keys.len() >= count * head_dim && values.len() >= count * head_dim);
     assert!(scores.len() >= heads * count && partials.len() >= heads * width);
     let scale = (head_dim as f32).sqrt().recip();
-    for head in 0..heads {
+
+    // GQA 复用 K：成对的 Q 头共享同一份 K 读取与 f16/i8 转换，运算顺序与单头逐位相同。
+    let mut head = 0;
+    while head + 2 <= heads {
+        let q0 = queries[head * head_dim..].as_ptr();
+        let q1 = queries[(head + 1) * head_dim..].as_ptr();
+        let (s0, s1) = scores[head * count..(head + 2) * count].split_at_mut(count);
+        let mut index = 0;
+        while index + 2 <= count {
+            let pair = [
+                keys[index * head_dim..].as_ptr(),
+                keys[(index + 1) * head_dim..].as_ptr(),
+            ];
+            let (d0, d1) = unsafe { dot_rows_2q(q0, q1, pair, head_dim, &load) };
+            s0[index] = d0[0] * scale;
+            s0[index + 1] = d0[1] * scale;
+            s1[index] = d1[0] * scale;
+            s1[index + 1] = d1[1] * scale;
+            index += 2;
+        }
+        if index < count {
+            let row = [keys[index * head_dim..].as_ptr()];
+            s0[index] = unsafe { dot_rows::<K, 1>(q0, row, head_dim, &load) }[0] * scale;
+            s1[index] = unsafe { dot_rows::<K, 1>(q1, row, head_dim, &load) }[0] * scale;
+        }
+        for (h, sc) in [(head, s0), (head + 1, s1)] {
+            scale_scores(sc, scales);
+            let (maximum, total) = exponentiate(sc);
+            scale_weights(sc, scales);
+            partials[h * width] = maximum;
+            partials[h * width + 1] = total;
+        }
+        head += 2;
+    }
+    if head < heads {
         let query = queries[head * head_dim..].as_ptr();
-        let scores = &mut scores[head * count..(head + 1) * count];
+        let sc = &mut scores[head * count..(head + 1) * count];
         let mut index = 0;
         while index + ROWS <= count {
             let rows = std::array::from_fn(|row| keys[(index + row) * head_dim..].as_ptr());
             let dots = unsafe { dot_rows::<K, ROWS>(query, rows, head_dim, &load) };
             for (row, dot) in dots.iter().enumerate() {
-                scores[index + row] = dot * scale;
+                sc[index + row] = dot * scale;
             }
             index += ROWS;
         }
         while index < count {
             let rows = [keys[index * head_dim..].as_ptr()];
-            scores[index] = unsafe { dot_rows::<K, 1>(query, rows, head_dim, &load) }[0] * scale;
+            sc[index] = unsafe { dot_rows::<K, 1>(query, rows, head_dim, &load) }[0] * scale;
             index += 1;
         }
-        scale_scores(scores, scales);
-        let (maximum, total) = exponentiate(scores);
-        scale_weights(scores, scales);
+        scale_scores(sc, scales);
+        let (maximum, total) = exponentiate(sc);
+        scale_weights(sc, scales);
         partials[head * width] = maximum;
         partials[head * width + 1] = total;
     }
-    for head in 0..heads {
+
+    // GQA 复用 V：两个 Q 头同时累加同一份 V。
+    let mut head = 0;
+    while head + 2 <= heads {
+        let p0 = &scores[head * count..(head + 1) * count];
+        let p1 = &scores[(head + 1) * count..(head + 2) * count];
+        let out0 = partials[head * width + 2..(head + 1) * width].as_mut_ptr();
+        let out1 = partials[(head + 1) * width + 2..(head + 2) * width].as_mut_ptr();
+        let mut start = 0;
+        while start + PAIR_WIDE * LANES <= head_dim {
+            unsafe {
+                accumulate_values_2q::<K, PAIR_WIDE>(
+                    p0,
+                    p1,
+                    values.as_ptr().add(start),
+                    head_dim,
+                    out0.add(start),
+                    out1.add(start),
+                    &load,
+                );
+            }
+            start += PAIR_WIDE * LANES;
+        }
+        while start < head_dim {
+            unsafe {
+                accumulate_values_2q::<K, 2>(
+                    p0,
+                    p1,
+                    values.as_ptr().add(start),
+                    head_dim,
+                    out0.add(start),
+                    out1.add(start),
+                    &load,
+                );
+            }
+            start += LANES * 2;
+        }
+        head += 2;
+    }
+    if head < heads {
         let probabilities = &scores[head * count..(head + 1) * count];
         let output = partials[head * width + 2..(head + 1) * width].as_mut_ptr();
         let mut start = 0;
@@ -1058,6 +1857,139 @@ unsafe fn chunk_blocked_i8(
         chunk_blocked(queries, rows, scores, partials, |pointer: *const I8| {
             _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(pointer.cast())))
         })
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn f16x4_to_f32x4_wasm(bits: std::arch::wasm32::v128) -> std::arch::wasm32::v128 {
+    use std::arch::wasm32::*;
+
+    let sign = u32x4_shl(v128_and(bits, u32x4_splat(0x8000)), 16);
+    let exp = v128_and(u32x4_shr(bits, 10), u32x4_splat(0x1f));
+    let mant = v128_and(bits, u32x4_splat(0x03ff));
+    let normal = v128_or(
+        u32x4_shl(i32x4_add(exp, u32x4_splat(112)), 23),
+        u32x4_shl(mant, 13),
+    );
+    let subnormal = f32x4_mul(
+        f32x4_convert_u32x4(mant),
+        f32x4_splat(f32::from_bits(0x3380_0000)),
+    );
+    let is_zero = i32x4_eq(exp, u32x4_splat(0));
+    let is_inf_nan = i32x4_eq(exp, u32x4_splat(0x1f));
+    let inf_nan = v128_bitselect(
+        u32x4_splat(0x7f80_0000),
+        v128_or(u32x4_splat(0x7fc0_0000), u32x4_shl(mant, 13)),
+        i32x4_eq(mant, u32x4_splat(0)),
+    );
+    let mag = v128_bitselect(
+        subnormal,
+        v128_bitselect(inf_nan, normal, is_inf_nan),
+        is_zero,
+    );
+    v128_or(sign, mag)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn chunk_wasm_with<K: KvValue>(
+    queries: &[f32],
+    rows: Rows<'_, K>,
+    scores: &mut [f32],
+    partials: &mut [f32],
+    load4: impl Fn(*const K) -> std::arch::wasm32::v128,
+) {
+    use std::arch::wasm32::*;
+
+    chunk_with(
+        queries,
+        rows,
+        scores,
+        partials,
+        |left, right| {
+            let length = left.len().min(right.len());
+            let blocks = length / (LANES * 2);
+            let mut acc = [f32x4_splat(0.0); 4];
+            for block in 0..blocks {
+                unsafe {
+                    let col = block * LANES * 2;
+                    for (k, lane) in acc.iter_mut().enumerate() {
+                        let lv = v128_load(left.as_ptr().add(col + k * 4).cast());
+                        let rv = load4(right.as_ptr().add(col + k * 4));
+                        *lane = f32x4_add(*lane, f32x4_mul(lv, rv));
+                    }
+                }
+            }
+            let mut total = sum_lanes_wasm(f32x4_add(acc[0], acc[2]), f32x4_add(acc[1], acc[3]));
+            for index in blocks * LANES * 2..length {
+                total += left[index] * right[index].to_f32();
+            }
+            total
+        },
+        |output, scale, values| {
+            let length = output.len().min(values.len());
+            let blocks = length / 4;
+            let factor = f32x4_splat(scale);
+            for block in 0..blocks {
+                unsafe {
+                    let ptr = output.as_mut_ptr().add(block * 4);
+                    let cur = v128_load(ptr.cast());
+                    let val = load4(values.as_ptr().add(block * 4));
+                    v128_store(ptr.cast(), f32x4_add(cur, f32x4_mul(factor, val)));
+                }
+            }
+            for index in blocks * 4..length {
+                output[index] += scale * values[index].to_f32();
+            }
+        },
+    );
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn chunk_f32_wasm(
+    queries: &[f32],
+    rows: Rows<'_, f32>,
+    scores: &mut [f32],
+    partials: &mut [f32],
+) {
+    use std::arch::wasm32::v128_load;
+
+    unsafe { chunk_wasm_with(queries, rows, scores, partials, |ptr| v128_load(ptr.cast())) };
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn chunk_f16_wasm(
+    queries: &[f32],
+    rows: Rows<'_, F16>,
+    scores: &mut [f32],
+    partials: &mut [f32],
+) {
+    use std::arch::wasm32::*;
+
+    unsafe {
+        chunk_wasm_with(queries, rows, scores, partials, |ptr| {
+            let packed = v128_load64_zero(ptr.cast());
+            f16x4_to_f32x4_wasm(u32x4_extend_low_u16x8(packed))
+        });
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn chunk_i8_wasm(
+    queries: &[f32],
+    rows: Rows<'_, I8>,
+    scores: &mut [f32],
+    partials: &mut [f32],
+) {
+    use std::arch::wasm32::*;
+
+    unsafe {
+        chunk_wasm_with(queries, rows, scores, partials, |ptr| {
+            let packed = v128_load32_zero(ptr.cast());
+            let i16s = i16x8_extend_low_i8x16(packed);
+            f32x4_convert_i32x4(i32x4_extend_low_i16x8(i16s))
+        });
     }
 }
 

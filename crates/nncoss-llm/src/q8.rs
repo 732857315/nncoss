@@ -188,6 +188,12 @@ impl Q8Matrix {
             unsafe { self.compute_rows_avx2(activations, rows, bias, output, stride) };
             return;
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            unsafe { self.compute_rows_wasm(activations, rows, bias, output, stride) };
+            return;
+        }
+        #[allow(unreachable_code)]
         for (offset, row) in rows.enumerate() {
             for (token, activation) in activations.iter().enumerate() {
                 let value = self.row_scalar(&activation.int8, row, bias);
@@ -232,36 +238,50 @@ impl Q8Matrix {
         output: *mut f32,
         stride: usize,
     ) {
-        // 外层每组最多 4 个 token，内层逐个 8 行面板：一步权重读一次，供这组 token 共用。
-        let mut first = 0;
-        while first < activations.len() {
-            let width = (activations.len() - first).min(4);
-            let tile = &activations[first..first + width];
-            for group in rows.start / PANEL_ROWS..rows.end.div_ceil(PANEL_ROWS) {
-                let mut lanes = [[0.0_f32; PANEL_ROWS]; 4];
-                unsafe {
-                    match width {
-                        1 => self.group_avx2::<1>(tile, group, &mut lanes),
-                        2 => self.group_avx2::<2>(tile, group, &mut lanes),
-                        3 => self.group_avx2::<3>(tile, group, &mut lanes),
-                        _ => self.group_avx2::<4>(tile, group, &mut lanes),
+        // 按 L2 面板条带外分块、每组最多 8 个 token 复用同一条带权重：
+        // totals 留在栈上，内层 step 循环只需 8 个 sums 寄存器，无溢出且权重复用翻倍。
+        let first_group = rows.start / PANEL_ROWS;
+        let last_group = rows.end.div_ceil(PANEL_ROWS);
+        let panel_bytes = self.width * PANEL_ROWS;
+        let strip_groups = (131_072 / panel_bytes.max(1)).clamp(8, 64);
+        let mut group_begin = first_group;
+        while group_begin < last_group {
+            let group_end = (group_begin + strip_groups).min(last_group);
+            let mut first = 0;
+            while first < activations.len() {
+                let width = (activations.len() - first).min(8);
+                let tile = &activations[first..first + width];
+                for group in group_begin..group_end {
+                    let mut lanes = [[0.0_f32; PANEL_ROWS]; 8];
+                    unsafe {
+                        match width {
+                            1 => self.group_avx2::<1>(tile, group, &mut lanes),
+                            2 => self.group_avx2::<2>(tile, group, &mut lanes),
+                            3 => self.group_avx2::<3>(tile, group, &mut lanes),
+                            4 => self.group_avx2::<4>(tile, group, &mut lanes),
+                            5 => self.group_avx2::<5>(tile, group, &mut lanes),
+                            6 => self.group_avx2::<6>(tile, group, &mut lanes),
+                            7 => self.group_avx2::<7>(tile, group, &mut lanes),
+                            _ => self.group_avx2::<8>(tile, group, &mut lanes),
+                        }
+                    }
+                    for (lane, row) in (group * PANEL_ROWS..(group + 1) * PANEL_ROWS).enumerate() {
+                        if row < rows.start || row >= rows.end {
+                            continue;
+                        }
+                        for (token, values) in lanes.iter().enumerate().take(width) {
+                            let value = finish_row(values[lane], bias, row);
+                            unsafe {
+                                output
+                                    .add((first + token) * stride + row - rows.start)
+                                    .write(value)
+                            };
+                        }
                     }
                 }
-                for (lane, row) in (group * PANEL_ROWS..(group + 1) * PANEL_ROWS).enumerate() {
-                    if row < rows.start || row >= rows.end {
-                        continue;
-                    }
-                    for (token, values) in lanes.iter().enumerate().take(width) {
-                        let value = finish_row(values[lane], bias, row);
-                        unsafe {
-                            output
-                                .add((first + token) * stride + row - rows.start)
-                                .write(value)
-                        };
-                    }
-                }
+                first += width;
             }
-            first += width;
+            group_begin = group_end;
         }
     }
 
@@ -272,7 +292,7 @@ impl Q8Matrix {
         &self,
         activations: &[Activation],
         group: usize,
-        lanes: &mut [[f32; PANEL_ROWS]; 4],
+        lanes: &mut [[f32; PANEL_ROWS]; 8],
     ) {
         use std::arch::x86_64::*;
 
@@ -287,7 +307,6 @@ impl Q8Matrix {
         let scales: [*const f32; TOKENS] =
             std::array::from_fn(|token| activations[token].int8.descales.as_ptr());
         let ones = _mm256_set1_epi16(1);
-        let mut totals = [_mm256_setzero_ps(); TOKENS];
         for index in 0..self.blocks {
             let mut sums = [_mm256_setzero_si256(); TOKENS];
             for step in index * per_block..(index + 1) * per_block {
@@ -317,19 +336,149 @@ impl Q8Matrix {
                 }
             }
             let row_scales = unsafe { _mm256_loadu_ps(descales.add(index * PANEL_ROWS)) };
+            for (token, slot) in lanes.iter_mut().enumerate().take(TOKENS) {
+                unsafe {
+                    let scale =
+                        _mm256_mul_ps(row_scales, _mm256_set1_ps(*scales[token].add(index)));
+                    let current = _mm256_loadu_ps(slot.as_ptr());
+                    let updated = _mm256_add_ps(
+                        current,
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(sums[token]), scale),
+                    );
+                    _mm256_storeu_ps(slot.as_mut_ptr(), updated);
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe fn compute_rows_wasm(
+        &self,
+        activations: &[Activation],
+        rows: Range<usize>,
+        bias: Option<&[f32]>,
+        output: *mut f32,
+        stride: usize,
+    ) {
+        let mut first = 0;
+        while first < activations.len() {
+            let width = (activations.len() - first).min(2);
+            let tile = &activations[first..first + width];
+            for group in rows.start / PANEL_ROWS..rows.end.div_ceil(PANEL_ROWS) {
+                let mut lanes = [[0.0_f32; PANEL_ROWS]; 2];
+                unsafe {
+                    match width {
+                        1 => self.group_wasm::<1>(tile, group, &mut lanes),
+                        _ => self.group_wasm::<2>(tile, group, &mut lanes),
+                    }
+                }
+                for (lane, row) in (group * PANEL_ROWS..(group + 1) * PANEL_ROWS).enumerate() {
+                    if row < rows.start || row >= rows.end {
+                        continue;
+                    }
+                    for (token, values) in lanes.iter().enumerate().take(width) {
+                        let value = finish_row(values[lane], bias, row);
+                        unsafe {
+                            output
+                                .add((first + token) * stride + row - rows.start)
+                                .write(value)
+                        };
+                    }
+                }
+            }
+            first += width;
+        }
+    }
+
+    /// WASM SIMD128 INT8 面板内核：直接读取现有的 8 行 × 4 列面板，内层零洗牌累加，
+    /// 块末再把每行两对 i32 点积折叠成行总和，与标量／AVX2 逐位一致。
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline]
+    unsafe fn group_wasm<const TOKENS: usize>(
+        &self,
+        activations: &[Activation],
+        group: usize,
+        lanes: &mut [[f32; PANEL_ROWS]; 2],
+    ) {
+        use std::arch::wasm32::*;
+
+        let steps = self.width / STEP;
+        let per_block = self.block / STEP;
+        let panel = unsafe { self.panels.as_ptr().add(group * steps * PANEL_ROWS * STEP) };
+        let descales = unsafe { self.descales.as_ptr().add(group * self.blocks * PANEL_ROWS) };
+        let codes: [*const i8; TOKENS] =
+            std::array::from_fn(|token| activations[token].int8.chunks.as_ptr().cast());
+        let scales: [*const f32; TOKENS] =
+            std::array::from_fn(|token| activations[token].int8.descales.as_ptr());
+        let ones = i16x8_splat(1);
+        let mut totals_lo = [f32x4_splat(0.0); TOKENS];
+        let mut totals_hi = [f32x4_splat(0.0); TOKENS];
+        for index in 0..self.blocks {
+            let mut sum01 = [i32x4_splat(0); TOKENS];
+            let mut sum23 = [i32x4_splat(0); TOKENS];
+            let mut sum45 = [i32x4_splat(0); TOKENS];
+            let mut sum67 = [i32x4_splat(0); TOKENS];
+            for step in index * per_block..(index + 1) * per_block {
+                unsafe {
+                    let source = panel.add(step * PANEL_ROWS * STEP);
+                    let w_lo = v128_load(source.cast());
+                    let w_hi = v128_load(source.add(16).cast());
+                    for token in 0..TOKENS {
+                        let input = i32x4_splat(
+                            codes[token].add(step * STEP).cast::<i32>().read_unaligned(),
+                        );
+                        sum01[token] = i32x4_add(
+                            sum01[token],
+                            i32x4_dot_i16x8(i16x8_extmul_low_i8x16(w_lo, input), ones),
+                        );
+                        sum23[token] = i32x4_add(
+                            sum23[token],
+                            i32x4_dot_i16x8(i16x8_extmul_high_i8x16(w_lo, input), ones),
+                        );
+                        sum45[token] = i32x4_add(
+                            sum45[token],
+                            i32x4_dot_i16x8(i16x8_extmul_low_i8x16(w_hi, input), ones),
+                        );
+                        sum67[token] = i32x4_add(
+                            sum67[token],
+                            i32x4_dot_i16x8(i16x8_extmul_high_i8x16(w_hi, input), ones),
+                        );
+                    }
+                }
+            }
+            let row_scales_lo = unsafe { v128_load(descales.add(index * PANEL_ROWS).cast()) };
+            let row_scales_hi = unsafe { v128_load(descales.add(index * PANEL_ROWS + 4).cast()) };
             for token in 0..TOKENS {
-                let scale = _mm256_mul_ps(
-                    row_scales,
-                    _mm256_set1_ps(unsafe { *scales[token].add(index) }),
+                let act_scale = f32x4_splat(unsafe { *scales[token].add(index) });
+                let dots_lo = i32x4_add(
+                    i32x4_shuffle::<0, 2, 4, 6>(sum01[token], sum23[token]),
+                    i32x4_shuffle::<1, 3, 5, 7>(sum01[token], sum23[token]),
                 );
-                totals[token] = _mm256_add_ps(
-                    totals[token],
-                    _mm256_mul_ps(_mm256_cvtepi32_ps(sums[token]), scale),
+                let dots_hi = i32x4_add(
+                    i32x4_shuffle::<0, 2, 4, 6>(sum45[token], sum67[token]),
+                    i32x4_shuffle::<1, 3, 5, 7>(sum45[token], sum67[token]),
+                );
+                totals_lo[token] = f32x4_add(
+                    totals_lo[token],
+                    f32x4_mul(
+                        f32x4_convert_i32x4(dots_lo),
+                        f32x4_mul(row_scales_lo, act_scale),
+                    ),
+                );
+                totals_hi[token] = f32x4_add(
+                    totals_hi[token],
+                    f32x4_mul(
+                        f32x4_convert_i32x4(dots_hi),
+                        f32x4_mul(row_scales_hi, act_scale),
+                    ),
                 );
             }
         }
-        for token in 0..TOKENS {
-            unsafe { _mm256_storeu_ps(lanes[token].as_mut_ptr(), totals[token]) };
+        for (token, slot) in lanes.iter_mut().enumerate().take(TOKENS) {
+            unsafe {
+                v128_store(slot.as_mut_ptr().cast(), totals_lo[token]);
+                v128_store(slot.as_mut_ptr().add(4).cast(), totals_hi[token]);
+            }
         }
     }
 }
@@ -371,12 +520,21 @@ impl Activation8 {
         let full = input.len() / block;
         #[cfg(target_arch = "x86_64")]
         let vectorized = std::arch::is_x86_feature_detected!("avx2");
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let vectorized = true;
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
         let vectorized = false;
         if vectorized {
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 self.quantize_blocks_avx2(&input[..full * block]);
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            unsafe {
+                self.quantize_blocks_wasm(&input[..full * block]);
             }
         } else {
             for index in 0..full {
@@ -476,6 +634,78 @@ impl Activation8 {
                         self.magnitudes.as_mut_ptr().add(first + chunk).cast(),
                         _mm256_abs_epi8(bytes),
                     );
+                }
+                *self.descales.get_unchecked_mut(index) = peak / 127.0;
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe fn quantize_blocks_wasm(&mut self, input: &[f32]) {
+        use std::arch::wasm32::*;
+
+        let block = self.block;
+        let sign_mask = u32x4_splat(0x8000_0000);
+        let half = f32x4_splat(0.5);
+        let one = f32x4_splat(1.0);
+        let upper = f32x4_splat(127.0);
+        let lower = f32x4_splat(-127.0);
+        let zero = i32x4_splat(0);
+        for index in 0..input.len() / block {
+            unsafe {
+                let source = input.as_ptr().add(index * block);
+                let mut peaks = f32x4_splat(0.0);
+                let mut invalid = zero;
+                for vector in 0..block / 4 {
+                    let value = v128_load(source.add(vector * 4).cast());
+                    peaks = f32x4_pmax(peaks, f32x4_abs(value));
+                    invalid = v128_or(invalid, f32x4_sub(value, value));
+                }
+                if v128_any_true(invalid) {
+                    *self.descales.get_unchecked_mut(index) = f32::NAN;
+                    continue;
+                }
+                let p2 = f32x4_pmax(peaks, i32x4_shuffle::<2, 3, 2, 3>(peaks, peaks));
+                let peak = f32x4_extract_lane::<0>(p2).max(f32x4_extract_lane::<1>(p2));
+                if peak < MIN_PEAK {
+                    continue;
+                }
+                let scale = f32x4_splat(127.0 / peak);
+                let first = index * block / CHUNK;
+                for chunk in 0..block / CHUNK {
+                    let chunk_ptr = self.chunks.as_mut_ptr().add(first + chunk).cast::<v128>();
+                    let mag_ptr = self
+                        .magnitudes
+                        .as_mut_ptr()
+                        .add(first + chunk)
+                        .cast::<v128>();
+                    for half_chunk in 0..2 {
+                        let integers: [v128; 4] = std::array::from_fn(|part| {
+                            let value = f32x4_mul(
+                                v128_load(
+                                    source
+                                        .add(chunk * CHUNK + half_chunk * 16 + part * 4)
+                                        .cast(),
+                                ),
+                                scale,
+                            );
+                            let truncated = f32x4_trunc(value);
+                            let fraction = f32x4_abs(f32x4_sub(value, truncated));
+                            let away = v128_and(
+                                f32x4_ge(fraction, half),
+                                v128_or(one, v128_and(value, sign_mask)),
+                            );
+                            let rounded = f32x4_add(truncated, away);
+                            let clamped = f32x4_pmax(f32x4_pmin(rounded, upper), lower);
+                            i32x4_trunc_sat_f32x4(clamped)
+                        });
+                        let bytes = i8x16_narrow_i16x8(
+                            i16x8_narrow_i32x4(integers[0], integers[1]),
+                            i16x8_narrow_i32x4(integers[2], integers[3]),
+                        );
+                        v128_store(chunk_ptr.add(half_chunk), bytes);
+                        v128_store(mag_ptr.add(half_chunk), i8x16_abs(bytes));
+                    }
                 }
                 *self.descales.get_unchecked_mut(index) = peak / 127.0;
             }

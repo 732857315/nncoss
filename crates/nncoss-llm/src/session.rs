@@ -52,7 +52,9 @@ struct Scratch {
     rope_frequencies: Vec<f32>,
     rope: Vec<(f32, f32)>,
     sparse: SparseInput,
+    sparse_second: SparseInput,
     fused: Vec<f32>,
+    fused_second: Vec<f32>,
 }
 
 impl Scratch {
@@ -205,12 +207,15 @@ impl Session {
         self.cache.precision()
     }
 
-    /// decode 时每个 token 只保留各矩阵输入中绝对值最大的一部分通道，其余通道对应的权重列不再读取。
-    /// 只作用于逐 token 的 decode；prefill 与推测解码的两 token 校验仍完整计算。
-    /// 第一次启用时为模型建立按列存放的权重副本（内存约与 Q4 权重相同），只支持 Q4 模型。
+    /// decode 与推测解码两 token 校验时，每个 token 只保留各矩阵输入中绝对值最大的一部分通道，
+    /// 其余通道对应的权重列不再读取；prefill 仍完整计算。按启用的部位（attn / mlp / head）惰性建立
+    /// 按列副本，只支持 Q4 模型。
     pub fn set_input_sparsity(&mut self, sparsity: InputSparsity) -> Result<()> {
         sparsity.validate()?;
-        if sparsity.is_enabled() && self.model.column_weights().is_none() {
+        if (sparsity.attention > 0.0 && self.model.column_qkv().is_none())
+            || (sparsity.mlp > 0.0 && self.model.column_gate_up().is_none())
+            || (sparsity.head > 0.0 && self.model.column_head().is_none())
+        {
             return Err(Error::Unsupported("输入稀疏化只支持 Q4 模型"));
         }
         self.sparsity = sparsity;
@@ -391,19 +396,39 @@ impl Session {
             hidden: states,
             block_logits,
             activations,
+            sparse,
+            sparse_second,
             ..
         } = &mut self.scratch;
         block_logits.clear();
         block_logits.resize(2 * vocab, 0.0);
-        linear_many(
-            &states[..2 * hidden],
-            &mut activations[..2],
-            &mut [Linear {
-                weight: self.model.head(),
-                bias: None,
-                output: block_logits,
-            }],
-        );
+        let head_sparse = (self.sparsity.head > 0.0)
+            .then(|| self.model.column_head())
+            .flatten()
+            .is_some_and(|head| {
+                let (out0, out1) = block_logits.split_at_mut(vocab);
+                sparse_multiply_pair(
+                    sparse,
+                    sparse_second,
+                    head,
+                    &states[..hidden],
+                    &states[hidden..2 * hidden],
+                    self.sparsity.head,
+                    out0,
+                    out1,
+                )
+            });
+        if !head_sparse {
+            linear_many(
+                &states[..2 * hidden],
+                &mut activations[..2],
+                &mut [Linear {
+                    weight: self.model.head(),
+                    bias: None,
+                    output: block_logits,
+                }],
+            );
+        }
         Ok(())
     }
 
@@ -470,15 +495,15 @@ impl Session {
         self.logits.clear();
         self.logits.resize(config.vocab_size, 0.0);
         let hidden = self.model.config.hidden_size;
-        let columns = if decoding && self.sparsity.head > 0.0 {
-            self.model.column_weights()
+        let head_columns = if decoding && self.sparsity.head > 0.0 {
+            self.model.column_head()
         } else {
             None
         };
-        let sparse = columns.is_some_and(|columns| {
+        let sparse = head_columns.is_some_and(|head| {
             sparse_multiply(
                 &mut self.scratch.sparse,
-                &columns.head,
+                head,
                 &self.scratch.hidden[..hidden],
                 self.sparsity.head,
                 &mut self.logits,
@@ -510,8 +535,14 @@ impl Session {
         let config = &model.config;
         let count = input.count(config.hidden_size);
         let sparsity = *sparsity;
-        let columns = if count == 1 && sparsity.is_enabled() {
-            model.column_weights()
+        let allow_sparse = (count == 1 || (every && count == 2)) && sparsity.is_enabled();
+        let qkv_columns = if allow_sparse && sparsity.attention > 0.0 {
+            model.column_qkv()
+        } else {
+            None
+        };
+        let mlp_columns = if allow_sparse && sparsity.mlp > 0.0 {
+            model.column_gate_up()
         } else {
             None
         };
@@ -542,7 +573,6 @@ impl Session {
             Input::Embeddings(values) => scratch.state[..count * hidden].copy_from_slice(values),
         }
         for (layer_index, layer) in model.layers.iter().enumerate() {
-            let layer_columns = columns.map(|columns| &columns.layers[layer_index]);
             // 输出投影全为零的子层对残差没有贡献，跳过它与结果逐位相同（见 LayerWeights::refresh_skips）。
             if !layer.attn_skipped {
                 normalize(
@@ -552,15 +582,30 @@ impl Session {
                     &mut scratch.normalized,
                     hidden,
                 );
-                let sparse = layer_columns.is_some_and(|columns| {
-                    scratch.fused.resize(columns.qkv.rows(), 0.0);
-                    sparse_multiply(
-                        &mut scratch.sparse,
-                        &columns.qkv,
-                        &scratch.normalized[..hidden],
-                        sparsity.attention,
-                        &mut scratch.fused,
-                    )
+                let sparse = qkv_columns.is_some_and(|layers| {
+                    let matrix = &layers[layer_index];
+                    scratch.fused.resize(matrix.rows(), 0.0);
+                    if count == 1 {
+                        sparse_multiply(
+                            &mut scratch.sparse,
+                            matrix,
+                            &scratch.normalized[..hidden],
+                            sparsity.attention,
+                            &mut scratch.fused,
+                        )
+                    } else {
+                        scratch.fused_second.resize(matrix.rows(), 0.0);
+                        sparse_multiply_pair(
+                            &mut scratch.sparse,
+                            &mut scratch.sparse_second,
+                            matrix,
+                            &scratch.normalized[..hidden],
+                            &scratch.normalized[hidden..2 * hidden],
+                            sparsity.attention,
+                            &mut scratch.fused,
+                            &mut scratch.fused_second,
+                        )
+                    }
                 });
                 if sparse {
                     split_rows(
@@ -571,6 +616,25 @@ impl Session {
                             (&mut scratch.value[..kv_dim], layer.v_bias.as_deref()),
                         ],
                     );
+                    if count == 2 {
+                        split_rows(
+                            &scratch.fused_second,
+                            &mut [
+                                (
+                                    &mut scratch.query[q_dim..2 * q_dim],
+                                    layer.q_bias.as_deref(),
+                                ),
+                                (
+                                    &mut scratch.key[kv_dim..2 * kv_dim],
+                                    layer.k_bias.as_deref(),
+                                ),
+                                (
+                                    &mut scratch.value[kv_dim..2 * kv_dim],
+                                    layer.v_bias.as_deref(),
+                                ),
+                            ],
+                        );
+                    }
                 } else {
                     linear_many(
                         &scratch.normalized[..count * hidden],
@@ -710,25 +774,50 @@ impl Session {
                     &mut scratch.normalized,
                     hidden,
                 );
-                let inner = count * config.intermediate_size;
-                let sparse = layer_columns.is_some_and(|columns| {
-                    scratch.fused.resize(columns.gate_up.rows(), 0.0);
-                    sparse_multiply(
-                        &mut scratch.sparse,
-                        &columns.gate_up,
-                        &scratch.normalized[..hidden],
-                        sparsity.mlp,
-                        &mut scratch.fused,
-                    )
+                let intermediate = config.intermediate_size;
+                let inner = count * intermediate;
+                let sparse = mlp_columns.is_some_and(|layers| {
+                    let matrix = &layers[layer_index];
+                    scratch.fused.resize(matrix.rows(), 0.0);
+                    if count == 1 {
+                        sparse_multiply(
+                            &mut scratch.sparse,
+                            matrix,
+                            &scratch.normalized[..hidden],
+                            sparsity.mlp,
+                            &mut scratch.fused,
+                        )
+                    } else {
+                        scratch.fused_second.resize(matrix.rows(), 0.0);
+                        sparse_multiply_pair(
+                            &mut scratch.sparse,
+                            &mut scratch.sparse_second,
+                            matrix,
+                            &scratch.normalized[..hidden],
+                            &scratch.normalized[hidden..2 * hidden],
+                            sparsity.mlp,
+                            &mut scratch.fused,
+                            &mut scratch.fused_second,
+                        )
+                    }
                 });
                 if sparse {
                     split_rows(
                         &scratch.fused,
                         &mut [
-                            (&mut scratch.gate[..inner], None),
-                            (&mut scratch.up[..inner], None),
+                            (&mut scratch.gate[..intermediate], None),
+                            (&mut scratch.up[..intermediate], None),
                         ],
                     );
+                    if count == 2 {
+                        split_rows(
+                            &scratch.fused_second,
+                            &mut [
+                                (&mut scratch.gate[intermediate..2 * intermediate], None),
+                                (&mut scratch.up[intermediate..2 * intermediate], None),
+                            ],
+                        );
+                    }
                 } else {
                     linear_many(
                         &scratch.normalized[..count * hidden],
@@ -801,6 +890,26 @@ fn sparse_multiply(
         return false;
     }
     matrix.multiply(sparse, output);
+    true
+}
+
+/// 两 token 联合稀疏乘法（推测解码校验）；任一输入含非有限值时返回 false，调用方改走稠密路径。
+#[allow(clippy::too_many_arguments)]
+fn sparse_multiply_pair(
+    first: &mut SparseInput,
+    second: &mut SparseInput,
+    matrix: &ColumnMatrix,
+    in0: &[f32],
+    in1: &[f32],
+    drop: f32,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) -> bool {
+    let keep = kept_channels(in0.len(), drop);
+    if drop <= 0.0 || !first.select(in0, keep) || !second.select(in1, keep) {
+        return false;
+    }
+    matrix.multiply_pair(first, second, out0, out1);
     true
 }
 
@@ -1543,6 +1652,31 @@ mod tests {
             }
         }
         assert!(changed);
+    }
+
+    #[test]
+    fn sparse_speculation_matches_single_token_sparse_decode() {
+        let model = Arc::new(LONG.quantized_model());
+        let prompt = [1, 2, 3, 1, 2, 3, 4, 5];
+        let mut plain = Session::new(model.clone(), 0).unwrap();
+        plain.set_speculation(false);
+        plain
+            .set_input_sparsity(InputSparsity::uniform(0.3))
+            .unwrap();
+        let plain_tokens = plain.generate(&prompt, 16, &[]).unwrap();
+
+        let mut speculative = Session::new(model, 0).unwrap();
+        speculative.set_speculation(true);
+        speculative
+            .set_input_sparsity(InputSparsity::uniform(0.3))
+            .unwrap();
+        let spec_tokens = speculative.generate(&prompt, 16, &[]).unwrap();
+
+        assert_eq!(spec_tokens, plain_tokens);
+        assert_eq!(
+            speculative.last_logits().unwrap(),
+            plain.last_logits().unwrap()
+        );
     }
 
     #[test]

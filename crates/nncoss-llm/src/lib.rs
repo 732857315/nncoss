@@ -23,8 +23,8 @@ pub use cache::KvPrecision;
 pub use error::Error;
 pub use matrix::Matrix;
 pub use model::{
-    Config, F32Layer, HEADER_BYTES, Model, ModelLoader, ModelWriter, RopeMode, TensorLayout,
-    WritePrecision, read_header, tensor_layout,
+    Config, F32Layer, HEADER_BYTES, INTERMEDIATE_SIZE_OFFSET, LAYER_COUNT_OFFSET, Model,
+    ModelLoader, ModelWriter, RopeMode, TensorLayout, WritePrecision, read_header, tensor_layout,
 };
 pub use sampler::{Sampler, SamplingConfig};
 pub use session::Session;

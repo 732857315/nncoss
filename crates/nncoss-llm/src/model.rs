@@ -1,5 +1,3 @@
-use std::sync::OnceLock;
-
 use crate::math::Bf16;
 use crate::q4::{Weight, matrix_bytes as q4_matrix_bytes};
 use crate::q8::matrix_bytes as q8_matrix_bytes;
@@ -154,6 +152,11 @@ impl LayerWeights {
     }
 }
 
+/// 头部中层数字段（`layer_count: u32`）的字节偏移。
+pub const LAYER_COUNT_OFFSET: usize = 28;
+/// 头部中中间层宽度字段（`intermediate_size: u32`）的字节偏移。
+pub const INTERMEDIATE_SIZE_OFFSET: usize = 24;
+
 #[derive(Debug)]
 pub struct Model {
     pub(crate) config: Config,
@@ -161,8 +164,8 @@ pub struct Model {
     pub(crate) layers: Vec<LayerWeights>,
     pub(crate) final_norm: Vec<f32>,
     pub(crate) lm_head: Option<Weight>,
-    /// 按列存放的权重副本，第一次启用输入稀疏化时建立（见 sparse.rs）。
-    pub(crate) columns: OnceLock<Option<ColumnWeights>>,
+    /// 按列存放的权重副本，按部位（qkv、gate/up、head）惰性建立（见 sparse.rs）。
+    pub(crate) columns: ColumnWeights,
 }
 
 impl Model {
@@ -192,11 +195,17 @@ impl Model {
         self.lm_head.as_ref().unwrap_or(&self.token_embedding)
     }
 
-    /// 按列存放的权重副本；只有 Q4 模型才有。建立一次约占与 Q4 权重相同的内存。
-    pub(crate) fn column_weights(&self) -> Option<&ColumnWeights> {
-        self.columns
-            .get_or_init(|| ColumnWeights::build(self))
-            .as_ref()
+    /// 按列存放的权重副本（按部位惰性建立，只支持 Q4）。
+    pub(crate) fn column_qkv(&self) -> Option<&[crate::sparse::ColumnMatrix]> {
+        self.columns.qkv(self)
+    }
+
+    pub(crate) fn column_gate_up(&self) -> Option<&[crate::sparse::ColumnMatrix]> {
+        self.columns.gate_up(self)
+    }
+
+    pub(crate) fn column_head(&self) -> Option<&crate::sparse::ColumnMatrix> {
+        self.columns.head(self)
     }
 }
 
@@ -647,7 +656,7 @@ impl Assembly {
             layers,
             final_norm: self.final_norm,
             lm_head: self.lm_head,
-            columns: OnceLock::new(),
+            columns: ColumnWeights::default(),
         })
     }
 }

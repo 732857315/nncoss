@@ -10,7 +10,7 @@
 
 新的模型 crate 实现 `Task`，在 `crates/nncoss-runtime/src/lib.rs` 的 `MODELS` 里加一行，就在这三种入口上都可用，不需要另写绑定。
 
-设备也不需要每个模型分别处理：模型的前向用 nncoss-nn 的 `Array` 与各层的 `run` 写一次，解码器用 nncoss-nn 的 `Decoder` 会话，加载选项 `device`（`cpu` 或 `gpu`）决定在哪里计算。原生入口可以选 GPU，WASM 模块只有 CPU。各层与解码器在 GPU 上的实现见 [GPU](gpu.md#各种层与所有模型)。
+设备也不需要每个模型分别处理：模型的前向用 `nncoss-nn` 的 `Array` 与量化感知通用层的 `run` 写一次，因果语言模型统一用 `nncoss-llm` 的 `Decoder` 会话（覆盖标准稠密模型、Qwen4-MoE 等混合／MoE 架构以及纯 Rust 读取的单文件／多分片 `.gguf`），加载选项 `device`（`cpu` 或 `gpu`）决定在哪里计算。原生入口可以选 GPU，WASM 模块只有 CPU。各层与解码器在 GPU 上的实现见 [GPU](gpu.md#各种层与所有模型)。
 
 ## 构建
 
@@ -27,6 +27,7 @@ WASM 模块约 3.5 MB，唯一的导入是 `nncoss_host.read`，不依赖 JavaSc
 
 ```sh
 nncoss run --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss '{"prompt": "The capital of France is", "max_tokens": 8}'
+nncoss run --model model/模型-00001-of-00002.gguf '{"prompt": "Once upon a time", "max_tokens": 16}'
 nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --input 录音.wav
 nncoss run --model model/Qwen3-TTS-12Hz-0.6B-CustomVoice-int8.nncoss --out 你好.wav '{"text": "你好"}'
 nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --info      # 请求的字段、输入与输出

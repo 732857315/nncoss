@@ -21,7 +21,7 @@ FORMAT = "nncoss-package"
 ALIGN = 64
 EXTENSION = ".nncoss"
 
-# 对话模型的包：分词器与解码器的位置（与 crates/nncoss-nn/src/llm.rs 相同）。
+# 对话模型的包：分词器与解码器的位置（与 crates/nncoss-llm/src/task.rs 相同）。
 LLM_KIND = "llm"
 LLM_WEIGHTS = "model.safetensors"
 LLM_DECODER = "model"

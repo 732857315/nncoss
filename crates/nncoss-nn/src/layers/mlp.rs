@@ -1,6 +1,6 @@
 //! 前馈网络：门控（act(gate(x)) ⊙ up(x) → down，Llama 的 SwiGLU 等）或两层（fc1 → act → fc2）。
 
-use rayon::prelude::*;
+use nncoss_core::pool::parallel_chunks_mut;
 
 use super::activation::Activation;
 use super::linear::Linear;
@@ -44,6 +44,37 @@ impl Mlp {
         let gate = Linear::load(scope, gate)?;
         let up = Linear::load(scope, up)?;
         let down = Linear::load(scope, down)?;
+        Self::new_gated(scope, gate, up, down, activation)
+    }
+
+    /// 以紧凑 BF16 权重直读门控 MLP（`gate_proj` / `up_proj` / `down_proj`）。
+    pub fn load_bf16(scope: &Scope, activation: Activation) -> Result<Self, String> {
+        if scope.contains("gate_proj.weight") {
+            let gate = Linear::load_bf16(scope, "gate_proj")?;
+            let up = Linear::load_bf16(scope, "up_proj")?;
+            let down = Linear::load_bf16(scope, "down_proj")?;
+            Self::new_gated(scope, gate, up, down, activation)
+        } else {
+            let first = Linear::load_bf16(scope, "fc1")?;
+            let second = Linear::load_bf16(scope, "fc2")?;
+            if second.inputs() != first.outputs() {
+                return Err(format!("{}：MLP 的形状不一致", scope.prefix()));
+            }
+            Ok(Self::Plain {
+                first,
+                second,
+                activation,
+            })
+        }
+    }
+
+    fn new_gated(
+        scope: &Scope,
+        gate: Linear,
+        up: Linear,
+        down: Linear,
+        activation: Activation,
+    ) -> Result<Self, String> {
         if gate.outputs() != up.outputs()
             || gate.inputs() != up.inputs()
             || down.inputs() != up.outputs()
@@ -86,10 +117,14 @@ impl Mlp {
             } => {
                 let mut gated = gate.forward(x);
                 let up = up.forward(x);
-                gated
-                    .par_iter_mut()
-                    .zip(up.par_iter())
-                    .for_each(|(gate, up)| *gate = activation.apply_one(*gate) * up);
+                const BLOCK: usize = 4096;
+                parallel_chunks_mut(&mut gated, BLOCK, BLOCK, &|idx, dst| {
+                    let start = idx * BLOCK;
+                    let len = dst.len();
+                    for (g, &u) in dst.iter_mut().zip(&up[start..start + len]) {
+                        *g = activation.apply_one(*g) * u;
+                    }
+                });
                 down.forward(&gated)
             }
             Self::Plain {

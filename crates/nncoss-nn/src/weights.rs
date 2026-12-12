@@ -8,11 +8,19 @@ use std::sync::Arc;
 
 use crate::package::{DecoderEntry, Package, PhaseGuard, Recorder};
 use crate::safetensors::{SafeTensors, TensorInfo};
+use nncoss_core::math::Bf16;
 
 /// 读出的张量：f32 数据与形状（PyTorch 的维度顺序）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tensor {
     pub data: Vec<f32>,
+    pub shape: Vec<usize>,
+}
+
+/// 紧凑 BF16 张量（原生 2 字节存储，避免加载阶段膨胀到 f32）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bf16Tensor {
+    pub data: Vec<Bf16>,
     pub shape: Vec<usize>,
 }
 
@@ -218,6 +226,13 @@ impl Weights {
         Ok(Tensor { data, shape })
     }
 
+    /// 读出紧凑 BF16 张量（BF16 文件零放大直读，节省 50% 内存）。
+    pub fn load_bf16(&self, name: &str) -> Result<Bf16Tensor, String> {
+        let (data, shape) = self.file(name)?.read_bf16(name)?;
+        self.record(name);
+        Ok(Bf16Tensor { data, shape })
+    }
+
     /// 只读二维张量的第 `row` 行（例如大词表嵌入中的一个 token）。
     pub fn row(&self, name: &str, row: usize) -> Result<Vec<f32>, String> {
         let values = self.file(name)?.row(name, row)?;
@@ -281,6 +296,10 @@ impl<'a> Scope<'a> {
 
     pub fn load(&self, local: &str) -> Result<Tensor, String> {
         self.weights.load(&self.name(local))
+    }
+
+    pub fn load_bf16(&self, local: &str) -> Result<Bf16Tensor, String> {
+        self.weights.load_bf16(&self.name(local))
     }
 
     /// 有这个张量时读出（检查形状），没有时为 None。

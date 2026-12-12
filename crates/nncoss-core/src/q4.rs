@@ -152,6 +152,10 @@ impl Q4Matrix {
         Ok(matrix)
     }
 
+    pub fn groups(&self) -> usize {
+        self.groups
+    }
+
     pub fn row_scale(&self, row: usize) -> f32 {
         let offset = row * SCALE_BYTES;
         f32::from_le_bytes(

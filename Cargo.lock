@@ -909,7 +909,6 @@ dependencies = [
  "nncoss-core",
  "nncoss-gpu",
  "nncoss-llm",
- "rayon",
  "serde_json",
  "tokenizers",
 ]

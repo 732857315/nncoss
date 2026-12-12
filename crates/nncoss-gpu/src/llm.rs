@@ -254,27 +254,13 @@ struct RowsMatrix {
 impl RowsMatrix {
     fn new(gpu: &Gpu, matrix: &RowMajor, block: usize) -> Result<Self> {
         let blocks = matrix.blocks(block);
-        let vectors = block / 16;
-        let groups = matrix.rows.div_ceil(64);
-        let mut codes = vec![128u8; groups * 64 * matrix.width];
-        let mut descales = vec![0.0f32; groups * blocks * 64];
-        for row in 0..matrix.rows {
-            let (group, slot) = (row / 64, row % 64);
-            for index in 0..blocks {
-                descales[(group * blocks + index) * 64 + slot] =
-                    matrix.descales[row * blocks + index];
-                for part in 0..vectors {
-                    let unit = ((group * blocks + index) * vectors + part) * 64 + slot;
-                    let source = row * matrix.width + index * block + part * 16;
-                    for (target, code) in codes[unit * 16..unit * 16 + 16]
-                        .iter_mut()
-                        .zip(&matrix.codes[source..source + 16])
-                    {
-                        *target = (*code as i16 + 128) as u8;
-                    }
-                }
-            }
-        }
+        let (codes, descales) = crate::nn::pack_q8_rows(
+            &matrix.codes,
+            &matrix.descales,
+            matrix.rows,
+            matrix.width,
+            block,
+        );
         Ok(Self {
             codes: gpu.upload(&codes)?,
             descales: gpu.upload(bytes_of(&descales))?,
@@ -296,8 +282,7 @@ struct PrefillWeights {
     down: RowsMatrix,
 }
 
-/// Q4 矩阵一个行块的行数（见内核 `q4` 模块）。
-const Q4_BLOCK_ROWS: usize = 64;
+use crate::nn::{Q4_BLOCK_ROWS, tile_bf16};
 /// Q4 prefill 的 GEMM 每组的行数。
 const Q4_GEMM_ROWS: usize = 16;
 /// Q4 每组的列数。
@@ -552,22 +537,6 @@ fn upload_table(gpu: &Gpu, view: TensorView<'_>, block: usize, name: &str) -> Re
         Tensor::Int8(_) => Table::Int8(upload_int8(gpu, &[view], block, name)?),
         Tensor::Q4(_) => Table::Q4(upload_q4_rows(gpu, &[view], name)?),
     })
-}
-
-/// bf16 表改排成分块布局（与内核 `tiled_bf16_word` 相同）：每 32 行一组，组内按 16 列一步，
-/// 每步 32 行 × 16 个 bf16 连续存放；行数补齐到 32 的倍数，补齐的行为零。
-fn tile_bf16(bits: &[u16], rows: usize, columns: usize) -> Vec<u16> {
-    let steps = columns / 16;
-    let mut tiled = vec![0u16; rows.div_ceil(32) * 32 * columns];
-    for row in 0..rows {
-        let (group, slot) = (row / 32, row % 32);
-        for step in 0..steps {
-            let target = ((group * steps + step) * 32 + slot) * 16;
-            let source = row * columns + step * 16;
-            tiled[target..target + 16].copy_from_slice(&bits[source..source + 16]);
-        }
-    }
-    tiled
 }
 
 /// 投影矩阵的类型，决定 KV Cache 的精度（INT8 与 Q4 模型 f16，f32 模型 f32）与所用的内核。

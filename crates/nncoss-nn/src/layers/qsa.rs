@@ -7,7 +7,7 @@
 //! - 压缩块稀疏索引器：每 `compress_ratio` 个连续 token 的 key 求均值、归一化并按块首位置旋转，
 //!   为每个查询选出得分最高的 `budget / compress_ratio` 个完整块，并始终附带未满块的尾段。
 
-use rayon::prelude::*;
+use nncoss_core::pool::{parallel_chunks_mut, parallel_map};
 
 use super::{Linear, RmsNorm};
 use crate::device::Array;
@@ -264,47 +264,44 @@ impl QsaIndexer {
 
         // 为批次中每个查询位置选择 top-k 完整因果块 + 当前未满尾段。
         let compressed_k = &cache.compressed_k;
-        let selections: Vec<Vec<usize>> = (0..seq_len)
-            .into_par_iter()
-            .map(|t| {
-                let query_count = start_pos + t + 1;
-                let complete_groups = query_count / ratio;
-                let mut selected = Vec::with_capacity(self.token_budget + ratio);
+        let selections: Vec<Vec<usize>> = parallel_map(seq_len, q_dim * 4, &|t| {
+            let query_count = start_pos + t + 1;
+            let complete_groups = query_count / ratio;
+            let mut selected = Vec::with_capacity(self.token_budget + ratio);
 
-                if complete_groups <= group_budget {
-                    // 未超出预算：选中全部历史位置 0..query_count（与稀疏选择完全等价）。
-                    selected.extend(0..query_count);
-                    return selected;
-                }
+            if complete_groups <= group_budget {
+                // 未超出预算：选中全部历史位置 0..query_count（与稀疏选择完全等价）。
+                selected.extend(0..query_count);
+                return selected;
+            }
 
-                // 逐完整块打分：sum_h relu(q_h · k_g) / sqrt(d)
-                let q_row = &queries[t * q_dim..(t + 1) * q_dim];
-                let mut scored: Vec<(f32, usize)> = (0..complete_groups)
-                    .map(|g| {
-                        let k_g = &compressed_k[g * d..(g + 1) * d];
-                        let mut score = 0.0f32;
-                        for h in 0..self.n_heads {
-                            let q_h = &q_row[h * d..(h + 1) * d];
-                            let dot: f32 = q_h.iter().zip(k_g).map(|(a, b)| a * b).sum();
-                            if dot > 0.0 {
-                                score += dot;
-                            }
+            // 逐完整块打分：sum_h relu(q_h · k_g) / sqrt(d)
+            let q_row = &queries[t * q_dim..(t + 1) * q_dim];
+            let mut scored: Vec<(f32, usize)> = (0..complete_groups)
+                .map(|g| {
+                    let k_g = &compressed_k[g * d..(g + 1) * d];
+                    let mut score = 0.0f32;
+                    for h in 0..self.n_heads {
+                        let q_h = &q_row[h * d..(h + 1) * d];
+                        let dot: f32 = q_h.iter().zip(k_g).map(|(a, b)| a * b).sum();
+                        if dot > 0.0 {
+                            score += dot;
                         }
-                        (score * inv_sqrt_d, g)
-                    })
-                    .collect();
+                    }
+                    (score * inv_sqrt_d, g)
+                })
+                .collect();
 
-                // 按得分降序、同分按块号升序稳定排序（与 PyTorch deterministic sort 一致）。
-                scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                for &(_, g) in scored.iter().take(group_budget) {
-                    let base = g * ratio;
-                    selected.extend(base..base + ratio);
-                }
-                // 追加当前未满块的尾部位置。
-                selected.extend(complete_groups * ratio..query_count);
-                selected
-            })
-            .collect();
+            // 按得分降序、同分按块号升序稳定排序（与 PyTorch deterministic sort 一致）。
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for &(_, g) in scored.iter().take(group_budget) {
+                let base = g * ratio;
+                selected.extend(base..base + ratio);
+            }
+            // 追加当前未满块的尾部位置。
+            selected.extend(complete_groups * ratio..query_count);
+            selected
+        });
 
         Ok(selections)
     }
@@ -467,48 +464,45 @@ impl QsaAttention {
         let v_cache = &cache.v;
         let mut attn_out = vec![0.0f32; seq_len * q_dim];
 
-        attn_out
-            .par_chunks_mut(q_dim)
-            .enumerate()
-            .for_each(|(t, out_row)| {
-                let positions = &selected[t];
-                let mut scores = Vec::with_capacity(positions.len());
-                for h in 0..cfg.num_heads {
-                    let kv_h = h / group;
-                    let q_h = &q_rot[t * q_dim + h * d..t * q_dim + (h + 1) * d];
-                    let g_h = &gate[t * q_dim + h * d..t * q_dim + (h + 1) * d];
-                    let o_h = &mut out_row[h * d..(h + 1) * d];
+        parallel_chunks_mut(&mut attn_out, q_dim, q_dim * 16, &|t, out_row| {
+            let positions = &selected[t];
+            let mut scores = Vec::with_capacity(positions.len());
+            for h in 0..cfg.num_heads {
+                let kv_h = h / group;
+                let q_h = &q_rot[t * q_dim + h * d..t * q_dim + (h + 1) * d];
+                let g_h = &gate[t * q_dim + h * d..t * q_dim + (h + 1) * d];
+                let o_h = &mut out_row[h * d..(h + 1) * d];
 
-                    scores.clear();
-                    let mut max_score = f32::NEG_INFINITY;
-                    for &pos in positions {
-                        let k_h = &k_cache[pos * kv_dim + kv_h * d..pos * kv_dim + (kv_h + 1) * d];
-                        let s = q_h.iter().zip(k_h).map(|(a, b)| a * b).sum::<f32>() * scaling;
-                        if s > max_score {
-                            max_score = s;
-                        }
-                        scores.push(s);
+                scores.clear();
+                let mut max_score = f32::NEG_INFINITY;
+                for &pos in positions {
+                    let k_h = &k_cache[pos * kv_dim + kv_h * d..pos * kv_dim + (kv_h + 1) * d];
+                    let s = q_h.iter().zip(k_h).map(|(a, b)| a * b).sum::<f32>() * scaling;
+                    if s > max_score {
+                        max_score = s;
                     }
-                    let mut denom = 0.0f32;
-                    for s in &mut scores {
-                        let w = exp(*s - max_score);
-                        *s = w;
-                        denom += w;
-                    }
-                    let inv_denom = 1.0 / denom;
-                    o_h.fill(0.0);
-                    for (&pos, &w) in positions.iter().zip(&scores) {
-                        let weight = w * inv_denom;
-                        let v_h = &v_cache[pos * kv_dim + kv_h * d..pos * kv_dim + (kv_h + 1) * d];
-                        for i in 0..d {
-                            o_h[i] += weight * v_h[i];
-                        }
-                    }
+                    scores.push(s);
+                }
+                let mut denom = 0.0f32;
+                for s in &mut scores {
+                    let w = exp(*s - max_score);
+                    *s = w;
+                    denom += w;
+                }
+                let inv_denom = 1.0 / denom;
+                o_h.fill(0.0);
+                for (&pos, &w) in positions.iter().zip(&scores) {
+                    let weight = w * inv_denom;
+                    let v_h = &v_cache[pos * kv_dim + kv_h * d..pos * kv_dim + (kv_h + 1) * d];
                     for i in 0..d {
-                        o_h[i] *= sigmoid(g_h[i]);
+                        o_h[i] += weight * v_h[i];
                     }
                 }
-            });
+                for i in 0..d {
+                    o_h[i] *= sigmoid(g_h[i]);
+                }
+            }
+        });
 
         let attn_arr = device.array(attn_out)?;
         self.o_proj.run(&attn_arr)

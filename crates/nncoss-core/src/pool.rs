@@ -45,7 +45,7 @@ pub fn parallel_units(count: usize, work: usize, body: &(dyn Fn(Range<usize>) + 
     });
 }
 
-/// 安全地将可变切片按定长块并行就地处理，每个块互不重叠。
+/// 安全地将可变切片按定长块并行就地处理（末块可短于 `chunk_len`），各块互不重叠。
 pub fn parallel_chunks_mut<T: Send>(
     slice: &mut [T],
     chunk_len: usize,
@@ -55,17 +55,41 @@ pub fn parallel_chunks_mut<T: Send>(
     if chunk_len == 0 || slice.is_empty() {
         return;
     }
-    let count = slice.len() / chunk_len;
+    let total = slice.len();
+    let count = total.div_ceil(chunk_len);
     let ptr = SharedPtr(slice.as_mut_ptr());
     parallel_units(count, work_per_chunk, &|range| {
         for idx in range {
-            // SAFETY: 每个 idx 映射到互不相交的 [idx * chunk_len, (idx + 1) * chunk_len)。
-            let chunk = unsafe {
-                std::slice::from_raw_parts_mut(ptr.get().add(idx * chunk_len), chunk_len)
-            };
+            let start = idx * chunk_len;
+            let len = (total - start).min(chunk_len);
+            // SAFETY: 每个 idx 映射到互不相交的 [start, start + len)。
+            let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.get().add(start), len) };
             body(idx, chunk);
         }
     });
+}
+
+/// 并行将 `0..count` 映射为等长结果 `Vec<T>`，各元素独立写入且保持原有顺序。
+pub fn parallel_map<T: Send>(
+    count: usize,
+    work_per_item: usize,
+    body: &(dyn Fn(usize) -> T + Sync),
+) -> Vec<T> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut slots: Vec<Option<T>> = (0..count).map(|_| None).collect();
+    let ptr = SharedPtr(slots.as_mut_ptr());
+    parallel_units(count, work_per_item, &|range| {
+        for idx in range {
+            // SAFETY: 每个 idx 仅由唯一任务写入，范围在 0..count 内。
+            unsafe { *ptr.get().add(idx) = Some(body(idx)) };
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("parallel_map 槽位已初始化"))
+        .collect()
 }
 
 /// 当前线程池总线程数（含调用线程；WASM 恒为 1）。

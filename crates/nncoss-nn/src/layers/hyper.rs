@@ -5,7 +5,7 @@
 //! 2. 经低秩瓶颈 `down(silu(· / hc_count)) -> up(sigmoid)` 生成逐流混合权重并按流平均得到子层输入 `[T][hidden_size]`；
 //! 3. 子层完成后按 `2 * sigmoid(block_inject(normed) / hc_count)` 将子层输出注回每条流。
 
-use rayon::prelude::*;
+use nncoss_core::pool::parallel_chunks_mut;
 
 use super::{GroupedRmsNorm, Linear};
 use crate::device::Array;
@@ -130,9 +130,11 @@ impl HyperConnection {
         // 2. 低秩混合权重：sigmoid(up(silu(down(normed) / hc_count)))
         let down = self.input_mix_weight_down.run(&normed)?;
         let mut down_host = down.into_vec()?;
-        down_host
-            .par_iter_mut()
-            .for_each(|v| *v = silu(*v * inv_hc));
+        parallel_chunks_mut(&mut down_host, 4096, 4096, &|_, chunk| {
+            for v in chunk {
+                *v = silu(*v * inv_hc);
+            }
+        });
         let down_act = device.array(down_host)?;
         let up = self.input_mix_weight_up.run(&down_act)?;
 
@@ -141,7 +143,7 @@ impl HyperConnection {
         let h = self.hidden_size;
         let hc = self.hc_count;
         let mut mixed = vec![0.0f32; seq_len * h];
-        mixed.par_chunks_mut(h).enumerate().for_each(|(t, dst)| {
+        parallel_chunks_mut(&mut mixed, h, hc_hidden, &|t, dst| {
             let base = t * hc_hidden;
             for s in 0..hc {
                 let offset = base + s * h;
@@ -187,19 +189,17 @@ impl HyperConnection {
         let device = hyper_input.device();
         let mut out = hyper_input.to_vec()?;
         let sub = sublayer_out.to_vec()?;
-        out.par_chunks_mut(hc_hidden)
-            .enumerate()
-            .for_each(|(t, streams)| {
-                let sub_row = &sub[t * h..(t + 1) * h];
-                let inj_row = &injection_weights[t * hc..(t + 1) * hc];
-                for s in 0..hc {
-                    let scale = inj_row[s];
-                    let dst = &mut streams[s * h..(s + 1) * h];
-                    for c in 0..h {
-                        dst[c] += sub_row[c] * scale;
-                    }
+        parallel_chunks_mut(&mut out, hc_hidden, hc_hidden, &|t, streams| {
+            let sub_row = &sub[t * h..(t + 1) * h];
+            let inj_row = &injection_weights[t * hc..(t + 1) * hc];
+            for s in 0..hc {
+                let scale = inj_row[s];
+                let dst = &mut streams[s * h..(s + 1) * h];
+                for c in 0..h {
+                    dst[c] += sub_row[c] * scale;
                 }
-            });
+            }
+        });
         device.array(out)
     }
 }

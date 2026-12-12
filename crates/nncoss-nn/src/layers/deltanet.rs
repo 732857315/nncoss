@@ -6,7 +6,7 @@
 //!
 //! 批处理 prefill 与逐 token decode 共用同一套按头并行的递推更新，保证逐位一致。
 
-use rayon::prelude::*;
+use nncoss_core::pool::parallel_chunks_mut;
 
 use super::{Activation, CausalConvState, CausalDepthwiseConv1d, Linear, RmsNormGated};
 use crate::device::Array;
@@ -215,19 +215,27 @@ impl GatedDeltaNet {
         let q_scale = 1.0 / (dk as f32).sqrt();
         let a_exp: Vec<f32> = self.a_log.iter().map(|&v| -exp(v)).collect();
 
-        // 先按头产出 `[num_v_heads][seq_len][dv]`，再转置为 `[seq_len][num_v_heads * dv]`。
-        let head_outputs: Vec<Vec<f32>> = state
-            .recurrent
-            .par_chunks_mut(dk * dv)
-            .enumerate()
-            .map(|(v_head, s_mat)| {
+        // 直接按头并行更新递推状态并将每步输出直接写进各头独立缓冲，省去中间分配与转置复制。
+        let mut head_outputs = vec![0.0f32; cfg.num_v_heads * seq_len * dv];
+        let out_ptr = nncoss_core::pool::SharedPtr(head_outputs.as_mut_ptr());
+        parallel_chunks_mut(
+            &mut state.recurrent,
+            dk * dv,
+            seq_len * dk * dv,
+            &|v_head, s_mat| {
                 let k_head = v_head / group;
                 let a_neg_exp = a_exp[v_head];
                 let dt_b = self.dt_bias[v_head];
                 let mut q_buf = vec![0.0f32; dk];
                 let mut k_buf = vec![0.0f32; dk];
                 let mut kv_mem = vec![0.0f32; dv];
-                let mut head_out = vec![0.0f32; seq_len * dv];
+                // SAFETY: 每个 v_head 独占 [v_head * seq_len * dv, (v_head + 1) * seq_len * dv)。
+                let head_out = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        out_ptr.get().add(v_head * seq_len * dv),
+                        seq_len * dv,
+                    )
+                };
 
                 for t in 0..seq_len {
                     let row = &conv_out[t * conv_dim..(t + 1) * conv_dim];
@@ -273,12 +281,12 @@ impl GatedDeltaNet {
                         }
                     }
                 }
-                head_out
-            })
-            .collect();
+            },
+        );
 
         let mut core_out = vec![0.0f32; seq_len * value_dim];
-        for (v_head, head_out) in head_outputs.iter().enumerate() {
+        for v_head in 0..cfg.num_v_heads {
+            let head_out = &head_outputs[v_head * seq_len * dv..(v_head + 1) * seq_len * dv];
             for t in 0..seq_len {
                 let src = &head_out[t * dv..(t + 1) * dv];
                 let dst =

@@ -16,9 +16,10 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(nncoss_gpu)]
-pub use nncoss_gpu::nn::{Context, DeviceArray};
+pub use nncoss_gpu::nn::{Context, DeviceArray, QuantWeight};
 
 use crate::tensor;
+use nncoss_core::Weight;
 
 /// 设备的种类：加载选项与命令行中的 `cpu`、`gpu`。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -552,6 +553,153 @@ impl Param {
     pub(crate) fn on(&self, context: &Arc<Context>) -> Result<DeviceArray, String> {
         self.gpu
             .get(context, || std::borrow::Cow::Borrowed(&self.data))
+    }
+}
+
+/// 量化感知权重参数：统一承载 `F32` / `BF16` / `Q8` / `Q4`，首次在 GPU 使用时按类型懒上传并缓存。
+#[derive(Clone)]
+pub struct WeightParam {
+    weight: Box<Weight>,
+    rows: usize,
+    columns: usize,
+    #[cfg_attr(not(nncoss_gpu), allow(dead_code))]
+    gpu: GpuWeightCache,
+}
+
+impl fmt::Debug for WeightParam {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.weight.as_ref() {
+            Weight::F32(_) => "F32",
+            Weight::BF16(_) => "BF16",
+            Weight::Q8(_) => "Q8",
+            Weight::Q4(_) => "Q4",
+        };
+        write!(
+            formatter,
+            "WeightParam({kind} {}×{})",
+            self.rows, self.columns
+        )
+    }
+}
+
+impl WeightParam {
+    pub fn new(weight: Weight, rows: usize, columns: usize) -> Result<Self, String> {
+        let expected = rows
+            .checked_mul(columns)
+            .ok_or_else(|| "权重矩阵尺寸溢出".to_string())?;
+        if rows == 0 || columns == 0 {
+            return Err(format!("权重矩阵维度 {rows}×{columns} 必须大于 0"));
+        }
+        match &weight {
+            Weight::F32(values) if values.len() != expected => {
+                return Err(format!(
+                    "F32 权重长度 {} 与 {rows}×{columns} 不符",
+                    values.len()
+                ));
+            }
+            Weight::BF16(values) if values.len() != expected => {
+                return Err(format!(
+                    "BF16 权重长度 {} 与 {rows}×{columns} 不符",
+                    values.len()
+                ));
+            }
+            Weight::Q8(matrix) if (matrix.rows, matrix.columns) != (rows, columns) => {
+                return Err(format!(
+                    "Q8 权重形状 {}×{} 与 {rows}×{columns} 不符",
+                    matrix.rows, matrix.columns
+                ));
+            }
+            Weight::Q4(matrix) if (matrix.rows, matrix.columns) != (rows, columns) => {
+                return Err(format!(
+                    "Q4 权重形状 {}×{} 与 {rows}×{columns} 不符",
+                    matrix.rows, matrix.columns
+                ));
+            }
+            _ => {}
+        }
+        Ok(Self {
+            weight: Box::new(weight),
+            rows,
+            columns,
+            gpu: GpuWeightCache::default(),
+        })
+    }
+
+    pub fn from_f32(values: Vec<f32>, rows: usize, columns: usize) -> Result<Self, String> {
+        Self::new(Weight::F32(values), rows, columns)
+    }
+
+    pub fn weight(&self) -> &Weight {
+        self.weight.as_ref()
+    }
+
+    pub fn as_f32(&self) -> Option<&[f32]> {
+        match self.weight.as_ref() {
+            Weight::F32(values) => Some(values),
+            _ => None,
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn on(&self, context: &Arc<Context>) -> Result<GpuWeight, String> {
+        self.gpu.get(context, || match self.weight.as_ref() {
+            Weight::F32(values) => context
+                .constant(values)
+                .map(GpuWeight::F32)
+                .map_err(gpu_error),
+            Weight::BF16(values) => context
+                .upload_bf16(values, self.rows, self.columns)
+                .map(GpuWeight::Quant)
+                .map_err(gpu_error),
+            Weight::Q8(matrix) => context
+                .upload_q8(matrix)
+                .map(GpuWeight::Quant)
+                .map_err(gpu_error),
+            Weight::Q4(matrix) => context
+                .upload_q4(matrix)
+                .map(GpuWeight::Quant)
+                .map_err(gpu_error),
+        })
+    }
+}
+
+#[cfg(nncoss_gpu)]
+#[derive(Clone)]
+pub(crate) enum GpuWeight {
+    F32(DeviceArray),
+    Quant(QuantWeight),
+}
+
+#[derive(Clone, Default)]
+struct GpuWeightCache {
+    #[cfg(nncoss_gpu)]
+    cell: OnceLock<(usize, GpuWeight)>,
+}
+
+#[cfg(nncoss_gpu)]
+impl GpuWeightCache {
+    fn get(
+        &self,
+        context: &Arc<Context>,
+        make: impl FnOnce() -> Result<GpuWeight, String>,
+    ) -> Result<GpuWeight, String> {
+        let key = Arc::as_ptr(context) as usize;
+        if let Some((cached, weight)) = self.cell.get()
+            && *cached == key
+        {
+            return Ok(weight.clone());
+        }
+        let weight = make()?;
+        let _ = self.cell.set((key, weight.clone()));
+        Ok(weight)
     }
 }
 

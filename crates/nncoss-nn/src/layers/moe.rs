@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use rayon::prelude::*;
+use nncoss_core::Weight;
+use nncoss_core::pool::parallel_map;
+use nncoss_core::q4::{Activation as QuantActivation, Linear as QuantJob, linear_many};
 
 use super::{Activation, Linear, Mlp};
 use crate::device::Array;
@@ -24,16 +26,13 @@ pub trait ExpertBank: Send + Sync {
     fn forward_expert(&self, expert: usize, x: &[f32], out: &mut [f32]) -> Result<(), String>;
 }
 
-/// 常驻内存的 f32 打包专家权重：
-/// - `gate_up_proj`: `[num_experts][2 * intermediate][hidden]`
-/// - `down_proj`: `[num_experts][hidden][intermediate]`
+/// 常驻内存的专家权重（支持 `F32` / `BF16` / `Q8` / `Q4`）：
+/// 每个专家为 `(gate_up_proj [2*intermediate][hidden], down_proj [hidden][intermediate])`。
 #[derive(Debug, Clone)]
 pub struct InMemoryExperts {
-    num_experts: usize,
     hidden_size: usize,
     intermediate_size: usize,
-    gate_up_proj: Vec<f32>,
-    down_proj: Vec<f32>,
+    experts: Vec<(Weight, Weight)>,
 }
 
 impl InMemoryExperts {
@@ -44,55 +43,67 @@ impl InMemoryExperts {
         gate_up_proj: Vec<f32>,
         down_proj: Vec<f32>,
     ) -> Result<Self, String> {
-        let gu_expected = num_experts * 2 * intermediate_size * hidden_size;
-        let d_expected = num_experts * hidden_size * intermediate_size;
+        let gu_stride = 2 * intermediate_size * hidden_size;
+        let d_stride = hidden_size * intermediate_size;
         if num_experts == 0 || hidden_size == 0 || intermediate_size == 0 {
             return Err("InMemoryExperts 维度必须大于 0".into());
         }
-        if gate_up_proj.len() != gu_expected {
+        if gate_up_proj.len() != num_experts * gu_stride {
             return Err(format!(
                 "gate_up_proj 长度 {} 与 {num_experts}×{}×{hidden_size} 不符",
                 gate_up_proj.len(),
                 2 * intermediate_size
             ));
         }
-        if down_proj.len() != d_expected {
+        if down_proj.len() != num_experts * d_stride {
             return Err(format!(
                 "down_proj 长度 {} 与 {num_experts}×{hidden_size}×{intermediate_size} 不符",
                 down_proj.len()
             ));
         }
+        let experts = (0..num_experts)
+            .map(|e| {
+                (
+                    Weight::F32(gate_up_proj[e * gu_stride..(e + 1) * gu_stride].to_vec()),
+                    Weight::F32(down_proj[e * d_stride..(e + 1) * d_stride].to_vec()),
+                )
+            })
+            .collect();
         Ok(Self {
-            num_experts,
             hidden_size,
             intermediate_size,
-            gate_up_proj,
-            down_proj,
+            experts,
         })
     }
 
-    /// 从 `{name}.gate_up_proj` 与 `{name}.down_proj` 加载三维打包专家权重。
+    /// 用任意精度的每专家 `(gate_up, down)` 权重列表构造常驻专家库。
+    pub fn from_weights(
+        hidden_size: usize,
+        intermediate_size: usize,
+        experts: Vec<(Weight, Weight)>,
+    ) -> Result<Self, String> {
+        if experts.is_empty() || hidden_size == 0 || intermediate_size == 0 {
+            return Err("InMemoryExperts 维度必须大于 0".into());
+        }
+        let gu_rows = 2 * intermediate_size;
+        for (idx, (gu, down)) in experts.iter().enumerate() {
+            check_expert_weight(gu, gu_rows, hidden_size, idx, "gate_up_proj")?;
+            check_expert_weight(down, hidden_size, intermediate_size, idx, "down_proj")?;
+        }
+        Ok(Self {
+            hidden_size,
+            intermediate_size,
+            experts,
+        })
+    }
+
+    /// 从 `{name}.gate_up_proj` 与 `{name}.down_proj` 加载三维打包专家权重（F32）。
     pub fn load(scope: &Scope, name: &str) -> Result<Self, String> {
         let sub = scope.scope(name);
         let gu = sub.load("gate_up_proj")?;
         let down = sub.load("down_proj")?;
-        let (num_experts, two_i, hidden_size) = match gu.shape.as_slice() {
-            [e, two_i, h] if two_i % 2 == 0 => (*e, *two_i, *h),
-            other => {
-                return Err(format!(
-                    "{} 的形状 {other:?} 不是 3D 专家 gate_up_proj",
-                    sub.name("gate_up_proj")
-                ));
-            }
-        };
-        let intermediate_size = two_i / 2;
-        if down.shape.as_slice() != [num_experts, hidden_size, intermediate_size] {
-            return Err(format!(
-                "{} 的形状 {:?} 与期望 [{num_experts}, {hidden_size}, {intermediate_size}] 不符",
-                sub.name("down_proj"),
-                down.shape
-            ));
-        }
+        let (num_experts, hidden_size, intermediate_size) =
+            parse_expert_shapes(&sub, &gu.shape, &down.shape)?;
         Self::new(
             num_experts,
             hidden_size,
@@ -101,11 +112,159 @@ impl InMemoryExperts {
             down.data,
         )
     }
+
+    /// 从 `{name}.gate_up_proj` 与 `{name}.down_proj` 以紧凑 BF16 直读（节省 50% 内存）。
+    pub fn load_bf16(scope: &Scope, name: &str) -> Result<Self, String> {
+        let sub = scope.scope(name);
+        let gu = sub.load_bf16("gate_up_proj")?;
+        let down = sub.load_bf16("down_proj")?;
+        let (num_experts, hidden_size, intermediate_size) =
+            parse_expert_shapes(&sub, &gu.shape, &down.shape)?;
+        let gu_stride = 2 * intermediate_size * hidden_size;
+        let d_stride = hidden_size * intermediate_size;
+        let experts = (0..num_experts)
+            .map(|e| {
+                (
+                    Weight::BF16(gu.data[e * gu_stride..(e + 1) * gu_stride].to_vec()),
+                    Weight::BF16(down.data[e * d_stride..(e + 1) * d_stride].to_vec()),
+                )
+            })
+            .collect();
+        Ok(Self {
+            hidden_size,
+            intermediate_size,
+            experts,
+        })
+    }
+
+    /// 量化全部专家权重为 Q8（块长 32 或 64）。
+    pub fn quantize_q8(&self, block: usize) -> Result<Self, String> {
+        let (h, i_dim) = (self.hidden_size, self.intermediate_size);
+        let experts = self
+            .experts
+            .iter()
+            .map(|(gu, down)| {
+                let gu_q = Weight::quantize_q8(&gu.clone().into_f32(), 2 * i_dim, h, block)
+                    .map_err(|error| error.to_string())?;
+                let down_q = Weight::quantize_q8(&down.clone().into_f32(), h, i_dim, block)
+                    .map_err(|error| error.to_string())?;
+                Ok((gu_q, down_q))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self {
+            hidden_size: h,
+            intermediate_size: i_dim,
+            experts,
+        })
+    }
+
+    /// 量化全部专家权重为 Q4（每 32 列一组）。
+    pub fn quantize_q4(&self) -> Result<Self, String> {
+        let (h, i_dim) = (self.hidden_size, self.intermediate_size);
+        let experts = self
+            .experts
+            .iter()
+            .map(|(gu, down)| {
+                let gu_q = Weight::quantize_q4(&gu.clone().into_f32(), 2 * i_dim, h)
+                    .map_err(|error| error.to_string())?;
+                let down_q = Weight::quantize_q4(&down.clone().into_f32(), h, i_dim)
+                    .map_err(|error| error.to_string())?;
+                Ok((gu_q, down_q))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self {
+            hidden_size: h,
+            intermediate_size: i_dim,
+            experts,
+        })
+    }
+}
+
+fn parse_expert_shapes(
+    sub: &Scope,
+    gu_shape: &[usize],
+    down_shape: &[usize],
+) -> Result<(usize, usize, usize), String> {
+    let (num_experts, two_i, hidden_size) = match gu_shape {
+        [e, two_i, h] if two_i % 2 == 0 => (*e, *two_i, *h),
+        other => {
+            return Err(format!(
+                "{} 的形状 {other:?} 不是 3D 专家 gate_up_proj",
+                sub.name("gate_up_proj")
+            ));
+        }
+    };
+    let intermediate_size = two_i / 2;
+    if down_shape != [num_experts, hidden_size, intermediate_size] {
+        return Err(format!(
+            "{} 的形状 {down_shape:?} 与期望 [{num_experts}, {hidden_size}, {intermediate_size}] 不符",
+            sub.name("down_proj"),
+        ));
+    }
+    Ok((num_experts, hidden_size, intermediate_size))
+}
+
+fn check_expert_weight(
+    weight: &Weight,
+    rows: usize,
+    columns: usize,
+    expert: usize,
+    label: &str,
+) -> Result<(), String> {
+    let expected = rows * columns;
+    let valid = match weight {
+        Weight::F32(v) => v.len() == expected,
+        Weight::BF16(v) => v.len() == expected,
+        Weight::Q8(m) => (m.rows, m.columns) == (rows, columns),
+        Weight::Q4(m) => (m.rows, m.columns) == (rows, columns),
+    };
+    if !valid {
+        return Err(format!(
+            "专家 {expert} 的 {label} 尺寸与 {rows}×{columns} 不符"
+        ));
+    }
+    Ok(())
+}
+
+/// 用任意 `Weight` 计算专家的单个投影（F32 走 BLIS `gemm_serial`，其余走 `nncoss-core` 量化核）。
+fn run_expert_weight(
+    weight: &Weight,
+    rows: usize,
+    outputs: usize,
+    inputs: usize,
+    x: &[f32],
+    out: &mut [f32],
+) {
+    match weight {
+        Weight::F32(values) => gemm_serial(
+            rows,
+            outputs,
+            inputs,
+            Matrix::rows(x, inputs),
+            Matrix::transposed(values, inputs),
+            out,
+            outputs,
+            false,
+        ),
+        other => {
+            let mut activations: Vec<QuantActivation> =
+                (0..rows).map(|_| QuantActivation::default()).collect();
+            linear_many(
+                x,
+                &mut activations,
+                &mut [QuantJob {
+                    weight: other,
+                    bias: None,
+                    output: out,
+                }],
+            );
+        }
+    }
 }
 
 impl ExpertBank for InMemoryExperts {
     fn num_experts(&self) -> usize {
-        self.num_experts
+        self.experts.len()
     }
 
     fn hidden_size(&self) -> usize {
@@ -119,23 +278,13 @@ impl ExpertBank for InMemoryExperts {
     fn forward_expert(&self, expert: usize, x: &[f32], out: &mut [f32]) -> Result<(), String> {
         let h = self.hidden_size;
         let i_dim = self.intermediate_size;
-        if expert >= self.num_experts || x.len() % h != 0 || out.len() != x.len() {
+        if expert >= self.experts.len() || x.len() % h != 0 || out.len() != x.len() {
             return Err("InMemoryExperts::forward_expert 参数越界或长度不符".into());
         }
         let rows = x.len() / h;
-        let gu_stride = 2 * i_dim * h;
-        let gu_w = &self.gate_up_proj[expert * gu_stride..(expert + 1) * gu_stride];
+        let (ref gu_w, ref down_w) = self.experts[expert];
         let mut gate_up = vec![0.0f32; rows * 2 * i_dim];
-        gemm_serial(
-            rows,
-            2 * i_dim,
-            h,
-            Matrix::rows(x, h),
-            Matrix::transposed(gu_w, h),
-            &mut gate_up,
-            2 * i_dim,
-            false,
-        );
+        run_expert_weight(gu_w, rows, 2 * i_dim, h, x, &mut gate_up);
 
         let mut mid = vec![0.0f32; rows * i_dim];
         for t in 0..rows {
@@ -147,18 +296,7 @@ impl ExpertBank for InMemoryExperts {
             }
         }
 
-        let down_stride = h * i_dim;
-        let down_w = &self.down_proj[expert * down_stride..(expert + 1) * down_stride];
-        gemm_serial(
-            rows,
-            h,
-            i_dim,
-            Matrix::rows(&mid, i_dim),
-            Matrix::transposed(down_w, i_dim),
-            out,
-            h,
-            false,
-        );
+        run_expert_weight(down_w, rows, h, i_dim, &mid, out);
         Ok(())
     }
 }
@@ -211,19 +349,48 @@ impl SparseMoe {
         })
     }
 
-    /// 从 `{name}.{gate,experts,shared_expert,shared_expert_gate}` 加载常驻内存 MoE 层。
+    /// 从 `{name}.{gate,experts,shared_expert,shared_expert_gate}` 加载常驻内存 MoE 层（F32）。
     pub fn load(
         scope: &Scope,
         name: &str,
         top_k: usize,
         norm_topk_prob: bool,
     ) -> Result<Self, String> {
+        Self::load_with(scope, name, top_k, norm_topk_prob, false)
+    }
+
+    /// 同 [`load`](Self::load)，专家与共享专家以紧凑 BF16 权重直读（节省 50% 内存）。
+    pub fn load_bf16(
+        scope: &Scope,
+        name: &str,
+        top_k: usize,
+        norm_topk_prob: bool,
+    ) -> Result<Self, String> {
+        Self::load_with(scope, name, top_k, norm_topk_prob, true)
+    }
+
+    fn load_with(
+        scope: &Scope,
+        name: &str,
+        top_k: usize,
+        norm_topk_prob: bool,
+        bf16: bool,
+    ) -> Result<Self, String> {
         let sub = scope.scope(name);
-        let experts = Arc::new(InMemoryExperts::load(&sub, "experts")?);
+        let experts = Arc::new(if bf16 {
+            InMemoryExperts::load_bf16(&sub, "experts")?
+        } else {
+            InMemoryExperts::load(&sub, "experts")?
+        });
+        // 路由 gate 很轻量（num_experts × hidden），保持 f32 精度避免路由边界漂移。
         let gate =
             Linear::load_checked(&sub, "gate", experts.num_experts(), experts.hidden_size())?;
         let shared = if sub.contains("shared_expert.gate_proj.weight") {
-            let mlp = Mlp::load(&sub.scope("shared_expert"), Activation::Silu)?;
+            let mlp = if bf16 {
+                Mlp::load_bf16(&sub.scope("shared_expert"), Activation::Silu)?
+            } else {
+                Mlp::load(&sub.scope("shared_expert"), Activation::Silu)?
+            };
             let s_gate =
                 Linear::load_checked(&sub, "shared_expert_gate", 1, experts.hidden_size())?;
             Some((mlp, s_gate))
@@ -291,9 +458,11 @@ impl SparseMoe {
         // 2. 按命中的专家并行计算（只触碰被路由到的专家！）
         type ExpertOutput = (Vec<(usize, f32)>, Vec<f32>);
         let x_host = hidden.to_vec()?;
-        let partial_results: Result<Vec<ExpertOutput>, String> = assignments
-            .into_par_iter()
-            .map(|(expert_idx, tokens)| {
+        let partial_results: Vec<Result<ExpertOutput, String>> = parallel_map(
+            assignments.len(),
+            h * self.experts.intermediate_size(),
+            &|idx| {
+                let (expert_idx, ref tokens) = assignments[idx];
                 let mut gathered = vec![0.0f32; tokens.len() * h];
                 for (row, &(t, _)) in tokens.iter().enumerate() {
                     gathered[row * h..(row + 1) * h].copy_from_slice(&x_host[t * h..(t + 1) * h]);
@@ -301,10 +470,11 @@ impl SparseMoe {
                 let mut out = vec![0.0f32; tokens.len() * h];
                 self.experts
                     .forward_expert(expert_idx, &gathered, &mut out)?;
-                Ok((tokens, out))
-            })
-            .collect();
-        let partial_results = partial_results?;
+                Ok((tokens.clone(), out))
+            },
+        );
+        let partial_results: Vec<ExpertOutput> =
+            partial_results.into_iter().collect::<Result<_, _>>()?;
 
         let mut output = vec![0.0f32; seq_len * h];
         for (tokens, expert_out) in partial_results {
@@ -390,5 +560,41 @@ mod tests {
             .map(|c| w2 * out2[c] + w0 * out0[c] + 0.5 * shared[c])
             .collect();
         assert_close(&actual, &expected, 1e-6);
+
+        // 量化专家（Q8 与 Q4）应与 f32 参考一致。
+        let experts_q8 = Arc::new(experts.quantize_q8(32).unwrap());
+        let moe_q8 = SparseMoe::new(
+            top_k,
+            true,
+            Linear::new(
+                {
+                    let mut g = vec![0.0; e * h];
+                    g[2 * h] = 4.0;
+                    g[0] = 2.0;
+                    g
+                },
+                None,
+                e,
+                h,
+            )
+            .unwrap(),
+            experts_q8,
+            Some((
+                shared_mlp.clone(),
+                Linear::new(vec![0.0; h], None, 1, h).unwrap(),
+            )),
+        )
+        .unwrap();
+        let actual_q8 = moe_q8
+            .run(&Array::Host(x.clone()))
+            .unwrap()
+            .into_vec()
+            .unwrap();
+        assert_close(&actual_q8, &expected, 0.05);
+
+        let experts_q4 = Arc::new(experts.quantize_q4().unwrap());
+        let mut out2_q4 = vec![0.0; h];
+        experts_q4.forward_expert(2, &x, &mut out2_q4).unwrap();
+        assert_close(&out2_q4, &out2, 0.25);
     }
 }

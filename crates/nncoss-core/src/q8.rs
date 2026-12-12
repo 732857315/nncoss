@@ -122,6 +122,10 @@ impl Q8Matrix {
         self.block
     }
 
+    pub fn blocks(&self) -> usize {
+        self.blocks
+    }
+
     /// 还原成文件中的行主序布局：rows × width 个码与 rows × blocks 个还原系数。
     pub fn row_major(&self) -> (Vec<i8>, Vec<f32>) {
         let mut codes = vec![0_i8; self.rows * self.width];
@@ -503,6 +507,26 @@ pub struct Activation8 {
 struct Chunk([i8; CHUNK]);
 
 impl Activation8 {
+    pub fn descales(&self) -> &[f32] {
+        &self.descales
+    }
+
+    /// 把量化后的码（`blocks * block` 个整数）与每块码之和追加写入 `values`、`sums`
+    /// （供 GPU `GEMM64`/`GEMM32` 内核逐位复用）。
+    pub fn write_codes_f32(&self, values: &mut Vec<f32>, sums: &mut Vec<f32>) {
+        let chunks_per_block = self.block / CHUNK;
+        for block_idx in 0..self.descales.len() {
+            let mut sum = 0_i32;
+            for c in 0..chunks_per_block {
+                for &code in &self.chunks[block_idx * chunks_per_block + c].0 {
+                    values.push(f32::from(code));
+                    sum += i32::from(code);
+                }
+            }
+            sums.push(sum as f32);
+        }
+    }
+
     pub fn quantize(&mut self, input: &[f32], block: usize) {
         assert!(supported_block(block));
         let blocks = blocks(input.len(), block);

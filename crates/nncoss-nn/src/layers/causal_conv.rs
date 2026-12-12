@@ -3,7 +3,7 @@
 //! 统一服务于线性注意力（如 Gated DeltaNet，`dilation = 1`）与局部词法卷积（如 PLE 短卷积，
 //! `dilation = ngram_size`）：批处理 prefill 与逐 token 增量 decode 在同一套数学定义下逐位一致。
 
-use rayon::prelude::*;
+use nncoss_core::pool::parallel_chunks_mut;
 
 use super::Activation;
 use crate::device::Array;
@@ -181,19 +181,16 @@ impl CausalDepthwiseConv1d {
         let activation = self.activation;
 
         let mut output = vec![0.0f32; seq_len * c];
-        output
-            .par_chunks_mut(c)
-            .enumerate()
-            .for_each(|(t, out_row)| {
-                for ch in 0..c {
-                    let w_row = &weight[ch * k_size..(ch + 1) * k_size];
-                    let mut sum = bias.map_or(0.0, |b| b[ch]);
-                    for (k, &wk) in w_row.iter().enumerate() {
-                        sum += wk * combined[(t + k * dilation) * c + ch];
-                    }
-                    out_row[ch] = activation.apply_one(sum);
+        parallel_chunks_mut(&mut output, c, c * k_size, &|t, out_row| {
+            for ch in 0..c {
+                let w_row = &weight[ch * k_size..(ch + 1) * k_size];
+                let mut sum = bias.map_or(0.0, |b| b[ch]);
+                for (k, &wk) in w_row.iter().enumerate() {
+                    sum += wk * combined[(t + k * dilation) * c + ch];
                 }
-            });
+                out_row[ch] = activation.apply_one(sum);
+            }
+        });
 
         if let Some(s) = state
             && state_len > 0

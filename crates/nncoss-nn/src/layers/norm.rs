@@ -1,6 +1,6 @@
 //! 逐行归一化：LayerNorm（权重与偏置可选）、RMSNorm、分组 RMSNorm 与门控 RMSNorm。
 
-use rayon::prelude::*;
+use nncoss_core::pool::parallel_chunks_mut;
 
 use super::Activation;
 use crate::device::{Array, Param};
@@ -56,7 +56,7 @@ impl LayerNorm {
 
     pub fn forward_in_place(&self, x: &mut [f32]) {
         let width = self.width;
-        x.par_chunks_mut(width).for_each(|row| {
+        parallel_chunks_mut(x, width, width * 2, &|_, row| {
             let mean = row.iter().sum::<f32>() / width as f32;
             let variance = row
                 .iter()
@@ -170,7 +170,7 @@ impl RmsNorm {
 
     pub fn forward_in_place(&self, x: &mut [f32]) {
         let width = self.weight.len();
-        x.par_chunks_mut(width).for_each(|row| self.row(row));
+        parallel_chunks_mut(x, width, width * 2, &|_, row| self.row(row));
     }
 
     /// 只归一化一行（`width` 个值）。
@@ -277,7 +277,7 @@ impl GroupedRmsNorm {
     pub fn forward_in_place(&self, x: &mut [f32]) {
         let total = self.weight.len();
         let group_size = self.group_size;
-        x.par_chunks_mut(total).for_each(|row| {
+        parallel_chunks_mut(x, total, total * 2, &|_, row| {
             for (chunk, weights) in row
                 .chunks_exact_mut(group_size)
                 .zip(self.weight.chunks_exact(group_size))
@@ -371,21 +371,20 @@ impl RmsNormGated {
             ));
         }
         let mut out = vec![0.0; x.len()];
-        out.par_chunks_mut(width)
-            .zip(x.par_chunks_exact(width))
-            .zip(gate.par_chunks_exact(width))
-            .for_each(|((dst, src), g)| {
-                let mean = src.iter().map(|v| v * v).sum::<f32>() / width as f32;
-                let scale = 1.0 / (mean + self.eps).sqrt();
-                for (((d, s), w), gv) in dst
-                    .iter_mut()
-                    .zip(src.iter())
-                    .zip(self.weight.iter())
-                    .zip(g.iter())
-                {
-                    *d = (*s * scale) * *w * self.activation.apply_one(*gv);
-                }
-            });
+        parallel_chunks_mut(&mut out, width, width * 2, &|row, dst| {
+            let src = &x[row * width..(row + 1) * width];
+            let g = &gate[row * width..(row + 1) * width];
+            let mean = src.iter().map(|v| v * v).sum::<f32>() / width as f32;
+            let scale = 1.0 / (mean + self.eps).sqrt();
+            for (((d, s), w), gv) in dst
+                .iter_mut()
+                .zip(src.iter())
+                .zip(self.weight.iter())
+                .zip(g.iter())
+            {
+                *d = (*s * scale) * *w * self.activation.apply_one(*gv);
+            }
+        });
         Ok(out)
     }
 

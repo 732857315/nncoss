@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::storage::{FileStorage, Storage};
-use nncoss_core::math::f16_to_f32;
+use nncoss_core::math::{Bf16, f16_to_f32};
 
 /// 头部 JSON 的长度上限：真实文件只有几十 KB，防止损坏的文件申请过大内存。
 const MAX_HEADER: u64 = 64 << 20;
@@ -166,6 +166,35 @@ impl SafeTensors {
         let values = self
             .read(info, 0, info.bytes)
             .map_err(|error| format!("读取张量 {name} 失败：{error}"))?;
+        Ok((values, info.shape.clone()))
+    }
+
+    /// 读出整个张量为紧凑 BF16（BF16 文件零放大直读，F32/F16 按舍入转换）。
+    pub fn read_bf16(&self, name: &str) -> Result<(Vec<Bf16>, Vec<usize>), String> {
+        let info = self.info(name)?;
+        let bytes = self
+            .storage
+            .read_vec(info.offset, info.bytes)
+            .map_err(|error| format!("读取张量 {name} 失败：{error}"))?;
+        let values: Vec<Bf16> = match info.dtype {
+            Dtype::BF16 => bytes
+                .chunks_exact(2)
+                .map(|chunk| Bf16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])))
+                .collect(),
+            Dtype::F32 => bytes
+                .chunks_exact(4)
+                .map(|chunk| {
+                    Bf16::from_f32(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                })
+                .collect(),
+            Dtype::F16 => bytes
+                .chunks_exact(2)
+                .map(|chunk| Bf16::from_f32(f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]))))
+                .collect(),
+        };
+        if values.iter().any(|value| !value.to_f32().is_finite()) {
+            return Err(format!("读取张量 {name} 失败：包含非有限值"));
+        }
         Ok((values, info.shape.clone()))
     }
 

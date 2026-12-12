@@ -1,6 +1,6 @@
 //! 激活函数与 Snake 激活。
 
-use rayon::prelude::*;
+use nncoss_core::pool::parallel_chunks_mut;
 
 use super::tile_rows;
 use crate::device::{Array, Param};
@@ -57,8 +57,12 @@ impl Activation {
 
     pub fn apply(self, x: &mut [f32]) {
         if self != Self::Identity {
-            x.par_iter_mut()
-                .for_each(|value| *value = self.apply_one(*value));
+            const BLOCK: usize = 4096;
+            parallel_chunks_mut(x, BLOCK, BLOCK, &|_, chunk| {
+                for value in chunk {
+                    *value = self.apply_one(*value);
+                }
+            });
         }
     }
 
@@ -170,13 +174,16 @@ impl Snake {
         let rows = tile_rows(channels);
         let alpha: &[f32] = &self.alpha;
         let inv_beta: &[f32] = &self.inverse_beta;
-        out.par_chunks_mut(rows * channels)
-            .zip(x.par_chunks(rows * channels))
-            .for_each(|(out, x)| {
-                for (out, x) in out.chunks_exact_mut(channels).zip(x.chunks_exact(channels)) {
-                    snake_row(out, x, alpha, inv_beta);
-                }
-            });
+        let stride = rows * channels;
+        parallel_chunks_mut(&mut out, stride, stride, &|tile, out| {
+            let src = &x[tile * stride..tile * stride + out.len()];
+            for (out, x) in out
+                .chunks_exact_mut(channels)
+                .zip(src.chunks_exact(channels))
+            {
+                snake_row(out, x, alpha, inv_beta);
+            }
+        });
         out
     }
 

@@ -1,6 +1,6 @@
 //! 张量的小工具：维度重排（加载时把 PyTorch 的权重排成计算需要的顺序）与逐元素运算。
 
-use rayon::prelude::*;
+use nncoss_core::pool::parallel_chunks_mut;
 
 /// 维度重排：`data` 的形状为 `shape`（行主序），返回 `order` 指定的维度顺序的副本，
 /// 即结果的第 i 维是原来的第 `order[i]` 维（与 PyTorch 的 `permute` 相同）。
@@ -51,23 +51,23 @@ pub fn add(target: &mut [f32], source: &[f32]) {
 
 /// target += source（逐元素，并行）。
 pub fn add_parallel(target: &mut [f32], source: &[f32]) {
-    target
-        .par_iter_mut()
-        .zip(source.par_iter())
-        .for_each(|(target, source)| *target += source);
+    let n = target.len().min(source.len());
+    const BLOCK: usize = 4096;
+    parallel_chunks_mut(&mut target[..n], BLOCK, BLOCK, &|idx, dst| {
+        let start = idx * BLOCK;
+        add(dst, &source[start..start + dst.len()]);
+    });
 }
 
 /// 每一行（`scale.len()` 个值）：target += scale ⊙ update（层缩放的残差连接）。
 pub fn add_scaled(target: &mut [f32], update: &[f32], scale: &[f32]) {
     let width = scale.len();
-    target
-        .par_chunks_mut(width)
-        .zip(update.par_chunks(width))
-        .for_each(|(target, update)| {
-            for ((target, update), scale) in target.iter_mut().zip(update).zip(scale) {
-                *target += scale * update;
-            }
-        });
+    parallel_chunks_mut(target, width, width, &|row, dst| {
+        let src = &update[row * width..row * width + dst.len()];
+        for ((target, update), scale) in dst.iter_mut().zip(src).zip(scale) {
+            *target += scale * update;
+        }
+    });
 }
 
 /// 每一行加上同一个向量（例如位置编码之外的偏置）。

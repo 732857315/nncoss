@@ -1,10 +1,10 @@
 //! 卷积：一维（步长、膨胀、填充、分组）、一维转置与二维。激活按时间主序存放（一维为
 //! `[T][C]`，二维为 `[H][W][C]`）；卷积按输出切块做 im2col 后交给 [`gemm`](crate::gemm) 的
-//! f32 矩阵乘，各块互不重叠，分给 rayon 的线程。
+//! f32 矩阵乘，各块互不重叠，分给统一线程池。
 
 use std::cell::RefCell;
 
-use rayon::prelude::*;
+use nncoss_core::pool::parallel_chunks_mut;
 
 thread_local! {
     /// 每个工作线程复用的 im2col 缓冲，避免卷积每个分块都重新向系统申请与清零。
@@ -217,7 +217,7 @@ impl Conv1d {
             Kind::Dense(weight) if outputs == 1 => {
                 // 输出只有一个通道时矩阵乘不划算，直接逐点计算。
                 let start = self.bias.as_ref().map_or(0.0, |bias| bias[0]);
-                out.par_iter_mut().enumerate().for_each(|(time, value)| {
+                parallel_chunks_mut(&mut out, 1, kernel * inputs, &|time, slot| {
                     let mut sum = start;
                     for tap in 0..kernel {
                         let Some(source) = self.source(time, tap, left, frames) else {
@@ -227,29 +227,27 @@ impl Conv1d {
                         let row = &x[source * inputs..(source + 1) * inputs];
                         sum += weights.iter().zip(row).map(|(w, v)| w * v).sum::<f32>();
                     }
-                    *value = sum;
+                    slot[0] = sum;
                 });
             }
             Kind::Dense(weight) => self.dense(weight, x, frames, left, &mut out),
             Kind::Depthwise(weight) => {
-                out.par_chunks_mut(outputs)
-                    .enumerate()
-                    .for_each(|(time, row)| {
-                        match &self.bias {
-                            Some(bias) => row.copy_from_slice(bias),
-                            None => row.fill(0.0),
+                parallel_chunks_mut(&mut out, outputs, kernel * outputs, &|time, row| {
+                    match &self.bias {
+                        Some(bias) => row.copy_from_slice(bias),
+                        None => row.fill(0.0),
+                    }
+                    for tap in 0..kernel {
+                        let Some(source) = self.source(time, tap, left, frames) else {
+                            continue;
+                        };
+                        let weights = &weight[tap * outputs..(tap + 1) * outputs];
+                        let input = &x[source * outputs..(source + 1) * outputs];
+                        for ((value, weight), input) in row.iter_mut().zip(weights).zip(input) {
+                            *value += weight * input;
                         }
-                        for tap in 0..kernel {
-                            let Some(source) = self.source(time, tap, left, frames) else {
-                                continue;
-                            };
-                            let weights = &weight[tap * outputs..(tap + 1) * outputs];
-                            let input = &x[source * outputs..(source + 1) * outputs];
-                            for ((value, weight), input) in row.iter_mut().zip(weights).zip(input) {
-                                *value += weight * input;
-                            }
-                        }
-                    });
+                    }
+                });
             }
             Kind::Grouped(convs) => {
                 let per_group = inputs / convs.len();
@@ -337,53 +335,51 @@ impl Conv1d {
         let direct = kernel == 1 && self.stride == 1 && left == 0;
         let rows = tile_rows(width);
         let accumulate = self.bias.is_some();
-        out.par_chunks_mut(rows * outputs)
-            .enumerate()
-            .for_each(|(tile, out)| {
-                let first = tile * rows;
-                let count = out.len() / outputs;
-                if let Some(bias) = &self.bias {
-                    for row in out.chunks_exact_mut(outputs) {
-                        row.copy_from_slice(bias);
-                    }
+        parallel_chunks_mut(out, rows * outputs, rows * outputs * width, &|tile, out| {
+            let first = tile * rows;
+            let count = out.len() / outputs;
+            if let Some(bias) = &self.bias {
+                for row in out.chunks_exact_mut(outputs) {
+                    row.copy_from_slice(bias);
                 }
-                if direct {
-                    gemm_serial(
-                        count,
-                        outputs,
-                        inputs,
-                        Matrix::rows(&x[first * inputs..], inputs),
-                        Matrix::transposed(weight, inputs),
-                        out,
-                        outputs,
-                        accumulate,
-                    );
-                    return;
-                }
-                IM2COL.with(|cell| {
-                    let mut columns = cell.borrow_mut();
-                    columns.clear();
-                    columns.resize(count * width, 0.0);
-                    for (row, target) in columns.chunks_exact_mut(width).enumerate() {
-                        for tap in 0..kernel {
-                            if let Some(source) = self.source(first + row, tap, left, frames) {
-                                target[tap * inputs..(tap + 1) * inputs]
-                                    .copy_from_slice(&x[source * inputs..(source + 1) * inputs]);
-                            }
+            }
+            if direct {
+                gemm_serial(
+                    count,
+                    outputs,
+                    inputs,
+                    Matrix::rows(&x[first * inputs..], inputs),
+                    Matrix::transposed(weight, inputs),
+                    out,
+                    outputs,
+                    accumulate,
+                );
+                return;
+            }
+            IM2COL.with(|cell| {
+                let mut columns = cell.borrow_mut();
+                columns.clear();
+                columns.resize(count * width, 0.0);
+                for (row, target) in columns.chunks_exact_mut(width).enumerate() {
+                    for tap in 0..kernel {
+                        if let Some(source) = self.source(first + row, tap, left, frames) {
+                            target[tap * inputs..(tap + 1) * inputs]
+                                .copy_from_slice(&x[source * inputs..(source + 1) * inputs]);
                         }
                     }
-                    gemm_serial(
-                        count,
-                        outputs,
-                        width,
-                        Matrix::rows(&columns, width),
-                        Matrix::transposed(weight, width),
-                        out,
-                        outputs,
-                        accumulate,
-                    );
-                });
+                }
+                gemm_serial(
+                    count,
+                    outputs,
+                    width,
+                    Matrix::rows(&columns, width),
+                    Matrix::transposed(weight, width),
+                    out,
+                    outputs,
+                    accumulate,
+                );
             });
+        });
     }
 }
 
@@ -552,10 +548,11 @@ impl ConvTranspose1d {
             );
             let products = &products;
             let offset = (first - first_time) * stride * outputs;
-            out[offset..offset + count * stride * outputs]
-                .par_chunks_mut(stride * outputs)
-                .enumerate()
-                .for_each(|(frame, out)| {
+            parallel_chunks_mut(
+                &mut out[offset..offset + count * stride * outputs],
+                stride * outputs,
+                stride * outputs * 4,
+                &|frame, out| {
                     let time = first + frame;
                     for phase in 0..stride {
                         let target = &mut out[phase * outputs..(phase + 1) * outputs];
@@ -576,7 +573,8 @@ impl ConvTranspose1d {
                             back += 1;
                         }
                     }
-                });
+                },
+            );
         }
         let skip = (trim - first_time * stride) * outputs;
         out.drain(..skip);
@@ -769,9 +767,11 @@ impl Conv2d {
         let mut out = vec![0.0; out_height * out_width * outputs];
         let rows = tile_rows(columns_width);
         let accumulate = self.bias.is_some();
-        out.par_chunks_mut(rows * outputs)
-            .enumerate()
-            .for_each(|(tile, out)| {
+        parallel_chunks_mut(
+            &mut out,
+            rows * outputs,
+            rows * outputs * columns_width,
+            &|tile, out| {
                 let first = tile * rows;
                 let count = out.len() / outputs;
                 if let Some(bias) = &self.bias {
@@ -816,7 +816,8 @@ impl Conv2d {
                         accumulate,
                     );
                 });
-            });
+            },
+        );
         (out, out_height, out_width)
     }
 }

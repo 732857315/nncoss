@@ -46,10 +46,11 @@ pub mod weights;
 pub use chat_template::{ChatFormat, ChatMessage, QWEN_NO_THINKING};
 pub use decoder::{DecoderShape, DecoderSpec, Embedding, Head, build_causal_lm, build_decoder};
 pub use device::{
-    Array, Device, DeviceKind, DeviceOptions, GpuPrecision, GpuPreference, Param, supports_gpu,
+    Array, Device, DeviceKind, DeviceOptions, GpuPrecision, GpuPreference, Param, WeightParam,
+    supports_gpu,
 };
 pub use nncoss_llm::WritePrecision;
 pub use package::{Content, Package, Packed, pack};
 pub use session::{Decoder, DecoderSession};
 pub use source::{MODEL_ROOT, Source, find_models, match_name, resolve_model};
-pub use weights::{Scope, Tensor, Weights};
+pub use weights::{Bf16Tensor, Scope, Tensor, Weights};

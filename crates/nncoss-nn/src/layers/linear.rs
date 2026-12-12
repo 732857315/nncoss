@@ -1,14 +1,22 @@
 //! 线性层：out (rows×outputs) = x (rows×inputs) · Wᵀ + b，W 为 PyTorch 的 `[outputs][inputs]`。
+//!
+//! 权重通过 [`WeightParam`] 统一承载 `F32`、`BF16`、`Q8`（块长 32/64）与 `Q4`（每 32 列一组）：
+//! - `F32` 在 CPU 上走 BLIS 分块 `gemm`，在 GPU 上走 `NN_GEMM`；
+//! - `BF16`／`Q8`／`Q4` 在 CPU／WASM 上走 `nncoss-core` 的 AVX2／WASM-SIMD128 量化核，
+//!   在 GPU 上复用预编译 `BF16_MATVEC`／`GEMM64`/`GEMM32`／`GEMM_Q4`（与 CPU 逐位一致）。
 
-use crate::device::{Array, Param};
+use nncoss_core::q4::{Activation as QuantActivation, Linear as QuantJob, linear_many};
+use nncoss_core::{Bf16, Weight};
+
+use crate::device::{Array, Param, WeightParam};
 #[cfg(nncoss_gpu)]
-use crate::device::{DeviceArray, gpu_error, optional_on};
+use crate::device::{DeviceArray, GpuWeight, gpu_error, optional_on};
 use crate::gemm::{Matrix, gemm, gemm_serial};
 use crate::weights::Scope;
 
 #[derive(Debug, Clone)]
 pub struct Linear {
-    weight: Param,
+    weight: WeightParam,
     bias: Option<Param>,
     inputs: usize,
     outputs: usize,
@@ -21,17 +29,22 @@ impl Linear {
         outputs: usize,
         inputs: usize,
     ) -> Result<Self, String> {
-        if weight.len() != outputs * inputs || inputs == 0 || outputs == 0 {
-            return Err(format!(
-                "线性层的权重有 {} 个值，与 {outputs}×{inputs} 不符",
-                weight.len()
-            ));
-        }
+        Self::from_weight(Weight::F32(weight), bias, outputs, inputs)
+    }
+
+    /// 用任意精度的 `nncoss_core::Weight`（`F32` / `BF16` / `Q8` / `Q4`）构造线性层。
+    pub fn from_weight(
+        weight: Weight,
+        bias: Option<Vec<f32>>,
+        outputs: usize,
+        inputs: usize,
+    ) -> Result<Self, String> {
+        let weight = WeightParam::new(weight, outputs, inputs)?;
         if bias.as_ref().is_some_and(|bias| bias.len() != outputs) {
             return Err("线性层的偏置长度与输出个数不符".into());
         }
         Ok(Self {
-            weight: weight.into(),
+            weight,
             bias: bias.map(Param::from),
             inputs,
             outputs,
@@ -42,18 +55,7 @@ impl Linear {
     /// `{name}.bias`。
     pub fn load(scope: &Scope, name: &str) -> Result<Self, String> {
         let weight = scope.load(&format!("{name}.weight"))?;
-        let shape: Vec<usize> = weight.shape.clone();
-        let (outputs, inputs) = match shape.as_slice() {
-            [outputs, inputs] | [outputs, inputs, 1] | [outputs, inputs, 1, 1] => {
-                (*outputs, *inputs)
-            }
-            _ => {
-                return Err(format!(
-                    "{} 的形状 {shape:?} 不是线性层",
-                    scope.name(&format!("{name}.weight"))
-                ));
-            }
-        };
+        let (outputs, inputs) = parse_linear_shape(scope, name, &weight.shape)?;
         let bias = scope.optional(&format!("{name}.bias"), &[outputs])?;
         Self::new(weight.data, bias, outputs, inputs)
     }
@@ -66,15 +68,68 @@ impl Linear {
         inputs: usize,
     ) -> Result<Self, String> {
         let layer = Self::load(scope, name)?;
-        if (layer.outputs, layer.inputs) != (outputs, inputs) {
-            return Err(format!(
-                "{} 的形状为 {}×{}，应为 {outputs}×{inputs}",
-                scope.name(name),
-                layer.outputs,
-                layer.inputs
-            ));
-        }
+        check_linear_shape(scope, name, layer.outputs, layer.inputs, outputs, inputs)?;
         Ok(layer)
+    }
+
+    /// 以紧凑 BF16 权重直接加载 `{name}.weight`（BF16 文件零放大直读，节省 50% 内存）。
+    pub fn load_bf16(scope: &Scope, name: &str) -> Result<Self, String> {
+        let weight = scope.load_bf16(&format!("{name}.weight"))?;
+        let (outputs, inputs) = parse_linear_shape(scope, name, &weight.shape)?;
+        let bias = scope.optional(&format!("{name}.bias"), &[outputs])?;
+        Self::from_weight(Weight::BF16(weight.data), bias, outputs, inputs)
+    }
+
+    /// 同 [`load_bf16`](Self::load_bf16)，并检查形状。
+    pub fn load_bf16_checked(
+        scope: &Scope,
+        name: &str,
+        outputs: usize,
+        inputs: usize,
+    ) -> Result<Self, String> {
+        let layer = Self::load_bf16(scope, name)?;
+        check_linear_shape(scope, name, layer.outputs, layer.inputs, outputs, inputs)?;
+        Ok(layer)
+    }
+
+    /// 转为 BF16 存储（带宽减半，保留偏置）。
+    pub fn to_bf16(&self) -> Self {
+        let weight = match self.weight.weight() {
+            Weight::BF16(values) => Weight::BF16(values.clone()),
+            other => Weight::from_f32_as_bf16(&other.clone().into_f32()),
+        };
+        Self {
+            weight: WeightParam::new(weight, self.outputs, self.inputs).expect("线性层形状已校验"),
+            bias: self.bias.clone(),
+            inputs: self.inputs,
+            outputs: self.outputs,
+        }
+    }
+
+    /// 量化为 Q8（块长 32 或 64，保留偏置）。
+    pub fn quantize_q8(&self, block: usize) -> Result<Self, String> {
+        let values = self.weight.weight().clone().into_f32();
+        let weight = Weight::quantize_q8(&values, self.outputs, self.inputs, block)
+            .map_err(|error| error.to_string())?;
+        Self::from_weight(
+            weight,
+            self.bias.as_deref().map(<[f32]>::to_vec),
+            self.outputs,
+            self.inputs,
+        )
+    }
+
+    /// 量化为 Q4（每 32 列一组，保留偏置）。
+    pub fn quantize_q4(&self) -> Result<Self, String> {
+        let values = self.weight.weight().clone().into_f32();
+        let weight = Weight::quantize_q4(&values, self.outputs, self.inputs)
+            .map_err(|error| error.to_string())?;
+        Self::from_weight(
+            weight,
+            self.bias.as_deref().map(<[f32]>::to_vec),
+            self.outputs,
+            self.inputs,
+        )
     }
 
     pub fn inputs(&self) -> usize {
@@ -85,8 +140,12 @@ impl Linear {
         self.outputs
     }
 
-    pub fn weight(&self) -> &[f32] {
-        &self.weight
+    pub fn weight(&self) -> &Weight {
+        self.weight.weight()
+    }
+
+    pub fn weight_f32(&self) -> Option<&[f32]> {
+        self.weight.as_f32()
     }
 
     pub fn bias(&self) -> Option<&[f32]> {
@@ -99,16 +158,36 @@ impl Linear {
         if order.len() != self.inputs {
             return Err("输入重排的长度与输入个数不符".into());
         }
-        let mut weight = vec![0.0; self.weight.len()];
-        for (target, source) in weight
-            .chunks_exact_mut(self.inputs)
-            .zip(self.weight.chunks_exact(self.inputs))
-        {
-            for (target, index) in target.iter_mut().zip(order) {
-                *target = source[*index];
+        let weight = match self.weight.weight() {
+            Weight::F32(src) => {
+                let mut permuted = vec![0.0; src.len()];
+                for (target, source) in permuted
+                    .chunks_exact_mut(self.inputs)
+                    .zip(src.chunks_exact(self.inputs))
+                {
+                    for (target, index) in target.iter_mut().zip(order) {
+                        *target = source[*index];
+                    }
+                }
+                Weight::F32(permuted)
             }
-        }
-        self.weight = weight.into();
+            Weight::BF16(src) => {
+                let mut permuted = vec![Bf16::from_bits(0); src.len()];
+                for (target, source) in permuted
+                    .chunks_exact_mut(self.inputs)
+                    .zip(src.chunks_exact(self.inputs))
+                {
+                    for (target, index) in target.iter_mut().zip(order) {
+                        *target = source[*index];
+                    }
+                }
+                Weight::BF16(permuted)
+            }
+            Weight::Q8(_) | Weight::Q4(_) => {
+                return Err("已量化的 Q8/Q4 线性层不支持重排输入列".into());
+            }
+        };
+        self.weight = WeightParam::new(weight, self.outputs, self.inputs)?;
         Ok(())
     }
 
@@ -133,38 +212,106 @@ impl Linear {
     pub(crate) fn gpu(&self, x: &DeviceArray) -> Result<DeviceArray, String> {
         let context = x.context();
         let rows = x.len() / self.inputs;
-        context
-            .gemm(
-                x,
-                nncoss_gpu::nn::Input::Rows { offset: 0 },
-                &self.weight.on(context)?,
-                optional_on(self.bias.as_ref(), context)?.as_ref(),
-                (rows, self.outputs, self.inputs),
-            )
-            .map_err(gpu_error)
+        let bias = optional_on(self.bias.as_ref(), context)?;
+        match self.weight.on(context)? {
+            GpuWeight::F32(weight) => context
+                .gemm(
+                    x,
+                    nncoss_gpu::nn::Input::Rows { offset: 0 },
+                    &weight,
+                    bias.as_ref(),
+                    (rows, self.outputs, self.inputs),
+                )
+                .map_err(gpu_error),
+            GpuWeight::Quant(weight) => {
+                if let Some(output) = context
+                    .quant_linear(x, &weight, bias.as_ref())
+                    .map_err(gpu_error)?
+                {
+                    return Ok(output);
+                }
+                // 超出预编译量化核范围时回退 CPU 逐位核，并放回同一显存上下文。
+                let host = x.download().map_err(gpu_error)?;
+                let output = self.forward(&host);
+                context.upload(&output).map_err(gpu_error)
+            }
+        }
     }
 
     /// 同 [`forward`](Self::forward)，写入 `out`（rows×outputs）。
     pub fn forward_into(&self, x: &[f32], out: &mut [f32], serial: bool) {
         let rows = x.len() / self.inputs;
+        if rows == 0 {
+            return;
+        }
         let out = &mut out[..rows * self.outputs];
-        if let Some(bias) = &self.bias {
-            for row in out.chunks_exact_mut(self.outputs) {
-                row.copy_from_slice(bias);
+        match self.weight.weight() {
+            Weight::F32(values) => {
+                if let Some(bias) = &self.bias {
+                    for row in out.chunks_exact_mut(self.outputs) {
+                        row.copy_from_slice(bias);
+                    }
+                }
+                let multiply = if serial { gemm_serial } else { gemm };
+                multiply(
+                    rows,
+                    self.outputs,
+                    self.inputs,
+                    Matrix::rows(x, self.inputs),
+                    Matrix::transposed(values, self.inputs),
+                    out,
+                    self.outputs,
+                    self.bias.is_some(),
+                );
+            }
+            weight => {
+                let mut activations: Vec<QuantActivation> =
+                    (0..rows).map(|_| QuantActivation::default()).collect();
+                linear_many(
+                    x,
+                    &mut activations,
+                    &mut [QuantJob {
+                        weight,
+                        bias: self.bias.as_deref(),
+                        output: out,
+                    }],
+                );
             }
         }
-        let multiply = if serial { gemm_serial } else { gemm };
-        multiply(
-            rows,
-            self.outputs,
-            self.inputs,
-            Matrix::rows(x, self.inputs),
-            Matrix::transposed(&self.weight, self.inputs),
-            out,
-            self.outputs,
-            self.bias.is_some(),
-        );
     }
+}
+
+fn parse_linear_shape(
+    scope: &Scope,
+    name: &str,
+    shape: &[usize],
+) -> Result<(usize, usize), String> {
+    match shape {
+        [outputs, inputs] | [outputs, inputs, 1] | [outputs, inputs, 1, 1] => {
+            Ok((*outputs, *inputs))
+        }
+        _ => Err(format!(
+            "{} 的形状 {shape:?} 不是线性层",
+            scope.name(&format!("{name}.weight"))
+        )),
+    }
+}
+
+fn check_linear_shape(
+    scope: &Scope,
+    name: &str,
+    actual_out: usize,
+    actual_in: usize,
+    expected_out: usize,
+    expected_in: usize,
+) -> Result<(), String> {
+    if (actual_out, actual_in) != (expected_out, expected_in) {
+        return Err(format!(
+            "{} 的形状为 {actual_out}×{actual_in}，应为 {expected_out}×{expected_in}",
+            scope.name(name),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -198,5 +345,62 @@ mod tests {
             .collect();
         assert_close(&layer.forward(&reversed), &expected, 1e-5);
         assert!(Linear::new(vec![0.0; 3], None, 2, 2).is_err());
+    }
+
+    #[test]
+    fn quantized_linear_bf16_q8_q4_tracks_f32_reference() {
+        let (outputs, inputs, rows) = (37, 64, 5);
+        let weight = test_values(outputs * inputs, 11);
+        let bias = test_values(outputs, 12);
+        let x = test_values(rows * inputs, 13);
+        let f32_layer = Linear::new(weight, Some(bias), outputs, inputs).unwrap();
+        let reference = f32_layer.forward(&x);
+
+        let bf16 = f32_layer.to_bf16();
+        assert_close(&bf16.forward(&x), &reference, 0.05);
+
+        let q8_32 = f32_layer.quantize_q8(32).unwrap();
+        assert_close(&q8_32.forward(&x), &reference, 0.08);
+
+        let q8_64 = f32_layer.quantize_q8(64).unwrap();
+        assert_close(&q8_64.forward(&x), &reference, 0.08);
+
+        let q4 = f32_layer.quantize_q4().unwrap();
+        assert_close(&q4.forward(&x), &reference, 0.45);
+    }
+
+    #[cfg(nncoss_gpu)]
+    #[test]
+    fn quantized_linear_matches_cpu_on_gpu() {
+        let Ok(device) = crate::device::Device::gpu() else {
+            return;
+        };
+        let (outputs, inputs) = (37, 64);
+        let weight = test_values(outputs * inputs, 21);
+        let bias = test_values(outputs, 22);
+        let base = Linear::new(weight, Some(bias), outputs, inputs).unwrap();
+        let variants = [
+            ("bf16_1tok", base.to_bf16(), 1usize),
+            ("bf16_3tok", base.to_bf16(), 3usize),
+            ("q8_32", base.quantize_q8(32).unwrap(), 3usize),
+            ("q8_64", base.quantize_q8(64).unwrap(), 3usize),
+            ("q4_1tok", base.quantize_q4().unwrap(), 1usize),
+            ("q4_5tok", base.quantize_q4().unwrap(), 5usize),
+        ];
+        let tolerance = if device.bit_exact() { 0.0 } else { 1e-4 };
+        for (name, layer, rows) in variants {
+            let x = test_values(rows * inputs, 30 + rows as u32);
+            let cpu = layer.forward(&x);
+            let gpu_x = device.array(x).unwrap();
+            let gpu = layer.run(&gpu_x).unwrap().into_vec().unwrap();
+            assert_eq!(cpu.len(), gpu.len(), "{name}");
+            for (i, (&c, &g)) in cpu.iter().zip(&gpu).enumerate() {
+                if tolerance == 0.0 {
+                    assert_eq!(c.to_bits(), g.to_bits(), "{name}[{i}]: cpu={c} gpu={g}");
+                } else {
+                    assert!((c - g).abs() <= tolerance, "{name}[{i}]: cpu={c} gpu={g}");
+                }
+            }
+        }
     }
 }

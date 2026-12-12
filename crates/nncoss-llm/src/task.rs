@@ -18,9 +18,10 @@ use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
 use crate::decoder::Decoder;
-use crate::gguf::{gguf_eos_ids, inspect_gguf_config, load_gguf_decoder};
+use crate::gguf::{env_expert_cache_budget, gguf_eos_ids, inspect_gguf_config, load_gguf_decoder};
 use crate::hf::{DecoderShape, build_causal_lm, prebuilt_decoder};
 use crate::modular::{ModularModel, config_eos_ids, is_modular_config};
+use crate::package_io::{inspect_quant_package, load_quant_package_decoder};
 use crate::{Config, Model, Sampler, SamplingConfig, WritePrecision};
 
 /// 模型包的种类（全部因果语言模型统一使用 `"llm"`）。
@@ -64,7 +65,7 @@ pub fn load_decoder(source: &Source, precision: Option<WritePrecision>) -> Resul
     )
 }
 
-/// 统一加载任意因果语言模型解码器（自动识别 GGUF、稠密快路径与混合／MoE 架构）。
+/// 统一加载任意因果语言模型解码器（自动识别 GGUF、预量化／MoE `.nncoss` 包、稠密快路径与 HF 模块化目录）。
 pub fn load_any_decoder(
     source: &Source,
     precision: Option<WritePrecision>,
@@ -72,6 +73,11 @@ pub fn load_any_decoder(
     source.expect_kind(KIND)?;
     if let Some(gguf) = source.gguf() {
         return load_gguf_decoder(Arc::clone(gguf));
+    }
+    if let Some(pkg) = source.package_arc()
+        && pkg.has_quant_weights(WEIGHTS)
+    {
+        return load_quant_package_decoder(pkg, env_expert_cache_budget());
     }
     let weights = source.weights(WEIGHTS)?;
     let scope = weights.scope(DECODER);
@@ -345,11 +351,23 @@ pub fn assemble(
     )
 }
 
-/// 对话模型包或 GGUF 文件中解码器的配置（只读头部，不加载权重）。
-pub fn inspect(path: &Path) -> Result<Config, String> {
+/// 对话模型文件的头部摘要（单次打开即可同时拿到配置、格式标签与 MoE 精确总参数量）。
+#[derive(Clone, Debug)]
+pub struct InspectSummary {
+    pub config: Config,
+    pub format_override: Option<String>,
+    pub total_parameters: Option<u64>,
+}
+
+/// 对话模型包或 GGUF 文件的头部摘要（只读头部，不加载权重）。
+pub fn inspect_summary(path: &Path) -> Result<InspectSummary, String> {
     let source = Source::open(path)?;
     if let Some(gguf) = source.gguf() {
-        return inspect_gguf_config(gguf);
+        return Ok(InspectSummary {
+            config: inspect_gguf_config(gguf)?,
+            format_override: None,
+            total_parameters: Some(gguf.total_parameters()),
+        });
     }
     let package = Package::open(path)?;
     if package.kind() != KIND {
@@ -359,8 +377,20 @@ pub fn inspect(path: &Path) -> Result<Config, String> {
             package.kind()
         ));
     }
+    let format_override = package.format().map(str::to_string);
     if package.decoder(WEIGHTS, DECODER).is_some() {
-        return package.decoder_config(WEIGHTS, DECODER);
+        return Ok(InspectSummary {
+            config: package.decoder_config(WEIGHTS, DECODER)?,
+            format_override,
+            total_parameters: None,
+        });
+    }
+    if package.has_quant_weights(WEIGHTS) {
+        return Ok(InspectSummary {
+            config: inspect_quant_package(&package)?,
+            format_override,
+            total_parameters: package.quant_total_parameters(WEIGHTS),
+        });
     }
     let config: Value = serde_json::from_slice(&package.read("config.json")?)
         .map_err(|error| format!("解析 {} 的 config.json 失败：{error}", path.display()))?;
@@ -370,7 +400,16 @@ pub fn inspect(path: &Path) -> Result<Config, String> {
     } else {
         nncoss_nn::layers::LinearPrecision::F32
     };
-    Ok(modular.summary_config(precision))
+    Ok(InspectSummary {
+        config: modular.summary_config(precision),
+        format_override,
+        total_parameters: None,
+    })
+}
+
+/// 对话模型包或 GGUF 文件中解码器的配置（只读头部，不加载权重）。
+pub fn inspect(path: &Path) -> Result<Config, String> {
+    inspect_summary(path).map(|summary| summary.config)
 }
 
 /// 用 `decoder` 替换对话模型包中的解码器，其余文件原样保留。

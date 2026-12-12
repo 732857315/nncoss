@@ -14,6 +14,7 @@ use super::{
 };
 use crate::device::Array;
 use crate::math::sigmoid;
+use crate::package::Package;
 use crate::weights::{Scope, Weights};
 
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -245,6 +246,68 @@ impl NgramTable for GgufNgramTable {
     fn read_row(&self, row: usize) -> Result<Vec<f32>, String> {
         let mut out = vec![0.0_f32; self.dim];
         self.gguf.read_row_f32(&self.tensor_name, row, &mut out)?;
+        if self.scale != 1.0 {
+            for v in &mut out {
+                *v *= self.scale;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// 零常驻内存的 `.nncoss` 模型包 N-gram 查表：每步直接经单行 `pread` 从包中读取并反量化。
+pub struct PackageNgramTable {
+    package: Arc<Package>,
+    group: String,
+    tensor_name: String,
+    total_rows: usize,
+    dim: usize,
+    scale: f32,
+}
+
+impl PackageNgramTable {
+    pub fn open(
+        package: Arc<Package>,
+        group: &str,
+        tensor_name: &str,
+        scale: f32,
+    ) -> Result<Self, String> {
+        let (total_rows, dim) = {
+            let entry = package.quant_tensor(group, tensor_name).ok_or_else(|| {
+                format!(
+                    "{} 中缺少量化 PLE 表 {group}:{tensor_name}",
+                    package.path().display()
+                )
+            })?;
+            (entry.rows, entry.cols)
+        };
+        if total_rows == 0 || dim == 0 {
+            return Err(format!("模型包 PLE 表 {tensor_name} 维度不能为 0"));
+        }
+        Ok(Self {
+            package,
+            group: group.to_string(),
+            tensor_name: tensor_name.to_string(),
+            total_rows,
+            dim,
+            scale,
+        })
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+}
+
+impl NgramTable for PackageNgramTable {
+    fn row_dim(&self) -> usize {
+        self.dim
+    }
+
+    fn read_row(&self, row: usize) -> Result<Vec<f32>, String> {
+        let mut out = vec![0.0_f32; self.dim];
+        self.package
+            .read_quant_row_f32(&self.group, &self.tensor_name, row, &mut out)?;
         if self.scale != 1.0 {
             for v in &mut out {
                 *v *= self.scale;

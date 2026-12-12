@@ -124,6 +124,14 @@ impl Source {
         }
     }
 
+    /// 是模型包时返回共享句柄（供分页专家与磁盘 PLE 查表持有）。
+    pub fn package_arc(&self) -> Option<Arc<Package>> {
+        match &*self.inner {
+            Inner::Package(package) => Some(Arc::clone(package)),
+            Inner::Directory { .. } | Inner::Gguf(_) => None,
+        }
+    }
+
     /// 是 GGUF 来源时返回它。
     pub fn gguf(&self) -> Option<&Arc<Gguf>> {
         match &*self.inner {

@@ -23,24 +23,29 @@ pub struct ModelInfo {
     pub path: PathBuf,
     pub config: Config,
     pub bytes: u64,
+    /// 可选格式标签（如 `.nncoss` 量化包清单中的 `nncoss-q4_k`）。
+    pub format_override: Option<String>,
+    /// 精确总参数量（MoE／量化包直接取自清单或 GGUF 头；稠密解码器为 None 时按配置推算）。
+    pub total_parameters: Option<u64>,
 }
 
 impl ModelInfo {
-    /// 权重格式，例如“Q4”“INT8（块 64）”“f32”或“GGUF”。
-    pub fn format(&self) -> &'static str {
-        if self
-            .path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-        {
+    /// 权重格式，例如“q4”“int8”“f32”“nncoss-q4_k”或“gguf”。
+    pub fn format(&self) -> &str {
+        if let Some(ref label) = self.format_override {
+            return label.as_str();
+        }
+        if is_gguf_path(&self.path) {
             return "gguf";
         }
         package::decoder_format(&self.config)
     }
 
-    /// 参数量（个）：各层的投影矩阵与嵌入（共享时只算一份）。
+    /// 参数量（个）：优先采用头部记录的精确总参数量，否则按稠密配置推算。
     pub fn parameters(&self) -> u64 {
+        if let Some(exact) = self.total_parameters {
+            return exact;
+        }
         let config = &self.config;
         let (hidden, inner) = (config.hidden_size as u64, config.intermediate_size as u64);
         let (q_dim, kv_dim) = (config.q_dim() as u64, config.kv_dim() as u64);
@@ -77,12 +82,8 @@ impl ModelInfo {
 
 /// 读一个对话模型包或 GGUF 文件的头部；不是对话模型时返回 None。
 pub fn inspect(path: &Path) -> Option<ModelInfo> {
-    let config = llm::inspect(path).ok()?;
-    let bytes = if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-    {
+    let summary = llm::inspect_summary(path).ok()?;
+    let bytes = if is_gguf_path(path) {
         llm::gguf::discover_gguf_shards(path)
             .ok()?
             .iter()
@@ -95,9 +96,17 @@ pub fn inspect(path: &Path) -> Option<ModelInfo> {
     Some(ModelInfo {
         name,
         path: path.to_path_buf(),
-        config,
+        config: summary.config,
         bytes,
+        format_override: summary.format_override,
+        total_parameters: summary.total_parameters,
     })
+}
+
+fn is_gguf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
 }
 
 /// 列出 `root` 与其下一层子目录中的对话模型（`.nncoss` 与 `.gguf`），按名字排序。
@@ -105,13 +114,29 @@ pub fn scan(root: &Path) -> Vec<ModelInfo> {
     let mut candidates = package::find_all(root);
     candidates.extend(find_gguf_entries(root));
     let mut models: Vec<ModelInfo> = candidates.iter().filter_map(|path| inspect(path)).collect();
-    // 重名的加上目录名区分。
+    // 同目录同名 `.nncoss` 与 `.gguf` 并存时，原生 `.nncoss` 保留主名，`.gguf` 追加后缀消歧。
+    let nncoss_keys: std::collections::HashSet<(Option<PathBuf>, String)> = models
+        .iter()
+        .filter(|m| !is_gguf_path(&m.path))
+        .map(|m| (m.path.parent().map(Path::to_path_buf), m.name.clone()))
+        .collect();
+    for model in &mut models {
+        if is_gguf_path(&model.path)
+            && nncoss_keys.contains(&(
+                model.path.parent().map(Path::to_path_buf),
+                model.name.clone(),
+            ))
+        {
+            model.name.push_str(".gguf");
+        }
+    }
+    // 跨目录仍重名的加上父目录名区分。
     let names: Vec<String> = models.iter().map(|model| model.name.clone()).collect();
     for model in &mut models {
-        if names.iter().filter(|name| **name == model.name).count() > 1 {
-            if let Some(parent) = model.path.parent().and_then(Path::file_name) {
-                model.name = format!("{}/{}", parent.to_string_lossy(), model.name);
-            }
+        if names.iter().filter(|name| **name == model.name).count() > 1
+            && let Some(parent) = model.path.parent().and_then(Path::file_name)
+        {
+            model.name = format!("{}/{}", parent.to_string_lossy(), model.name);
         }
     }
     models.sort_by(|left, right| left.name.cmp(&right.name));

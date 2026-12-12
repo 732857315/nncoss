@@ -354,6 +354,12 @@ pub(crate) enum EmbeddingLookup {
         gguf: Arc<Gguf>,
         tensor: String,
     },
+    /// `.nncoss` 模型包磁盘按行查表（零常驻内存词嵌入）。
+    DiskPackage {
+        package: Arc<nncoss_nn::Package>,
+        group: String,
+        tensor: String,
+    },
 }
 
 impl EmbeddingLookup {
@@ -361,6 +367,11 @@ impl EmbeddingLookup {
         match self {
             Self::Resident(linear) => linear.row_into(row, output),
             Self::DiskGguf { gguf, tensor } => gguf.read_row_f32(tensor, row, output),
+            Self::DiskPackage {
+                package,
+                group,
+                tensor,
+            } => package.read_quant_row_f32(group, tensor, row, output),
         }
     }
 }
@@ -377,7 +388,7 @@ pub(crate) struct ModularParts {
     pub(crate) config: ModularConfig,
     pub(crate) summary: Config,
     pub(crate) precision: LinearPrecision,
-    pub(crate) format_label: Option<&'static str>,
+    pub(crate) format_label: Option<String>,
     pub(crate) embed_tokens: EmbeddingLookup,
     pub(crate) layers: Vec<ModularLayer>,
     pub(crate) final_mixer: FinalMixer,
@@ -391,7 +402,7 @@ pub struct ModularModel {
     config: ModularConfig,
     summary: Config,
     precision: LinearPrecision,
-    format_label: Option<&'static str>,
+    format_label: Option<String>,
     embed_tokens: EmbeddingLookup,
     layers: Vec<ModularLayer>,
     final_mixer: FinalMixer,
@@ -646,9 +657,9 @@ impl ModularModel {
         self.expert_cache.as_deref().map(PagedExpertCache::stats)
     }
 
-    pub fn format_name(&self) -> &'static str {
-        if let Some(label) = self.format_label {
-            return label;
+    pub fn format_name(&self) -> &str {
+        if let Some(ref label) = self.format_label {
+            return label.as_str();
         }
         match self.precision {
             LinearPrecision::F32 => "f32",

@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::gguf::GgufMatrix;
+use crate::gguf::{GgufMatrix, Q8KActivation, Q8KBlock};
 use crate::math::Bf16;
 use crate::pool::{SharedPtr, parallel_for};
 use crate::q8::{Activation8, Q8Matrix};
@@ -114,6 +114,76 @@ impl Weight {
     /// 便捷转换：把行主序 f32 矩阵无损缩减为 BF16（带宽减半）。
     pub fn from_f32_as_bf16(values: &[f32]) -> Self {
         Self::BF16(values.iter().copied().map(Bf16::from_f32).collect())
+    }
+
+    /// 用预先量化的单 token 激活计算行区间 `rows` 的点积并写入 `output`（零内部线程池分发与堆分配）。
+    pub fn compute_rows_1tok(
+        &self,
+        input: &[f32],
+        activation: &Activation,
+        rows: Range<usize>,
+        bias: Option<&[f32]>,
+        output: &mut [f32],
+    ) {
+        let len = rows.len();
+        assert_eq!(output.len(), len);
+        if len == 0 {
+            return;
+        }
+        let columns = input.len();
+        match self {
+            Self::F32(values) => unsafe {
+                crate::linear::linear_rows(
+                    values,
+                    columns,
+                    input,
+                    rows,
+                    bias,
+                    output.as_mut_ptr(),
+                    len,
+                );
+            },
+            Self::BF16(values) => unsafe {
+                crate::linear::linear_rows_bf16(
+                    values,
+                    columns,
+                    input,
+                    rows,
+                    bias,
+                    output.as_mut_ptr(),
+                    len,
+                );
+            },
+            Self::Q4(matrix) => unsafe {
+                matrix.compute_rows(
+                    std::slice::from_ref(activation),
+                    rows,
+                    bias,
+                    output.as_mut_ptr(),
+                    len,
+                );
+            },
+            Self::Q8(matrix) => unsafe {
+                matrix.compute_rows(
+                    std::slice::from_ref(activation),
+                    rows,
+                    bias,
+                    output.as_mut_ptr(),
+                    len,
+                );
+            },
+            Self::Gguf(matrix) if matrix.uses_q8k() => unsafe {
+                matrix.compute_rows_q8k_single(
+                    &activation.gguf.blocks[..columns / 256],
+                    rows,
+                    bias,
+                    output.as_mut_ptr(),
+                );
+            },
+            Self::Gguf(matrix) => unsafe {
+                matrix.compute_rows(input, rows, bias, output.as_mut_ptr(), len);
+            },
+        }
     }
 }
 
@@ -623,6 +693,14 @@ pub struct Activation {
     scales: Vec<f32>,
     /// INT8 权重使用的 64 元素分块激活，只在有 INT8 矩阵时量化。
     pub int8: Activation8,
+    /// GGUF `Q4_K` / `Q5_K` / `Q6_K` 权重使用的 256 元素 `Q8_K` 整型激活，仅在需要时量化。
+    pub gguf: Q8KActivation,
+}
+
+impl AsRef<[Q8KBlock]> for Activation {
+    fn as_ref(&self) -> &[Q8KBlock] {
+        &self.gguf.blocks
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -855,6 +933,9 @@ pub fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [L
     let quantize_q4 = jobs
         .iter()
         .any(|job| matches!(job.weight, Weight::Q4(_)) && !job.output.is_empty());
+    let quantize_q8k = jobs.iter().any(|job| {
+        matches!(job.weight, Weight::Gguf(matrix) if matrix.uses_q8k()) && !job.output.is_empty()
+    });
     let int8_block = jobs.iter().find_map(|job| match job.weight {
         Weight::Q8(matrix) if !job.output.is_empty() => Some(matrix.block()),
         _ => None,
@@ -866,7 +947,7 @@ pub fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [L
             _ => true,
         }));
     }
-    if quantize_q4 || int8_block.is_some() {
+    if quantize_q4 || int8_block.is_some() || quantize_q8k {
         // 各 token 的激活量化互不相干；prefill 时分给线程池，避免其他线程空等这一段。
         let shared = SharedPtr(activations.as_mut_ptr());
         crate::pool::parallel_units(tokens, columns, &|range| {
@@ -878,6 +959,9 @@ pub fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [L
                 }
                 if let Some(block) = int8_block {
                     activation.int8.quantize(input, block);
+                }
+                if quantize_q8k {
+                    activation.gguf.quantize(input);
                 }
             }
         });
@@ -954,6 +1038,9 @@ pub fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [L
                     output,
                     plan.rows,
                 )
+            },
+            Weight::Gguf(matrix) if matrix.uses_q8k() => unsafe {
+                matrix.compute_rows_q8k(activations, start..end, plan.bias, output, plan.rows)
             },
             Weight::Gguf(matrix) => unsafe {
                 matrix.compute_rows(inputs, start..end, plan.bias, output, plan.rows)

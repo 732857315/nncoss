@@ -439,10 +439,12 @@ impl QsaAttention {
         let device = hidden.device();
         let start_pos = cache.len;
 
-        // 1. Q（含输出门控）、K、V 线性投影
-        let q_and_gate = self.q_proj.run(hidden)?.into_vec()?;
-        let mut k_new = self.k_proj.run(hidden)?.into_vec()?;
-        let v_new = self.v_proj.run(hidden)?.into_vec()?;
+        // 1. Q（含输出门控）、K、V 三路融合线性投影
+        let (q_arr, k_arr, v_arr) =
+            Linear::run_triple(&self.q_proj, &self.k_proj, &self.v_proj, hidden)?;
+        let q_and_gate = q_arr.into_vec()?;
+        let mut k_new = k_arr.into_vec()?;
+        let v_new = v_arr.into_vec()?;
 
         let d = cfg.head_dim;
         let q_dim = cfg.num_heads * d;

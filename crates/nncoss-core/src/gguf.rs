@@ -91,6 +91,47 @@ impl GgmlType {
         }
     }
 
+    pub const fn lower_name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::Q4_0 => "q4_0",
+            Self::Q4_1 => "q4_1",
+            Self::Q5_0 => "q5_0",
+            Self::Q5_1 => "q5_1",
+            Self::Q8_0 => "q8_0",
+            Self::Q2K => "q2_k",
+            Self::Q3K => "q3_k",
+            Self::Q4K => "q4_k",
+            Self::Q5K => "q5_k",
+            Self::Q6K => "q6_k",
+            Self::IQ4NL => "iq4_nl",
+            Self::IQ4XS => "iq4_xs",
+            Self::BF16 => "bf16",
+        }
+    }
+
+    pub fn from_str_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "f32" => Some(Self::F32),
+            "f16" => Some(Self::F16),
+            "q4_0" => Some(Self::Q4_0),
+            "q4_1" => Some(Self::Q4_1),
+            "q5_0" => Some(Self::Q5_0),
+            "q5_1" => Some(Self::Q5_1),
+            "q8_0" => Some(Self::Q8_0),
+            "q2_k" => Some(Self::Q2K),
+            "q3_k" => Some(Self::Q3K),
+            "q4_k" => Some(Self::Q4K),
+            "q5_k" => Some(Self::Q5K),
+            "q6_k" => Some(Self::Q6K),
+            "iq4_nl" => Some(Self::IQ4NL),
+            "iq4_xs" => Some(Self::IQ4XS),
+            "bf16" => Some(Self::BF16),
+            _ => None,
+        }
+    }
+
     /// 每个量化块包含的元素个数（`qk`）。
     pub const fn block_size(self) -> usize {
         match self {
@@ -277,6 +318,126 @@ pub struct TensorInfo {
     pub byte_size: usize,
 }
 
+/// 零拷贝 GGML 原始压缩行视图，供 `GgufMatrix` 与 `.nncoss` 连续专家页共享同一套 L2 分条预填充与 Q8_K AVX2 核。
+#[derive(Clone, Copy)]
+pub struct RawGgmlView<'a> {
+    pub ty: GgmlType,
+    pub bytes: &'a [u8],
+    pub row_bytes: usize,
+    pub columns: usize,
+}
+
+impl RawGgmlView<'_> {
+    #[inline]
+    pub const fn uses_q8k(&self) -> bool {
+        matches!(self.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) && self.columns % 256 == 0
+    }
+
+    /// 使用单条 `Q8_K` 激活计算 `rows` 区间并写入连续 `output[0..rows.len()]`。
+    ///
+    /// # Safety
+    /// 调用方必须保证 `output` 对 `0..rows.len()` 连续可写且 `rows.end * row_bytes <= bytes.len()`。
+    #[inline]
+    pub unsafe fn compute_rows_q8k_single(
+        &self,
+        blocks: &[Q8KBlock],
+        rows: Range<usize>,
+        bias: Option<&[f32]>,
+        output: *mut f32,
+    ) {
+        debug_assert!(self.uses_q8k());
+        unsafe {
+            compute_raw_rows_q8k_single(
+                self.ty,
+                self.bytes,
+                self.row_bytes,
+                blocks,
+                rows,
+                bias,
+                output,
+            );
+        }
+    }
+
+    /// 多 token L2 分条 `Q8_K` 矩阵乘：每条带约 128 KiB，使同一条带权重常驻 L2 服务全部 token。
+    ///
+    /// # Safety
+    /// 调用方必须保证 `output` 对所有 `token in 0..activations.len()` 与 `offset in 0..rows.len()` 均可写。
+    pub unsafe fn compute_rows_q8k<A: AsRef<[Q8KBlock]>>(
+        &self,
+        activations: &[A],
+        rows: Range<usize>,
+        bias: Option<&[f32]>,
+        output: *mut f32,
+        stride: usize,
+    ) {
+        debug_assert!(self.uses_q8k());
+        if activations.is_empty() || rows.is_empty() {
+            return;
+        }
+        let n_blocks = self.columns / 256;
+        for act in activations {
+            assert!(act.as_ref().len() >= n_blocks);
+        }
+        if activations.len() == 1 {
+            unsafe {
+                self.compute_rows_q8k_single(
+                    &activations[0].as_ref()[..n_blocks],
+                    rows,
+                    bias,
+                    output,
+                );
+            }
+            return;
+        }
+        let strip = (131_072 / self.row_bytes.max(1))
+            .clamp(16, 128)
+            .next_multiple_of(4);
+        let mut strip_off = 0;
+        let total = rows.len();
+        while strip_off < total {
+            let strip_end = (strip_off + strip).min(total);
+            let sub_rows = (rows.start + strip_off)..(rows.start + strip_end);
+            for (token, act) in activations.iter().enumerate() {
+                unsafe {
+                    self.compute_rows_q8k_single(
+                        &act.as_ref()[..n_blocks],
+                        sub_rows.clone(),
+                        bias,
+                        output.add(token * stride + strip_off),
+                    );
+                }
+            }
+            strip_off = strip_end;
+        }
+    }
+
+    /// 非 `Q8_K` 类型的通用多 token 标量/SIMD 点积回退。
+    ///
+    /// # Safety
+    /// 调用方必须保证 `output` 对所有 `token in 0..tokens` 与 `offset in 0..rows.len()` 均可写。
+    pub unsafe fn compute_rows_f32(
+        &self,
+        inputs: &[f32],
+        rows: Range<usize>,
+        bias: Option<&[f32]>,
+        output: *mut f32,
+        stride: usize,
+    ) {
+        debug_assert!(inputs.len() % self.columns == 0);
+        let tokens = inputs.len() / self.columns;
+        for (offset, row) in rows.enumerate() {
+            let row_bytes = &self.bytes[row * self.row_bytes..(row + 1) * self.row_bytes];
+            let b = bias.map_or(0.0_f32, |bias| bias[row]);
+            for token in 0..tokens {
+                let x = &inputs[token * self.columns..(token + 1) * self.columns];
+                let sum = dot_row(self.ty, row_bytes, x) + b;
+                unsafe { output.add(token * stride + offset).write(sum) };
+            }
+        }
+    }
+}
+
 /// 内存中持有的原生 GGUF 分块量化矩阵（行主序，`rows × columns`）。
 #[derive(Debug, Clone)]
 pub struct GgufMatrix {
@@ -338,6 +499,22 @@ impl GgufMatrix {
         out
     }
 
+    /// 是否支持 `Q8_K` 整型激活加速路径（`Q4_K` / `Q5_K` / `Q6_K`，与 `llama.cpp` 对齐）。
+    pub const fn uses_q8k(&self) -> bool {
+        matches!(self.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) && self.columns % 256 == 0
+    }
+
+    /// 以零拷贝原始视图借用此矩阵。
+    #[inline]
+    pub fn as_view(&self) -> RawGgmlView<'_> {
+        RawGgmlView {
+            ty: self.ty,
+            bytes: &self.bytes,
+            row_bytes: self.row_bytes,
+            columns: self.columns,
+        }
+    }
+
     /// 按行区间计算矩阵乘：`inputs` 为 `[tokens][columns]`，写入 `output`（每 token 步距 `stride`）。
     ///
     /// # Safety
@@ -350,16 +527,50 @@ impl GgufMatrix {
         output: *mut f32,
         stride: usize,
     ) {
-        debug_assert!(rows.end <= self.rows && inputs.len() % self.columns == 0);
-        let tokens = inputs.len() / self.columns;
-        for (offset, row) in rows.enumerate() {
-            let row_bytes = &self.bytes[row * self.row_bytes..(row + 1) * self.row_bytes];
-            let b = bias.map_or(0.0_f32, |bias| bias[row]);
-            for token in 0..tokens {
-                let x = &inputs[token * self.columns..(token + 1) * self.columns];
-                let sum = dot_row(self.ty, row_bytes, x) + b;
-                unsafe { output.add(token * stride + offset).write(sum) };
-            }
+        debug_assert!(rows.end <= self.rows);
+        unsafe {
+            self.as_view()
+                .compute_rows_f32(inputs, rows, bias, output, stride);
+        }
+    }
+
+    /// 按行区间使用 `Q8_K` 整型激活计算矩阵乘（`Q4_K` / `Q5_K` / `Q6_K` 专用，2 行展开 AVX2 `vpmaddubsw`）。
+    ///
+    /// - 单 token decode 直接按 2 行一组复用 `Q8KBlock`；
+    /// - 多 token prefill 按约 128 KiB L2 行条带外分块，在 L2 中复用同一批权重行。
+    ///
+    /// # Safety
+    /// 调用方必须保证 `output` 对所有 `token in 0..activations.len()` 与 `offset in 0..rows.len()` 均可写。
+    pub unsafe fn compute_rows_q8k<A: AsRef<[Q8KBlock]>>(
+        &self,
+        activations: &[A],
+        rows: Range<usize>,
+        bias: Option<&[f32]>,
+        output: *mut f32,
+        stride: usize,
+    ) {
+        debug_assert!(self.uses_q8k() && rows.end <= self.rows);
+        unsafe {
+            self.as_view()
+                .compute_rows_q8k(activations, rows, bias, output, stride);
+        }
+    }
+
+    /// 使用单条 `Q8_K` 激活对 `rows` 区间做点积并写入连续的 `output[0..rows.len()]`。
+    ///
+    /// # Safety
+    /// 调用方必须保证 `output` 对 `0..rows.len()` 连续可写。
+    pub unsafe fn compute_rows_q8k_single(
+        &self,
+        blocks: &[Q8KBlock],
+        rows: Range<usize>,
+        bias: Option<&[f32]>,
+        output: *mut f32,
+    ) {
+        debug_assert!(self.uses_q8k() && rows.end <= self.rows);
+        unsafe {
+            self.as_view()
+                .compute_rows_q8k_single(blocks, rows, bias, output);
         }
     }
 
@@ -566,6 +777,18 @@ impl Gguf {
         self.tensors.len()
     }
 
+    /// 元数据声明的全部张量元素总数（只读头部，不读权重）。
+    pub fn total_parameters(&self) -> u64 {
+        self.tensors
+            .values()
+            .map(|info| {
+                info.dims
+                    .iter()
+                    .fold(1u64, |acc, &d| acc.saturating_mul(d as u64))
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
     /// 读取整个张量并反量化为行主序 `f32`（适用于 1D 归一化、卷积核与小路由权重）。
     pub fn read_tensor_f32(&self, name: &str) -> std::result::Result<Vec<f32>, String> {
         let info = self.tensor_info(name)?;
@@ -718,6 +941,101 @@ impl Gguf {
         let mat = self.read_matrix_rows(name, row_start, row_count)?;
         let (rows, cols) = (mat.rows, mat.columns);
         Ok((mat.into_optimal_weight()?, rows, cols))
+    }
+
+    /// 流式拷贝整个张量的原始编码字节到 `out`（8 MiB 分块，适合 10 GiB+ PLE/词表零峰值内存打包）。
+    pub fn copy_tensor_bytes(
+        &self,
+        name: &str,
+        out: &mut dyn std::io::Write,
+    ) -> std::result::Result<(), String> {
+        let info = self.tensor_info(name)?;
+        self.copy_range(info.shard, info.offset, info.byte_size, out)
+    }
+
+    /// 流式拷贝二维矩阵 `[row_start, row_start + row_count)` 的原始编码字节到 `out`。
+    pub fn copy_matrix_rows(
+        &self,
+        name: &str,
+        row_start: usize,
+        row_count: usize,
+        out: &mut dyn std::io::Write,
+    ) -> std::result::Result<(), String> {
+        let info = self.tensor_info(name)?;
+        let [cols, total_rows] = info.dims[..] else {
+            return Err(format!("张量 {name} 的形状 {:?} 不是二维矩阵", info.dims));
+        };
+        if row_start.saturating_add(row_count) > total_rows {
+            return Err(format!("张量 {name} 行切片越界"));
+        }
+        let row_bytes = info
+            .ty
+            .row_bytes(cols)
+            .ok_or_else(|| format!("张量 {name} 列宽 {cols} 无法整除块长"))?;
+        let byte_start = info
+            .offset
+            .checked_add((row_start as u64).saturating_mul(row_bytes as u64))
+            .ok_or_else(|| format!("张量 {name} 切片偏移溢出"))?;
+        let byte_len = row_count
+            .checked_mul(row_bytes)
+            .ok_or_else(|| format!("张量 {name} 切片长度溢出"))?;
+        self.copy_range(info.shard, byte_start, byte_len, out)
+    }
+
+    /// 将 3D 专家张量第 `expert` 个专家的原始编码字节读入可复用的 `scratch` 并写入 `out`。
+    pub fn copy_expert_slice(
+        &self,
+        name: &str,
+        expert: usize,
+        scratch: &mut Vec<u8>,
+        out: &mut dyn std::io::Write,
+    ) -> std::result::Result<usize, String> {
+        let info = self.tensor_info(name)?;
+        let [cols, rows, num_experts] = info.dims[..] else {
+            return Err(format!("专家张量 {name} 的形状 {:?} 不是三维", info.dims));
+        };
+        if expert >= num_experts {
+            return Err(format!(
+                "专家编号 {expert} 超出张量 {name} 的专家数 {num_experts}"
+            ));
+        }
+        let row_bytes = info
+            .ty
+            .row_bytes(cols)
+            .ok_or_else(|| format!("专家张量 {name} 列宽 {cols} 无法整除块长"))?;
+        let slice_bytes = rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| format!("专家张量 {name} 单专家字节数溢出"))?;
+        let offset = info
+            .offset
+            .checked_add((expert as u64).saturating_mul(slice_bytes as u64))
+            .ok_or_else(|| format!("专家张量 {name} 偏移溢出"))?;
+        scratch.resize(slice_bytes, 0);
+        self.shards[info.shard].read_at(offset, scratch)?;
+        out.write_all(scratch)
+            .map_err(|e| format!("写出 {name}[{expert}] 失败：{e}"))?;
+        Ok(slice_bytes)
+    }
+
+    fn copy_range(
+        &self,
+        shard: usize,
+        offset: u64,
+        length: usize,
+        out: &mut dyn std::io::Write,
+    ) -> std::result::Result<(), String> {
+        const CHUNK: usize = 8 << 20;
+        let storage = &self.shards[shard];
+        let mut buf = vec![0u8; length.min(CHUNK)];
+        let mut done = 0usize;
+        while done < length {
+            let step = (length - done).min(buf.len());
+            storage.read_at(offset + done as u64, &mut buf[..step])?;
+            out.write_all(&buf[..step])
+                .map_err(|e| format!("流式写出失败：{e}"))?;
+            done += step;
+        }
+        Ok(())
     }
 }
 
@@ -1014,6 +1332,984 @@ fn get_scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
             (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
         )
     }
+}
+
+#[inline(always)]
+fn unpack_k4_scales(scales: &[u8]) -> ([u8; 8], [u8; 8]) {
+    let sc = [
+        scales[0] & 63,
+        scales[1] & 63,
+        scales[2] & 63,
+        scales[3] & 63,
+        (scales[8] & 0x0f) | ((scales[0] >> 6) << 4),
+        (scales[9] & 0x0f) | ((scales[1] >> 6) << 4),
+        (scales[10] & 0x0f) | ((scales[2] >> 6) << 4),
+        (scales[11] & 0x0f) | ((scales[3] >> 6) << 4),
+    ];
+    let m = [
+        scales[4] & 63,
+        scales[5] & 63,
+        scales[6] & 63,
+        scales[7] & 63,
+        (scales[8] >> 4) | ((scales[4] >> 6) << 4),
+        (scales[9] >> 4) | ((scales[5] >> 6) << 4),
+        (scales[10] >> 4) | ((scales[6] >> 6) << 4),
+        (scales[11] >> 4) | ((scales[7] >> 6) << 4),
+    ];
+    (sc, m)
+}
+
+// ============================================================================
+// Q8_K 整型激活与 4 行展开 AVX2 vpmaddubsw K-Quant 点积核（标量与 AVX2 逐位一致）
+// ============================================================================
+
+const Q8K_MIN_PEAK: f32 = 1.0e-30;
+#[cfg(target_arch = "x86_64")]
+const Q8K_PREFETCH_BYTES: usize = 4096;
+
+/// `Q4_K` / `Q5_K` / `Q6_K` 共用的 256 元素整型激活超块（32 字节对齐）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C, align(32))]
+pub struct Q8KBlock {
+    pub qs: [i8; 256],
+    /// 每 16 元素的有符号和（供 `Q6_K` 零点修正，范围 `[-2032, 2032]`）。
+    pub bsums: [i16; 16],
+    /// 每 32 元素的有符号和（供 `Q4_K` / `Q5_K` 的 `min` 项修正，范围 `[-4064, 4064]`）。
+    pub bsums32: [i16; 8],
+    /// 块缩放系数 `d = peak / 127.0`（全零块为 `0.0`，含非有限值时为 `NaN`）。
+    pub d: f32,
+}
+
+impl Default for Q8KBlock {
+    fn default() -> Self {
+        Self {
+            qs: [0; 256],
+            bsums: [0; 16],
+            bsums32: [0; 8],
+            d: 0.0,
+        }
+    }
+}
+
+/// 整条输入向量按 256 元素超块量化后的 `Q8_K` 激活缓冲。
+#[derive(Debug, Default, Clone)]
+pub struct Q8KActivation {
+    pub blocks: Vec<Q8KBlock>,
+}
+
+impl AsRef<[Q8KBlock]> for Q8KActivation {
+    fn as_ref(&self) -> &[Q8KBlock] {
+        &self.blocks
+    }
+}
+
+impl Q8KActivation {
+    /// 将长度为 256 整数倍的 `f32` 输入向量量化为 `Q8_K` 超块序列。
+    pub fn quantize(&mut self, input: &[f32]) {
+        assert_eq!(input.len() % 256, 0, "Q8_K 激活长度必须是 256 的整数倍");
+        let n_blocks = input.len() / 256;
+        self.blocks.clear();
+        self.blocks.resize(n_blocks, Q8KBlock::default());
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            for (chunk, block) in input.chunks_exact(256).zip(self.blocks.iter_mut()) {
+                unsafe { quantize_block_q8k_avx2(chunk, block) };
+            }
+            return;
+        }
+        for (chunk, block) in input.chunks_exact(256).zip(self.blocks.iter_mut()) {
+            quantize_block_q8k_scalar(chunk, block);
+        }
+    }
+}
+
+/// 标量量化单个 256 元素 `Q8_K` 超块（与 AVX2 版本逐位一致）。
+pub fn quantize_block_q8k_scalar(input: &[f32], block: &mut Q8KBlock) {
+    debug_assert_eq!(input.len(), 256);
+    let mut peak = 0.0_f32;
+    let mut invalid = 0_u32;
+    for &v in input {
+        peak = peak.max(v.abs());
+        invalid |= u32::from(!v.is_finite());
+    }
+    if invalid != 0 || peak < Q8K_MIN_PEAK {
+        *block = Q8KBlock::default();
+        block.d = if invalid != 0 { f32::NAN } else { 0.0 };
+        return;
+    }
+    let inv = 127.0_f32 / peak;
+    block.d = peak / 127.0_f32;
+    for (dst, &v) in block.qs.iter_mut().zip(input.iter()) {
+        *dst = (v * inv).round_ties_even() as i8;
+    }
+    for k in 0..16 {
+        let mut s = 0_i16;
+        for &q in &block.qs[k * 16..(k + 1) * 16] {
+            s += i16::from(q);
+        }
+        block.bsums[k] = s;
+    }
+    for j in 0..8 {
+        block.bsums32[j] = block.bsums[j * 2] + block.bsums[j * 2 + 1];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_block_q8k_avx2(input: &[f32], block: &mut Q8KBlock) {
+    use std::arch::x86_64::*;
+
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let src = input.as_ptr();
+    let mut peaks = _mm256_setzero_ps();
+    let mut invalid = _mm256_setzero_ps();
+    for c in 0..32 {
+        let v = unsafe { _mm256_loadu_ps(src.add(c * 8)) };
+        peaks = _mm256_max_ps(peaks, _mm256_and_ps(v, abs_mask));
+        invalid = _mm256_or_ps(invalid, _mm256_sub_ps(v, v));
+    }
+    let mut stored = [0.0_f32; 8];
+    unsafe { _mm256_storeu_ps(stored.as_mut_ptr(), peaks) };
+    let peak = stored.into_iter().fold(0.0_f32, f32::max);
+    let inv_i = _mm256_castps_si256(invalid);
+    let has_invalid = _mm256_testz_si256(inv_i, inv_i) == 0;
+    if has_invalid || peak < Q8K_MIN_PEAK {
+        *block = Q8KBlock::default();
+        block.d = if has_invalid { f32::NAN } else { 0.0 };
+        return;
+    }
+    let inv = _mm256_set1_ps(127.0_f32 / peak);
+    block.d = peak / 127.0_f32;
+    let natural = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    let ones_u8 = _mm256_set1_epi8(1);
+    let ones_i16 = _mm256_set1_epi16(1);
+    let qs_ptr = block.qs.as_mut_ptr().cast::<__m256i>();
+    for g in 0..8 {
+        unsafe {
+            let p = src.add(g * 32);
+            let r0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(p), inv));
+            let r1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(p.add(8)), inv));
+            let r2 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(p.add(16)), inv));
+            let r3 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(p.add(24)), inv));
+            let lo = _mm256_packs_epi32(r0, r1);
+            let hi = _mm256_packs_epi32(r2, r3);
+            let bytes = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(lo, hi), natural);
+            _mm256_store_si256(qs_ptr.add(g), bytes);
+
+            let p16 = _mm256_maddubs_epi16(ones_u8, bytes);
+            let s32 = _mm256_madd_epi16(p16, ones_i16);
+            let s32 = _mm256_hadd_epi32(s32, s32);
+            let s32 = _mm256_hadd_epi32(s32, s32);
+            let b0 = _mm_cvtsi128_si32(_mm256_castsi256_si128(s32)) as i16;
+            let b1 = _mm_cvtsi128_si32(_mm256_extracti128_si256::<1>(s32)) as i16;
+            block.bsums[g * 2] = b0;
+            block.bsums[g * 2 + 1] = b1;
+            block.bsums32[g] = b0 + b1;
+        }
+    }
+}
+
+/// 对任意连续字节切片（如 `GgufMatrix` 或 `.nncoss` 零拷贝专家整页）执行 2 行展开 AVX2+F16C `Q8_K` 点积。
+///
+/// # Safety
+/// 调用方必须保证 `output` 对 `0..rows.len()` 连续可写，且 `bytes.len() >= rows.end * row_bytes`。
+pub unsafe fn compute_raw_rows_q8k_single(
+    ty: GgmlType,
+    bytes: &[u8],
+    row_bytes: usize,
+    blocks: &[Q8KBlock],
+    rows: Range<usize>,
+    bias: Option<&[f32]>,
+    output: *mut f32,
+) {
+    debug_assert!(matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K));
+    debug_assert!(rows.end * row_bytes <= bytes.len());
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
+        let base_ptr = bytes.as_ptr();
+        let mut offset = 0;
+        let count = rows.len();
+        while offset + 2 <= count {
+            let r0 = rows.start + offset;
+            let p0 = unsafe { base_ptr.add(r0 * row_bytes) };
+            let p1 = unsafe { base_ptr.add((r0 + 1) * row_bytes) };
+            if r0 + 4 <= rows.end {
+                unsafe {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    let next_ptr = base_ptr.add((r0 + 2) * row_bytes);
+                    let prefetch_len = (2 * row_bytes).min(Q8K_PREFETCH_BYTES);
+                    let mut p = 0;
+                    while p < prefetch_len {
+                        _mm_prefetch::<_MM_HINT_T0>(next_ptr.add(p).cast());
+                        p += 64;
+                    }
+                }
+            }
+            let (v0, v1) = unsafe {
+                match ty {
+                    GgmlType::Q4K => dot_2rows_q4_k_q8_k_avx2(p0, p1, blocks),
+                    GgmlType::Q5K => dot_2rows_q5_k_q8_k_avx2(p0, p1, blocks),
+                    GgmlType::Q6K => dot_2rows_q6_k_q8_k_avx2(p0, p1, blocks),
+                    _ => unreachable!(),
+                }
+            };
+            let b0 = bias.map_or(0.0_f32, |bias| bias[r0]);
+            let b1 = bias.map_or(0.0_f32, |bias| bias[r0 + 1]);
+            unsafe {
+                output.add(offset).write(v0 + b0);
+                output.add(offset + 1).write(v1 + b1);
+            }
+            offset += 2;
+        }
+        if offset < count {
+            let row = rows.start + offset;
+            let p0 = unsafe { base_ptr.add(row * row_bytes) };
+            let val = unsafe {
+                match ty {
+                    GgmlType::Q4K => dot_1row_q4_k_q8_k_avx2(p0, blocks),
+                    GgmlType::Q5K => dot_1row_q5_k_q8_k_avx2(p0, blocks),
+                    GgmlType::Q6K => dot_1row_q6_k_q8_k_avx2(p0, blocks),
+                    _ => unreachable!(),
+                }
+            };
+            let b = bias.map_or(0.0_f32, |bias| bias[row]);
+            unsafe { output.add(offset).write(val + b) };
+        }
+        return;
+    }
+    for (offset, row) in rows.enumerate() {
+        let s = &bytes[row * row_bytes..(row + 1) * row_bytes];
+        let val = dot_row_q8k_scalar(ty, s, blocks);
+        let b = bias.map_or(0.0_f32, |bias| bias[row]);
+        unsafe { output.add(offset).write(val + b) };
+    }
+}
+
+/// 标量整型 `Q8_K` 行点积（支持 `Q4_K` / `Q5_K` / `Q6_K`，与 AVX2 内核 0-ULP 逐位一致）。
+pub fn dot_row_q8k_scalar(ty: GgmlType, src: &[u8], blocks: &[Q8KBlock]) -> f32 {
+    match ty {
+        GgmlType::Q4K => {
+            let mut total = 0.0_f32;
+            for (blk, xb) in src.chunks_exact(144).zip(blocks.iter()) {
+                let d = f16_to_f32(read_le_u16(blk, 0));
+                let dmin = f16_to_f32(read_le_u16(blk, 2));
+                let (sc, m) = unpack_k4_scales(&blk[4..16]);
+                let qs = &blk[16..144];
+                let mut q_dot = 0_i32;
+                for g in 0..4 {
+                    let q = &qs[g * 32..(g + 1) * 32];
+                    let qx0 = &xb.qs[g * 64..g * 64 + 32];
+                    let qx1 = &xb.qs[g * 64 + 32..g * 64 + 64];
+                    let (mut s0, mut s1) = (0_i32, 0_i32);
+                    for l in 0..32 {
+                        let b = q[l];
+                        s0 += i32::from(b & 0x0f) * i32::from(qx0[l]);
+                        s1 += i32::from(b >> 4) * i32::from(qx1[l]);
+                    }
+                    q_dot += i32::from(sc[g * 2]) * s0 + i32::from(sc[g * 2 + 1]) * s1;
+                }
+                let min_sum: i32 = m
+                    .iter()
+                    .zip(&xb.bsums32)
+                    .map(|(&mv, &bs)| i32::from(mv) * i32::from(bs))
+                    .sum();
+                total += xb.d * (d * (q_dot as f32) - dmin * (min_sum as f32));
+            }
+            total
+        }
+        GgmlType::Q5K => {
+            let mut total = 0.0_f32;
+            for (blk, xb) in src.chunks_exact(176).zip(blocks.iter()) {
+                let d = f16_to_f32(read_le_u16(blk, 0));
+                let dmin = f16_to_f32(read_le_u16(blk, 2));
+                let (sc, m) = unpack_k4_scales(&blk[4..16]);
+                let qh = &blk[16..48];
+                let qs = &blk[48..176];
+                let mut q_dot = 0_i32;
+                let mut u1 = 1u8;
+                let mut u2 = 2u8;
+                for g in 0..4 {
+                    let q = &qs[g * 32..(g + 1) * 32];
+                    let qx0 = &xb.qs[g * 64..g * 64 + 32];
+                    let qx1 = &xb.qs[g * 64 + 32..g * 64 + 64];
+                    let (mut s0, mut s1) = (0_i32, 0_i32);
+                    for l in 0..32 {
+                        let b = q[l];
+                        let h = qh[l];
+                        let q0 = (b & 0x0f) | if (h & u1) != 0 { 16 } else { 0 };
+                        let q1 = (b >> 4) | if (h & u2) != 0 { 16 } else { 0 };
+                        s0 += i32::from(q0) * i32::from(qx0[l]);
+                        s1 += i32::from(q1) * i32::from(qx1[l]);
+                    }
+                    q_dot += i32::from(sc[g * 2]) * s0 + i32::from(sc[g * 2 + 1]) * s1;
+                    u1 = u1.wrapping_shl(2);
+                    u2 = u2.wrapping_shl(2);
+                }
+                let min_sum: i32 = m
+                    .iter()
+                    .zip(&xb.bsums32)
+                    .map(|(&mv, &bs)| i32::from(mv) * i32::from(bs))
+                    .sum();
+                total += xb.d * (d * (q_dot as f32) - dmin * (min_sum as f32));
+            }
+            total
+        }
+        GgmlType::Q6K => {
+            let mut total = 0.0_f32;
+            for (blk, xb) in src.chunks_exact(210).zip(blocks.iter()) {
+                let ql = &blk[0..128];
+                let qh = &blk[128..192];
+                let scales = &blk[192..208];
+                let d = f16_to_f32(read_le_u16(blk, 208));
+                let mut acc = 0_i32;
+                for half in 0..2 {
+                    let ql_h = &ql[half * 64..(half + 1) * 64];
+                    let qh_h = &qh[half * 32..(half + 1) * 32];
+                    let sc_h = &scales[half * 8..(half + 1) * 8];
+                    let base = half * 128;
+                    for is in 0..2 {
+                        let (mut s1, mut s2, mut s3, mut s4) = (0_i32, 0_i32, 0_i32, 0_i32);
+                        for l in (is * 16)..(is * 16 + 16) {
+                            let q1 = i32::from((ql_h[l] & 0x0f) | ((qh_h[l] & 3) << 4));
+                            let q2 = i32::from((ql_h[l + 32] & 0x0f) | (((qh_h[l] >> 2) & 3) << 4));
+                            let q3 = i32::from((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 3) << 4));
+                            let q4 = i32::from((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 3) << 4));
+                            s1 += q1 * i32::from(xb.qs[base + l]);
+                            s2 += q2 * i32::from(xb.qs[base + l + 32]);
+                            s3 += q3 * i32::from(xb.qs[base + l + 64]);
+                            s4 += q4 * i32::from(xb.qs[base + l + 96]);
+                        }
+                        acc += i32::from(sc_h[is] as i8) * s1
+                            + i32::from(sc_h[is + 2] as i8) * s2
+                            + i32::from(sc_h[is + 4] as i8) * s3
+                            + i32::from(sc_h[is + 6] as i8) * s4;
+                    }
+                }
+                let z_sum: i32 = scales
+                    .iter()
+                    .zip(&xb.bsums)
+                    .map(|(&s, &bs)| i32::from(s as i8) * i32::from(bs))
+                    .sum();
+                let dot = acc - (z_sum << 5);
+                total += xb.d * (d * (dot as f32));
+            }
+            total
+        }
+        other => panic!("dot_row_q8k_scalar 不支持类型 {other:?}"),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum256_epi32(v: std::arch::x86_64::__m256i) -> i32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extracti128_si256::<1>(v);
+    let lo = _mm256_castsi256_si128(v);
+    let s128 = _mm_add_epi32(lo, hi);
+    let s64 = _mm_add_epi32(s128, _mm_srli_si128::<8>(s128));
+    let s32 = _mm_add_epi32(s64, _mm_srli_si128::<4>(s64));
+    _mm_cvtsi128_si32(s32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+#[inline]
+unsafe fn f16_pair_to_f32(ptr: *const u8) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let bits = unsafe { ptr.cast::<i32>().read_unaligned() };
+    let v = _mm_cvtph_ps(_mm_cvtsi32_si128(bits));
+    let d = _mm_cvtss_f32(v);
+    let dmin = _mm_cvtss_f32(_mm_movehdup_ps(v));
+    (d, dmin)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+#[inline]
+unsafe fn f16_one_to_f32(ptr: *const u8) -> f32 {
+    use std::arch::x86_64::*;
+    let bits = unsafe { ptr.cast::<u16>().read_unaligned() };
+    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(bits))))
+}
+
+/// 纯标量 3 次 u32 位运算解包 `Q4_K`/`Q5_K` 的 12 字节缩放与偏置（11 指令、零 YMM 占用与栈溢出）。
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn unpack_k4_scales_u64(scales_ptr: *const u8) -> (u64, u64) {
+    let a0 = u32::from_le(unsafe { scales_ptr.cast::<u32>().read_unaligned() });
+    let a1 = u32::from_le(unsafe { scales_ptr.add(4).cast::<u32>().read_unaligned() });
+    let a2 = u32::from_le(unsafe { scales_ptr.add(8).cast::<u32>().read_unaligned() });
+    let sc_lo = a0 & 0x3f3f_3f3f;
+    let m_lo = a1 & 0x3f3f_3f3f;
+    let sc_hi = (a2 & 0x0f0f_0f0f) | ((a0 >> 2) & 0x3030_3030);
+    let m_hi = ((a2 >> 4) & 0x0f0f_0f0f) | ((a1 >> 2) & 0x3030_3030);
+    (
+        u64::from(sc_lo) | (u64::from(sc_hi) << 32),
+        u64::from(m_lo) | (u64::from(m_hi) << 32),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+#[inline]
+unsafe fn k4_min_dot_sse(m_u64: u64, bs8: std::arch::x86_64::__m128i) -> i32 {
+    use std::arch::x86_64::*;
+    let m8 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128(m_u64 as i64));
+    let mp = _mm_madd_epi16(m8, bs8);
+    let mp2 = _mm_add_epi32(mp, _mm_srli_si128::<8>(mp));
+    _mm_cvtsi128_si32(_mm_add_epi32(mp2, _mm_srli_si128::<4>(mp2)))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+#[inline]
+unsafe fn q4k_group_acc(
+    qs_ptr: *const u8,
+    qx0: std::arch::x86_64::__m256i,
+    qx1: std::arch::x86_64::__m256i,
+    mask_0f: std::arch::x86_64::__m256i,
+    sc0: i16,
+    sc1: i16,
+    acc: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let qv = unsafe { _mm256_loadu_si256(qs_ptr.cast::<__m256i>()) };
+    let lo = _mm256_and_si256(qv, mask_0f);
+    let hi = _mm256_and_si256(_mm256_srli_epi16(qv, 4), mask_0f);
+    let s0 = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, qx0), _mm256_set1_epi16(sc0));
+    let s1 = _mm256_madd_epi16(_mm256_maddubs_epi16(hi, qx1), _mm256_set1_epi16(sc1));
+    _mm256_add_epi32(acc, _mm256_add_epi32(s0, s1))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn dot_2rows_q4_k_q8_k_avx2(
+    mut p0: *const u8,
+    mut p1: *const u8,
+    blocks: &[Q8KBlock],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm256_set1_epi8(0x0f);
+    let mut tot0 = 0.0_f32;
+    let mut tot1 = 0.0_f32;
+
+    for block in blocks {
+        let (sc0_all, m0_all) = unsafe { unpack_k4_scales_u64(p0.add(4)) };
+        let (sc1_all, m1_all) = unsafe { unpack_k4_scales_u64(p1.add(4)) };
+        let qs_act = block.qs.as_ptr();
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut sc0_cur = sc0_all;
+        let mut sc1_cur = sc1_all;
+
+        for g in 0..4 {
+            let (qx0, qx1) = unsafe {
+                (
+                    _mm256_load_si256(qs_act.add(g * 64).cast::<__m256i>()),
+                    _mm256_load_si256(qs_act.add(g * 64 + 32).cast::<__m256i>()),
+                )
+            };
+            unsafe {
+                acc0 = q4k_group_acc(
+                    p0.add(16 + g * 32),
+                    qx0,
+                    qx1,
+                    mask_0f,
+                    (sc0_cur & 0xff) as i16,
+                    ((sc0_cur >> 8) & 0xff) as i16,
+                    acc0,
+                );
+                acc1 = q4k_group_acc(
+                    p1.add(16 + g * 32),
+                    qx0,
+                    qx1,
+                    mask_0f,
+                    (sc1_cur & 0xff) as i16,
+                    ((sc1_cur >> 8) & 0xff) as i16,
+                    acc1,
+                );
+            }
+            sc0_cur >>= 16;
+            sc1_cur >>= 16;
+        }
+        unsafe {
+            let bs8 = _mm_load_si128(block.bsums32.as_ptr().cast::<__m128i>());
+            let (d0, dmin0) = f16_pair_to_f32(p0);
+            let (d1, dmin1) = f16_pair_to_f32(p1);
+            let qd0 = hsum256_epi32(acc0);
+            let qd1 = hsum256_epi32(acc1);
+            let ms0 = k4_min_dot_sse(m0_all, bs8);
+            let ms1 = k4_min_dot_sse(m1_all, bs8);
+            tot0 += block.d * (d0 * (qd0 as f32) - dmin0 * (ms0 as f32));
+            tot1 += block.d * (d1 * (qd1 as f32) - dmin1 * (ms1 as f32));
+            p0 = p0.add(144);
+            p1 = p1.add(144);
+        }
+    }
+    (tot0, tot1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn dot_1row_q4_k_q8_k_avx2(mut p0: *const u8, blocks: &[Q8KBlock]) -> f32 {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm256_set1_epi8(0x0f);
+    let mut tot0 = 0.0_f32;
+
+    for block in blocks {
+        let (mut sc0_cur, m0_all) = unsafe { unpack_k4_scales_u64(p0.add(4)) };
+        let qs_act = block.qs.as_ptr();
+        let mut acc0 = _mm256_setzero_si256();
+        for g in 0..4 {
+            unsafe {
+                let qx0 = _mm256_load_si256(qs_act.add(g * 64).cast::<__m256i>());
+                let qx1 = _mm256_load_si256(qs_act.add(g * 64 + 32).cast::<__m256i>());
+                acc0 = q4k_group_acc(
+                    p0.add(16 + g * 32),
+                    qx0,
+                    qx1,
+                    mask_0f,
+                    (sc0_cur & 0xff) as i16,
+                    ((sc0_cur >> 8) & 0xff) as i16,
+                    acc0,
+                );
+            }
+            sc0_cur >>= 16;
+        }
+        unsafe {
+            let bs8 = _mm_load_si128(block.bsums32.as_ptr().cast::<__m128i>());
+            let (d0, dmin0) = f16_pair_to_f32(p0);
+            let qd0 = hsum256_epi32(acc0);
+            let ms0 = k4_min_dot_sse(m0_all, bs8);
+            tot0 += block.d * (d0 * (qd0 as f32) - dmin0 * (ms0 as f32));
+            p0 = p0.add(144);
+        }
+    }
+    tot0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn q5k_group_acc<const G: usize>(
+    qs_ptr: *const u8,
+    qhv: std::arch::x86_64::__m256i,
+    qx0: std::arch::x86_64::__m256i,
+    qx1: std::arch::x86_64::__m256i,
+    mask_0f: std::arch::x86_64::__m256i,
+    sc0: i16,
+    sc1: i16,
+    acc: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let (h0, h1) = match G {
+        0 => (
+            _mm256_slli_epi16(_mm256_and_si256(qhv, _mm256_set1_epi8(0x01)), 4),
+            _mm256_slli_epi16(_mm256_and_si256(qhv, _mm256_set1_epi8(0x02)), 3),
+        ),
+        1 => (
+            _mm256_slli_epi16(_mm256_and_si256(qhv, _mm256_set1_epi8(0x04)), 2),
+            _mm256_slli_epi16(_mm256_and_si256(qhv, _mm256_set1_epi8(0x08)), 1),
+        ),
+        2 => (
+            _mm256_and_si256(qhv, _mm256_set1_epi8(0x10)),
+            _mm256_srli_epi16(_mm256_and_si256(qhv, _mm256_set1_epi8(0x20)), 1),
+        ),
+        _ => (
+            _mm256_srli_epi16(_mm256_and_si256(qhv, _mm256_set1_epi8(0x40)), 2),
+            _mm256_srli_epi16(_mm256_and_si256(qhv, _mm256_set1_epi8(0x80u8 as i8)), 3),
+        ),
+    };
+    let qv = unsafe { _mm256_loadu_si256(qs_ptr.cast::<__m256i>()) };
+    let lo = _mm256_or_si256(_mm256_and_si256(qv, mask_0f), h0);
+    let hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qv, 4), mask_0f), h1);
+    let s0 = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, qx0), _mm256_set1_epi16(sc0));
+    let s1 = _mm256_madd_epi16(_mm256_maddubs_epi16(hi, qx1), _mm256_set1_epi16(sc1));
+    _mm256_add_epi32(acc, _mm256_add_epi32(s0, s1))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn dot_2rows_q5_k_q8_k_avx2(
+    mut p0: *const u8,
+    mut p1: *const u8,
+    blocks: &[Q8KBlock],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm256_set1_epi8(0x0f);
+    let mut tot0 = 0.0_f32;
+    let mut tot1 = 0.0_f32;
+
+    for block in blocks {
+        let (sc0, m0) = unsafe { unpack_k4_scales_u64(p0.add(4)) };
+        let (sc1, m1) = unsafe { unpack_k4_scales_u64(p1.add(4)) };
+        let qhv0 = unsafe { _mm256_loadu_si256(p0.add(16).cast::<__m256i>()) };
+        let qhv1 = unsafe { _mm256_loadu_si256(p1.add(16).cast::<__m256i>()) };
+        let qs_act = block.qs.as_ptr();
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+
+        unsafe {
+            let (qx0, qx1) = (
+                _mm256_load_si256(qs_act.cast::<__m256i>()),
+                _mm256_load_si256(qs_act.add(32).cast::<__m256i>()),
+            );
+            acc0 = q5k_group_acc::<0>(
+                p0.add(48),
+                qhv0,
+                qx0,
+                qx1,
+                mask_0f,
+                (sc0 & 0xff) as i16,
+                ((sc0 >> 8) & 0xff) as i16,
+                acc0,
+            );
+            acc1 = q5k_group_acc::<0>(
+                p1.add(48),
+                qhv1,
+                qx0,
+                qx1,
+                mask_0f,
+                (sc1 & 0xff) as i16,
+                ((sc1 >> 8) & 0xff) as i16,
+                acc1,
+            );
+
+            let (qx0, qx1) = (
+                _mm256_load_si256(qs_act.add(64).cast::<__m256i>()),
+                _mm256_load_si256(qs_act.add(96).cast::<__m256i>()),
+            );
+            acc0 = q5k_group_acc::<1>(
+                p0.add(80),
+                qhv0,
+                qx0,
+                qx1,
+                mask_0f,
+                ((sc0 >> 16) & 0xff) as i16,
+                ((sc0 >> 24) & 0xff) as i16,
+                acc0,
+            );
+            acc1 = q5k_group_acc::<1>(
+                p1.add(80),
+                qhv1,
+                qx0,
+                qx1,
+                mask_0f,
+                ((sc1 >> 16) & 0xff) as i16,
+                ((sc1 >> 24) & 0xff) as i16,
+                acc1,
+            );
+
+            let (qx0, qx1) = (
+                _mm256_load_si256(qs_act.add(128).cast::<__m256i>()),
+                _mm256_load_si256(qs_act.add(160).cast::<__m256i>()),
+            );
+            acc0 = q5k_group_acc::<2>(
+                p0.add(112),
+                qhv0,
+                qx0,
+                qx1,
+                mask_0f,
+                ((sc0 >> 32) & 0xff) as i16,
+                ((sc0 >> 40) & 0xff) as i16,
+                acc0,
+            );
+            acc1 = q5k_group_acc::<2>(
+                p1.add(112),
+                qhv1,
+                qx0,
+                qx1,
+                mask_0f,
+                ((sc1 >> 32) & 0xff) as i16,
+                ((sc1 >> 40) & 0xff) as i16,
+                acc1,
+            );
+
+            let (qx0, qx1) = (
+                _mm256_load_si256(qs_act.add(192).cast::<__m256i>()),
+                _mm256_load_si256(qs_act.add(224).cast::<__m256i>()),
+            );
+            acc0 = q5k_group_acc::<3>(
+                p0.add(144),
+                qhv0,
+                qx0,
+                qx1,
+                mask_0f,
+                ((sc0 >> 48) & 0xff) as i16,
+                ((sc0 >> 56) & 0xff) as i16,
+                acc0,
+            );
+            acc1 = q5k_group_acc::<3>(
+                p1.add(144),
+                qhv1,
+                qx0,
+                qx1,
+                mask_0f,
+                ((sc1 >> 48) & 0xff) as i16,
+                ((sc1 >> 56) & 0xff) as i16,
+                acc1,
+            );
+
+            let bs8 = _mm_load_si128(block.bsums32.as_ptr().cast::<__m128i>());
+            let (d0, dmin0) = f16_pair_to_f32(p0);
+            let (d1, dmin1) = f16_pair_to_f32(p1);
+            let qd0 = hsum256_epi32(acc0);
+            let qd1 = hsum256_epi32(acc1);
+            let ms0 = k4_min_dot_sse(m0, bs8);
+            let ms1 = k4_min_dot_sse(m1, bs8);
+            tot0 += block.d * (d0 * (qd0 as f32) - dmin0 * (ms0 as f32));
+            tot1 += block.d * (d1 * (qd1 as f32) - dmin1 * (ms1 as f32));
+            p0 = p0.add(176);
+            p1 = p1.add(176);
+        }
+    }
+    (tot0, tot1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn dot_1row_q5_k_q8_k_avx2(mut p0: *const u8, blocks: &[Q8KBlock]) -> f32 {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm256_set1_epi8(0x0f);
+    let mut tot0 = 0.0_f32;
+
+    for block in blocks {
+        let (sc0, m0) = unsafe { unpack_k4_scales_u64(p0.add(4)) };
+        let qhv0 = unsafe { _mm256_loadu_si256(p0.add(16).cast::<__m256i>()) };
+        let qs_act = block.qs.as_ptr();
+        let mut acc0 = _mm256_setzero_si256();
+        unsafe {
+            acc0 = q5k_group_acc::<0>(
+                p0.add(48),
+                qhv0,
+                _mm256_load_si256(qs_act.cast()),
+                _mm256_load_si256(qs_act.add(32).cast()),
+                mask_0f,
+                (sc0 & 0xff) as i16,
+                ((sc0 >> 8) & 0xff) as i16,
+                acc0,
+            );
+            acc0 = q5k_group_acc::<1>(
+                p0.add(80),
+                qhv0,
+                _mm256_load_si256(qs_act.add(64).cast()),
+                _mm256_load_si256(qs_act.add(96).cast()),
+                mask_0f,
+                ((sc0 >> 16) & 0xff) as i16,
+                ((sc0 >> 24) & 0xff) as i16,
+                acc0,
+            );
+            acc0 = q5k_group_acc::<2>(
+                p0.add(112),
+                qhv0,
+                _mm256_load_si256(qs_act.add(128).cast()),
+                _mm256_load_si256(qs_act.add(160).cast()),
+                mask_0f,
+                ((sc0 >> 32) & 0xff) as i16,
+                ((sc0 >> 40) & 0xff) as i16,
+                acc0,
+            );
+            acc0 = q5k_group_acc::<3>(
+                p0.add(144),
+                qhv0,
+                _mm256_load_si256(qs_act.add(192).cast()),
+                _mm256_load_si256(qs_act.add(224).cast()),
+                mask_0f,
+                ((sc0 >> 48) & 0xff) as i16,
+                ((sc0 >> 56) & 0xff) as i16,
+                acc0,
+            );
+            let bs8 = _mm_load_si128(block.bsums32.as_ptr().cast::<__m128i>());
+            let (d0, dmin0) = f16_pair_to_f32(p0);
+            let qd0 = hsum256_epi32(acc0);
+            let ms0 = k4_min_dot_sse(m0, bs8);
+            tot0 += block.d * (d0 * (qd0 as f32) - dmin0 * (ms0 as f32));
+            p0 = p0.add(176);
+        }
+    }
+    tot0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+#[inline]
+unsafe fn q6k_scale_pair(lo_sc: u8, hi_sc: u8) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let lo = _mm_set1_epi16(i16::from(lo_sc as i8));
+    let hi = _mm_set1_epi16(i16::from(hi_sc as i8));
+    _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn q6k_half_acc(
+    ql_ptr: *const u8,
+    qh_ptr: *const u8,
+    sc_ptr: *const u8,
+    qx0: std::arch::x86_64::__m256i,
+    qx1: std::arch::x86_64::__m256i,
+    qx2: std::arch::x86_64::__m256i,
+    qx3: std::arch::x86_64::__m256i,
+    acc: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm256_set1_epi8(0x0f);
+    let mask_03 = _mm256_set1_epi8(0x03);
+    let mask_0c = _mm256_set1_epi8(0x0c);
+    let mask_30 = _mm256_set1_epi8(0x30);
+    let mask_c0 = _mm256_set1_epi8(0xc0u8 as i8);
+    unsafe {
+        let ql0 = _mm256_loadu_si256(ql_ptr.cast::<__m256i>());
+        let ql1 = _mm256_loadu_si256(ql_ptr.add(32).cast::<__m256i>());
+        let qh0 = _mm256_loadu_si256(qh_ptr.cast::<__m256i>());
+
+        let q1 = _mm256_or_si256(
+            _mm256_and_si256(ql0, mask_0f),
+            _mm256_slli_epi16(_mm256_and_si256(qh0, mask_03), 4),
+        );
+        let q2 = _mm256_or_si256(
+            _mm256_and_si256(ql1, mask_0f),
+            _mm256_slli_epi16(_mm256_and_si256(qh0, mask_0c), 2),
+        );
+        let q3 = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi16(ql0, 4), mask_0f),
+            _mm256_and_si256(qh0, mask_30),
+        );
+        let q4 = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi16(ql1, 4), mask_0f),
+            _mm256_srli_epi16(_mm256_and_si256(qh0, mask_c0), 2),
+        );
+
+        let s1 = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(q1, qx0),
+            q6k_scale_pair(*sc_ptr, *sc_ptr.add(1)),
+        );
+        let s2 = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(q2, qx1),
+            q6k_scale_pair(*sc_ptr.add(2), *sc_ptr.add(3)),
+        );
+        let s3 = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(q3, qx2),
+            q6k_scale_pair(*sc_ptr.add(4), *sc_ptr.add(5)),
+        );
+        let s4 = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(q4, qx3),
+            q6k_scale_pair(*sc_ptr.add(6), *sc_ptr.add(7)),
+        );
+        _mm256_add_epi32(
+            acc,
+            _mm256_add_epi32(_mm256_add_epi32(s1, s2), _mm256_add_epi32(s3, s4)),
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn dot_2rows_q6_k_q8_k_avx2(
+    mut p0: *const u8,
+    mut p1: *const u8,
+    blocks: &[Q8KBlock],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mut tot0 = 0.0_f32;
+    let mut tot1 = 0.0_f32;
+
+    for block in blocks {
+        let bs16 = unsafe { _mm256_load_si256(block.bsums.as_ptr().cast::<__m256i>()) };
+        let qs_act = block.qs.as_ptr();
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+
+        for half in 0..2 {
+            let base = half * 128;
+            unsafe {
+                let qx0 = _mm256_load_si256(qs_act.add(base).cast::<__m256i>());
+                let qx1 = _mm256_load_si256(qs_act.add(base + 32).cast::<__m256i>());
+                let qx2 = _mm256_load_si256(qs_act.add(base + 64).cast::<__m256i>());
+                let qx3 = _mm256_load_si256(qs_act.add(base + 96).cast::<__m256i>());
+                acc0 = q6k_half_acc(
+                    p0.add(half * 64),
+                    p0.add(128 + half * 32),
+                    p0.add(192 + half * 8),
+                    qx0,
+                    qx1,
+                    qx2,
+                    qx3,
+                    acc0,
+                );
+                acc1 = q6k_half_acc(
+                    p1.add(half * 64),
+                    p1.add(128 + half * 32),
+                    p1.add(192 + half * 8),
+                    qx0,
+                    qx1,
+                    qx2,
+                    qx3,
+                    acc1,
+                );
+            }
+        }
+        unsafe {
+            let sc0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p0.add(192).cast()));
+            let sc1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p1.add(192).cast()));
+            let z0 = _mm256_slli_epi32(_mm256_madd_epi16(sc0, bs16), 5);
+            let z1 = _mm256_slli_epi32(_mm256_madd_epi16(sc1, bs16), 5);
+            let dot0 = hsum256_epi32(_mm256_sub_epi32(acc0, z0));
+            let dot1 = hsum256_epi32(_mm256_sub_epi32(acc1, z1));
+            let d0 = f16_one_to_f32(p0.add(208));
+            let d1 = f16_one_to_f32(p1.add(208));
+            tot0 += block.d * (d0 * (dot0 as f32));
+            tot1 += block.d * (d1 * (dot1 as f32));
+            p0 = p0.add(210);
+            p1 = p1.add(210);
+        }
+    }
+    (tot0, tot1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn dot_1row_q6_k_q8_k_avx2(mut p0: *const u8, blocks: &[Q8KBlock]) -> f32 {
+    use std::arch::x86_64::*;
+    let mut tot0 = 0.0_f32;
+
+    for block in blocks {
+        let bs16 = unsafe { _mm256_load_si256(block.bsums.as_ptr().cast::<__m256i>()) };
+        let qs_act = block.qs.as_ptr();
+        let mut acc0 = _mm256_setzero_si256();
+        for half in 0..2 {
+            let base = half * 128;
+            unsafe {
+                let qx0 = _mm256_load_si256(qs_act.add(base).cast::<__m256i>());
+                let qx1 = _mm256_load_si256(qs_act.add(base + 32).cast::<__m256i>());
+                let qx2 = _mm256_load_si256(qs_act.add(base + 64).cast::<__m256i>());
+                let qx3 = _mm256_load_si256(qs_act.add(base + 96).cast::<__m256i>());
+                acc0 = q6k_half_acc(
+                    p0.add(half * 64),
+                    p0.add(128 + half * 32),
+                    p0.add(192 + half * 8),
+                    qx0,
+                    qx1,
+                    qx2,
+                    qx3,
+                    acc0,
+                );
+            }
+        }
+        unsafe {
+            let sc0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p0.add(192).cast()));
+            let z0 = _mm256_slli_epi32(_mm256_madd_epi16(sc0, bs16), 5);
+            let dot0 = hsum256_epi32(_mm256_sub_epi32(acc0, z0));
+            let d0 = f16_one_to_f32(p0.add(208));
+            tot0 += block.d * (d0 * (dot0 as f32));
+            p0 = p0.add(210);
+        }
+    }
+    tot0
 }
 
 #[inline]
@@ -2069,6 +3365,115 @@ mod tests {
                 (actual - expected).abs() <= 1e-4 * scale,
                 "{ty:?}: actual={actual} expected={expected}"
             );
+        }
+    }
+
+    #[test]
+    fn q8k_quantize_and_kquant_kernels_match_scalar_bit_for_bit_and_track_f32() {
+        let cols = 512usize;
+        let rows = 11usize; // 覆盖 4 行展开 + 余数 3 行
+        let mut x: Vec<f32> = (0..cols)
+            .map(|i| ((i as f32) * 0.053).sin() * 2.5)
+            .collect();
+        x[17] = -0.0;
+        x[300] = 19.25;
+
+        let mut act = Q8KActivation::default();
+        act.quantize(&x);
+        let mut ref_blocks = vec![Q8KBlock::default(); cols / 256];
+        for (chunk, blk) in x.chunks_exact(256).zip(ref_blocks.iter_mut()) {
+            quantize_block_q8k_scalar(chunk, blk);
+        }
+        assert_eq!(act.blocks.len(), ref_blocks.len());
+        for (a, b) in act.blocks.iter().zip(&ref_blocks) {
+            assert_eq!(a.qs, b.qs);
+            assert_eq!(a.bsums, b.bsums);
+            assert_eq!(a.bsums32, b.bsums32);
+            assert_eq!(a.d.to_bits(), b.d.to_bits());
+        }
+
+        // 还原 Q8_K 量化后的精确浮点向量：Q8_K 整型点积必须与 f32 参考核在 x_q 上高度一致（< 1e-5）。
+        let mut x_q = vec![0.0_f32; cols];
+        for (b, blk) in act.blocks.iter().enumerate() {
+            for i in 0..256 {
+                x_q[b * 256 + i] = blk.d * f32::from(blk.qs[i]);
+            }
+        }
+
+        let bias: Vec<f32> = (0..rows).map(|r| (r as f32 - 5.0) * 0.125).collect();
+        let half_one = f32_to_f16(0.25).to_le_bytes();
+        let half_min = f32_to_f16(0.125).to_le_bytes();
+
+        for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
+            let rb = ty.row_bytes(cols).unwrap();
+            let tb = ty.type_bytes();
+            let n_blocks = cols / 256;
+            let mut raw = vec![0u8; rows * rb];
+            for r in 0..rows {
+                for b in 0..n_blocks {
+                    let blk = &mut raw[r * rb + b * tb..r * rb + (b + 1) * tb];
+                    for (i, byte) in blk.iter_mut().enumerate() {
+                        *byte = ((r * 97 + b * 37 + i * 73 + 19) & 0xff) as u8;
+                    }
+                    match ty {
+                        GgmlType::Q4K | GgmlType::Q5K => {
+                            blk[0..2].copy_from_slice(&half_one);
+                            blk[2..4].copy_from_slice(&half_min);
+                        }
+                        GgmlType::Q6K => {
+                            blk[208..210].copy_from_slice(&half_one);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            let mat = GgufMatrix::new(ty, rows, cols, raw).unwrap();
+            assert!(mat.uses_q8k());
+
+            // 1) 标量 Q8_K 与 AVX2 4 行展开逐位一致（0 ULP）
+            let mut dispatched = vec![0.0_f32; rows];
+            unsafe {
+                mat.compute_rows_q8k(
+                    std::slice::from_ref(&act),
+                    0..rows,
+                    Some(&bias),
+                    dispatched.as_mut_ptr(),
+                    rows,
+                );
+            }
+            for r in 0..rows {
+                let row_bytes = &mat.bytes[r * rb..(r + 1) * rb];
+                let expected_q8k = dot_row_q8k_scalar(ty, row_bytes, &ref_blocks) + bias[r];
+                assert_eq!(
+                    dispatched[r].to_bits(),
+                    expected_q8k.to_bits(),
+                    "{ty:?} row {r}: dispatched={} vs scalar={expected_q8k}",
+                    dispatched[r]
+                );
+                // 2) 代数恒等式校验：dot_q8k(w, q(x)) == dot_f32(w, dequant(q(x)))（仅浮点舍入差）
+                let exact_on_xq = dot_row(ty, row_bytes, &x_q) + bias[r];
+                let scale = exact_on_xq.abs().max(1.0);
+                assert!(
+                    (dispatched[r] - exact_on_xq).abs() <= 1e-4 * scale,
+                    "{ty:?} row {r}: q8k={} vs exact_on_xq={exact_on_xq}",
+                    dispatched[r]
+                );
+            }
+
+            // 3) 多 token prefill 路径（经 linear_many）与单 token 逐位一致
+            let x2: Vec<f32> = x
+                .iter()
+                .copied()
+                .chain(x.iter().map(|v| -0.5 * v))
+                .collect();
+            let weight = Weight::Gguf(mat);
+            let batched = crate::q4::linear(&weight, rows, cols, &x2, Some(&bias));
+            let single0 = crate::q4::linear(&weight, rows, cols, &x2[..cols], Some(&bias));
+            let single1 = crate::q4::linear(&weight, rows, cols, &x2[cols..], Some(&bias));
+            for i in 0..rows {
+                assert_eq!(batched[i].to_bits(), single0[i].to_bits());
+                assert_eq!(batched[rows + i].to_bits(), single1[i].to_bits());
+            }
         }
     }
 }

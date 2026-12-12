@@ -249,11 +249,11 @@ impl GatedDeltaNet {
         }
         let device = hidden.device();
 
-        // 1. 线性投影（在输入所在设备上自动走 CPU/WASM/GPU GEMM）
-        let qkv_proj = self.in_proj_qkv.run(hidden)?;
-        let z = self.in_proj_z.run(hidden)?;
-        let b_host = self.in_proj_b.run(hidden)?.into_vec()?;
-        let a_host = self.in_proj_a.run(hidden)?.into_vec()?;
+        // 1. 线性投影（共享输入融合量化与线程池分发；GPU 端按设备执行）
+        let (qkv_proj, z) = Linear::run_pair(&self.in_proj_qkv, &self.in_proj_z, hidden)?;
+        let (b_arr, a_arr) = Linear::run_pair(&self.in_proj_b, &self.in_proj_a, hidden)?;
+        let b_host = b_arr.into_vec()?;
+        let a_host = a_arr.into_vec()?;
 
         // 2. 因果深度卷积 + SiLU
         let conv_out = self

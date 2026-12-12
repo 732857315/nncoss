@@ -124,8 +124,7 @@ impl Mlp {
                 down,
                 activation,
             } => {
-                let mut gated = gate.forward(x);
-                let up = up.forward(x);
+                let (mut gated, up) = Linear::forward_pair(gate, up, x);
                 const BLOCK: usize = 4096;
                 parallel_chunks_mut(&mut gated, BLOCK, BLOCK, &|idx, dst| {
                     let start = idx * BLOCK;

@@ -102,7 +102,7 @@ pub fn gguf_eos_ids(gguf: &Gguf) -> Vec<u32> {
     ids
 }
 
-fn env_expert_cache_budget() -> usize {
+pub(crate) fn env_expert_cache_budget() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     if let Ok(raw) = std::env::var("NNCOSS_EXPERT_CACHE_MB")
         && let Ok(mb) = raw.trim().parse::<usize>()
@@ -194,18 +194,18 @@ fn gguf_checked_vec(gguf: &Gguf, name: &str, expected: usize) -> Result<Vec<f32>
 // 1. Qwen4-MoE (`qwen4exp` / `qwen4moe`) 加载器
 // ============================================================================
 
-struct ParsedQwen4 {
-    modular: ModularConfig,
-    hc_low_rank: usize,
-    shared_intermediate: usize,
-    ple_layers_0based: Vec<usize>,
-    ple_eos: u32,
-    ple_multipliers: Option<Vec<i64>>,
-    ple_head_offsets: Option<Vec<usize>>,
-    ple_head_vocab_sizes: Option<Vec<usize>>,
+pub(crate) struct ParsedQwen4 {
+    pub(crate) modular: ModularConfig,
+    pub(crate) hc_low_rank: usize,
+    pub(crate) shared_intermediate: usize,
+    pub(crate) ple_layers_0based: Vec<usize>,
+    pub(crate) ple_eos: u32,
+    pub(crate) ple_multipliers: Option<Vec<i64>>,
+    pub(crate) ple_head_offsets: Option<Vec<usize>>,
+    pub(crate) ple_head_vocab_sizes: Option<Vec<usize>>,
 }
 
-fn parse_qwen4_config(gguf: &Gguf, arch: &str) -> Result<ParsedQwen4, String> {
+pub(crate) fn parse_qwen4_config(gguf: &Gguf, arch: &str) -> Result<ParsedQwen4, String> {
     let k = |suffix: &str| format!("{arch}.{suffix}");
     let block_count_all = gguf.meta_usize(&k("block_count"))?;
     let nextn = gguf
@@ -981,7 +981,7 @@ fn load_qwen4_gguf(
         config: parsed.modular,
         summary,
         precision: LinearPrecision::Q4,
-        format_label: Some("gguf"),
+        format_label: Some("gguf".to_string()),
         embed_tokens,
         layers,
         final_mixer,
@@ -995,7 +995,7 @@ fn load_qwen4_gguf(
 // 2. 标准稠密 GGUF（llama / qwen2 / qwen3 / mistral）加载器
 // ============================================================================
 
-fn parse_dense_config(gguf: &Gguf, arch: &str) -> Result<Config, String> {
+pub(crate) fn parse_dense_config(gguf: &Gguf, arch: &str) -> Result<Config, String> {
     let k = |suffix: &str| format!("{arch}.{suffix}");
     let hidden_size = gguf.meta_usize(&k("embedding_length"))?;
     let intermediate_size = gguf.meta_usize(&k("feed_forward_length"))?;
@@ -1060,7 +1060,7 @@ fn parse_dense_config(gguf: &Gguf, arch: &str) -> Result<Config, String> {
     })
 }
 
-fn load_dense_gguf(gguf: &Gguf, arch: &str) -> Result<Model, String> {
+pub(crate) fn load_dense_gguf(gguf: &Gguf, arch: &str) -> Result<Model, String> {
     let mut config = parse_dense_config(gguf, arch)?;
     let (token_embedding, v_rows, v_cols) = gguf.read_weight("token_embd.weight")?;
     if (v_rows, v_cols) != (config.vocab_size, config.hidden_size) {

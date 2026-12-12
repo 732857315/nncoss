@@ -7,14 +7,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use nncoss_core::Weight;
-use nncoss_core::gguf::{Gguf, dot_row};
-use nncoss_core::pool::parallel_map;
+use nncoss_core::gguf::{GgmlType, Gguf, Q8KActivation, RawGgmlView, dot_row};
+use nncoss_core::pool::{SharedPtr, parallel_for, parallel_map};
 use nncoss_core::q4::{Activation as QuantActivation, Linear as QuantJob, linear_many};
 
 use super::{Activation, Linear, LinearPrecision, Mlp};
 use crate::device::Array;
 use crate::gemm::{Matrix, gemm_serial};
 use crate::math::{exp, sigmoid, silu};
+use crate::package::{ExpertPagesEntry, Package, QuantEncoding};
 use crate::weights::Scope;
 
 /// 专家权重后端接口：负责对选中的单个专家执行 SwiGLU MLP 前向。
@@ -26,6 +27,19 @@ pub trait ExpertBank: Send + Sync {
     /// 对输入批次 `x`（`[n_tokens][hidden_size]`）计算第 `expert` 个专家的输出并写入 `out`
     ///（`[n_tokens][hidden_size]`）。
     fn forward_expert(&self, expert: usize, x: &[f32], out: &mut [f32]) -> Result<(), String>;
+
+    /// 单 token 解码快路径：对已路由的 `selected = [(expert_id, weight)]` 批量执行
+    /// 两阶段并发预加载与细粒度按行并行计算，并直接加权累加写入 `out`（长度 `hidden_size`）。
+    /// 返回 `Ok(true)` 表示已完成；返回 `Ok(false)` 回退逐专家通用路径。
+    fn forward_decode_weighted(
+        &self,
+        selected: &[(usize, f32)],
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<bool, String> {
+        let _ = (selected, x, out);
+        Ok(false)
+    }
 }
 
 /// 常驻内存的专家权重（支持 `F32` / `BF16` / `Q8` / `Q4`）：
@@ -343,6 +357,17 @@ fn run_expert_weight(
             outputs,
             false,
         ),
+        Weight::Gguf(matrix) if matrix.uses_q8k() => {
+            let mut acts: Vec<Q8KActivation> = Vec::with_capacity(rows);
+            for t in 0..rows {
+                let mut act = Q8KActivation::default();
+                act.quantize(&x[t * inputs..(t + 1) * inputs]);
+                acts.push(act);
+            }
+            unsafe {
+                matrix.compute_rows_q8k(&acts, 0..outputs, None, out.as_mut_ptr(), outputs);
+            }
+        }
         Weight::Gguf(matrix) => {
             for t in 0..rows {
                 let x_row = &x[t * inputs..(t + 1) * inputs];
@@ -369,6 +394,289 @@ fn run_expert_weight(
     }
 }
 
+#[derive(Clone)]
+struct GgmlRegion {
+    ty: GgmlType,
+    row_bytes: usize,
+    range: std::ops::Range<usize>,
+}
+
+impl GgmlRegion {
+    #[inline]
+    fn slice<'a>(&self, slab: &'a [u8], columns: usize) -> RawGgmlView<'a> {
+        RawGgmlView {
+            ty: self.ty,
+            bytes: &slab[self.range.clone()],
+            row_bytes: self.row_bytes,
+            columns,
+        }
+    }
+}
+
+#[inline]
+fn compute_ggml_view_1tok(
+    view: RawGgmlView<'_>,
+    input: &[f32],
+    act: &QuantActivation,
+    rows: std::ops::Range<usize>,
+    out: &mut [f32],
+) {
+    if view.uses_q8k() {
+        unsafe {
+            view.compute_rows_q8k_single(
+                &act.gguf.blocks[..view.columns / 256],
+                rows,
+                None,
+                out.as_mut_ptr(),
+            );
+        }
+    } else {
+        for (slot, row) in out.iter_mut().zip(rows) {
+            *slot = dot_row(
+                view.ty,
+                &view.bytes[row * view.row_bytes..(row + 1) * view.row_bytes],
+                input,
+            );
+        }
+    }
+}
+
+fn compute_ggml_view_many(
+    view: RawGgmlView<'_>,
+    input: &[f32],
+    acts: &[Q8KActivation],
+    rows: std::ops::Range<usize>,
+    out: &mut [f32],
+    stride: usize,
+) {
+    if view.uses_q8k() {
+        unsafe {
+            view.compute_rows_q8k(acts, rows, None, out.as_mut_ptr(), stride);
+        }
+    } else {
+        unsafe {
+            view.compute_rows_f32(input, rows, None, out.as_mut_ptr(), stride);
+        }
+    }
+}
+
+enum ExpertRef<'a> {
+    Fused {
+        gate_up: &'a Weight,
+        down: &'a Weight,
+    },
+    Split {
+        gate: &'a Weight,
+        up: &'a Weight,
+        down: &'a Weight,
+    },
+    /// 零拷贝连续专家整页（`.nncoss` 单次 `pread` 读入的一块连续字节，直接命中 Q8_K AVX2 核）。
+    GgmlSlab {
+        gate: RawGgmlView<'a>,
+        up: Option<RawGgmlView<'a>>,
+        down: RawGgmlView<'a>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct QuantNeeds {
+    q4: bool,
+    q8_block: Option<usize>,
+    q8k: bool,
+}
+
+fn inspect_weight_needs(weight: &Weight, needs: &mut QuantNeeds) -> bool {
+    match weight {
+        Weight::Q4(_) => needs.q4 = true,
+        Weight::Q8(m) => {
+            if let Some(prev) = needs.q8_block
+                && prev != m.block()
+            {
+                return false;
+            }
+            needs.q8_block = Some(m.block());
+        }
+        Weight::Gguf(m) if m.uses_q8k() => needs.q8k = true,
+        _ => {}
+    }
+    true
+}
+
+fn quantize_1tok(input: &[f32], needs: QuantNeeds) -> QuantActivation {
+    let mut act = QuantActivation::default();
+    if needs.q4 {
+        act.quantize(input);
+    }
+    if let Some(block) = needs.q8_block {
+        act.int8.quantize(input, block);
+    }
+    if needs.q8k {
+        act.gguf.quantize(input);
+    }
+    act
+}
+
+/// 单 token 细粒度按行并行 MoE 核心：
+/// - 输入 `x` 仅量化一次，所有活跃专家共享同一份 `QuantActivation`；
+/// - 阶段 1：`gate` + `up` + `silu(g) * u` 按 32 行切块覆盖全部 `k` 个专家，彻底消除按专家分发的尾延迟；
+/// - 阶段 2：`down` 按 32 输出行切块并直接在栈上融合 `Σ w_e · down_e(mid_e)`，零中间专家输出分配。
+fn run_weighted_experts_decode(
+    experts: &[ExpertRef<'_>],
+    router_weights: &[f32],
+    h: usize,
+    i_dim: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> bool {
+    const TILE: usize = 32;
+    const MIN_PAR_WORK: usize = 32_768;
+
+    let k = experts.len();
+    if k == 0 {
+        out.fill(0.0);
+        return true;
+    }
+
+    let mut gu_needs = QuantNeeds {
+        q4: false,
+        q8_block: None,
+        q8k: false,
+    };
+    let mut down_needs = QuantNeeds {
+        q4: false,
+        q8_block: None,
+        q8k: false,
+    };
+    for exp in experts {
+        match *exp {
+            ExpertRef::Fused { gate_up, down } => {
+                if !inspect_weight_needs(gate_up, &mut gu_needs)
+                    || !inspect_weight_needs(down, &mut down_needs)
+                {
+                    return false;
+                }
+            }
+            ExpertRef::Split { gate, up, down } => {
+                if !inspect_weight_needs(gate, &mut gu_needs)
+                    || !inspect_weight_needs(up, &mut gu_needs)
+                    || !inspect_weight_needs(down, &mut down_needs)
+                {
+                    return false;
+                }
+            }
+            ExpertRef::GgmlSlab { gate, up, down } => {
+                if gate.uses_q8k() || up.is_some_and(|u| u.uses_q8k()) {
+                    gu_needs.q8k = true;
+                }
+                if down.uses_q8k() {
+                    down_needs.q8k = true;
+                }
+            }
+        }
+    }
+
+    let x_act = quantize_1tok(x, gu_needs);
+    let work = k.saturating_mul(i_dim).saturating_mul(h);
+
+    // 阶段 1：全部活跃专家的 gate + up + silu(g) * u 写入扁平 mid[k * i_dim]
+    let tiles_per_exp = i_dim.div_ceil(TILE);
+    let total_gu_tasks = k * tiles_per_exp;
+    let mut mid = vec![0.0_f32; k * i_dim];
+    let mid_ptr = SharedPtr(mid.as_mut_ptr());
+    let run_gu = |task: usize| {
+        let e = task / tiles_per_exp;
+        let tile = task % tiles_per_exp;
+        let r0 = tile * TILE;
+        let r1 = (r0 + TILE).min(i_dim);
+        let len = r1 - r0;
+        let mut g_buf = [0.0_f32; TILE];
+        let mut u_buf = [0.0_f32; TILE];
+        match &experts[e] {
+            ExpertRef::Fused { gate_up, .. } => {
+                gate_up.compute_rows_1tok(x, &x_act, r0..r1, None, &mut g_buf[..len]);
+                gate_up.compute_rows_1tok(
+                    x,
+                    &x_act,
+                    (i_dim + r0)..(i_dim + r1),
+                    None,
+                    &mut u_buf[..len],
+                );
+            }
+            ExpertRef::Split { gate, up, .. } => {
+                gate.compute_rows_1tok(x, &x_act, r0..r1, None, &mut g_buf[..len]);
+                up.compute_rows_1tok(x, &x_act, r0..r1, None, &mut u_buf[..len]);
+            }
+            ExpertRef::GgmlSlab { gate, up, .. } => {
+                compute_ggml_view_1tok(*gate, x, &x_act, r0..r1, &mut g_buf[..len]);
+                if let Some(u) = up {
+                    compute_ggml_view_1tok(*u, x, &x_act, r0..r1, &mut u_buf[..len]);
+                } else {
+                    compute_ggml_view_1tok(
+                        *gate,
+                        x,
+                        &x_act,
+                        (i_dim + r0)..(i_dim + r1),
+                        &mut u_buf[..len],
+                    );
+                }
+            }
+        }
+        // SAFETY: 每个 (e, tile) 独占 mid[e * i_dim + r0 .. e * i_dim + r1]。
+        let dst = unsafe { std::slice::from_raw_parts_mut(mid_ptr.get().add(e * i_dim + r0), len) };
+        for j in 0..len {
+            dst[j] = silu(g_buf[j]) * u_buf[j];
+        }
+    };
+    if work < MIN_PAR_WORK {
+        for task in 0..total_gu_tasks {
+            run_gu(task);
+        }
+    } else {
+        parallel_for(total_gu_tasks, &run_gu);
+    }
+
+    // 阶段 2：按专家量化 mid[e]（通常仅 8 × 512 浮点），再按输出行 32 行切块融合加权归约
+    let mid_acts: Vec<QuantActivation> = (0..k)
+        .map(|e| quantize_1tok(&mid[e * i_dim..(e + 1) * i_dim], down_needs))
+        .collect();
+
+    let tiles_h = h.div_ceil(TILE);
+    let out_ptr = SharedPtr(out.as_mut_ptr());
+    let run_down = |tile: usize| {
+        let r0 = tile * TILE;
+        let r1 = (r0 + TILE).min(h);
+        let len = r1 - r0;
+        let mut acc = [0.0_f32; TILE];
+        let mut tmp = [0.0_f32; TILE];
+        for e in 0..k {
+            let m = &mid[e * i_dim..(e + 1) * i_dim];
+            let w = router_weights[e];
+            match &experts[e] {
+                ExpertRef::Fused { down, .. } | ExpertRef::Split { down, .. } => {
+                    down.compute_rows_1tok(m, &mid_acts[e], r0..r1, None, &mut tmp[..len]);
+                }
+                ExpertRef::GgmlSlab { down, .. } => {
+                    compute_ggml_view_1tok(*down, m, &mid_acts[e], r0..r1, &mut tmp[..len]);
+                }
+            }
+            for j in 0..len {
+                acc[j] += w * tmp[j];
+            }
+        }
+        // SAFETY: 每个 tile 独占 out[r0..r1]。
+        let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.get().add(r0), len) };
+        dst.copy_from_slice(&acc[..len]);
+    };
+    if work < MIN_PAR_WORK {
+        for tile in 0..tiles_h {
+            run_down(tile);
+        }
+    } else {
+        parallel_for(tiles_h, &run_down);
+    }
+    true
+}
+
 /// 跨全部 MoE 层共享的专家缓存统计信息。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExpertCacheStats {
@@ -390,6 +698,13 @@ enum CachedExpertWeights {
         up: Weight,
         down: Weight,
     },
+    /// `.nncoss` 单次 `pread` 读入的零拷贝连续专家整页（1 次分配、0 次二次拷贝）。
+    GgmlSlab {
+        bytes: Vec<u8>,
+        gate: GgmlRegion,
+        up: Option<GgmlRegion>,
+        down: GgmlRegion,
+    },
 }
 
 struct LruEntry {
@@ -398,8 +713,12 @@ struct LruEntry {
     stamp: u64,
 }
 
+/// 回收池中最多保留的已映射专家页缓冲个数（消除大页频繁 `mmap`/`munmap` 与零填充缺页）。
+const MAX_RECYCLED_SLABS: usize = 16;
+
 struct LruState {
     entries: HashMap<(usize, usize), LruEntry>,
+    free_slabs: Vec<Vec<u8>>,
     clock: u64,
     used_bytes: usize,
     budget_bytes: usize,
@@ -410,7 +729,8 @@ struct LruState {
 
 /// 跨模型全部 MoE 层共享的有界 LRU 量化专家页缓存（默认上限 2 GiB，可按宿主内存配置）。
 ///
-/// 锁只用于元数据哈希表查询与淘汰，磁盘读取与 SwiGLU 矩阵计算均在锁外并发执行。
+/// 锁只用于元数据哈希表查询与淘汰，磁盘读取、大页内存释放与 SwiGLU 矩阵计算均在锁外并发执行；
+/// 被淘汰的 `.nncoss` 连续专家页直接回收到预映射缓冲池，供下一次冷专家 `pread` 零缺页复用。
 pub struct PagedExpertCache {
     state: Mutex<LruState>,
 }
@@ -423,6 +743,7 @@ impl PagedExpertCache {
         Self {
             state: Mutex::new(LruState {
                 entries: HashMap::new(),
+                free_slabs: Vec::new(),
                 clock: 0,
                 used_bytes: 0,
                 budget_bytes,
@@ -459,41 +780,110 @@ impl PagedExpertCache {
         None
     }
 
-    fn insert(&self, key: (usize, usize), weights: Arc<CachedExpertWeights>, bytes: usize) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.budget_bytes == 0 {
-            return;
-        }
-        if let Some(old) = guard.entries.remove(&key) {
-            guard.used_bytes = guard.used_bytes.saturating_sub(old.bytes);
-        }
-        // 预算不足时淘汰最久未使用的条目（单专家本身大于预算时仍允许跳过缓存，避免死循环）。
-        if bytes <= guard.budget_bytes {
-            while guard.used_bytes.saturating_add(bytes) > guard.budget_bytes {
+    /// 取出一个长度恰好为 `len` 的已预映射物理页缓冲；若缓存已满且池为空，则就地预淘汰最旧的
+    /// 独占 `GgmlSlab` 条目，使下一次 `pread` 零 `mmap`/`munmap`、零内核零填充缺页。
+    fn take_slab(&self, len: usize) -> Option<Vec<u8>> {
+        let pre_evicted = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.free_slabs.iter().position(|buf| buf.len() == len) {
+                return Some(guard.free_slabs.swap_remove(pos));
+            }
+            if guard.budget_bytes > 0
+                && len <= guard.budget_bytes
+                && guard.used_bytes.saturating_add(len) > guard.budget_bytes
+            {
                 let oldest = guard
                     .entries
                     .iter()
+                    .filter(|(_, entry)| {
+                        Arc::strong_count(&entry.weights) == 1
+                            && matches!(
+                                entry.weights.as_ref(),
+                                CachedExpertWeights::GgmlSlab { bytes, .. } if bytes.len() == len
+                            )
+                    })
                     .min_by_key(|(_, entry)| entry.stamp)
                     .map(|(&k, _)| k);
-                let Some(evict_key) = oldest else {
-                    break;
-                };
-                if let Some(removed) = guard.entries.remove(&evict_key) {
-                    guard.used_bytes = guard.used_bytes.saturating_sub(removed.bytes);
-                    guard.evictions += 1;
+                if let Some(key) = oldest {
+                    if let Some(removed) = guard.entries.remove(&key) {
+                        guard.used_bytes = guard.used_bytes.saturating_sub(removed.bytes);
+                        guard.evictions += 1;
+                        Some(removed.weights)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(arc) = pre_evicted
+            && let Ok(CachedExpertWeights::GgmlSlab { bytes, .. }) = Arc::try_unwrap(arc)
+        {
+            return Some(bytes);
+        }
+        None
+    }
+
+    fn insert(&self, key: (usize, usize), weights: Arc<CachedExpertWeights>, bytes: usize) {
+        let mut evicted: Vec<Arc<CachedExpertWeights>> = Vec::new();
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.budget_bytes == 0 {
+                return;
+            }
+            if let Some(old) = guard.entries.remove(&key) {
+                guard.used_bytes = guard.used_bytes.saturating_sub(old.bytes);
+                evicted.push(old.weights);
+            }
+            // 预算不足时淘汰最久未使用的条目（单专家本身大于预算时仍允许跳过缓存，避免死循环）。
+            if bytes <= guard.budget_bytes {
+                while guard.used_bytes.saturating_add(bytes) > guard.budget_bytes {
+                    let oldest = guard
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.stamp)
+                        .map(|(&k, _)| k);
+                    let Some(evict_key) = oldest else {
+                        break;
+                    };
+                    if let Some(removed) = guard.entries.remove(&evict_key) {
+                        guard.used_bytes = guard.used_bytes.saturating_sub(removed.bytes);
+                        guard.evictions += 1;
+                        evicted.push(removed.weights);
+                    }
+                }
+                guard.clock = guard.clock.wrapping_add(1);
+                let stamp = guard.clock;
+                guard.used_bytes += bytes;
+                guard.entries.insert(
+                    key,
+                    LruEntry {
+                        weights,
+                        bytes,
+                        stamp,
+                    },
+                );
+            }
+        }
+        // 在锁外回收/释放被淘汰的大页，避免持锁触发 munmap
+        if !evicted.is_empty() {
+            let mut slabs = Vec::new();
+            for arc in evicted {
+                if let Ok(CachedExpertWeights::GgmlSlab { bytes, .. }) = Arc::try_unwrap(arc) {
+                    slabs.push(bytes);
                 }
             }
-            guard.clock = guard.clock.wrapping_add(1);
-            let stamp = guard.clock;
-            guard.used_bytes += bytes;
-            guard.entries.insert(
-                key,
-                LruEntry {
-                    weights,
-                    bytes,
-                    stamp,
-                },
-            );
+            if !slabs.is_empty() {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                for buf in slabs {
+                    if guard.free_slabs.len() < MAX_RECYCLED_SLABS {
+                        guard.free_slabs.push(buf);
+                    }
+                }
+            }
         }
     }
 }
@@ -510,18 +900,53 @@ enum GgufExpertLayout {
     },
 }
 
-/// 按需从 GGUF 读取并经共享有界 LRU 缓存执行的量化专家库（支持 35B+ MoE 在小内存主机运行）。
+enum PagedExpertSource {
+    Gguf {
+        gguf: Arc<Gguf>,
+        layout: GgufExpertLayout,
+    },
+    /// 原生 `.nncoss` 4 KiB 对齐连续专家页（单次无 `bzero` `pread` 读取整个专家）。
+    NncossPages {
+        package: Arc<Package>,
+        entry: ExpertPagesEntry,
+    },
+}
+
+/// 按需从 `.nncoss` 连续专家页或 GGUF 读取并经共享有界 LRU 缓存执行的量化专家库
+/// （支持 35B+ MoE 在小内存主机高速运行）。
 pub struct PagedQuantExperts {
     layer_id: usize,
-    gguf: Arc<Gguf>,
+    source: PagedExpertSource,
     cache: Arc<PagedExpertCache>,
-    layout: GgufExpertLayout,
     num_experts: usize,
     hidden_size: usize,
     intermediate_size: usize,
 }
 
 impl PagedQuantExperts {
+    /// 打开原生 `.nncoss` 模型包中第 `layer_id` 层的 4 KiB 对齐连续专家页（1 次 `pread` / 专家）。
+    pub fn open_nncoss_pages(
+        layer_id: usize,
+        package: Arc<Package>,
+        group: &str,
+        name: &str,
+        cache: Arc<PagedExpertCache>,
+    ) -> Result<Self, String> {
+        let entry = package
+            .expert_pages(group, name)
+            .ok_or_else(|| format!("{} 中缺少专家页 {group}:{name}", package.path().display()))?
+            .clone();
+        let spec = entry.spec;
+        Ok(Self {
+            layer_id,
+            source: PagedExpertSource::NncossPages { package, entry },
+            cache,
+            num_experts: spec.num_experts,
+            hidden_size: spec.hidden,
+            intermediate_size: spec.intermediate,
+        })
+    }
+
     /// 打开 GGUF 中第 `layer_id` 层的 3D 专家权重：自动识别独立
     /// `{prefix}.ffn_gate_exps.weight` + `{prefix}.ffn_up_exps.weight` 或融合
     /// `{prefix}.ffn_gate_up_exps.weight`，配合 `{prefix}.ffn_down_exps.weight`。
@@ -579,13 +1004,134 @@ impl PagedQuantExperts {
 
         Ok(Self {
             layer_id,
-            gguf,
+            source: PagedExpertSource::Gguf { gguf, layout },
             cache,
-            layout,
             num_experts,
             hidden_size,
             intermediate_size,
         })
+    }
+
+    fn read_expert_uncached(
+        &self,
+        expert: usize,
+    ) -> Result<(Arc<CachedExpertWeights>, usize), String> {
+        match &self.source {
+            PagedExpertSource::Gguf { gguf, layout } => match layout {
+                GgufExpertLayout::Fused { gate_up, down } => {
+                    let gu_mat = gguf.read_expert_slice(gate_up, expert)?;
+                    let d_mat = gguf.read_expert_slice(down, expert)?;
+                    let bytes = gu_mat.byte_len() + d_mat.byte_len();
+                    let weights = CachedExpertWeights::Fused {
+                        gate_up: Weight::Gguf(gu_mat),
+                        down: Weight::Gguf(d_mat),
+                    };
+                    Ok((Arc::new(weights), bytes))
+                }
+                GgufExpertLayout::Split { gate, up, down } => {
+                    let g_mat = gguf.read_expert_slice(gate, expert)?;
+                    let u_mat = gguf.read_expert_slice(up, expert)?;
+                    let d_mat = gguf.read_expert_slice(down, expert)?;
+                    let bytes = g_mat.byte_len() + u_mat.byte_len() + d_mat.byte_len();
+                    let weights = CachedExpertWeights::Split {
+                        gate: Weight::Gguf(g_mat),
+                        up: Weight::Gguf(u_mat),
+                        down: Weight::Gguf(d_mat),
+                    };
+                    Ok((Arc::new(weights), bytes))
+                }
+            },
+            PagedExpertSource::NncossPages { package, entry } => {
+                // 单次 4 KiB 对齐 pread：优先复用已映射回收页，零 mmap/munmap 与零填充缺页
+                let spec = entry.spec;
+                let slab = match self.cache.take_slab(spec.page_bytes) {
+                    Some(mut recycled) => {
+                        package.read_expert_page_into(entry, expert, &mut recycled)?;
+                        recycled
+                    }
+                    None => package.read_expert_page(entry, expert)?,
+                };
+                let g_end = spec.gate_bytes;
+                let u_end = g_end + spec.up_bytes;
+                let d_end = u_end + spec.down_bytes;
+                // 若三者皆为原生 GGML 块编码（如 Q4_K / Q5_K / Q6_K），直接零拷贝保留整页！
+                if let (QuantEncoding::Ggml(gate_ty), QuantEncoding::Ggml(down_ty)) =
+                    (spec.gate_encoding, spec.down_encoding)
+                    && spec
+                        .up_encoding
+                        .is_none_or(|enc| matches!(enc, QuantEncoding::Ggml(_)))
+                {
+                    let gate_rb = gate_ty
+                        .row_bytes(spec.hidden)
+                        .ok_or("专家页 gate 列宽与块长不兼容")?;
+                    let down_rb = down_ty
+                        .row_bytes(spec.intermediate)
+                        .ok_or("专家页 down 列宽与块长不兼容")?;
+                    let up = match spec.up_encoding {
+                        Some(QuantEncoding::Ggml(up_ty)) => {
+                            let up_rb = up_ty
+                                .row_bytes(spec.hidden)
+                                .ok_or("专家页 up 列宽与块长不兼容")?;
+                            Some(GgmlRegion {
+                                ty: up_ty,
+                                row_bytes: up_rb,
+                                range: g_end..u_end,
+                            })
+                        }
+                        None => None,
+                        _ => unreachable!(),
+                    };
+                    let bytes = slab.len();
+                    return Ok((
+                        Arc::new(CachedExpertWeights::GgmlSlab {
+                            bytes: slab,
+                            gate: GgmlRegion {
+                                ty: gate_ty,
+                                row_bytes: gate_rb,
+                                range: 0..g_end,
+                            },
+                            up,
+                            down: GgmlRegion {
+                                ty: down_ty,
+                                row_bytes: down_rb,
+                                range: u_end..d_end,
+                            },
+                        }),
+                        bytes,
+                    ));
+                }
+                // 原生 Q4 / Q8 / 混合编码：由整页切出权重
+                let down = spec.down_encoding.into_weight(
+                    spec.hidden,
+                    spec.intermediate,
+                    slab[u_end..d_end].to_vec(),
+                )?;
+                let weights = match spec.up_encoding {
+                    Some(up_enc) => {
+                        let gate = spec.gate_encoding.into_weight(
+                            spec.intermediate,
+                            spec.hidden,
+                            slab[0..g_end].to_vec(),
+                        )?;
+                        let up = up_enc.into_weight(
+                            spec.intermediate,
+                            spec.hidden,
+                            slab[g_end..u_end].to_vec(),
+                        )?;
+                        CachedExpertWeights::Split { gate, up, down }
+                    }
+                    None => {
+                        let gate_up = spec.gate_encoding.into_weight(
+                            2 * spec.intermediate,
+                            spec.hidden,
+                            slab[0..g_end].to_vec(),
+                        )?;
+                        CachedExpertWeights::Fused { gate_up, down }
+                    }
+                };
+                Ok((Arc::new(weights), spec.page_bytes))
+            }
+        }
     }
 
     fn load_expert(&self, expert: usize) -> Result<Arc<CachedExpertWeights>, String> {
@@ -593,30 +1139,7 @@ impl PagedQuantExperts {
         if let Some(hit) = self.cache.get(key) {
             return Ok(hit);
         }
-        let (weights, bytes) = match &self.layout {
-            GgufExpertLayout::Fused { gate_up, down } => {
-                let gu_mat = self.gguf.read_expert_slice(gate_up, expert)?;
-                let d_mat = self.gguf.read_expert_slice(down, expert)?;
-                let bytes = gu_mat.byte_len() + d_mat.byte_len();
-                let weights = CachedExpertWeights::Fused {
-                    gate_up: Weight::Gguf(gu_mat),
-                    down: Weight::Gguf(d_mat),
-                };
-                (Arc::new(weights), bytes)
-            }
-            GgufExpertLayout::Split { gate, up, down } => {
-                let g_mat = self.gguf.read_expert_slice(gate, expert)?;
-                let u_mat = self.gguf.read_expert_slice(up, expert)?;
-                let d_mat = self.gguf.read_expert_slice(down, expert)?;
-                let bytes = g_mat.byte_len() + u_mat.byte_len() + d_mat.byte_len();
-                let weights = CachedExpertWeights::Split {
-                    gate: Weight::Gguf(g_mat),
-                    up: Weight::Gguf(u_mat),
-                    down: Weight::Gguf(d_mat),
-                };
-                (Arc::new(weights), bytes)
-            }
-        };
+        let (weights, bytes) = self.read_expert_uncached(expert)?;
         self.cache.insert(key, Arc::clone(&weights), bytes);
         Ok(weights)
     }
@@ -668,8 +1191,134 @@ impl ExpertBank for PagedQuantExperts {
                 }
                 run_expert_weight(down, rows, h, i_dim, &mid, out);
             }
+            CachedExpertWeights::GgmlSlab {
+                bytes,
+                gate,
+                up,
+                down,
+            } => {
+                let g_slice = gate.slice(bytes, h);
+                let u_slice = up.as_ref().map(|u| u.slice(bytes, h));
+                let d_slice = down.slice(bytes, i_dim);
+                let gu_q8k = g_slice.uses_q8k() || u_slice.is_some_and(|u| u.uses_q8k());
+                let x_acts: Vec<Q8KActivation> = if gu_q8k {
+                    (0..rows)
+                        .map(|t| {
+                            let mut act = Q8KActivation::default();
+                            act.quantize(&x[t * h..(t + 1) * h]);
+                            act
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut g_out = vec![0.0_f32; rows * i_dim];
+                let mut u_out = vec![0.0_f32; rows * i_dim];
+                // 复用与 GgufMatrix 相同的 128 KiB L2 行条带预填充核，多 token 共享权重 L2 驻留
+                compute_ggml_view_many(g_slice, x, &x_acts, 0..i_dim, &mut g_out, i_dim);
+                if let Some(u) = u_slice {
+                    compute_ggml_view_many(u, x, &x_acts, 0..i_dim, &mut u_out, i_dim);
+                } else {
+                    compute_ggml_view_many(
+                        g_slice,
+                        x,
+                        &x_acts,
+                        i_dim..(2 * i_dim),
+                        &mut u_out,
+                        i_dim,
+                    );
+                }
+                for j in 0..rows * i_dim {
+                    mid[j] = silu(g_out[j]) * u_out[j];
+                }
+                let m_acts: Vec<Q8KActivation> = if d_slice.uses_q8k() {
+                    (0..rows)
+                        .map(|t| {
+                            let mut act = Q8KActivation::default();
+                            act.quantize(&mid[t * i_dim..(t + 1) * i_dim]);
+                            act
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                compute_ggml_view_many(d_slice, &mid, &m_acts, 0..h, out, h);
+            }
         }
         Ok(())
+    }
+
+    fn forward_decode_weighted(
+        &self,
+        selected: &[(usize, f32)],
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<bool, String> {
+        let h = self.hidden_size;
+        if x.len() != h || out.len() != h {
+            return Err("PagedQuantExperts::forward_decode_weighted 长度不符".into());
+        }
+        // 阶段 A：先查 LRU 缓存，只把真正未命中的冷专家分发到线程池并发 pread，避免热/冷混跑拖尾。
+        let mut loaded: Vec<Option<Arc<CachedExpertWeights>>> = Vec::with_capacity(selected.len());
+        let mut misses: Vec<(usize, usize)> = Vec::new();
+        for (slot, &(expert, _)) in selected.iter().enumerate() {
+            if expert >= self.num_experts {
+                return Err(format!("专家编号 {expert} 超出范围 {}", self.num_experts));
+            }
+            if let Some(hit) = self.cache.get((self.layer_id, expert)) {
+                loaded.push(Some(hit));
+            } else {
+                loaded.push(None);
+                misses.push((slot, expert));
+            }
+        }
+        if !misses.is_empty() {
+            let io_work = (h * self.intermediate_size).max(65_536);
+            let fetched: Vec<Result<(Arc<CachedExpertWeights>, usize), String>> =
+                parallel_map(misses.len(), io_work, &|i| {
+                    self.read_expert_uncached(misses[i].1)
+                });
+            for ((slot, expert), item) in misses.into_iter().zip(fetched) {
+                let (weights, bytes) = item?;
+                self.cache
+                    .insert((self.layer_id, expert), Arc::clone(&weights), bytes);
+                loaded[slot] = Some(weights);
+            }
+        }
+
+        // 阶段 B：全部 top-k 专家已常驻内存，执行 100% 均衡的细粒度按行并行计算。
+        let owned: Vec<Arc<CachedExpertWeights>> = loaded
+            .into_iter()
+            .map(|w| w.expect("已装载全部选中专家"))
+            .collect();
+        let refs: Vec<ExpertRef<'_>> = owned
+            .iter()
+            .map(|w| match w.as_ref() {
+                CachedExpertWeights::Fused { gate_up, down } => ExpertRef::Fused { gate_up, down },
+                CachedExpertWeights::Split { gate, up, down } => {
+                    ExpertRef::Split { gate, up, down }
+                }
+                CachedExpertWeights::GgmlSlab {
+                    bytes,
+                    gate,
+                    up,
+                    down,
+                } => ExpertRef::GgmlSlab {
+                    gate: gate.slice(bytes, h),
+                    up: up.as_ref().map(|u| u.slice(bytes, h)),
+                    down: down.slice(bytes, self.intermediate_size),
+                },
+            })
+            .collect();
+        let weights: Vec<f32> = selected.iter().map(|&(_, w)| w).collect();
+        Ok(run_weighted_experts_decode(
+            &refs,
+            &weights,
+            h,
+            self.intermediate_size,
+            x,
+            out,
+        ))
     }
 }
 
@@ -709,6 +1358,35 @@ impl ExpertBank for InMemoryExperts {
 
         run_expert_weight(down_w, rows, h, i_dim, &mid, out);
         Ok(())
+    }
+
+    fn forward_decode_weighted(
+        &self,
+        selected: &[(usize, f32)],
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<bool, String> {
+        let h = self.hidden_size;
+        if x.len() != h || out.len() != h {
+            return Err("InMemoryExperts::forward_decode_weighted 长度不符".into());
+        }
+        let mut refs = Vec::with_capacity(selected.len());
+        let mut weights = Vec::with_capacity(selected.len());
+        for &(expert, weight) in selected {
+            let Some((gate_up, down)) = self.experts.get(expert) else {
+                return Err(format!("专家编号 {expert} 超出范围 {}", self.experts.len()));
+            };
+            refs.push(ExpertRef::Fused { gate_up, down });
+            weights.push(weight);
+        }
+        Ok(run_weighted_experts_decode(
+            &refs,
+            &weights,
+            h,
+            self.intermediate_size,
+            x,
+            out,
+        ))
     }
 }
 
@@ -821,71 +1499,86 @@ impl SparseMoe {
 
         // 1. 路由打分：softmax -> top_k -> 可选重归一化
         let router_logits = self.gate.run(hidden)?.into_vec()?;
-        let mut assignments: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
-        let mut per_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); num_experts];
+        let mut output = vec![0.0f32; seq_len * h];
 
-        for t in 0..seq_len {
-            let logits = &router_logits[t * num_experts..(t + 1) * num_experts];
-            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut probs: Vec<(f32, usize)> = logits
-                .iter()
-                .enumerate()
-                .map(|(idx, &v)| (exp(v - max_l), idx))
-                .collect();
-            let denom: f32 = probs.iter().map(|(p, _)| *p).sum();
-            let inv_denom = 1.0 / denom;
-            for (p, _) in &mut probs {
-                *p *= inv_denom;
-            }
-            probs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            let top = &mut probs[..self.top_k];
-            if self.norm_topk_prob {
-                let sum: f32 = top.iter().map(|(p, _)| *p).sum();
-                if sum > 0.0 {
-                    let inv = 1.0 / sum;
-                    for (p, _) in top.iter_mut() {
-                        *p *= inv;
+        if seq_len == 1 {
+            // 单 token 解码快路径：零 256 路 Vec 分配，直走两阶段按行并行专家核。
+            let selected = select_topk_experts(
+                &router_logits[..num_experts],
+                self.top_k,
+                self.norm_topk_prob,
+            );
+            #[cfg(nncoss_gpu)]
+            let x_owned;
+            let x_slice: &[f32] = match hidden {
+                Array::Host(v) => v.as_slice(),
+                #[cfg(nncoss_gpu)]
+                Array::Gpu(_) => {
+                    x_owned = hidden.to_vec()?;
+                    x_owned.as_slice()
+                }
+            };
+            if !self
+                .experts
+                .forward_decode_weighted(&selected, x_slice, &mut output)?
+            {
+                let mut tmp = vec![0.0_f32; h];
+                for &(expert_idx, weight) in &selected {
+                    self.experts.forward_expert(expert_idx, x_slice, &mut tmp)?;
+                    for c in 0..h {
+                        output[c] += tmp[c] * weight;
                     }
                 }
             }
-            for &(weight, expert_idx) in top.iter() {
-                per_expert[expert_idx].push((t, weight));
-            }
-        }
-        for (expert_idx, tokens) in per_expert.into_iter().enumerate() {
-            if !tokens.is_empty() {
-                assignments.push((expert_idx, tokens));
-            }
-        }
+        } else {
+            let mut assignments: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
+            let mut per_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); num_experts];
 
-        // 2. 按命中的专家并行计算（只触碰被路由到的专家！）
-        type ExpertOutput = (Vec<(usize, f32)>, Vec<f32>);
-        let x_host = hidden.to_vec()?;
-        let partial_results: Vec<Result<ExpertOutput, String>> = parallel_map(
-            assignments.len(),
-            h * self.experts.intermediate_size(),
-            &|idx| {
-                let (expert_idx, ref tokens) = assignments[idx];
-                let mut gathered = vec![0.0f32; tokens.len() * h];
-                for (row, &(t, _)) in tokens.iter().enumerate() {
-                    gathered[row * h..(row + 1) * h].copy_from_slice(&x_host[t * h..(t + 1) * h]);
+            for t in 0..seq_len {
+                let top = select_topk_experts(
+                    &router_logits[t * num_experts..(t + 1) * num_experts],
+                    self.top_k,
+                    self.norm_topk_prob,
+                );
+                for (expert_idx, weight) in top {
+                    per_expert[expert_idx].push((t, weight));
                 }
-                let mut out = vec![0.0f32; tokens.len() * h];
-                self.experts
-                    .forward_expert(expert_idx, &gathered, &mut out)?;
-                Ok((tokens.clone(), out))
-            },
-        );
-        let partial_results: Vec<ExpertOutput> =
-            partial_results.into_iter().collect::<Result<_, _>>()?;
+            }
+            for (expert_idx, tokens) in per_expert.into_iter().enumerate() {
+                if !tokens.is_empty() {
+                    assignments.push((expert_idx, tokens));
+                }
+            }
 
-        let mut output = vec![0.0f32; seq_len * h];
-        for (tokens, expert_out) in partial_results {
-            for (row, &(t, weight)) in tokens.iter().enumerate() {
-                let src = &expert_out[row * h..(row + 1) * h];
-                let dst = &mut output[t * h..(t + 1) * h];
-                for c in 0..h {
-                    dst[c] += src[c] * weight;
+            // 2. 按命中的专家并行计算（只触碰被路由到的专家！）
+            type ExpertOutput = (Vec<(usize, f32)>, Vec<f32>);
+            let x_host = hidden.to_vec()?;
+            let partial_results: Vec<Result<ExpertOutput, String>> = parallel_map(
+                assignments.len(),
+                h * self.experts.intermediate_size(),
+                &|idx| {
+                    let (expert_idx, ref tokens) = assignments[idx];
+                    let mut gathered = vec![0.0f32; tokens.len() * h];
+                    for (row, &(t, _)) in tokens.iter().enumerate() {
+                        gathered[row * h..(row + 1) * h]
+                            .copy_from_slice(&x_host[t * h..(t + 1) * h]);
+                    }
+                    let mut out = vec![0.0f32; tokens.len() * h];
+                    self.experts
+                        .forward_expert(expert_idx, &gathered, &mut out)?;
+                    Ok((tokens.clone(), out))
+                },
+            );
+            let partial_results: Vec<ExpertOutput> =
+                partial_results.into_iter().collect::<Result<_, _>>()?;
+
+            for (tokens, expert_out) in partial_results {
+                for (row, &(t, weight)) in tokens.iter().enumerate() {
+                    let src = &expert_out[row * h..(row + 1) * h];
+                    let dst = &mut output[t * h..(t + 1) * h];
+                    for c in 0..h {
+                        dst[c] += src[c] * weight;
+                    }
                 }
             }
         }
@@ -906,6 +1599,32 @@ impl SparseMoe {
 
         device.array(output)
     }
+}
+
+fn select_topk_experts(logits: &[f32], top_k: usize, norm_topk_prob: bool) -> Vec<(usize, f32)> {
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<(f32, usize)> = logits
+        .iter()
+        .enumerate()
+        .map(|(idx, &v)| (exp(v - max_l), idx))
+        .collect();
+    let denom: f32 = probs.iter().map(|(p, _)| *p).sum();
+    let inv_denom = 1.0 / denom;
+    for (p, _) in &mut probs {
+        *p *= inv_denom;
+    }
+    probs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let top = &mut probs[..top_k];
+    if norm_topk_prob {
+        let sum: f32 = top.iter().map(|(p, _)| *p).sum();
+        if sum > 0.0 {
+            let inv = 1.0 / sum;
+            for (p, _) in top.iter_mut() {
+                *p *= inv;
+            }
+        }
+    }
+    top.iter().map(|&(w, idx)| (idx, w)).collect()
 }
 
 #[cfg(test)]
@@ -1075,5 +1794,22 @@ mod tests {
         let s2 = cache.stats();
         assert_eq!(s2.hits, 1);
         assert_eq!(s2.misses, 4);
+
+        // 验证两阶段单 token 解码快路径（PagedQuantExperts::forward_decode_weighted）
+        // 与逐专家 forward_expert 加权求和逐位一致（含冷热混合命中）
+        let selected = [(1usize, 0.6_f32), (3usize, 0.4_f32)];
+        let x1 = &x[..h];
+        let mut fast_out = vec![0.0_f32; h];
+        assert!(
+            paged
+                .forward_decode_weighted(&selected, x1, &mut fast_out)
+                .unwrap()
+        );
+        let mut ref1 = vec![0.0_f32; h];
+        let mut ref3 = vec![0.0_f32; h];
+        in_mem.forward_expert(1, x1, &mut ref1).unwrap();
+        in_mem.forward_expert(3, x1, &mut ref3).unwrap();
+        let expected1: Vec<f32> = (0..h).map(|c| 0.6 * ref1[c] + 0.4 * ref3[c]).collect();
+        assert_close(&fast_out, &expected1, 1e-6);
     }
 }

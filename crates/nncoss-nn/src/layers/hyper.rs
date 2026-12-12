@@ -154,8 +154,19 @@ impl HyperConnection {
         // 1. 分组零中心 RMSNorm
         let normed = self.hc_norm.run(hyper_input.clone())?;
 
-        // 2. 低秩混合权重：sigmoid(up(silu(down(normed) / hc_count)))
-        let down = self.input_mix_weight_down.run(&normed)?;
+        // 2. 低秩混合投影与注回权重共享 normed：融合为一次线程池分发与激活量化
+        let (down, injection) = match &self.block_inject_weight {
+            None => (self.input_mix_weight_down.run(&normed)?, None),
+            Some(proj) => {
+                let (down, inj_arr) = Linear::run_pair(&self.input_mix_weight_down, proj, &normed)?;
+                let mut logits = inj_arr.into_vec()?;
+                for value in &mut logits {
+                    *value = 2.0 * sigmoid(*value * inv_hc);
+                }
+                (down, Some(logits))
+            }
+        };
+
         let mut down_host = down.into_vec()?;
         parallel_chunks_mut(&mut down_host, 4096, 4096, &|_, chunk| {
             for v in chunk {
@@ -166,7 +177,7 @@ impl HyperConnection {
         let up = self.input_mix_weight_up.run(&down_act)?;
 
         let up_host = up.into_vec()?;
-        let normed_host = normed.to_vec()?;
+        let normed_host = normed.into_vec()?;
         let h = self.hidden_size;
         let hc = self.hc_count;
         let mut mixed = vec![0.0f32; seq_len * h];
@@ -182,18 +193,6 @@ impl HyperConnection {
                 *value *= inv_hc;
             }
         });
-
-        // 3. 注回权重：2 * sigmoid(block_inject_weight(normed) / hc_count)
-        let injection = match &self.block_inject_weight {
-            None => None,
-            Some(proj) => {
-                let mut logits = proj.run(&normed)?.into_vec()?;
-                for value in &mut logits {
-                    *value = 2.0 * sigmoid(*value * inv_hc);
-                }
-                Some(logits)
-            }
-        };
 
         Ok((device.array(mixed)?, injection))
     }

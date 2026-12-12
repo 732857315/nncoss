@@ -14,8 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nncoss_core::WritePrecision;
 use nncoss_core::dense::{Config, HEADER_BYTES, read_header};
+use nncoss_core::gguf::{GgmlType, GgufMatrix, dequantize_row};
+use nncoss_core::q4::{GROUP_SIZE as Q4_GROUP_SIZE, Q4Matrix, matrix_bytes as q4_matrix_bytes};
+use nncoss_core::q8::{Q8Matrix, blocks as q8_blocks, matrix_bytes as q8_matrix_bytes};
+use nncoss_core::{Weight, WritePrecision};
 use serde_json::{Value, json};
 
 use crate::safetensors::{Dtype, TensorInfo};
@@ -30,6 +33,8 @@ pub const EXTENSION: &str = "nncoss";
 const FORMAT: &str = "nncoss-package";
 /// 数据区与其中每一项的对齐。
 const ALIGN: u64 = 64;
+/// 稀疏专家按需分页区的页对齐（与主流 SSD / OS 4 KiB 页一致）。
+pub const EXPERT_PAGE_ALIGN: u64 = 4096;
 /// 清单长度的上限，防止损坏的文件申请过大内存。
 const MAX_MANIFEST: u64 = 64 << 20;
 /// 写模型包时的缓冲大小。
@@ -37,6 +42,10 @@ const CHUNK: usize = 8 << 20;
 
 fn align(offset: u64) -> u64 {
     offset.div_ceil(ALIGN) * ALIGN
+}
+
+fn align_to(offset: u64, boundary: u64) -> u64 {
+    offset.div_ceil(boundary) * boundary
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,6 +86,305 @@ pub fn decoder_format(config: &Config) -> &'static str {
 
 const DECODER_FORMATS: [&str; 3] = ["f32", "int8", "q4"];
 
+/// `.nncoss` 模型包中预量化张量与连续专家页的统一编码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuantEncoding {
+    /// 原生 `nncoss_core::Q4Matrix`（每 32 列一组，支持 AVX2 / WASM SIMD128 / Vulkan GPU）。
+    Q4,
+    /// 原生 `nncoss_core::Q8Matrix`（块长 32，支持 AVX2 / WASM SIMD128 / Vulkan GPU）。
+    Q8_32,
+    /// 原生 `nncoss_core::Q8Matrix`（块长 64，支持 AVX2 / WASM SIMD128 / Vulkan GPU）。
+    Q8_64,
+    /// 原样保留的 GGML 分块编码（含 `f32`/`f16`/`bf16`/`q8_0`/`q4_k`/`q5_k`/`q6_k`/`iq4_nl` 等）。
+    Ggml(GgmlType),
+}
+
+impl QuantEncoding {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Q4 => "q4",
+            Self::Q8_32 => "q8_32",
+            Self::Q8_64 => "q8_64",
+            Self::Ggml(ty) => ty.lower_name(),
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "q4" => Some(Self::Q4),
+            "q8_32" => Some(Self::Q8_32),
+            "q8_64" => Some(Self::Q8_64),
+            other => GgmlType::from_str_name(other).map(Self::Ggml),
+        }
+    }
+
+    pub fn byte_len(self, rows: usize, cols: usize) -> Option<usize> {
+        match self {
+            Self::Q4 => q4_matrix_bytes(rows, cols),
+            Self::Q8_32 => q8_matrix_bytes(rows, cols, 32),
+            Self::Q8_64 => q8_matrix_bytes(rows, cols, 64),
+            Self::Ggml(ty) => ty.row_bytes(cols)?.checked_mul(rows),
+        }
+    }
+
+    pub fn into_weight(self, rows: usize, cols: usize, bytes: Vec<u8>) -> Result<Weight, String> {
+        match self {
+            Self::Q4 => Q4Matrix::new(rows, cols, bytes)
+                .map(Weight::Q4)
+                .map_err(|e| e.to_string()),
+            Self::Q8_32 => Q8Matrix::new(rows, cols, 32, bytes)
+                .map(Weight::Q8)
+                .map_err(|e| e.to_string()),
+            Self::Q8_64 => Q8Matrix::new(rows, cols, 64, bytes)
+                .map(Weight::Q8)
+                .map_err(|e| e.to_string()),
+            Self::Ggml(ty) => GgufMatrix::new(ty, rows, cols, bytes)
+                .map_err(|e| e.to_string())?
+                .into_optimal_weight(),
+        }
+    }
+
+    /// 零全张量内存按行读取并反量化单行 `f32`（用于词表与 20B 级 PLE 磁盘按需查表）。
+    pub fn read_row_f32(
+        self,
+        storage: &dyn Storage,
+        base_offset: u64,
+        rows: usize,
+        cols: usize,
+        row: usize,
+        dst: &mut [f32],
+    ) -> Result<(), String> {
+        if row >= rows {
+            return Err(format!("张量行号 {row} 越界（共 {rows} 行）"));
+        }
+        if dst.len() != cols {
+            return Err(format!("目标行宽 {} 与张量列宽 {cols} 不符", dst.len()));
+        }
+        match self {
+            Self::Ggml(ty) => {
+                let rb = ty
+                    .row_bytes(cols)
+                    .ok_or_else(|| format!("列宽 {cols} 无法整除 {} 块长", ty.name()))?;
+                let off = base_offset
+                    .checked_add((row as u64).saturating_mul(rb as u64))
+                    .ok_or_else(|| "张量行偏移溢出".to_string())?;
+                let mut buf = vec![0u8; rb];
+                storage.read_at(off, &mut buf)?;
+                dequantize_row(ty, &buf, dst);
+                Ok(())
+            }
+            Self::Q8_32 | Self::Q8_64 => {
+                let block = if matches!(self, Self::Q8_32) { 32 } else { 64 };
+                let n_blocks = q8_blocks(cols, block);
+                let width = n_blocks * block;
+                let scales_base = base_offset + (row * n_blocks * 4) as u64;
+                let codes_base = base_offset + (rows * n_blocks * 4 + row * width) as u64;
+                let mut scales_raw = vec![0u8; n_blocks * 4];
+                let mut codes_raw = vec![0u8; width];
+                storage.read_at(scales_base, &mut scales_raw)?;
+                storage.read_at(codes_base, &mut codes_raw)?;
+                for (c, out) in dst.iter_mut().enumerate() {
+                    let b = c / block;
+                    let s = f32::from_le_bytes([
+                        scales_raw[b * 4],
+                        scales_raw[b * 4 + 1],
+                        scales_raw[b * 4 + 2],
+                        scales_raw[b * 4 + 3],
+                    ]);
+                    *out = s * f32::from(codes_raw[c] as i8);
+                }
+                Ok(())
+            }
+            Self::Q4 => {
+                let groups = cols.div_ceil(Q4_GROUP_SIZE);
+                let nibble_row = groups * (Q4_GROUP_SIZE / 2);
+                let mut scale_raw = [0u8; 4];
+                storage.read_at(base_offset + (row * 4) as u64, &mut scale_raw)?;
+                let scale = f32::from_le_bytes(scale_raw);
+                let mut codes = vec![0u8; groups];
+                storage.read_at(base_offset + (rows * 4 + row * groups) as u64, &mut codes)?;
+                let mut nibbles = vec![0u8; nibble_row];
+                storage.read_at(
+                    base_offset + (rows * (4 + groups) + row * nibble_row) as u64,
+                    &mut nibbles,
+                )?;
+                for (index, value) in dst.iter_mut().enumerate() {
+                    let step = scale * f32::from(codes[index / Q4_GROUP_SIZE] as i8);
+                    let byte = nibbles[index / 2];
+                    let nibble = if index % 2 == 0 {
+                        byte & 0x0f
+                    } else {
+                        byte >> 4
+                    };
+                    *value = step * f32::from(i16::from(nibble) - 8);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// 预量化张量条目（用于 `.nncoss` 模块化／MoE 主干、词表与 PLE 表）。
+#[derive(Clone, Debug)]
+pub struct QuantTensorEntry {
+    pub encoding: QuantEncoding,
+    pub rows: usize,
+    pub cols: usize,
+    span: Span,
+}
+
+impl QuantTensorEntry {
+    pub fn offset(&self) -> u64 {
+        self.span.offset
+    }
+
+    pub fn length(&self) -> u64 {
+        self.span.length
+    }
+}
+
+/// 连续对齐的 MoE 专家页元数据：每个专家的 `gate` / `up` / `down` 紧邻存放于单个 `page_bytes` 页内，
+/// 运行时只需 1 次无 `bzero` `pread` 即可加载整个冷专家。
+#[derive(Clone, Copy, Debug)]
+pub struct ExpertPagesSpec {
+    pub num_experts: usize,
+    pub hidden: usize,
+    pub intermediate: usize,
+    pub gate_encoding: QuantEncoding,
+    pub up_encoding: Option<QuantEncoding>,
+    pub down_encoding: QuantEncoding,
+    pub gate_bytes: usize,
+    pub up_bytes: usize,
+    pub down_bytes: usize,
+    pub page_bytes: usize,
+}
+
+impl ExpertPagesSpec {
+    pub fn new_split(
+        num_experts: usize,
+        hidden: usize,
+        intermediate: usize,
+        gate_encoding: QuantEncoding,
+        up_encoding: QuantEncoding,
+        down_encoding: QuantEncoding,
+    ) -> Result<Self, String> {
+        let gate_bytes = gate_encoding
+            .byte_len(intermediate, hidden)
+            .ok_or("专家 gate 尺寸溢出或与编码块长不兼容")?;
+        let up_bytes = up_encoding
+            .byte_len(intermediate, hidden)
+            .ok_or("专家 up 尺寸溢出或与编码块长不兼容")?;
+        let down_bytes = down_encoding
+            .byte_len(hidden, intermediate)
+            .ok_or("专家 down 尺寸溢出或与编码块长不兼容")?;
+        let raw_page = gate_bytes
+            .checked_add(up_bytes)
+            .and_then(|v| v.checked_add(down_bytes))
+            .ok_or("单专家页字节数溢出")?;
+        let page_bytes = usize::try_from(align_to(raw_page as u64, EXPERT_PAGE_ALIGN))
+            .map_err(|_| "单专家页对齐长度溢出")?;
+        Ok(Self {
+            num_experts,
+            hidden,
+            intermediate,
+            gate_encoding,
+            up_encoding: Some(up_encoding),
+            down_encoding,
+            gate_bytes,
+            up_bytes,
+            down_bytes,
+            page_bytes,
+        })
+    }
+
+    pub fn new_fused(
+        num_experts: usize,
+        hidden: usize,
+        intermediate: usize,
+        gate_up_encoding: QuantEncoding,
+        down_encoding: QuantEncoding,
+    ) -> Result<Self, String> {
+        let gate_bytes = gate_up_encoding
+            .byte_len(2 * intermediate, hidden)
+            .ok_or("融合专家 gate_up 尺寸溢出或与编码块长不兼容")?;
+        let down_bytes = down_encoding
+            .byte_len(hidden, intermediate)
+            .ok_or("专家 down 尺寸溢出或与编码块长不兼容")?;
+        let raw_page = gate_bytes
+            .checked_add(down_bytes)
+            .ok_or("单专家页字节数溢出")?;
+        let page_bytes = usize::try_from(align_to(raw_page as u64, EXPERT_PAGE_ALIGN))
+            .map_err(|_| "单专家页对齐长度溢出")?;
+        Ok(Self {
+            num_experts,
+            hidden,
+            intermediate,
+            gate_encoding: gate_up_encoding,
+            up_encoding: None,
+            down_encoding,
+            gate_bytes,
+            up_bytes: 0,
+            down_bytes,
+            page_bytes,
+        })
+    }
+
+    pub fn total_bytes(&self) -> Option<u64> {
+        (self.num_experts as u64).checked_mul(self.page_bytes as u64)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.num_experts == 0 || self.hidden == 0 || self.intermediate == 0 {
+            return Err("expert_pages 维度必须大于 0".into());
+        }
+        let gate_rows = if self.up_encoding.is_some() {
+            self.intermediate
+        } else {
+            self.intermediate.saturating_mul(2)
+        };
+        if self.gate_encoding.byte_len(gate_rows, self.hidden) != Some(self.gate_bytes) {
+            return Err("expert_pages gate_bytes 与编码及维度不符".into());
+        }
+        let expected_up = match self.up_encoding {
+            Some(enc) => enc
+                .byte_len(self.intermediate, self.hidden)
+                .ok_or("expert_pages up 维度溢出")?,
+            None => 0,
+        };
+        if self.up_bytes != expected_up {
+            return Err("expert_pages up_bytes 与编码及维度不符".into());
+        }
+        if self.down_encoding.byte_len(self.hidden, self.intermediate) != Some(self.down_bytes) {
+            return Err("expert_pages down_bytes 与编码及维度不符".into());
+        }
+        let payload = self
+            .gate_bytes
+            .checked_add(self.up_bytes)
+            .and_then(|v| v.checked_add(self.down_bytes))
+            .ok_or("expert_pages 单页长度溢出")?;
+        if self.page_bytes < payload {
+            return Err("expert_pages page_bytes 小于有效负载长度".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExpertPagesEntry {
+    pub spec: ExpertPagesSpec,
+    span: Span,
+}
+
+impl ExpertPagesEntry {
+    pub fn offset(&self) -> u64 {
+        self.span.offset
+    }
+
+    pub fn length(&self) -> u64 {
+        self.span.length
+    }
+}
+
 /// 文件中的一段（绝对位置）。
 #[derive(Clone, Copy, Debug)]
 struct Span {
@@ -105,11 +413,14 @@ impl DecoderEntry {
 struct Group {
     tensors: BTreeMap<String, (Dtype, Vec<usize>, Span)>,
     decoders: BTreeMap<String, DecoderEntry>,
+    quant_tensors: BTreeMap<String, QuantTensorEntry>,
+    expert_pages: BTreeMap<String, ExpertPagesEntry>,
 }
 
 pub struct Package {
     storage: Arc<dyn Storage>,
     kind: String,
+    format_label: Option<String>,
     files: BTreeMap<String, Span>,
     groups: BTreeMap<String, Group>,
 }
@@ -152,6 +463,10 @@ impl Package {
             .filter(|kind| !kind.is_empty())
             .ok_or_else(|| fail("清单缺少 kind".into()))?
             .to_string();
+        let format_label = manifest["format_label"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let data = align(16 + length);
         let span = |name: &str, entry: &Value| -> Result<Span, String> {
             let offset = entry["offset"].as_u64();
@@ -219,11 +534,83 @@ impl Package {
                 let span = span(&prefix, &decoder)?;
                 group.decoders.insert(prefix, DecoderEntry { format, span });
             }
+            for (name, qt) in object(&entry["quant_tensors"], "quant_tensors")? {
+                let encoding = qt["encoding"]
+                    .as_str()
+                    .and_then(QuantEncoding::from_name)
+                    .ok_or_else(|| fail(format!("{name} 的 encoding 无效")))?;
+                let rows = qt["rows"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| fail(format!("{name} 缺少 rows")))?;
+                let cols = qt["cols"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| fail(format!("{name} 缺少 cols")))?;
+                let span = span(&name, &qt)?;
+                if encoding.byte_len(rows, cols).map(|b| b as u64) != Some(span.length) {
+                    return Err(fail(format!("{name} 的量化长度与形状不符")));
+                }
+                group.quant_tensors.insert(
+                    name,
+                    QuantTensorEntry {
+                        encoding,
+                        rows,
+                        cols,
+                        span,
+                    },
+                );
+            }
+            for (name, ep) in object(&entry["expert_pages"], "expert_pages")? {
+                let get_usize = |field: &str| -> Result<usize, String> {
+                    ep[field]
+                        .as_u64()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or_else(|| fail(format!("{name} 缺少 {field}")))
+                };
+                let gate_encoding = ep["gate_encoding"]
+                    .as_str()
+                    .and_then(QuantEncoding::from_name)
+                    .ok_or_else(|| fail(format!("{name} 的 gate_encoding 无效")))?;
+                let up_encoding = match &ep["up_encoding"] {
+                    Value::Null => None,
+                    Value::String(s) => Some(
+                        QuantEncoding::from_name(s)
+                            .ok_or_else(|| fail(format!("{name} 的 up_encoding 无效")))?,
+                    ),
+                    _ => return Err(fail(format!("{name} 的 up_encoding 无效"))),
+                };
+                let down_encoding = ep["down_encoding"]
+                    .as_str()
+                    .and_then(QuantEncoding::from_name)
+                    .ok_or_else(|| fail(format!("{name} 的 down_encoding 无效")))?;
+                let spec = ExpertPagesSpec {
+                    num_experts: get_usize("num_experts")?,
+                    hidden: get_usize("hidden")?,
+                    intermediate: get_usize("intermediate")?,
+                    gate_encoding,
+                    up_encoding,
+                    down_encoding,
+                    gate_bytes: get_usize("gate_bytes")?,
+                    up_bytes: get_usize("up_bytes")?,
+                    down_bytes: get_usize("down_bytes")?,
+                    page_bytes: get_usize("page_bytes")?,
+                };
+                spec.validate().map_err(fail)?;
+                let span = span(&name, &ep)?;
+                if spec.total_bytes() != Some(span.length) {
+                    return Err(fail(format!("{name} 的 expert_pages 长度与页数不符")));
+                }
+                group
+                    .expert_pages
+                    .insert(name, ExpertPagesEntry { spec, span });
+            }
             groups.insert(key, group);
         }
         Ok(Self {
             storage,
             kind,
+            format_label,
             files,
             groups,
         })
@@ -266,9 +653,11 @@ impl Package {
         self.storage.read_vec(span.offset, span.length as usize)
     }
 
-    /// 包中解码器共同的格式（q4、int8 或 f32，见 [`decoder_format`]）；没有解码器或格式
-    /// 不一时为 None。
+    /// 包中解码器共同的格式（q4、int8、f32 或清单声明的 format_label）。
     pub fn format(&self) -> Option<&str> {
+        if let Some(ref label) = self.format_label {
+            return Some(label.as_str());
+        }
         let mut found = self
             .groups
             .values()
@@ -276,6 +665,108 @@ impl Package {
             .map(|entry| entry.format.as_str());
         let first = found.next()?;
         found.all(|format| format == first).then_some(first)
+    }
+
+    pub fn has_quant_weights(&self, key: &str) -> bool {
+        self.groups
+            .get(key)
+            .is_some_and(|g| !g.quant_tensors.is_empty() || !g.expert_pages.is_empty())
+    }
+
+    pub fn quant_tensor(&self, key: &str, name: &str) -> Option<&QuantTensorEntry> {
+        self.groups.get(key)?.quant_tensors.get(name)
+    }
+
+    pub fn read_quant_weight(
+        &self,
+        key: &str,
+        name: &str,
+    ) -> Result<(Weight, usize, usize), String> {
+        let entry = self
+            .quant_tensor(key, name)
+            .ok_or_else(|| format!("{} 的 {key} 中缺少量化张量 {name}", self.path().display()))?;
+        let bytes = self.read_span(entry.span)?;
+        let weight = entry
+            .encoding
+            .into_weight(entry.rows, entry.cols, bytes)
+            .map_err(|e| format!("{name}：{e}"))?;
+        Ok((weight, entry.rows, entry.cols))
+    }
+
+    pub fn read_quant_f32(&self, key: &str, name: &str) -> Result<Vec<f32>, String> {
+        let (weight, _, _) = self.read_quant_weight(key, name)?;
+        Ok(weight.into_f32())
+    }
+
+    pub fn read_quant_row_f32(
+        &self,
+        key: &str,
+        name: &str,
+        row: usize,
+        dst: &mut [f32],
+    ) -> Result<(), String> {
+        let entry = self
+            .quant_tensor(key, name)
+            .ok_or_else(|| format!("{} 的 {key} 中缺少量化张量 {name}", self.path().display()))?;
+        entry.encoding.read_row_f32(
+            self.storage.as_ref(),
+            entry.span.offset,
+            entry.rows,
+            entry.cols,
+            row,
+            dst,
+        )
+    }
+
+    /// 统计清单中量化张量与 MoE 专家页的真实总参数量（不读权重数据）。
+    pub fn quant_total_parameters(&self, key: &str) -> Option<u64> {
+        let group = self.groups.get(key)?;
+        if group.quant_tensors.is_empty() && group.expert_pages.is_empty() {
+            return None;
+        }
+        let mut total = 0u64;
+        for entry in group.quant_tensors.values() {
+            total = total.saturating_add((entry.rows as u64).saturating_mul(entry.cols as u64));
+        }
+        for ep in group.expert_pages.values() {
+            let per_expert = 3u64
+                .saturating_mul(ep.spec.hidden as u64)
+                .saturating_mul(ep.spec.intermediate as u64);
+            total = total.saturating_add(per_expert.saturating_mul(ep.spec.num_experts as u64));
+        }
+        Some(total)
+    }
+
+    pub fn expert_pages(&self, key: &str, name: &str) -> Option<&ExpertPagesEntry> {
+        self.groups.get(key)?.expert_pages.get(name)
+    }
+
+    /// 单次零 `bzero` `pread` 读取整个对齐的专家页（`gate` + `up` + `down` 连续布局）。
+    pub fn read_expert_page(
+        &self,
+        entry: &ExpertPagesEntry,
+        expert: usize,
+    ) -> Result<Vec<u8>, String> {
+        let offset = expert_page_offset(entry, expert)?;
+        self.storage.read_vec(offset, entry.spec.page_bytes)
+    }
+
+    /// 单次 `pread` 直接读入调用方复用的预分配缓冲（避免 macOS 大页频繁 `mmap`/`munmap` 与零填充缺页）。
+    pub fn read_expert_page_into(
+        &self,
+        entry: &ExpertPagesEntry,
+        expert: usize,
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        if dst.len() != entry.spec.page_bytes {
+            return Err(format!(
+                "专家页缓冲长度 {} 与页长 {} 不符",
+                dst.len(),
+                entry.spec.page_bytes
+            ));
+        }
+        let offset = expert_page_offset(entry, expert)?;
+        self.storage.read_at(offset, dst)
     }
 
     /// 包中解码器共同的精度（f32 或 INT8）；没有解码器、格式不一或是 Q4 时为 None。
@@ -437,6 +928,7 @@ impl Recorder {
             .unwrap_or_else(|error| error.into_inner());
         let absorbed = tensors.values().filter(|outside| !**outside).count();
         Plan {
+            format_label: None,
             files: files
                 .into_iter()
                 .map(|(name, path)| (name, Content::File(path)))
@@ -450,6 +942,8 @@ impl Recorder {
                 .into_iter()
                 .map(|(key, bytes)| (key, Content::Bytes(bytes)))
                 .collect(),
+            quant_tensors: BTreeMap::new(),
+            expert_pages: BTreeMap::new(),
         }
     }
 }
@@ -467,9 +961,14 @@ pub enum Content<'a> {
         format: &'static str,
         write: StreamWriter<'a>,
     },
+    /// 通用流式字节负载（用于 35B+ 量化张量与连续专家页低内存流式写出）。
+    RawStream {
+        length: u64,
+        write: StreamWriter<'a>,
+    },
 }
 
-/// [`Content::Stream`] 的写出函数。
+/// [`Content::Stream`] 与 [`Content::RawStream`] 的写出函数。
 pub type StreamWriter<'a> = Box<dyn FnOnce(&mut dyn Write) -> Result<(), String> + 'a>;
 
 impl Content<'_> {
@@ -479,7 +978,7 @@ impl Content<'_> {
             Content::File(path) => std::fs::metadata(path)
                 .map(|meta| meta.len())
                 .map_err(|error| format!("{}：{error}", path.display())),
-            Content::Stream { length, .. } => Ok(*length),
+            Content::Stream { length, .. } | Content::RawStream { length, .. } => Ok(*length),
         }
     }
 
@@ -498,6 +997,9 @@ impl Content<'_> {
                 head
             }
             Content::Stream { format, .. } => return Ok(format),
+            Content::RawStream { .. } => {
+                return Err("RawStream 不能直接作为解码器，请使用 Content::Stream".into());
+            }
         };
         let config = read_header(&head).map_err(|error| format!("不是有效的解码器：{error}"))?;
         Ok(decoder_format(&config))
@@ -511,13 +1013,14 @@ impl Content<'_> {
                 .and_then(|mut file| std::io::copy(&mut file, out))
                 .map(drop)
                 .map_err(|error| format!("{}：{error}", path.display())),
-            Content::Stream { write, .. } => write(out),
+            Content::Stream { write, .. } | Content::RawStream { write, .. } => write(out),
         }
     }
 }
 
 /// 要写的包。
 struct Plan<'a> {
+    format_label: Option<String>,
     /// 包中的文件名 → 内容。
     files: BTreeMap<String, Content<'a>>,
     /// (组, 张量名)：从模型目录的权重中原样复制的张量。
@@ -526,6 +1029,10 @@ struct Plan<'a> {
     absorbed: usize,
     /// (组, 前缀) → 解码器。
     decoders: BTreeMap<(String, String), Content<'a>>,
+    /// (组, 张量名) → 预量化张量（编码、行列、流式内容）。
+    quant_tensors: BTreeMap<(String, String), (QuantEncoding, usize, usize, Content<'a>)>,
+    /// (组, 层名) → 4 KiB 对齐的连续专家页（元数据 + 流式内容）。
+    expert_pages: BTreeMap<(String, String), (ExpertPagesSpec, Content<'a>)>,
 }
 
 /// 生成的模型包。
@@ -573,10 +1080,13 @@ pub fn assemble<'a>(
     decoders: Vec<(String, String, Content<'a>)>,
 ) -> Result<Packed, String> {
     let mut plan = Plan {
+        format_label: None,
         files: BTreeMap::new(),
         tensors: BTreeSet::new(),
         absorbed: 0,
         decoders: BTreeMap::new(),
+        quant_tensors: BTreeMap::new(),
+        expert_pages: BTreeMap::new(),
     };
     for (name, content) in files {
         check_name(&name)?;
@@ -589,11 +1099,118 @@ pub fn assemble<'a>(
     write(None, output, kind, plan)
 }
 
+/// 流式 `.nncoss` 模型包构建器（支持低内存写出 35B+ 预量化张量与 4 KiB 对齐连续专家页）。
+pub struct PackageBuilder<'a> {
+    kind: String,
+    plan: Plan<'a>,
+}
+
+impl<'a> PackageBuilder<'a> {
+    pub fn new(kind: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            plan: Plan {
+                format_label: None,
+                files: BTreeMap::new(),
+                tensors: BTreeSet::new(),
+                absorbed: 0,
+                decoders: BTreeMap::new(),
+                quant_tensors: BTreeMap::new(),
+                expert_pages: BTreeMap::new(),
+            },
+        }
+    }
+
+    pub fn format_label(&mut self, label: impl Into<String>) -> &mut Self {
+        self.plan.format_label = Some(label.into());
+        self
+    }
+
+    pub fn file(
+        &mut self,
+        name: impl Into<String>,
+        content: Content<'a>,
+    ) -> Result<&mut Self, String> {
+        let name = name.into();
+        check_name(&name)?;
+        self.plan.files.insert(name, content);
+        Ok(self)
+    }
+
+    pub fn decoder(
+        &mut self,
+        group: impl Into<String>,
+        prefix: impl Into<String>,
+        content: Content<'a>,
+    ) -> Result<&mut Self, String> {
+        let group = group.into();
+        check_name(&group)?;
+        self.plan.decoders.insert((group, prefix.into()), content);
+        Ok(self)
+    }
+
+    pub fn quant_tensor(
+        &mut self,
+        group: impl Into<String>,
+        name: impl Into<String>,
+        encoding: QuantEncoding,
+        rows: usize,
+        cols: usize,
+        content: Content<'a>,
+    ) -> Result<&mut Self, String> {
+        let group = group.into();
+        check_name(&group)?;
+        let expected = encoding
+            .byte_len(rows, cols)
+            .ok_or_else(|| format!("量化张量尺寸溢出或与编码 {} 不兼容", encoding.name()))?
+            as u64;
+        if content.length()? != expected {
+            return Err(format!(
+                "量化张量字节长度 {} 与期望 {expected} 不符",
+                content.length()?
+            ));
+        }
+        self.plan
+            .quant_tensors
+            .insert((group, name.into()), (encoding, rows, cols, content));
+        Ok(self)
+    }
+
+    pub fn expert_pages(
+        &mut self,
+        group: impl Into<String>,
+        name: impl Into<String>,
+        spec: ExpertPagesSpec,
+        content: Content<'a>,
+    ) -> Result<&mut Self, String> {
+        let group = group.into();
+        check_name(&group)?;
+        spec.validate()?;
+        let expected = spec.total_bytes().ok_or("expert_pages 总字节数溢出")?;
+        if content.length()? != expected {
+            return Err(format!(
+                "expert_pages 字节长度 {} 与期望 {expected} 不符",
+                content.length()?
+            ));
+        }
+        self.plan
+            .expert_pages
+            .insert((group, name.into()), (spec, content));
+        Ok(self)
+    }
+
+    pub fn finish(self, output: &Path) -> Result<Packed, String> {
+        write(None, output, &self.kind, self.plan)
+    }
+}
+
 /// 写出时清单中一组权重的内容。
 #[derive(Default)]
 struct GroupManifest {
     tensors: BTreeMap<String, Value>,
     decoders: BTreeMap<String, Value>,
+    quant_tensors: BTreeMap<String, Value>,
+    expert_pages: BTreeMap<String, Value>,
 }
 
 enum Item<'a> {
@@ -640,8 +1257,8 @@ fn write(
     }
 
     let mut offset = 0u64;
-    let mut place = |length: u64| {
-        let at = align(offset);
+    let mut place = |length: u64, boundary: u64| {
+        let at = align_to(offset, boundary);
         offset = at + length;
         at
     };
@@ -649,7 +1266,7 @@ fn write(
         path: output.to_path_buf(),
         bytes: 0,
         files: plan.files.len(),
-        tensors: plan.tensors.len(),
+        tensors: plan.tensors.len() + plan.quant_tensors.len() + plan.expert_pages.len(),
         tensor_bytes: 0,
         decoders: plan.decoders.len(),
         decoder_bytes: 0,
@@ -661,13 +1278,13 @@ fn write(
     let mut groups: BTreeMap<String, GroupManifest> = BTreeMap::new();
     for (name, content) in plan.files {
         let length = content.length()?;
-        let at = place(length);
+        let at = place(length, ALIGN);
         files.insert(name, json!({"length": length, "offset": at}));
         items.push((at, Item::Content(content)));
     }
     for (key, name) in plan.tensors {
         let info = weights[&key].info(&name)?;
-        let at = place(info.bytes as u64);
+        let at = place(info.bytes as u64, ALIGN);
         groups.entry(key.clone()).or_default().tensors.insert(
             name.clone(),
             json!({"dtype": info.dtype.name(), "length": info.bytes, "offset": at, "shape": info.shape}),
@@ -680,7 +1297,7 @@ fn write(
             .decoder_format()
             .map_err(|error| format!("{key} 中的解码器 {prefix}：{error}"))?;
         let length = content.length()?;
-        let at = place(length);
+        let at = place(length, ALIGN);
         groups.entry(key).or_default().decoders.insert(
             prefix,
             json!({"length": length, "offset": at, "precision": format}),
@@ -688,21 +1305,80 @@ fn write(
         summary.decoder_bytes += length;
         items.push((at, Item::Content(content)));
     }
+    for ((key, name), (encoding, rows, cols, content)) in plan.quant_tensors {
+        let length = content.length()?;
+        let at = place(length, ALIGN);
+        groups.entry(key).or_default().quant_tensors.insert(
+            name,
+            json!({
+                "cols": cols,
+                "encoding": encoding.name(),
+                "length": length,
+                "offset": at,
+                "rows": rows,
+            }),
+        );
+        summary.tensor_bytes += length;
+        items.push((at, Item::Content(content)));
+    }
+    for ((key, name), (spec, content)) in plan.expert_pages {
+        let length = content.length()?;
+        let at = place(length, EXPERT_PAGE_ALIGN);
+        let up_enc = match spec.up_encoding {
+            Some(enc) => Value::String(enc.name().to_string()),
+            None => Value::Null,
+        };
+        groups.entry(key).or_default().expert_pages.insert(
+            name,
+            json!({
+                "down_bytes": spec.down_bytes,
+                "down_encoding": spec.down_encoding.name(),
+                "gate_bytes": spec.gate_bytes,
+                "gate_encoding": spec.gate_encoding.name(),
+                "hidden": spec.hidden,
+                "intermediate": spec.intermediate,
+                "length": length,
+                "num_experts": spec.num_experts,
+                "offset": at,
+                "page_bytes": spec.page_bytes,
+                "up_bytes": spec.up_bytes,
+                "up_encoding": up_enc,
+            }),
+        );
+        summary.tensor_bytes += length;
+        items.push((at, Item::Content(content)));
+    }
     let groups: serde_json::Map<String, Value> = groups
         .into_iter()
         .map(|(key, group)| {
-            let GroupManifest { tensors, decoders } = group;
-            (key, json!({"decoders": decoders, "tensors": tensors}))
+            let GroupManifest {
+                tensors,
+                decoders,
+                quant_tensors,
+                expert_pages,
+            } = group;
+            let mut map = serde_json::Map::new();
+            map.insert("decoders".into(), json!(decoders));
+            if !expert_pages.is_empty() {
+                map.insert("expert_pages".into(), json!(expert_pages));
+            }
+            if !quant_tensors.is_empty() {
+                map.insert("quant_tensors".into(), json!(quant_tensors));
+            }
+            map.insert("tensors".into(), json!(tensors));
+            (key, Value::Object(map))
         })
         .collect();
-    let manifest = json!({
-        "files": files,
-        "format": FORMAT,
-        "kind": kind,
-        "version": VERSION,
-        "weights": groups,
-    })
-    .to_string();
+    let mut manifest_obj = serde_json::Map::new();
+    manifest_obj.insert("files".into(), json!(files));
+    manifest_obj.insert("format".into(), json!(FORMAT));
+    if let Some(label) = plan.format_label {
+        manifest_obj.insert("format_label".into(), json!(label));
+    }
+    manifest_obj.insert("kind".into(), json!(kind));
+    manifest_obj.insert("version".into(), json!(VERSION));
+    manifest_obj.insert("weights".into(), Value::Object(groups));
+    let manifest = Value::Object(manifest_obj).to_string();
 
     if let Some(parent) = output
         .parent()
@@ -738,10 +1414,13 @@ fn write_items(
         inner: BufWriter::with_capacity(CHUNK, file),
         written: 0,
     };
-    let zeros = [0u8; ALIGN as usize];
-    let pad = |out: &mut Counted<BufWriter<File>>, to: u64| {
-        out.write_all(&zeros[..(to - out.written) as usize])
-            .map_err(fail)
+    let zeros = [0u8; 4096];
+    let pad = |out: &mut Counted<BufWriter<File>>, to: u64| -> Result<(), String> {
+        while out.written < to {
+            let step = ((to - out.written) as usize).min(zeros.len());
+            out.write_all(&zeros[..step]).map_err(fail)?;
+        }
+        Ok(())
     };
     out.write_all(MAGIC).map_err(fail)?;
     out.write_all(&VERSION.to_le_bytes()).map_err(fail)?;
@@ -771,6 +1450,20 @@ fn write_items(
     }
     out.flush().map_err(fail)?;
     Ok(out.written)
+}
+
+fn expert_page_offset(entry: &ExpertPagesEntry, expert: usize) -> Result<u64, String> {
+    if expert >= entry.spec.num_experts {
+        return Err(format!(
+            "专家编号 {expert} 超出范围 {}",
+            entry.spec.num_experts
+        ));
+    }
+    entry
+        .span
+        .offset
+        .checked_add((expert as u64).saturating_mul(entry.spec.page_bytes as u64))
+        .ok_or_else(|| "专家页偏移溢出".to_string())
 }
 
 #[cfg(test)]

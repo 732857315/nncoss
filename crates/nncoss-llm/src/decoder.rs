@@ -147,8 +147,8 @@ impl Decoder {
         &self.config
     }
 
-    /// 模型格式标签（`q4`、`int8`、`bf16` 或 `f32`）。
-    pub fn format_name(&self) -> &'static str {
+    /// 模型格式标签（`q4`、`int8`、`bf16`、`f32` 或 `.nncoss` 量化标签）。
+    pub fn format_name(&self) -> &str {
         match &self.backend {
             Backend::Dense { .. } => nncoss_nn::package::decoder_format(&self.config),
             Backend::Modular(model) => model.format_name(),

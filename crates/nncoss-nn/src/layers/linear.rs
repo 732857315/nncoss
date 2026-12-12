@@ -257,6 +257,119 @@ impl Linear {
         }
     }
 
+    /// 融合两个共享同一输入 `x` 的线性层：在主机端只做一次激活量化与一次线程池分发。
+    pub fn forward_pair(a: &Self, b: &Self, x: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        debug_assert_eq!(a.inputs, b.inputs);
+        let rows = x.len() / a.inputs;
+        if rows == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        if can_fuse_host(&[a, b], rows) {
+            let mut out_a = vec![0.0_f32; rows * a.outputs];
+            let mut out_b = vec![0.0_f32; rows * b.outputs];
+            let mut activations: Vec<QuantActivation> =
+                (0..rows).map(|_| QuantActivation::default()).collect();
+            linear_many(
+                x,
+                &mut activations,
+                &mut [
+                    QuantJob {
+                        weight: a.weight.weight(),
+                        bias: a.bias.as_deref(),
+                        output: &mut out_a,
+                    },
+                    QuantJob {
+                        weight: b.weight.weight(),
+                        bias: b.bias.as_deref(),
+                        output: &mut out_b,
+                    },
+                ],
+            );
+            (out_a, out_b)
+        } else {
+            (a.forward(x), b.forward(x))
+        }
+    }
+
+    /// 融合三个共享同一输入 `x` 的线性层：在主机端只做一次激活量化与一次线程池分发。
+    pub fn forward_triple(
+        a: &Self,
+        b: &Self,
+        c: &Self,
+        x: &[f32],
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        debug_assert_eq!(a.inputs, b.inputs);
+        debug_assert_eq!(a.inputs, c.inputs);
+        let rows = x.len() / a.inputs;
+        if rows == 0 {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        if can_fuse_host(&[a, b, c], rows) {
+            let mut out_a = vec![0.0_f32; rows * a.outputs];
+            let mut out_b = vec![0.0_f32; rows * b.outputs];
+            let mut out_c = vec![0.0_f32; rows * c.outputs];
+            let mut activations: Vec<QuantActivation> =
+                (0..rows).map(|_| QuantActivation::default()).collect();
+            linear_many(
+                x,
+                &mut activations,
+                &mut [
+                    QuantJob {
+                        weight: a.weight.weight(),
+                        bias: a.bias.as_deref(),
+                        output: &mut out_a,
+                    },
+                    QuantJob {
+                        weight: b.weight.weight(),
+                        bias: b.bias.as_deref(),
+                        output: &mut out_b,
+                    },
+                    QuantJob {
+                        weight: c.weight.weight(),
+                        bias: c.bias.as_deref(),
+                        output: &mut out_c,
+                    },
+                ],
+            );
+            (out_a, out_b, out_c)
+        } else {
+            (a.forward(x), b.forward(x), c.forward(x))
+        }
+    }
+
+    /// 设备无关的两路融合投影（主机端走 [`forward_pair`](Self::forward_pair)，GPU 端按设备执行）。
+    pub fn run_pair(a: &Self, b: &Self, x: &Array) -> Result<(Array, Array), String> {
+        match x {
+            Array::Host(x) => {
+                let (ya, yb) = Self::forward_pair(a, b, x);
+                Ok((Array::Host(ya), Array::Host(yb)))
+            }
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => Ok((Array::Gpu(a.gpu(x)?), Array::Gpu(b.gpu(x)?))),
+        }
+    }
+
+    /// 设备无关的三路融合投影（主机端走 [`forward_triple`](Self::forward_triple)，GPU 端按设备执行）。
+    pub fn run_triple(
+        a: &Self,
+        b: &Self,
+        c: &Self,
+        x: &Array,
+    ) -> Result<(Array, Array, Array), String> {
+        match x {
+            Array::Host(x) => {
+                let (ya, yb, yc) = Self::forward_triple(a, b, c, x);
+                Ok((Array::Host(ya), Array::Host(yb), Array::Host(yc)))
+            }
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => Ok((
+                Array::Gpu(a.gpu(x)?),
+                Array::Gpu(b.gpu(x)?),
+                Array::Gpu(c.gpu(x)?),
+            )),
+        }
+    }
+
     #[cfg(nncoss_gpu)]
     pub(crate) fn gpu(&self, x: &DeviceArray) -> Result<DeviceArray, String> {
         let context = x.context();
@@ -334,6 +447,33 @@ impl Linear {
             }
         }
     }
+}
+
+fn can_fuse_host(layers: &[&Linear], rows: usize) -> bool {
+    let Some(first) = layers.first() else {
+        return false;
+    };
+    let inputs = first.inputs;
+    let mut q8_block: Option<usize> = None;
+    for layer in layers {
+        if layer.inputs != inputs {
+            return false;
+        }
+        match layer.weight.weight() {
+            // 多 token prefill 时 F32 仍走 BLIS GEMM 更快；单 token decode 可直接融合。
+            Weight::F32(_) if rows > 1 => return false,
+            Weight::Q8(m) => {
+                if let Some(prev) = q8_block
+                    && prev != m.block()
+                {
+                    return false;
+                }
+                q8_block = Some(m.block());
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn parse_linear_shape(
@@ -422,6 +562,15 @@ mod tests {
 
         let q4 = f32_layer.quantize_q4().unwrap();
         assert_close(&q4.forward(&x), &reference, 0.45);
+
+        // 融合两路 / 三路投影应与独立调用逐位一致
+        let (pa, pb) = Linear::forward_pair(&q4, &bf16, &x);
+        assert_eq!(pa, q4.forward(&x));
+        assert_eq!(pb, bf16.forward(&x));
+        let (ta, tb, tc) = Linear::forward_triple(&q4, &q8_32, &bf16, &x);
+        assert_eq!(ta, q4.forward(&x));
+        assert_eq!(tb, q8_32.forward(&x));
+        assert_eq!(tc, bf16.forward(&x));
     }
 
     #[cfg(nncoss_gpu)]

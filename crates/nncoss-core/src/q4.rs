@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use crate::gguf::GgufMatrix;
 use crate::math::Bf16;
 use crate::pool::{SharedPtr, parallel_for};
 use crate::q8::{Activation8, Q8Matrix};
@@ -23,6 +24,8 @@ pub enum Weight {
     Q8(Q8Matrix),
     /// 嵌入与 LM Head 的 bf16 存储（模型标志 FLAG_BF16_EMBEDDINGS），计算时精确扩展成 f32。
     BF16(Vec<Bf16>),
+    /// 原生 GGUF 分块量化矩阵（Q4_K / Q6_K / Q5_K / Q3_K / Q2_K / IQ4_NL / IQ4_XS 等，零解压膨胀）。
+    Gguf(GgufMatrix),
 }
 
 impl Default for Weight {
@@ -39,6 +42,7 @@ impl Weight {
             Self::Q4(matrix) => (0..matrix.rows).all(|row| matrix.row_scale(row) == 0.0),
             Self::Q8(matrix) => matrix.is_zero(),
             Self::BF16(values) => values.iter().all(|value| value.to_f32() == 0.0),
+            Self::Gguf(matrix) => matrix.is_zero(),
         }
     }
 
@@ -64,6 +68,7 @@ impl Weight {
                 output
             }
             Self::BF16(values) => values.into_iter().map(Bf16::to_f32).collect(),
+            Self::Gguf(matrix) => matrix.into_f32(),
         }
     }
 
@@ -84,6 +89,7 @@ impl Weight {
                     *output = value.to_f32();
                 }
             }
+            Self::Gguf(matrix) => matrix.dequantize_row(row, output),
         }
     }
 
@@ -893,6 +899,7 @@ pub fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [L
             Weight::Q4(matrix) => assert!(matrix.rows == rows && matrix.columns == columns),
             Weight::Q8(matrix) => assert!(matrix.rows == rows && matrix.columns == columns),
             Weight::BF16(values) => assert_eq!(values.len(), rows * columns),
+            Weight::Gguf(matrix) => assert!(matrix.rows == rows && matrix.columns == columns),
         }
         if let Some(bias) = job.bias {
             assert_eq!(bias.len(), rows);
@@ -947,6 +954,9 @@ pub fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [L
                     output,
                     plan.rows,
                 )
+            },
+            Weight::Gguf(matrix) => unsafe {
+                matrix.compute_rows(inputs, start..end, plan.bias, output, plan.rows)
             },
         }
     };

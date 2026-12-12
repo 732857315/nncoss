@@ -13,6 +13,7 @@ mod abi;
 mod cache;
 pub mod decoder;
 pub mod export;
+pub mod gguf;
 pub mod hf;
 mod matrix;
 mod model;
@@ -29,6 +30,9 @@ mod test_utils;
 pub(crate) use nncoss_core::{math, pool, q4, q8};
 
 pub use decoder::{Decoder, DecoderSession, gpu_context_limit};
+pub use gguf::{
+    gguf_eos_ids, inspect_gguf_config, load_gguf_decoder, load_gguf_decoder_with_budget,
+};
 pub use hf::{DecoderShape, DecoderSpec, Embedding, Head, build_causal_lm, build_decoder};
 pub use matrix::Matrix;
 pub use model::{

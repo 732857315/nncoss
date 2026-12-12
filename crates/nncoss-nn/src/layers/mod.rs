@@ -29,11 +29,13 @@ pub use embedding::Embedding;
 pub use hyper::HyperConnection;
 pub use linear::{Linear, LinearPrecision};
 pub use mlp::Mlp;
-pub use moe::{ExpertBank, InMemoryExperts, SparseMoe};
+pub use moe::{
+    ExpertBank, ExpertCacheStats, InMemoryExperts, PagedExpertCache, PagedQuantExperts, SparseMoe,
+};
 pub use norm::{GroupedRmsNorm, LayerNorm, Norm, NormKind, RmsNorm, RmsNormGated};
 pub use ple::{
-    InMemoryNgramTable, NgramPle, NgramTable, PleConfig, PleState, WeightsNgramTable,
-    build_layer_multipliers, find_nth_prime_after, splitmix64,
+    GgufNgramTable, InMemoryNgramTable, NgramPle, NgramTable, PleConfig, PleState,
+    WeightsNgramTable, build_layer_multipliers, find_nth_prime_after, splitmix64,
 };
 pub use position::sinusoids;
 pub use qsa::{PartialRope, QsaAttention, QsaCache, QsaConfig, QsaIndexer};

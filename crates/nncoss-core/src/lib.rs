@@ -14,6 +14,7 @@
 pub mod dense;
 pub mod error;
 pub mod format;
+pub mod gguf;
 pub mod linear;
 pub mod math;
 pub mod pool;
@@ -24,6 +25,7 @@ pub mod storage;
 
 pub use error::{Error, Result};
 pub use format::{KvPrecision, RopeMode, WritePrecision};
+pub use gguf::{GgmlType, Gguf, GgufMatrix};
 pub use math::{Bf16, Scalar};
 pub use q4::{Activation, Linear as LinearJob, Q4Matrix, Weight};
 pub use q8::{Activation8, Q8Matrix};

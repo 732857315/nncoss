@@ -735,7 +735,7 @@ pub(crate) struct ColumnWeights {
 fn as_q4(weight: &Weight) -> Option<&Q4Matrix> {
     match weight {
         Weight::Q4(matrix) => Some(matrix),
-        Weight::F32(_) | Weight::Q8(_) | Weight::BF16(_) => None,
+        Weight::F32(_) | Weight::Q8(_) | Weight::BF16(_) | Weight::Gguf(_) => None,
     }
 }
 

@@ -12,12 +12,13 @@
 
 use std::sync::Arc;
 
+use nncoss_core::Gguf;
 use nncoss_nn::config::{Value, f32_of, usize_of};
 use nncoss_nn::device::{Array, Device};
 use nncoss_nn::layers::{
-    Activation, DeltaNetConfig, DeltaNetState, GatedDeltaNet, HyperConnection, Linear,
-    LinearPrecision, Mlp, NgramPle, PartialRope, PleConfig, PleState, QsaAttention, QsaCache,
-    QsaConfig, RmsNorm, SparseMoe,
+    Activation, DeltaNetConfig, DeltaNetState, ExpertCacheStats, GatedDeltaNet, HyperConnection,
+    Linear, LinearPrecision, Mlp, NgramPle, PagedExpertCache, PartialRope, PleConfig, PleState,
+    QsaAttention, QsaCache, QsaConfig, RmsNorm, SparseMoe,
 };
 use nncoss_nn::source::Source;
 
@@ -325,32 +326,63 @@ impl ModularConfig {
     }
 }
 
-enum Residual {
+pub(crate) enum Residual {
     Hyper(Box<HyperConnection>),
     PreNorm(RmsNorm),
 }
 
-enum SeqMixer {
+pub(crate) enum SeqMixer {
     DeltaNet(Box<GatedDeltaNet>),
     Qsa(Box<QsaAttention>),
 }
 
-enum Ffn {
+pub(crate) enum Ffn {
     SparseMoe(Box<SparseMoe>),
     Dense(Box<Mlp>),
 }
 
-enum FinalMixer {
+pub(crate) enum FinalMixer {
     Hyper(Box<HyperConnection>),
     Norm(RmsNorm),
 }
 
-struct ModularLayer {
-    ple: Option<NgramPle>,
-    seq_residual: Residual,
-    seq_mixer: SeqMixer,
-    ffn_residual: Residual,
-    ffn: Ffn,
+pub(crate) enum EmbeddingLookup {
+    Resident(Arc<Linear>),
+    /// 磁盘按行查表（独立 `output.weight` 的 GGUF 零常驻内存词嵌入，节省数百 MB 内存）。
+    DiskGguf {
+        gguf: Arc<Gguf>,
+        tensor: String,
+    },
+}
+
+impl EmbeddingLookup {
+    fn row_into(&self, row: usize, output: &mut [f32]) -> Result<(), String> {
+        match self {
+            Self::Resident(linear) => linear.row_into(row, output),
+            Self::DiskGguf { gguf, tensor } => gguf.read_row_f32(tensor, row, output),
+        }
+    }
+}
+
+pub(crate) struct ModularLayer {
+    pub(crate) ple: Option<NgramPle>,
+    pub(crate) seq_residual: Residual,
+    pub(crate) seq_mixer: SeqMixer,
+    pub(crate) ffn_residual: Residual,
+    pub(crate) ffn: Ffn,
+}
+
+pub(crate) struct ModularParts {
+    pub(crate) config: ModularConfig,
+    pub(crate) summary: Config,
+    pub(crate) precision: LinearPrecision,
+    pub(crate) format_label: Option<&'static str>,
+    pub(crate) embed_tokens: EmbeddingLookup,
+    pub(crate) layers: Vec<ModularLayer>,
+    pub(crate) final_mixer: FinalMixer,
+    pub(crate) lm_head: Arc<Linear>,
+    pub(crate) rope: PartialRope,
+    pub(crate) expert_cache: Option<Arc<PagedExpertCache>>,
 }
 
 /// 模块化因果语言模型（持有全部层权重，线程安全共享，可并发创建多个 [`ModularSession`]）。
@@ -358,11 +390,13 @@ pub struct ModularModel {
     config: ModularConfig,
     summary: Config,
     precision: LinearPrecision,
-    embed_tokens: Arc<Linear>,
+    format_label: Option<&'static str>,
+    embed_tokens: EmbeddingLookup,
     layers: Vec<ModularLayer>,
     final_mixer: FinalMixer,
     lm_head: Arc<Linear>,
     rope: PartialRope,
+    expert_cache: Option<Arc<PagedExpertCache>>,
 }
 
 impl ModularModel {
@@ -565,16 +599,33 @@ impl ModularModel {
         };
 
         let summary = config.summary_config(precision);
-        Ok(Self {
+        Ok(Self::from_parts(ModularParts {
             config,
             summary,
             precision,
-            embed_tokens,
+            format_label: None,
+            embed_tokens: EmbeddingLookup::Resident(embed_tokens),
             layers,
             final_mixer,
             lm_head,
             rope,
-        })
+            expert_cache: None,
+        }))
+    }
+
+    pub(crate) fn from_parts(parts: ModularParts) -> Self {
+        Self {
+            config: parts.config,
+            summary: parts.summary,
+            precision: parts.precision,
+            format_label: parts.format_label,
+            embed_tokens: parts.embed_tokens,
+            layers: parts.layers,
+            final_mixer: parts.final_mixer,
+            lm_head: parts.lm_head,
+            rope: parts.rope,
+            expert_cache: parts.expert_cache,
+        }
     }
 
     pub fn config(&self) -> &Config {
@@ -589,7 +640,15 @@ impl ModularModel {
         self.precision
     }
 
+    /// 按需分页专家缓存统计（非分页模型为 `None`）。
+    pub fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
+        self.expert_cache.as_deref().map(PagedExpertCache::stats)
+    }
+
     pub fn format_name(&self) -> &'static str {
+        if let Some(label) = self.format_label {
+            return label;
+        }
         match self.precision {
             LinearPrecision::F32 => "f32",
             LinearPrecision::Bf16 => "bf16",

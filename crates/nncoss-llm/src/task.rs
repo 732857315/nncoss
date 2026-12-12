@@ -5,6 +5,7 @@
 //! WASM 上运行。
 
 use std::path::Path;
+use std::sync::Arc;
 
 use nncoss_nn::chat_template::ChatFormat;
 use nncoss_nn::config::usize_of;
@@ -17,6 +18,7 @@ use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
 use crate::decoder::Decoder;
+use crate::gguf::{gguf_eos_ids, inspect_gguf_config, load_gguf_decoder};
 use crate::hf::{DecoderShape, build_causal_lm, prebuilt_decoder};
 use crate::modular::{ModularModel, config_eos_ids, is_modular_config};
 use crate::{Config, Model, Sampler, SamplingConfig, WritePrecision};
@@ -62,12 +64,15 @@ pub fn load_decoder(source: &Source, precision: Option<WritePrecision>) -> Resul
     )
 }
 
-/// 统一加载任意因果语言模型解码器（自动识别稠密快路径与混合／MoE 架构）。
+/// 统一加载任意因果语言模型解码器（自动识别 GGUF、稠密快路径与混合／MoE 架构）。
 pub fn load_any_decoder(
     source: &Source,
     precision: Option<WritePrecision>,
 ) -> Result<Decoder, String> {
     source.expect_kind(KIND)?;
+    if let Some(gguf) = source.gguf() {
+        return load_gguf_decoder(Arc::clone(gguf));
+    }
     let weights = source.weights(WEIGHTS)?;
     let scope = weights.scope(DECODER);
     if let Some(model) = prebuilt_decoder(&scope, precision)? {
@@ -101,11 +106,15 @@ pub fn load_any(
     let decoder = load_any_decoder(source, precision)?;
     let tokenizer = load_tokenizer(source, None)?;
     check_vocab(source, &tokenizer, decoder.config().vocab_size)?;
-    let config_eos = source
-        .json("config.json")
-        .ok()
-        .map(|cfg| config_eos_ids(&cfg))
-        .unwrap_or_default();
+    let config_eos = if let Some(gguf) = source.gguf() {
+        gguf_eos_ids(gguf)
+    } else {
+        source
+            .json("config.json")
+            .ok()
+            .map(|cfg| config_eos_ids(&cfg))
+            .unwrap_or_default()
+    };
     Ok((decoder, tokenizer, config_eos))
 }
 
@@ -336,8 +345,12 @@ pub fn assemble(
     )
 }
 
-/// 对话模型包中解码器的配置（只读清单与解码器的头部或 `config.json`）；不是对话模型包时报错。
+/// 对话模型包或 GGUF 文件中解码器的配置（只读头部，不加载权重）。
 pub fn inspect(path: &Path) -> Result<Config, String> {
+    let source = Source::open(path)?;
+    if let Some(gguf) = source.gguf() {
+        return inspect_gguf_config(gguf);
+    }
     let package = Package::open(path)?;
     if package.kind() != KIND {
         return Err(format!(

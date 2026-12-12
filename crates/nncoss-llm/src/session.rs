@@ -1119,6 +1119,7 @@ mod tests {
                     Weight::Q8(crate::q8::Q8Matrix::new(rows, columns, block, bytes).unwrap())
                 }
                 Weight::BF16(values) => Weight::BF16(vec![crate::math::Bf16(0); values.len()]),
+                Weight::Gguf(matrix) => Weight::F32(vec![0.0; matrix.rows * matrix.columns]),
             };
         }
         let tokens = [1, 2, 3, 0, 4, 2];

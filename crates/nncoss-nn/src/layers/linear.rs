@@ -232,8 +232,8 @@ impl Linear {
                 }
                 Weight::BF16(permuted)
             }
-            Weight::Q8(_) | Weight::Q4(_) => {
-                return Err("已量化的 Q8/Q4 线性层不支持重排输入列".into());
+            Weight::Q8(_) | Weight::Q4(_) | Weight::Gguf(_) => {
+                return Err("已量化的 Q8/Q4/GGUF 线性层不支持重排输入列".into());
             }
         };
         self.weight = WeightParam::new(weight, self.outputs, self.inputs)?;
@@ -280,6 +280,12 @@ impl Linear {
                     return Ok(output);
                 }
                 // 超出预编译量化核范围时回退 CPU 逐位核，并放回同一显存上下文。
+                let host = x.download().map_err(gpu_error)?;
+                let output = self.forward(&host);
+                context.upload(&output).map_err(gpu_error)
+            }
+            GpuWeight::HostFallback => {
+                // 原生 GGUF K-Quant/IQ4 尚无预编译 GPU 内核：在 CPU 直接按块计算并放回显存上下文。
                 let host = x.download().map_err(gpu_error)?;
                 let output = self.forward(&host);
                 context.upload(&output).map_err(gpu_error)

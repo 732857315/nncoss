@@ -573,6 +573,7 @@ impl fmt::Debug for WeightParam {
             Weight::BF16(_) => "BF16",
             Weight::Q8(_) => "Q8",
             Weight::Q4(_) => "Q4",
+            Weight::Gguf(m) => m.ty.name(),
         };
         write!(
             formatter,
@@ -613,6 +614,14 @@ impl WeightParam {
                 return Err(format!(
                     "Q4 权重形状 {}×{} 与 {rows}×{columns} 不符",
                     matrix.rows, matrix.columns
+                ));
+            }
+            Weight::Gguf(matrix) if (matrix.rows, matrix.columns) != (rows, columns) => {
+                return Err(format!(
+                    "GGUF {} 权重形状 {}×{} 与 {rows}×{columns} 不符",
+                    matrix.ty.name(),
+                    matrix.rows,
+                    matrix.columns
                 ));
             }
             _ => {}
@@ -667,6 +676,7 @@ impl WeightParam {
                 .upload_q4(matrix)
                 .map(GpuWeight::Quant)
                 .map_err(gpu_error),
+            Weight::Gguf(_) => Ok(GpuWeight::HostFallback),
         })
     }
 }
@@ -676,6 +686,7 @@ impl WeightParam {
 pub(crate) enum GpuWeight {
     F32(DeviceArray),
     Quant(QuantWeight),
+    HostFallback,
 }
 
 #[derive(Clone, Default)]

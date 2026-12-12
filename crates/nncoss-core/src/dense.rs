@@ -274,6 +274,7 @@ pub enum Tensor<'a> {
     Bf16(&'a [u16]),
     Int8(Int8Tensor<'a>),
     Q4(Q4Tensor<'a>),
+    Gguf(&'a crate::GgufMatrix),
 }
 
 /// INT8 分块矩阵的只读视图。
@@ -328,6 +329,7 @@ pub fn tensor_view(weight: &Weight, rows: usize, columns: usize) -> TensorView<'
         Weight::BF16(values) => Tensor::Bf16(bf16_bits(values)),
         Weight::Q8(matrix) => Tensor::Int8(Int8Tensor { matrix }),
         Weight::Q4(matrix) => Tensor::Q4(Q4Tensor { matrix }),
+        Weight::Gguf(matrix) => Tensor::Gguf(matrix),
     };
     TensorView {
         rows,

@@ -537,6 +537,7 @@ fn upload_table(gpu: &Gpu, view: TensorView<'_>, block: usize, name: &str) -> Re
         Tensor::F32(_) => Table::F32(upload_dense(gpu, &[view], name)?),
         Tensor::Int8(_) => Table::Int8(upload_int8(gpu, &[view], block, name)?),
         Tensor::Q4(_) => Table::Q4(upload_q4_rows(gpu, &[view], name)?),
+        Tensor::Gguf(_) => return Err(unsupported("GPU 稠密快路径暂不支持原生 GGUF 分块表")),
     })
 }
 

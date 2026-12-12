@@ -69,7 +69,8 @@ pub struct GatedDeltaNet {
     in_proj_b: Linear,
     in_proj_a: Linear,
     conv1d: CausalDepthwiseConv1d,
-    a_log: Vec<f32>,
+    /// 预先算好的 `-exp(A_log)`（与 GGUF `ssm_a` 一致，避免每次前向重复求指数）。
+    neg_exp_a: Vec<f32>,
     dt_bias: Vec<f32>,
     norm: RmsNormGated,
     out_proj: Linear,
@@ -85,6 +86,35 @@ impl GatedDeltaNet {
         in_proj_a: Linear,
         conv1d: CausalDepthwiseConv1d,
         a_log: Vec<f32>,
+        dt_bias: Vec<f32>,
+        norm: RmsNormGated,
+        out_proj: Linear,
+    ) -> Result<Self, String> {
+        let neg_exp_a = a_log.into_iter().map(|v| -exp(v)).collect();
+        Self::from_neg_exp_a(
+            config,
+            in_proj_qkv,
+            in_proj_z,
+            in_proj_b,
+            in_proj_a,
+            conv1d,
+            neg_exp_a,
+            dt_bias,
+            norm,
+            out_proj,
+        )
+    }
+
+    /// 用已预计算的 `neg_exp_a = -exp(A_log)`（如 GGUF 的 `ssm_a`）构造层。
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_neg_exp_a(
+        config: DeltaNetConfig,
+        in_proj_qkv: Linear,
+        in_proj_z: Linear,
+        in_proj_b: Linear,
+        in_proj_a: Linear,
+        conv1d: CausalDepthwiseConv1d,
+        neg_exp_a: Vec<f32>,
         dt_bias: Vec<f32>,
         norm: RmsNormGated,
         out_proj: Linear,
@@ -116,7 +146,7 @@ impl GatedDeltaNet {
         if conv1d.channels() != conv_dim || conv1d.kernel_size() != config.conv_kernel_size {
             return Err("GatedDeltaNet conv1d 尺寸不符".into());
         }
-        if a_log.len() != config.num_v_heads || dt_bias.len() != config.num_v_heads {
+        if neg_exp_a.len() != config.num_v_heads || dt_bias.len() != config.num_v_heads {
             return Err("GatedDeltaNet A_log 或 dt_bias 长度不符".into());
         }
         if norm.width() != config.head_v_dim {
@@ -132,7 +162,7 @@ impl GatedDeltaNet {
             in_proj_b,
             in_proj_a,
             conv1d,
-            a_log,
+            neg_exp_a,
             dt_bias,
             norm,
             out_proj,
@@ -228,7 +258,6 @@ impl GatedDeltaNet {
         let conv_dim = key_dim * 2 + value_dim;
         let group = cfg.num_v_heads / cfg.num_k_heads;
         let q_scale = 1.0 / (dk as f32).sqrt();
-        let a_exp: Vec<f32> = self.a_log.iter().map(|&v| -exp(v)).collect();
 
         // 直接按头并行更新递推状态并将每步输出直接写进各头独立缓冲，省去中间分配与转置复制。
         let mut head_outputs = vec![0.0f32; cfg.num_v_heads * seq_len * dv];
@@ -239,7 +268,7 @@ impl GatedDeltaNet {
             seq_len * dk * dv,
             &|v_head, s_mat| {
                 let k_head = v_head / group;
-                let a_neg_exp = a_exp[v_head];
+                let a_neg_exp = self.neg_exp_a[v_head];
                 let dt_b = self.dt_bias[v_head];
                 let mut q_buf = vec![0.0f32; dk];
                 let mut k_buf = vec![0.0f32; dk];

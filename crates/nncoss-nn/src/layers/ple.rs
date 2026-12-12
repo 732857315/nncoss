@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+use nncoss_core::Gguf;
+
 use super::{
     Activation, CausalConvState, CausalDepthwiseConv1d, GroupedRmsNorm, Linear, LinearPrecision,
 };
@@ -199,6 +201,59 @@ impl NgramTable for WeightsNgramTable {
     }
 }
 
+/// 零常驻内存的 GGUF N-gram 查表：每步只从磁盘／分片 GGUF 读取当前命中的若干行（~1–4 KB），
+/// 支持 `IQ4_NL` / `Q4_0` / `Q8_0` / `F16` / `BF16` / `F32` 等全部 GGUF 编码及可选整体缩放因子。
+pub struct GgufNgramTable {
+    gguf: Arc<Gguf>,
+    tensor_name: String,
+    total_rows: usize,
+    dim: usize,
+    scale: f32,
+}
+
+impl GgufNgramTable {
+    pub fn open(gguf: Arc<Gguf>, tensor_name: &str, scale: f32) -> Result<Self, String> {
+        let info = gguf.tensor_info(tensor_name)?;
+        let [dim, total_rows] = info.dims[..] else {
+            return Err(format!(
+                "GGUF N-gram 表 {tensor_name} 的形状 {:?} 不是二维表",
+                info.dims
+            ));
+        };
+        if dim == 0 || total_rows == 0 {
+            return Err(format!("GGUF N-gram 表 {tensor_name} 维度不能为 0"));
+        }
+        Ok(Self {
+            gguf,
+            tensor_name: tensor_name.to_string(),
+            total_rows,
+            dim,
+            scale,
+        })
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+}
+
+impl NgramTable for GgufNgramTable {
+    fn row_dim(&self) -> usize {
+        self.dim
+    }
+
+    fn read_row(&self, row: usize) -> Result<Vec<f32>, String> {
+        let mut out = vec![0.0_f32; self.dim];
+        self.gguf.read_row_f32(&self.tensor_name, row, &mut out)?;
+        if self.scale != 1.0 {
+            for v in &mut out {
+                *v *= self.scale;
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// PLE 配置参数。
 #[derive(Debug, Clone, Copy)]
 pub struct PleConfig {
@@ -273,8 +328,61 @@ impl NgramPle {
         conv1d: CausalDepthwiseConv1d,
     ) -> Result<Self, String> {
         let ngram_heads = config.ngram_size.saturating_sub(1) * config.heads_per_ngram;
+        let mut head_vocab_sizes = Vec::with_capacity(ngram_heads);
+        let mut head_offsets = Vec::with_capacity(ngram_heads);
+        let mut total_vocab = 0usize;
+        for head_idx in 0..ngram_heads {
+            let global_head = config.ple_layer_index * ngram_heads + head_idx;
+            let size = find_nth_prime_after(config.ngram_vocab_size_base - 1, global_head + 1);
+            head_vocab_sizes.push(size);
+            head_offsets.push(total_vocab);
+            total_vocab += size;
+        }
+        let layer_multipliers = build_layer_multipliers(
+            config.vocab_size,
+            config.ngram_size,
+            config.ple_layer_index,
+            config.seed,
+        );
+        Self::with_hash_tables(
+            config,
+            layer_multipliers,
+            head_vocab_sizes,
+            head_offsets,
+            table,
+            key_proj,
+            value_proj,
+            norm_key,
+            norm_query,
+            norm_conv,
+            conv1d,
+        )
+    }
+
+    /// 使用显式哈希乘数与各头词表大小／偏移构造 PLE 层（直接承接 GGUF 元数据表）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_hash_tables(
+        config: PleConfig,
+        layer_multipliers: Vec<i64>,
+        head_vocab_sizes: Vec<usize>,
+        head_offsets: Vec<usize>,
+        table: Arc<dyn NgramTable>,
+        key_proj: Linear,
+        value_proj: Linear,
+        norm_key: GroupedRmsNorm,
+        norm_query: GroupedRmsNorm,
+        norm_conv: GroupedRmsNorm,
+        conv1d: CausalDepthwiseConv1d,
+    ) -> Result<Self, String> {
+        let ngram_heads = config.ngram_size.saturating_sub(1) * config.heads_per_ngram;
         if ngram_heads == 0 || config.ple_embed_dim % ngram_heads != 0 {
             return Err("NgramPle 的 ple_embed_dim 与 ngram 头数不匹配".into());
+        }
+        if layer_multipliers.len() != config.ngram_size
+            || head_vocab_sizes.len() != ngram_heads
+            || head_offsets.len() != ngram_heads
+        {
+            return Err("NgramPle 哈希表长度与配置不匹配".into());
         }
         let head_dim = config.ple_embed_dim / ngram_heads;
         if table.row_dim() != head_dim {
@@ -303,23 +411,6 @@ impl NgramPle {
         {
             return Err("NgramPle conv1d 尺寸或膨胀率不符".into());
         }
-
-        let mut head_vocab_sizes = Vec::with_capacity(ngram_heads);
-        let mut head_offsets = Vec::with_capacity(ngram_heads);
-        let mut total_vocab = 0usize;
-        for head_idx in 0..ngram_heads {
-            let global_head = config.ple_layer_index * ngram_heads + head_idx;
-            let size = find_nth_prime_after(config.ngram_vocab_size_base - 1, global_head + 1);
-            head_vocab_sizes.push(size);
-            head_offsets.push(total_vocab);
-            total_vocab += size;
-        }
-        let layer_multipliers = build_layer_multipliers(
-            config.vocab_size,
-            config.ngram_size,
-            config.ple_layer_index,
-            config.seed,
-        );
 
         Ok(Self {
             config,

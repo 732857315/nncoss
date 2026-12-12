@@ -1,22 +1,26 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
-use nncoss_llm::{Config, TensorLayout, tensor_layout};
+use nncoss_llm::export::{F32Layer, WritePrecision, write_model};
+use nncoss_llm::{Config, LAYER_COUNT_OFFSET, Model, TensorLayout, tensor_layout};
 use serde::{Deserialize, Serialize};
-
-/// 头部中层数字段的偏移，见 nncoss-llm 的模型格式说明。
-const LAYER_COUNT_OFFSET: usize = 28;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
     Mlp,
+    Gate,
     KvHead,
+    QHead,
     QNorm,
     KNorm,
     AttnNorm,
     FfnNorm,
     FinalNorm,
+    QBias,
+    KBias,
+    VBias,
     Token,
+    LmHead,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,17 +63,36 @@ fn write_f32(bytes: &mut [u8], offset: usize, value: f32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+fn read_bf16(bytes: &[u8], offset: usize) -> f32 {
+    let bits = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+    f32::from_bits(u32::from(bits) << 16)
+}
+
+/// IEEE 754 就近舍入到偶数（f32 → bf16）。
+fn f32_to_bf16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7fff + lsb);
+    (rounded >> 16) as u16
+}
+
+fn write_bf16(bytes: &mut [u8], offset: usize, value: f32) {
+    bytes[offset..offset + 2].copy_from_slice(&f32_to_bf16(value).to_le_bytes());
+}
+
+fn check_unique(indices: &[usize], label: &str) -> Result<(), String> {
+    let mut seen = HashSet::with_capacity(indices.len());
+    for &idx in indices {
+        if !seen.insert(idx) {
+            return Err(format!("{label} 中存在重复序号 {idx}"));
+        }
+    }
+    Ok(())
+}
+
 impl ModelFile {
     pub fn parse(bytes: Vec<u8>) -> Result<Self, String> {
         let (config, tensors) = tensor_layout(&bytes).map_err(|error| error.to_string())?;
-        if config.int8 {
-            // 编辑操作按 f32 或 Q4 的字节布局改写权重，INT8 布局尚未实现。
-            return Err("INT8 模型暂不支持编辑".to_string());
-        }
-        if config.bf16_embeddings {
-            // 同理，bf16 的嵌入与 LM Head 布局尚未实现。
-            return Err("bf16 嵌入的模型暂不支持编辑".to_string());
-        }
         let end = tensors
             .last()
             .map(|tensor| tensor.offset + tensor.byte_count)
@@ -133,6 +156,7 @@ impl ModelFile {
         rows: &[usize],
         factor: f32,
     ) -> Result<usize, String> {
+        check_unique(rows, tensor.kind)?;
         if let Some(row) = rows.iter().find(|&&row| row >= tensor.rows) {
             return Err(format!(
                 "{} 只有 {} 行，第 {row} 行越界",
@@ -142,18 +166,182 @@ impl ModelFile {
         if tensor.quantized && factor < 0.0 {
             return Err("Q4 矩阵的行缩放必须是非负数".to_string());
         }
-        let mut changed = 0;
-        for &row in rows {
-            if tensor.quantized {
-                let offset = tensor.offset + row * 4;
-                self.multiply(offset, factor);
-                changed += 1;
-            } else {
+        // 原子预检：先校验全部缩放结果有限，防止中途溢出留下半修改字节。
+        if tensor.quantized {
+            for &row in rows {
+                let value = read_f32(&self.bytes, tensor.offset + row * 4) * factor;
+                if !value.is_finite() {
+                    return Err(format!("{} 第 {row} 行缩放后溢出（非有限值）", tensor.kind));
+                }
+            }
+            for &row in rows {
+                self.multiply(tensor.offset + row * 4, factor);
+            }
+            return Ok(rows.len());
+        }
+        if tensor.int8 {
+            let block = self.config.int8_block;
+            let blocks = tensor.columns.div_ceil(block);
+            let scale_factor = factor.abs();
+            for &row in rows {
+                for b in 0..blocks {
+                    let offset = tensor.offset + (row * blocks + b) * 4;
+                    if !(read_f32(&self.bytes, offset) * scale_factor).is_finite() {
+                        return Err(format!("{} 第 {row} 行第 {b} 块缩放后溢出", tensor.kind));
+                    }
+                }
+            }
+            let codes_base = tensor.offset + tensor.rows * blocks * 4;
+            let row_stride = blocks * block;
+            let mut changed = 0;
+            for &row in rows {
+                for b in 0..blocks {
+                    let offset = tensor.offset + (row * blocks + b) * 4;
+                    self.multiply(offset, scale_factor);
+                    changed += 1;
+                }
+                let code_start = codes_base + row * row_stride;
+                let code_slice = &mut self.bytes[code_start..code_start + row_stride];
+                if factor == 0.0 {
+                    code_slice.fill(0);
+                } else if factor < 0.0 {
+                    // INT8 码严格落在 [-127, 127]，取反无溢出，且保持还原系数非负。
+                    for byte in code_slice.iter_mut() {
+                        *byte = (-(*byte as i8)) as u8;
+                    }
+                }
+            }
+            return Ok(changed);
+        }
+        if tensor.bf16 {
+            for &row in rows {
                 for column in 0..tensor.columns {
-                    let offset = tensor.offset + (row * tensor.columns + column) * 4;
-                    self.multiply(offset, factor);
+                    let offset = tensor.offset + (row * tensor.columns + column) * 2;
+                    let scaled = read_bf16(&self.bytes, offset) * factor;
+                    if !scaled.is_finite()
+                        || !f32::from_bits(u32::from(f32_to_bf16(scaled)) << 16).is_finite()
+                    {
+                        return Err(format!("{} 第 {row} 行 bf16 缩放后溢出", tensor.kind));
+                    }
+                }
+            }
+            let mut changed = 0;
+            for &row in rows {
+                for column in 0..tensor.columns {
+                    let offset = tensor.offset + (row * tensor.columns + column) * 2;
+                    let scaled = read_bf16(&self.bytes, offset) * factor;
+                    write_bf16(&mut self.bytes, offset, scaled);
                 }
                 changed += tensor.columns;
+            }
+            return Ok(changed);
+        }
+        // f32 行主序。
+        for &row in rows {
+            for column in 0..tensor.columns {
+                let offset = tensor.offset + (row * tensor.columns + column) * 4;
+                if !(read_f32(&self.bytes, offset) * factor).is_finite() {
+                    return Err(format!("{} 第 {row} 行缩放后溢出（非有限值）", tensor.kind));
+                }
+            }
+        }
+        let mut changed = 0;
+        for &row in rows {
+            for column in 0..tensor.columns {
+                let offset = tensor.offset + (row * tensor.columns + column) * 4;
+                self.multiply(offset, factor);
+            }
+            changed += tensor.columns;
+        }
+        Ok(changed)
+    }
+
+    /// 按列区间缩放矩阵（供 `Target::QHead` 改写 `o_proj` 的指定 Q 头输入列）。
+    /// 支持 f32 以及块边界对齐的 INT8 矩阵（`head_dim` 为 32/64 整数倍时精确无损）。
+    fn scale_column_ranges(
+        &mut self,
+        tensor: &TensorLayout,
+        ranges: &[(usize, usize)],
+        factor: f32,
+    ) -> Result<usize, String> {
+        if tensor.quantized {
+            return Err(format!(
+                "{} 是按行量化的 Q4 矩阵，不支持按列区间缩放（仅支持 f32 与块对齐的 INT8）",
+                tensor.kind
+            ));
+        }
+        for &(start, end) in ranges {
+            if end > tensor.columns || start >= end {
+                return Err(format!(
+                    "{} 列区间 [{start}, {end}) 越界（共 {} 列）",
+                    tensor.kind, tensor.columns
+                ));
+            }
+        }
+        if tensor.int8 {
+            let block = self.config.int8_block;
+            let blocks = tensor.columns.div_ceil(block);
+            for &(start, end) in ranges {
+                if start % block != 0 || end % block != 0 {
+                    return Err(format!(
+                        "{} 列区间 [{start}, {end}) 未按 INT8 块长 {block} 对齐",
+                        tensor.kind
+                    ));
+                }
+            }
+            let scale_factor = factor.abs();
+            for row in 0..tensor.rows {
+                for &(start, end) in ranges {
+                    for b in (start / block)..(end / block) {
+                        let offset = tensor.offset + (row * blocks + b) * 4;
+                        if !(read_f32(&self.bytes, offset) * scale_factor).is_finite() {
+                            return Err(format!("{} 第 {row} 行第 {b} 块缩放后溢出", tensor.kind));
+                        }
+                    }
+                }
+            }
+            let codes_base = tensor.offset + tensor.rows * blocks * 4;
+            let row_stride = blocks * block;
+            let mut changed = 0;
+            for row in 0..tensor.rows {
+                for &(start, end) in ranges {
+                    for b in (start / block)..(end / block) {
+                        let offset = tensor.offset + (row * blocks + b) * 4;
+                        self.multiply(offset, scale_factor);
+                        changed += 1;
+                    }
+                    let code_start = codes_base + row * row_stride + start;
+                    let code_slice = &mut self.bytes[code_start..code_start + (end - start)];
+                    if factor == 0.0 {
+                        code_slice.fill(0);
+                    } else if factor < 0.0 {
+                        for byte in code_slice.iter_mut() {
+                            *byte = (-(*byte as i8)) as u8;
+                        }
+                    }
+                }
+            }
+            return Ok(changed);
+        }
+        // f32。
+        for row in 0..tensor.rows {
+            for &(start, end) in ranges {
+                for col in start..end {
+                    let offset = tensor.offset + (row * tensor.columns + col) * 4;
+                    if !(read_f32(&self.bytes, offset) * factor).is_finite() {
+                        return Err(format!("{} 第 {row} 行第 {col} 列缩放后溢出", tensor.kind));
+                    }
+                }
+            }
+        }
+        let mut changed = 0;
+        for row in 0..tensor.rows {
+            for &(start, end) in ranges {
+                for col in start..end {
+                    let offset = tensor.offset + (row * tensor.columns + col) * 4;
+                    self.multiply(offset, factor);
+                    changed += 1;
+                }
             }
         }
         Ok(changed)
@@ -165,12 +353,19 @@ impl ModelFile {
         indices: &[usize],
         factor: f32,
     ) -> Result<usize, String> {
+        check_unique(indices, tensor.kind)?;
         let length = tensor.rows * tensor.columns;
         if let Some(index) = indices.iter().find(|&&index| index >= length) {
             return Err(format!(
                 "{} 只有 {length} 个元素，第 {index} 个越界",
                 tensor.kind
             ));
+        }
+        for &index in indices {
+            let offset = tensor.offset + index * 4;
+            if !(read_f32(&self.bytes, offset) * factor).is_finite() {
+                return Err(format!("{} 第 {index} 个元素缩放后溢出", tensor.kind));
+            }
         }
         for &index in indices {
             let offset = tensor.offset + index * 4;
@@ -185,6 +380,7 @@ impl ModelFile {
         if layers.is_empty() {
             return Err("没有指定要删除的层".to_string());
         }
+        check_unique(layers, "layers")?;
         if let Some(layer) = layers.iter().find(|&&layer| layer >= count) {
             return Err(format!("模型只有 {count} 层，第 {layer} 层越界"));
         }
@@ -213,11 +409,12 @@ impl ModelFile {
         Ok(values)
     }
 
-    /// 把指定层子层的输出投影整体置零，返回被置零的行数（Q4）或数值个数（f32）。
+    /// 把指定层子层的输出投影整体置零，返回被置零的行／块／数值个数。
     fn drop_sublayers(&mut self, part: Sublayer, layers: &[usize]) -> Result<usize, String> {
         if layers.is_empty() {
             return Err("没有指定层".to_string());
         }
+        check_unique(layers, "layers")?;
         let kind = match part {
             Sublayer::Attention => "o_proj",
             Sublayer::Mlp => "down_proj",
@@ -262,10 +459,15 @@ impl ModelFile {
                 let tensor = self.find("up_proj", Some(layered(layer)?))?;
                 self.scale_rows(&tensor, &all(tensor.rows), factor)
             }
+            Target::Gate => {
+                let tensor = self.find("gate_proj", Some(layered(layer)?))?;
+                self.scale_rows(&tensor, &all(tensor.rows), factor)
+            }
             Target::KvHead => {
                 let tensor = self.find("v_proj", Some(layered(layer)?))?;
                 let width = self.config.head_dim;
                 let heads = all(self.config.kv_head_count);
+                check_unique(&heads, "kv_head")?;
                 if let Some(head) = heads
                     .iter()
                     .find(|&&head| head >= self.config.kv_head_count)
@@ -281,16 +483,51 @@ impl ModelFile {
                     .collect();
                 self.scale_rows(&tensor, &rows, factor)
             }
+            Target::QHead => {
+                let tensor = self.find("o_proj", Some(layered(layer)?))?;
+                let width = self.config.head_dim;
+                let heads = all(self.config.head_count);
+                check_unique(&heads, "q_head")?;
+                if let Some(head) = heads.iter().find(|&&head| head >= self.config.head_count) {
+                    return Err(format!(
+                        "模型只有 {} 个 Q 头，第 {head} 个越界",
+                        self.config.head_count
+                    ));
+                }
+                let ranges: Vec<(usize, usize)> = heads
+                    .iter()
+                    .map(|head| (head * width, (head + 1) * width))
+                    .collect();
+                self.scale_column_ranges(&tensor, &ranges, factor)
+            }
             Target::Token => {
                 let tensor = self.find("embed_tokens", None)?;
                 self.scale_rows(&tensor, &all(tensor.rows), factor)
             }
-            Target::QNorm | Target::KNorm | Target::AttnNorm | Target::FfnNorm => {
+            Target::LmHead => {
+                if self.config.tied_embeddings {
+                    return Err(
+                        "该模型共享 embed_tokens 与 lm_head；请改用 target=\"token\"".to_string(),
+                    );
+                }
+                let tensor = self.find("lm_head", None)?;
+                self.scale_rows(&tensor, &all(tensor.rows), factor)
+            }
+            Target::QNorm
+            | Target::KNorm
+            | Target::AttnNorm
+            | Target::FfnNorm
+            | Target::QBias
+            | Target::KBias
+            | Target::VBias => {
                 let kind = match target {
                     Target::QNorm => "q_norm",
                     Target::KNorm => "k_norm",
                     Target::AttnNorm => "input_layernorm",
-                    _ => "post_attention_layernorm",
+                    Target::FfnNorm => "post_attention_layernorm",
+                    Target::QBias => "q_bias",
+                    Target::KBias => "k_bias",
+                    _ => "v_bias",
                 };
                 let tensor = self.find(kind, Some(layered(layer)?))?;
                 self.scale_elements(&tensor, &all(tensor.rows * tensor.columns), factor)
@@ -301,6 +538,254 @@ impl ModelFile {
             }
         }
     }
+}
+
+/// 单个张量的差异统计（`nncoss-edit diff`）。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TensorDiff {
+    pub layer: Option<usize>,
+    pub kind: String,
+    pub total: usize,
+    pub changed: usize,
+    pub max_abs: f32,
+    pub l2: f64,
+}
+
+fn check_compatible_architecture(a: &Config, b: &Config) -> Result<(), String> {
+    if a.vocab_size != b.vocab_size
+        || a.hidden_size != b.hidden_size
+        || a.intermediate_size != b.intermediate_size
+        || a.layer_count != b.layer_count
+        || a.head_count != b.head_count
+        || a.kv_head_count != b.kv_head_count
+        || a.head_dim != b.head_dim
+        || a.tied_embeddings != b.tied_embeddings
+        || a.qkv_bias != b.qkv_bias
+        || a.qk_norm != b.qk_norm
+    {
+        return Err("两个模型的结构尺寸或可选层配置不一致，无法对比或合并".to_string());
+    }
+    Ok(())
+}
+
+fn diff_slice(layer: Option<usize>, kind: &str, a: &[f32], b: &[f32]) -> TensorDiff {
+    let mut changed = 0usize;
+    let mut max_abs = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    for (&va, &vb) in a.iter().zip(b) {
+        let d = (va - vb).abs();
+        if d > 0.0 {
+            changed += 1;
+            max_abs = max_abs.max(d);
+            sum_sq += f64::from(d) * f64::from(d);
+        }
+    }
+    TensorDiff {
+        layer,
+        kind: kind.to_string(),
+        total: a.len(),
+        changed,
+        max_abs,
+        l2: sum_sq.sqrt(),
+    }
+}
+
+/// 逐张量对比两个同结构模型（自动统一还原 f32／Q4／INT8／bf16 权重）。
+pub fn diff_models(a: &ModelFile, b: &ModelFile) -> Result<Vec<TensorDiff>, String> {
+    check_compatible_architecture(a.config(), b.config())?;
+    let ma = Model::from_bytes(a.bytes()).map_err(|error| error.to_string())?;
+    let mb = Model::from_bytes(b.bytes()).map_err(|error| error.to_string())?;
+    let mut diffs = Vec::new();
+    diffs.push(diff_slice(
+        None,
+        "embed_tokens",
+        &ma.embedding().to_f32(),
+        &mb.embedding().to_f32(),
+    ));
+    for idx in 0..a.config().layer_count {
+        let (la, lb) = (ma.layer(idx), mb.layer(idx));
+        diffs.push(diff_slice(
+            Some(idx),
+            "input_layernorm",
+            la.attn_norm,
+            lb.attn_norm,
+        ));
+        diffs.push(diff_slice(
+            Some(idx),
+            "q_proj",
+            &la.q.to_f32(),
+            &lb.q.to_f32(),
+        ));
+        diffs.push(diff_slice(
+            Some(idx),
+            "k_proj",
+            &la.k.to_f32(),
+            &lb.k.to_f32(),
+        ));
+        diffs.push(diff_slice(
+            Some(idx),
+            "v_proj",
+            &la.v.to_f32(),
+            &lb.v.to_f32(),
+        ));
+        if let (Some(qa), Some(qb)) = (la.q_bias, lb.q_bias) {
+            diffs.push(diff_slice(Some(idx), "q_bias", qa, qb));
+        }
+        if let (Some(ka), Some(kb)) = (la.k_bias, lb.k_bias) {
+            diffs.push(diff_slice(Some(idx), "k_bias", ka, kb));
+        }
+        if let (Some(va), Some(vb)) = (la.v_bias, lb.v_bias) {
+            diffs.push(diff_slice(Some(idx), "v_bias", va, vb));
+        }
+        if let (Some(qa), Some(qb)) = (la.q_norm, lb.q_norm) {
+            diffs.push(diff_slice(Some(idx), "q_norm", qa, qb));
+        }
+        if let (Some(ka), Some(kb)) = (la.k_norm, lb.k_norm) {
+            diffs.push(diff_slice(Some(idx), "k_norm", ka, kb));
+        }
+        diffs.push(diff_slice(
+            Some(idx),
+            "o_proj",
+            &la.o.to_f32(),
+            &lb.o.to_f32(),
+        ));
+        diffs.push(diff_slice(
+            Some(idx),
+            "post_attention_layernorm",
+            la.ffn_norm,
+            lb.ffn_norm,
+        ));
+        diffs.push(diff_slice(
+            Some(idx),
+            "gate_proj",
+            &la.gate.to_f32(),
+            &lb.gate.to_f32(),
+        ));
+        diffs.push(diff_slice(
+            Some(idx),
+            "up_proj",
+            &la.up.to_f32(),
+            &lb.up.to_f32(),
+        ));
+        diffs.push(diff_slice(
+            Some(idx),
+            "down_proj",
+            &la.down.to_f32(),
+            &lb.down.to_f32(),
+        ));
+    }
+    diffs.push(diff_slice(None, "norm", ma.final_norm(), mb.final_norm()));
+    if !a.config().tied_embeddings {
+        diffs.push(diff_slice(
+            None,
+            "lm_head",
+            &ma.lm_head().to_f32(),
+            &mb.lm_head().to_f32(),
+        ));
+    }
+    Ok(diffs)
+}
+
+fn blend(a: &[f32], b: &[f32], alpha: f32) -> Vec<f32> {
+    let keep = 1.0 - alpha;
+    a.iter()
+        .zip(b)
+        .map(|(&va, &vb)| keep * va + alpha * vb)
+        .collect()
+}
+
+struct OwnedLayer {
+    attn_norm: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    q_bias: Option<Vec<f32>>,
+    k_bias: Option<Vec<f32>>,
+    v_bias: Option<Vec<f32>>,
+    q_norm: Option<Vec<f32>>,
+    k_norm: Option<Vec<f32>>,
+    o: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    down: Vec<f32>,
+}
+
+/// 线性合并两个同结构模型：`(1 - alpha) · A + alpha · B`，写出指定精度（f32 或 INT8）的解码器字节。
+pub fn merge_models(
+    a: &ModelFile,
+    b: &ModelFile,
+    alpha: f32,
+    precision: WritePrecision,
+) -> Result<Vec<u8>, String> {
+    if !alpha.is_finite() {
+        return Err("alpha 必须是有限数".to_string());
+    }
+    check_compatible_architecture(a.config(), b.config())?;
+    let ma = Model::from_bytes(a.bytes()).map_err(|error| error.to_string())?;
+    let mb = Model::from_bytes(b.bytes()).map_err(|error| error.to_string())?;
+    let embedding = blend(&ma.embedding().to_f32(), &mb.embedding().to_f32(), alpha);
+    let owned_layers: Vec<OwnedLayer> = (0..a.config().layer_count)
+        .map(|idx| {
+            let (la, lb) = (ma.layer(idx), mb.layer(idx));
+            OwnedLayer {
+                attn_norm: blend(la.attn_norm, lb.attn_norm, alpha),
+                q: blend(&la.q.to_f32(), &lb.q.to_f32(), alpha),
+                k: blend(&la.k.to_f32(), &lb.k.to_f32(), alpha),
+                v: blend(&la.v.to_f32(), &lb.v.to_f32(), alpha),
+                q_bias: la.q_bias.zip(lb.q_bias).map(|(x, y)| blend(x, y, alpha)),
+                k_bias: la.k_bias.zip(lb.k_bias).map(|(x, y)| blend(x, y, alpha)),
+                v_bias: la.v_bias.zip(lb.v_bias).map(|(x, y)| blend(x, y, alpha)),
+                q_norm: la.q_norm.zip(lb.q_norm).map(|(x, y)| blend(x, y, alpha)),
+                k_norm: la.k_norm.zip(lb.k_norm).map(|(x, y)| blend(x, y, alpha)),
+                o: blend(&la.o.to_f32(), &lb.o.to_f32(), alpha),
+                ffn_norm: blend(la.ffn_norm, lb.ffn_norm, alpha),
+                gate: blend(&la.gate.to_f32(), &lb.gate.to_f32(), alpha),
+                up: blend(&la.up.to_f32(), &lb.up.to_f32(), alpha),
+                down: blend(&la.down.to_f32(), &lb.down.to_f32(), alpha),
+            }
+        })
+        .collect();
+    let final_norm = blend(ma.final_norm(), mb.final_norm(), alpha);
+    let lm_head = (!a.config().tied_embeddings)
+        .then(|| blend(&ma.lm_head().to_f32(), &mb.lm_head().to_f32(), alpha));
+    let mut config = a.config().clone();
+    config.quantized = false;
+    config.int8 = false;
+    config.int8_block = 0;
+    config.int8_embeddings = false;
+    config.bf16_embeddings = false;
+    let layers: Vec<F32Layer<'_>> = owned_layers
+        .iter()
+        .map(|layer| F32Layer {
+            attn_norm: &layer.attn_norm,
+            q: &layer.q,
+            k: &layer.k,
+            v: &layer.v,
+            q_bias: layer.q_bias.as_deref(),
+            k_bias: layer.k_bias.as_deref(),
+            v_bias: layer.v_bias.as_deref(),
+            q_norm: layer.q_norm.as_deref(),
+            k_norm: layer.k_norm.as_deref(),
+            o: &layer.o,
+            ffn_norm: &layer.ffn_norm,
+            gate: &layer.gate,
+            up: &layer.up,
+            down: &layer.down,
+        })
+        .collect();
+    let mut bytes = Vec::new();
+    write_model(
+        &config,
+        &embedding,
+        &layers,
+        &final_norm,
+        lm_head.as_deref(),
+        precision,
+        &mut bytes,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -591,5 +1076,207 @@ mod tests {
         };
         assert!(file.apply(&negative).is_err());
         Model::from_bytes(file.bytes()).unwrap();
+    }
+
+    #[test]
+    fn int8_and_bf16_models_support_row_column_and_sublayer_edits() {
+        use nncoss_llm::RopeMode;
+        use nncoss_llm::synthetic::SyntheticSpec;
+
+        let spec = SyntheticSpec {
+            vocab: 32,
+            hidden: 128,
+            intermediate: 256,
+            layers: 2,
+            heads: 2,
+            kv_heads: 2,
+            head_dim: 64,
+            max_context: 64,
+            tied: false,
+            qkv_bias: false,
+            qk_norm: true,
+            rope_mode: RopeMode::HalfSplit,
+            rope_theta: 10_000.0,
+            seed: 0x3d17,
+        };
+        let f32_bytes = spec.bytes();
+        for block in [32usize, 64] {
+            // 构造含 INT8（块 32 或 64）投影与 bf16 嵌入／LM Head 的模型字节。
+            let mut header = f32_bytes[..64].to_vec();
+            let mut flags =
+                u32::from_le_bytes(header[FLAGS_OFFSET..FLAGS_OFFSET + 4].try_into().unwrap())
+                    | 32
+                    | 256;
+            if block == 32 {
+                flags |= 64;
+            }
+            header[FLAGS_OFFSET..FLAGS_OFFSET + 4].copy_from_slice(&flags.to_le_bytes());
+            let (_, tensors) = tensor_layout(&header).unwrap();
+            let last = tensors.last().unwrap();
+            let mut raw = header;
+            raw.resize(last.offset + last.byte_count, 0);
+            for tensor in &tensors {
+                if tensor.int8 {
+                    let blocks = tensor.columns.div_ceil(block);
+                    let codes_base = tensor.offset + tensor.rows * blocks * 4;
+                    let row_stride = blocks * block;
+                    for row in 0..tensor.rows {
+                        for b in 0..blocks {
+                            let scale = 0.01 * ((row + b + 1) as f32);
+                            write_f32(&mut raw, tensor.offset + (row * blocks + b) * 4, scale);
+                        }
+                        for col in 0..tensor.columns {
+                            let code = (((row * 7 + col * 3) % 200) as i32 - 100) as i8;
+                            raw[codes_base + row * row_stride + col] = code as u8;
+                        }
+                    }
+                } else if tensor.bf16 {
+                    for idx in 0..tensor.rows * tensor.columns {
+                        let value = 0.05 * ((idx % 17) as f32 - 8.0);
+                        write_bf16(&mut raw, tensor.offset + idx * 2, value);
+                    }
+                } else {
+                    for idx in 0..tensor.rows * tensor.columns {
+                        write_f32(&mut raw, tensor.offset + idx * 4, 1.0);
+                    }
+                }
+            }
+            let mut file = ModelFile::parse(raw.clone()).unwrap();
+            let before = Model::from_bytes(&raw).unwrap();
+            let up_before = before.layer(0).up.to_f32();
+            let o_before = before.layer(0).o.to_f32();
+            let emb_before = before.embedding().to_f32();
+
+            // INT8 负因子缩放 up_proj 第 2 行（精确取反码，保持还原系数非负）。
+            file.apply(&Edit::Scale {
+                target: Target::Mlp,
+                layer: Some(0),
+                index: vec![2],
+                factor: -0.5,
+            })
+            .unwrap();
+            // INT8 块对齐按列缩放 o_proj 的第 1 个 Q 头。
+            file.apply(&Edit::Scale {
+                target: Target::QHead,
+                layer: Some(0),
+                index: vec![1],
+                factor: -2.0,
+            })
+            .unwrap();
+            // BF16 嵌入表按行缩放。
+            file.apply(&Edit::Scale {
+                target: Target::Token,
+                layer: None,
+                index: vec![3],
+                factor: 0.5,
+            })
+            .unwrap();
+
+            let after = Model::from_bytes(file.bytes()).unwrap();
+            let up_after = after.layer(0).up.to_f32();
+            for col in 0..spec.hidden {
+                let old = up_before[2 * spec.hidden + col];
+                let new = up_after[2 * spec.hidden + col];
+                assert!(
+                    (new - old * -0.5).abs() <= 1e-5,
+                    "block={block}: {old} -> {new}"
+                );
+                assert_eq!(up_after[col], up_before[col]);
+            }
+            let o_after = after.layer(0).o.to_f32();
+            for row in 0..spec.hidden {
+                for col in 0..spec.head_dim {
+                    assert_eq!(
+                        o_after[row * spec.hidden + col],
+                        o_before[row * spec.hidden + col]
+                    );
+                }
+                for col in spec.head_dim..spec.hidden {
+                    let old = o_before[row * spec.hidden + col];
+                    let new = o_after[row * spec.hidden + col];
+                    assert!(
+                        (new - old * -2.0).abs() <= 1e-4,
+                        "block={block}: {old} -> {new}"
+                    );
+                }
+            }
+            let emb_after = after.embedding().to_f32();
+            for col in 0..spec.hidden {
+                let old = emb_before[3 * spec.hidden + col];
+                let new = emb_after[3 * spec.hidden + col];
+                assert!((new - old * 0.5).abs() <= old.abs() * 0.01 + 1e-5);
+            }
+
+            // INT8 删子层与删整层均能保持有效模型。
+            file.apply(&Edit::DropSublayer {
+                part: Sublayer::Mlp,
+                layers: vec![1],
+            })
+            .unwrap();
+            let dropped_sub = Model::from_bytes(file.bytes()).unwrap();
+            assert!(dropped_sub.layer(1).down.to_f32().iter().all(|&v| v == 0.0));
+            file.apply(&Edit::DropLayers { layers: vec![1] }).unwrap();
+            assert_eq!(file.config().layer_count, 1);
+            Model::from_bytes(file.bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn duplicate_indices_and_overflow_are_rejected_atomically() {
+        let mut file = ModelFile::parse(FIXTURE.to_vec()).unwrap();
+        // 先把 norm 放大，再乘 f32::MAX 必定触发溢出回滚。
+        file.apply(&Edit::Scale {
+            target: Target::FinalNorm,
+            layer: None,
+            index: vec![],
+            factor: 1e20,
+        })
+        .unwrap();
+        let original = file.bytes().to_vec();
+        assert!(
+            file.apply(&Edit::Scale {
+                target: Target::Mlp,
+                layer: Some(0),
+                index: vec![1, 1],
+                factor: 0.5,
+            })
+            .is_err()
+        );
+        assert!(
+            file.apply(&Edit::Scale {
+                target: Target::FinalNorm,
+                layer: None,
+                index: vec![],
+                factor: f32::MAX,
+            })
+            .is_err()
+        );
+        assert_eq!(file.bytes(), original.as_slice());
+    }
+
+    #[test]
+    fn diff_and_merge_work_across_models() {
+        let a = ModelFile::parse(FIXTURE.to_vec()).unwrap();
+        let mut b = ModelFile::parse(FIXTURE.to_vec()).unwrap();
+        b.apply(&Edit::Scale {
+            target: Target::FinalNorm,
+            layer: None,
+            index: vec![],
+            factor: 3.0,
+        })
+        .unwrap();
+        let diffs = diff_models(&a, &b).unwrap();
+        let norm_diff = diffs.iter().find(|d| d.kind == "norm").unwrap();
+        assert_eq!(norm_diff.changed, norm_diff.total);
+        assert!(norm_diff.max_abs > 0.0);
+        let unchanged = diffs.iter().find(|d| d.kind == "q_proj").unwrap();
+        assert_eq!(unchanged.changed, 0);
+
+        let merged_bytes = merge_models(&a, &b, 0.5, WritePrecision::F32).unwrap();
+        let merged = Model::from_bytes(&merged_bytes).unwrap();
+        let orig = Model::from_bytes(a.bytes()).unwrap();
+        for (&m, &o) in merged.final_norm().iter().zip(orig.final_norm()) {
+            assert!((m - o * 2.0).abs() < 1e-6);
+        }
     }
 }

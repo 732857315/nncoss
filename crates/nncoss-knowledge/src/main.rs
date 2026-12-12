@@ -5,23 +5,28 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nncoss_knowledge::{
-    Agent, AgentConfig, KnowledgeBase, opening_prompt, prefetch_prompt, probe_transcript,
+    Agent, AgentConfig, KnowledgeBase, opening_prompt, prefetch_prompt, probe_transcript_on,
     reference_prompt,
 };
-use nncoss_llm::{KvPrecision, Model};
+use nncoss_llm::KvPrecision;
+use nncoss_nn::{Decoder, Device, DeviceKind, DeviceOptions, GpuPrecision, GpuPreference};
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
 const USAGE: &str = "用法：
   nncoss-know ingest --store <目录> --input <段落.jsonl>
-  nncoss-know search --store <目录> --query <问题> [--limit N]
+  nncoss-know search --store <目录> --query <问题> [--source <来源>] [--limit N]
   nncoss-know ask    --store <目录> --model <模型> --question <问题> [选项]
   nncoss-know batch  --store <目录> --model <模型> --input <题目.jsonl> --output <结果.jsonl> [选项]
   nncoss-know prompt (--question <问题> | --input <题目.jsonl> --output <提示.jsonl>) [--prefetch|--reference --store <目录>] [选项]
-  nncoss-know probe  --model <模型> --input <batch 结果.jsonl> --output <把握.jsonl> [--kv …]
+  nncoss-know probe  --model <模型> --input <batch 结果.jsonl> --output <把握.jsonl> [--device cpu|gpu] [--kv …]
                      对每条作答记录追问最终选项，输出 A–D 的概率（单选题；记录须以作答回复结束，即 --no-learn）
 
 选项：
+  --device <cpu|gpu>     在哪里计算，默认 cpu；--gpu 等同 --device gpu
+  --approximate          GPU 允许近似浮点舍入（硬件不支持逐位精确时使用）
+  --gpu-preference <d|i> GPU 偏好：discrete（独立显卡，默认）或 integrated（集成显卡）
+  --source <子串>        search 时只保留来源包含该子串的段落（如 化学、物理）
   --think                启用思考模式
   --no-tools             不提供任何工具（模型不能自己检索或记笔记）
   --browse               提供 browse 工具，允许模型打开网页
@@ -52,8 +57,10 @@ struct Options {
     output: Option<PathBuf>,
     model: Option<PathBuf>,
     query: Option<String>,
+    source: Option<String>,
     limit: usize,
     temperature: Option<f32>,
+    device: DeviceOptions,
     config: AgentConfig,
 }
 
@@ -103,6 +110,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--output" => options.output = Some(value(&mut args, &arg)?.into()),
             "--model" => options.model = Some(value(&mut args, &arg)?.into()),
             "--query" | "--question" => options.query = Some(value(&mut args, &arg)?),
+            "--source" => options.source = Some(value(&mut args, &arg)?),
+            "--device" => options.device.kind = DeviceKind::parse(&value(&mut args, &arg)?)?,
+            "--gpu" => options.device.kind = DeviceKind::Gpu,
+            "--approximate" => options.device.precision = GpuPrecision::Approximate,
+            "--gpu-preference" => {
+                options.device.preference = GpuPreference::parse(&value(&mut args, &arg)?)?
+            }
             "--limit" => options.limit = number(value(&mut args, &arg)?, &arg)?,
             "--think" => options.config.thinking = true,
             "--no-tools" => options.config.tools = false,
@@ -176,11 +190,17 @@ fn required<T: Clone>(value: &Option<T>, name: &str) -> Result<T, String> {
         .ok_or_else(|| format!("缺少 {name}\n\n{USAGE}"))
 }
 
-/// 对话模型的模型包（`.nncoss`）中的解码器与分词器。
-fn engine(options: &Options) -> Result<(Arc<Model>, Tokenizer), String> {
+/// 对话模型的模型包（`.nncoss`）中的解码器、设备与分词器。
+fn engine(options: &Options) -> Result<(Arc<Decoder>, Device, Tokenizer), String> {
+    let device = Device::open_with(&options.device)?;
     let source = nncoss_nn::Source::open(&required(&options.model, "--model")?)?;
     let (model, tokenizer) = nncoss_nn::llm::load(&source, None)?;
-    Ok((Arc::new(model), tokenizer))
+    let decoder = if device.is_gpu() {
+        Decoder::into_gpu_only(model, &device)?
+    } else {
+        Decoder::from(model)
+    };
+    Ok((Arc::new(decoder), device, tokenizer))
 }
 
 #[derive(Serialize)]
@@ -255,7 +275,7 @@ struct ProbeRecord<'a> {
 }
 
 fn probes(options: &Options) -> Result<(), String> {
-    let (model, tokenizer) = engine(options)?;
+    let (decoder, device, tokenizer) = engine(options)?;
     let input = required(&options.input, "--input")?;
     let output = required(&options.output, "--output")?;
     let reader = BufReader::new(
@@ -271,8 +291,9 @@ fn probes(options: &Options) -> Result<(), String> {
         }
         let answered: Answered = serde_json::from_str(&line)
             .map_err(|error| format!("第 {} 行格式错误: {error}", number + 1))?;
-        let probabilities = probe_transcript(
-            model.clone(),
+        let probabilities = probe_transcript_on(
+            &decoder,
+            &device,
             &tokenizer,
             options.config.kv,
             &answered.transcript,
@@ -311,7 +332,11 @@ fn run(options: Options) -> Result<(), String> {
             );
         }
         "search" => {
-            for hit in base.search(&required(&options.query, "--query")?, options.limit) {
+            for hit in base.search_filtered(
+                &required(&options.query, "--query")?,
+                options.limit,
+                options.source.as_deref(),
+            ) {
                 println!(
                     "{:.3}\t{}\t{}\t{}",
                     hit.score,
@@ -322,10 +347,16 @@ fn run(options: Options) -> Result<(), String> {
             }
         }
         "ask" => {
-            let (model, tokenizer) = engine(&options)?;
+            let (decoder, device, tokenizer) = engine(&options)?;
             let question = required(&options.query, "--question")?;
-            let answer =
-                Agent::new(model, &tokenizer, &mut base, options.config.clone()).ask(&question)?;
+            let answer = Agent::on_device(
+                decoder,
+                device,
+                &tokenizer,
+                &mut base,
+                options.config.clone(),
+            )
+            .ask(&question)?;
             println!("{}", answer.reply);
             if let Some(confidence) = answer.confidence {
                 eprintln!(
@@ -343,7 +374,7 @@ fn run(options: Options) -> Result<(), String> {
             );
         }
         "batch" => {
-            let (model, tokenizer) = engine(&options)?;
+            let (decoder, device, tokenizer) = engine(&options)?;
             let input = required(&options.input, "--input")?;
             let output = required(&options.output, "--output")?;
             let reader = BufReader::new(
@@ -366,8 +397,14 @@ fn run(options: Options) -> Result<(), String> {
                 if question.reference_query.is_some() {
                     config.reference_query = question.reference_query.clone();
                 }
-                let answer = Agent::new(model.clone(), &tokenizer, &mut base, config)
-                    .ask(&question.question)?;
+                let answer = Agent::on_device(
+                    decoder.clone(),
+                    device.clone(),
+                    &tokenizer,
+                    &mut base,
+                    config,
+                )
+                .ask(&question.question)?;
                 let record = Record {
                     id: &question.id,
                     reply: &answer.reply,

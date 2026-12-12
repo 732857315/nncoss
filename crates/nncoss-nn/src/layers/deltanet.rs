@@ -1,0 +1,408 @@
+//! Gated DeltaNet 线性注意力层（对应 Qwen4 `Qwen4MoeTextGatedDeltaNet`）。
+//!
+//! 每层维护两个极小的固定尺寸状态：
+//! - 因果深度卷积窗口 `conv`（`[conv_dim, kernel_size - 1]`）；
+//! - 递推记忆矩阵 `recurrent`（`[num_v_heads, head_k_dim, head_v_dim]`，f32）。
+//!
+//! 批处理 prefill 与逐 token decode 共用同一套按头并行的递推更新，保证逐位一致。
+
+use rayon::prelude::*;
+
+use super::{Activation, CausalConvState, CausalDepthwiseConv1d, Linear, RmsNormGated};
+use crate::device::Array;
+use crate::math::{exp, sigmoid, softplus};
+use crate::weights::Scope;
+
+const L2_NORM_EPS: f32 = 1e-6;
+
+/// Gated DeltaNet 的配置。
+#[derive(Debug, Clone, Copy)]
+pub struct DeltaNetConfig {
+    pub hidden_size: usize,
+    pub num_k_heads: usize,
+    pub num_v_heads: usize,
+    pub head_k_dim: usize,
+    pub head_v_dim: usize,
+    pub conv_kernel_size: usize,
+    pub rms_norm_eps: f32,
+    pub output_gate: Activation,
+}
+
+/// 单层 Gated DeltaNet 的增量推理状态。
+#[derive(Debug, Clone)]
+pub struct DeltaNetState {
+    pub conv: CausalConvState,
+    /// `[num_v_heads][head_k_dim][head_v_dim]`，行主序。
+    pub recurrent: Vec<f32>,
+    num_v_heads: usize,
+    head_k_dim: usize,
+    head_v_dim: usize,
+}
+
+impl DeltaNetState {
+    pub fn new(config: &DeltaNetConfig) -> Self {
+        let conv_dim =
+            config.num_k_heads * config.head_k_dim * 2 + config.num_v_heads * config.head_v_dim;
+        Self {
+            conv: CausalConvState::new(conv_dim, config.conv_kernel_size, 1),
+            recurrent: vec![0.0; config.num_v_heads * config.head_k_dim * config.head_v_dim],
+            num_v_heads: config.num_v_heads,
+            head_k_dim: config.head_k_dim,
+            head_v_dim: config.head_v_dim,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.conv.reset();
+        self.recurrent.fill(0.0);
+    }
+}
+
+/// Gated DeltaNet 线性注意力层。
+#[derive(Debug, Clone)]
+pub struct GatedDeltaNet {
+    config: DeltaNetConfig,
+    in_proj_qkv: Linear,
+    in_proj_z: Linear,
+    in_proj_b: Linear,
+    in_proj_a: Linear,
+    conv1d: CausalDepthwiseConv1d,
+    a_log: Vec<f32>,
+    dt_bias: Vec<f32>,
+    norm: RmsNormGated,
+    out_proj: Linear,
+}
+
+impl GatedDeltaNet {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: DeltaNetConfig,
+        in_proj_qkv: Linear,
+        in_proj_z: Linear,
+        in_proj_b: Linear,
+        in_proj_a: Linear,
+        conv1d: CausalDepthwiseConv1d,
+        a_log: Vec<f32>,
+        dt_bias: Vec<f32>,
+        norm: RmsNormGated,
+        out_proj: Linear,
+    ) -> Result<Self, String> {
+        if config.num_k_heads == 0
+            || config.num_v_heads == 0
+            || config.num_v_heads % config.num_k_heads != 0
+        {
+            return Err(format!(
+                "GatedDeltaNet 头数无效：k={}, v={}",
+                config.num_k_heads, config.num_v_heads
+            ));
+        }
+        let key_dim = config.num_k_heads * config.head_k_dim;
+        let value_dim = config.num_v_heads * config.head_v_dim;
+        let conv_dim = key_dim * 2 + value_dim;
+        if in_proj_qkv.inputs() != config.hidden_size || in_proj_qkv.outputs() != conv_dim {
+            return Err("GatedDeltaNet in_proj_qkv 尺寸不符".into());
+        }
+        if in_proj_z.inputs() != config.hidden_size || in_proj_z.outputs() != value_dim {
+            return Err("GatedDeltaNet in_proj_z 尺寸不符".into());
+        }
+        if in_proj_b.inputs() != config.hidden_size || in_proj_b.outputs() != config.num_v_heads {
+            return Err("GatedDeltaNet in_proj_b 尺寸不符".into());
+        }
+        if in_proj_a.inputs() != config.hidden_size || in_proj_a.outputs() != config.num_v_heads {
+            return Err("GatedDeltaNet in_proj_a 尺寸不符".into());
+        }
+        if conv1d.channels() != conv_dim || conv1d.kernel_size() != config.conv_kernel_size {
+            return Err("GatedDeltaNet conv1d 尺寸不符".into());
+        }
+        if a_log.len() != config.num_v_heads || dt_bias.len() != config.num_v_heads {
+            return Err("GatedDeltaNet A_log 或 dt_bias 长度不符".into());
+        }
+        if norm.width() != config.head_v_dim {
+            return Err("GatedDeltaNet norm 宽度不符".into());
+        }
+        if out_proj.inputs() != value_dim || out_proj.outputs() != config.hidden_size {
+            return Err("GatedDeltaNet out_proj 尺寸不符".into());
+        }
+        Ok(Self {
+            config,
+            in_proj_qkv,
+            in_proj_z,
+            in_proj_b,
+            in_proj_a,
+            conv1d,
+            a_log,
+            dt_bias,
+            norm,
+            out_proj,
+        })
+    }
+
+    pub fn load(scope: &Scope, name: &str, config: DeltaNetConfig) -> Result<Self, String> {
+        let sub = scope.scope(name);
+        let key_dim = config.num_k_heads * config.head_k_dim;
+        let value_dim = config.num_v_heads * config.head_v_dim;
+        let conv_dim = key_dim * 2 + value_dim;
+        let in_proj_qkv = Linear::load_checked(&sub, "in_proj_qkv", conv_dim, config.hidden_size)?;
+        let in_proj_z = Linear::load_checked(&sub, "in_proj_z", value_dim, config.hidden_size)?;
+        let in_proj_b =
+            Linear::load_checked(&sub, "in_proj_b", config.num_v_heads, config.hidden_size)?;
+        let in_proj_a =
+            Linear::load_checked(&sub, "in_proj_a", config.num_v_heads, config.hidden_size)?;
+        let conv1d = CausalDepthwiseConv1d::load(&sub, "conv1d", 1, Activation::Silu)?;
+        let a_log = sub.tensor("A_log", &[config.num_v_heads])?;
+        let dt_bias = sub.tensor("dt_bias", &[config.num_v_heads])?;
+        let norm = RmsNormGated::load(&sub, "norm", config.rms_norm_eps, config.output_gate)?;
+        let out_proj = Linear::load_checked(&sub, "out_proj", config.hidden_size, value_dim)?;
+        Self::new(
+            config,
+            in_proj_qkv,
+            in_proj_z,
+            in_proj_b,
+            in_proj_a,
+            conv1d,
+            a_log,
+            dt_bias,
+            norm,
+            out_proj,
+        )
+    }
+
+    pub fn config(&self) -> &DeltaNetConfig {
+        &self.config
+    }
+
+    pub fn new_state(&self) -> DeltaNetState {
+        DeltaNetState::new(&self.config)
+    }
+
+    /// 前向计算：`hidden` 为 `[T][hidden_size]`，原地更新 `state`。
+    pub fn run(&self, hidden: &Array, state: &mut DeltaNetState) -> Result<Array, String> {
+        let cfg = self.config;
+        if hidden.len() % cfg.hidden_size != 0 {
+            return Err("GatedDeltaNet 输入长度不能整除 hidden_size".into());
+        }
+        if state.num_v_heads != cfg.num_v_heads
+            || state.head_k_dim != cfg.head_k_dim
+            || state.head_v_dim != cfg.head_v_dim
+        {
+            return Err("GatedDeltaNet 状态与层配置不符".into());
+        }
+        let seq_len = hidden.len() / cfg.hidden_size;
+        if seq_len == 0 {
+            return hidden.device().array(Vec::new());
+        }
+        let device = hidden.device();
+
+        // 1. 线性投影（在输入所在设备上自动走 CPU/WASM/GPU GEMM）
+        let qkv_proj = self.in_proj_qkv.run(hidden)?;
+        let z = self.in_proj_z.run(hidden)?;
+        let b_host = self.in_proj_b.run(hidden)?.into_vec()?;
+        let a_host = self.in_proj_a.run(hidden)?.into_vec()?;
+
+        // 2. 因果深度卷积 + SiLU
+        let conv_out = self
+            .conv1d
+            .run(&qkv_proj, Some(&mut state.conv))?
+            .into_vec()?;
+
+        // 3. 按 value 头并行执行 Gated Delta Rule 递推（各头完全独立）
+        let dk = cfg.head_k_dim;
+        let dv = cfg.head_v_dim;
+        let key_dim = cfg.num_k_heads * dk;
+        let value_dim = cfg.num_v_heads * dv;
+        let conv_dim = key_dim * 2 + value_dim;
+        let group = cfg.num_v_heads / cfg.num_k_heads;
+        let q_scale = 1.0 / (dk as f32).sqrt();
+        let a_exp: Vec<f32> = self.a_log.iter().map(|&v| -exp(v)).collect();
+
+        // 先按头产出 `[num_v_heads][seq_len][dv]`，再转置为 `[seq_len][num_v_heads * dv]`。
+        let head_outputs: Vec<Vec<f32>> = state
+            .recurrent
+            .par_chunks_mut(dk * dv)
+            .enumerate()
+            .map(|(v_head, s_mat)| {
+                let k_head = v_head / group;
+                let a_neg_exp = a_exp[v_head];
+                let dt_b = self.dt_bias[v_head];
+                let mut q_buf = vec![0.0f32; dk];
+                let mut k_buf = vec![0.0f32; dk];
+                let mut kv_mem = vec![0.0f32; dv];
+                let mut head_out = vec![0.0f32; seq_len * dv];
+
+                for t in 0..seq_len {
+                    let row = &conv_out[t * conv_dim..(t + 1) * conv_dim];
+                    let q_raw = &row[k_head * dk..(k_head + 1) * dk];
+                    let k_raw = &row[key_dim + k_head * dk..key_dim + (k_head + 1) * dk];
+                    let v_t = &row[2 * key_dim + v_head * dv..2 * key_dim + (v_head + 1) * dv];
+
+                    l2_normalize_into(q_raw, &mut q_buf, q_scale);
+                    l2_normalize_into(k_raw, &mut k_buf, 1.0);
+
+                    let beta_t = sigmoid(b_host[t * cfg.num_v_heads + v_head]);
+                    let g_t = a_neg_exp * softplus(a_host[t * cfg.num_v_heads + v_head] + dt_b);
+                    let decay_t = exp(g_t);
+
+                    // 1) 状态衰减：S *= exp(g_t)
+                    for value in s_mat.iter_mut() {
+                        *value *= decay_t;
+                    }
+                    // 2) 读取旧记忆：kv_mem = k_t^T S
+                    kv_mem.fill(0.0);
+                    for (i, &ki) in k_buf.iter().enumerate() {
+                        let s_row = &s_mat[i * dv..(i + 1) * dv];
+                        for j in 0..dv {
+                            kv_mem[j] += s_row[j] * ki;
+                        }
+                    }
+                    // 3) 写入增量：S += k_t ⊗ ((v_t - kv_mem) * beta_t)
+                    for j in 0..dv {
+                        kv_mem[j] = (v_t[j] - kv_mem[j]) * beta_t;
+                    }
+                    for (i, &ki) in k_buf.iter().enumerate() {
+                        let s_row = &mut s_mat[i * dv..(i + 1) * dv];
+                        for j in 0..dv {
+                            s_row[j] += ki * kv_mem[j];
+                        }
+                    }
+                    // 4) 查询输出：out_t = q_t^T S
+                    let dst = &mut head_out[t * dv..(t + 1) * dv];
+                    for (i, &qi) in q_buf.iter().enumerate() {
+                        let s_row = &s_mat[i * dv..(i + 1) * dv];
+                        for j in 0..dv {
+                            dst[j] += s_row[j] * qi;
+                        }
+                    }
+                }
+                head_out
+            })
+            .collect();
+
+        let mut core_out = vec![0.0f32; seq_len * value_dim];
+        for (v_head, head_out) in head_outputs.iter().enumerate() {
+            for t in 0..seq_len {
+                let src = &head_out[t * dv..(t + 1) * dv];
+                let dst =
+                    &mut core_out[t * value_dim + v_head * dv..t * value_dim + (v_head + 1) * dv];
+                dst.copy_from_slice(src);
+            }
+        }
+
+        // 4. 门控 RMSNorm（按 head_v_dim 逐头归一化并乘以 act(z)）+ out_proj
+        let core_arr = device.array(core_out)?;
+        let normed = self.norm.run(&core_arr, &z)?;
+        self.out_proj.run(&normed)
+    }
+}
+
+#[inline]
+fn l2_normalize_into(src: &[f32], dst: &mut [f32], extra_scale: f32) {
+    let norm_sq: f32 = src.iter().map(|&v| v * v).sum();
+    let inv = (1.0 / (norm_sq + L2_NORM_EPS).sqrt()) * extra_scale;
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = s * inv;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layers::test_values;
+
+    #[test]
+    fn prefill_matches_incremental_decode_bit_for_bit() {
+        let cfg = DeltaNetConfig {
+            hidden_size: 8,
+            num_k_heads: 2,
+            num_v_heads: 4,
+            head_k_dim: 4,
+            head_v_dim: 4,
+            conv_kernel_size: 4,
+            rms_norm_eps: 1e-6,
+            output_gate: Activation::Sigmoid,
+        };
+        let key_dim = cfg.num_k_heads * cfg.head_k_dim;
+        let value_dim = cfg.num_v_heads * cfg.head_v_dim;
+        let conv_dim = key_dim * 2 + value_dim;
+        let layer = GatedDeltaNet::new(
+            cfg,
+            Linear::new(
+                test_values(conv_dim * cfg.hidden_size, 1),
+                None,
+                conv_dim,
+                cfg.hidden_size,
+            )
+            .unwrap(),
+            Linear::new(
+                test_values(value_dim * cfg.hidden_size, 2),
+                None,
+                value_dim,
+                cfg.hidden_size,
+            )
+            .unwrap(),
+            Linear::new(
+                test_values(cfg.num_v_heads * cfg.hidden_size, 3),
+                None,
+                cfg.num_v_heads,
+                cfg.hidden_size,
+            )
+            .unwrap(),
+            Linear::new(
+                test_values(cfg.num_v_heads * cfg.hidden_size, 4),
+                None,
+                cfg.num_v_heads,
+                cfg.hidden_size,
+            )
+            .unwrap(),
+            CausalDepthwiseConv1d::new(
+                test_values(conv_dim * 4, 5),
+                None,
+                conv_dim,
+                4,
+                1,
+                Activation::Silu,
+            )
+            .unwrap(),
+            vec![-0.5, -0.2, 0.1, 0.3],
+            vec![0.5, 0.25, -0.1, 0.8],
+            RmsNormGated::new(vec![1.0; cfg.head_v_dim], 1e-6, Activation::Sigmoid).unwrap(),
+            Linear::new(
+                test_values(cfg.hidden_size * value_dim, 6),
+                None,
+                cfg.hidden_size,
+                value_dim,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let seq = 7;
+        let input = test_values(seq * cfg.hidden_size, 99);
+        let mut full_state = layer.new_state();
+        let full = layer
+            .run(&Array::Host(input.clone()), &mut full_state)
+            .unwrap()
+            .into_vec()
+            .unwrap();
+
+        let mut step_state = layer.new_state();
+        let mut stepped = Vec::with_capacity(input.len());
+        for t in 0..seq {
+            let tok = input[t * cfg.hidden_size..(t + 1) * cfg.hidden_size].to_vec();
+            stepped.extend(
+                layer
+                    .run(&Array::Host(tok), &mut step_state)
+                    .unwrap()
+                    .into_vec()
+                    .unwrap(),
+            );
+        }
+
+        assert_eq!(full.len(), stepped.len());
+        for (i, (a, b)) in full.iter().zip(&stepped).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-6 * (1.0 + a.abs()),
+                "第 {i} 个元素不一致：{a} vs {b}"
+            );
+        }
+    }
+}

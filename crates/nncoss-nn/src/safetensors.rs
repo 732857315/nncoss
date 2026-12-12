@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::storage::{FileStorage, Storage};
+use nncoss_core::math::f16_to_f32;
 
 /// 头部 JSON 的长度上限：真实文件只有几十 KB，防止损坏的文件申请过大内存。
 const MAX_HEADER: u64 = 64 << 20;
@@ -224,23 +225,6 @@ impl SafeTensors {
         }
         Ok(values)
     }
-}
-
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits >> 15) as u32) << 31;
-    let exponent = ((bits >> 10) & 0x1f) as u32;
-    let mantissa = (bits & 0x3ff) as u32;
-    let value = match exponent {
-        0 if mantissa == 0 => sign,
-        0 => {
-            // 非规格化数：值为 mantissa · 2^-24。
-            let magnitude = mantissa as f32 * (1.0 / 16_777_216.0);
-            return if sign != 0 { -magnitude } else { magnitude };
-        }
-        0x1f => sign | 0x7f80_0000 | (mantissa << 13),
-        _ => sign | ((exponent + 112) << 23) | (mantissa << 13),
-    };
-    f32::from_bits(value)
 }
 
 #[cfg(test)]

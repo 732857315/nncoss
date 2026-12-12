@@ -876,7 +876,19 @@ pub(crate) fn kept_channels(width: usize, drop: f32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::q4::test_support::{encode, pseudo_random};
+    use crate::q4::encode;
+
+    fn pseudo_random(count: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed | 1;
+        (0..count)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 40) as f32 / (1_u32 << 23) as f32 - 1.0
+            })
+            .collect()
+    }
     use crate::q4::{Weight, linear};
 
     fn matrix(rows: usize, columns: usize, seed: u64) -> Q4Matrix {

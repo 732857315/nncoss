@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use crate::cache::{KvCache, KvLayer, KvPrecision};
+use crate::KvPrecision;
+use crate::Sampler;
+use crate::cache::{KvCache, KvLayer};
 use crate::model::Model;
 use crate::ops::{
     AttentionShape, add_assign, apply_rope_table, attention, hadamard_heads, rms_norm_heads,
@@ -8,7 +10,6 @@ use crate::ops::{
 };
 use crate::pool::{SharedPtr, parallel_units};
 use crate::q4::{Activation, Linear, linear_into, linear_many};
-use crate::sampler::Sampler;
 use crate::sparse::{ColumnMatrix, InputSparsity, SparseInput, kept_channels};
 use crate::{Error, Result, SamplingConfig};
 
@@ -1097,7 +1098,7 @@ mod tests {
     #[test]
     fn zeroed_sublayers_are_skipped_bit_for_bit() {
         use crate::model::LayerWeights;
-        use crate::q4::test_support::encode;
+        use crate::q4::encode;
         use crate::q4::{Q4Matrix, Weight};
 
         fn zero(weight: &mut Weight, rows: usize, columns: usize) {
@@ -1114,7 +1115,7 @@ mod tests {
                 Weight::Q8(matrix) => {
                     let block = matrix.block();
                     let zeros = vec![0.0; rows * columns];
-                    let bytes = crate::q8::test_support::encode(&zeros, rows, columns, block);
+                    let bytes = crate::q8::encode(&zeros, rows, columns, block);
                     Weight::Q8(crate::q8::Q8Matrix::new(rows, columns, block, bytes).unwrap())
                 }
                 Weight::BF16(values) => Weight::BF16(vec![crate::math::Bf16(0); values.len()]),
@@ -1319,11 +1320,11 @@ mod tests {
         ] {
             let model = Arc::new(model);
             let run = |serial: bool| {
-                crate::pool::FORCE_SERIAL.with(|flag| flag.set(serial));
+                crate::pool::set_force_serial(serial);
                 let mut session = Session::new(model.clone(), 0).unwrap();
                 session.prefill(&tokens).unwrap();
                 session.decode(tokens[0]).unwrap();
-                crate::pool::FORCE_SERIAL.with(|flag| flag.set(false));
+                crate::pool::set_force_serial(false);
                 session
                     .last_logits()
                     .unwrap()

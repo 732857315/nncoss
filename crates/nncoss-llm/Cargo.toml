@@ -8,6 +8,9 @@ publish = false
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[dependencies]
+nncoss-core = { path = "../nncoss-core" }
+
 [features]
 # 测试用的合成模型（nncoss_llm::synthetic），供其他 crate 与 CPU 推理对拍。
 synthetic = []

@@ -15,17 +15,17 @@ const MIN_PEAK: f32 = 1.0e-30;
 #[cfg(target_arch = "x86_64")]
 const PREFETCH_BYTES: usize = 4096;
 
-pub(crate) const fn supported_block(block: usize) -> bool {
+pub const fn supported_block(block: usize) -> bool {
     block == 32 || block == 64
 }
 
-pub(crate) const fn blocks(columns: usize, block: usize) -> usize {
+pub const fn blocks(columns: usize, block: usize) -> usize {
     columns.div_ceil(block)
 }
 
 /// 字节布局：先是 rows × blocks 个 f32 还原系数（小端），再是 rows × blocks × block 个 int8 码；
 /// 每行补齐到整块，补齐部分为零。
-pub(crate) fn matrix_bytes(rows: usize, columns: usize, block: usize) -> Option<usize> {
+pub fn matrix_bytes(rows: usize, columns: usize, block: usize) -> Option<usize> {
     blocks(columns, block)
         .checked_mul(SCALE_BYTES + block)?
         .checked_mul(rows)
@@ -37,7 +37,7 @@ const PANEL_ROWS: usize = 8;
 const STEP: usize = 4;
 
 #[derive(Debug, Clone)]
-pub(crate) struct Q8Matrix {
+pub struct Q8Matrix {
     pub rows: usize,
     pub columns: usize,
     block: usize,
@@ -118,12 +118,12 @@ impl Q8Matrix {
         })
     }
 
-    pub(crate) fn block(&self) -> usize {
+    pub fn block(&self) -> usize {
         self.block
     }
 
     /// 还原成文件中的行主序布局：rows × width 个码与 rows × blocks 个还原系数。
-    pub(crate) fn row_major(&self) -> (Vec<i8>, Vec<f32>) {
+    pub fn row_major(&self) -> (Vec<i8>, Vec<f32>) {
         let mut codes = vec![0_i8; self.rows * self.width];
         let mut descales = vec![0.0_f32; self.rows * self.blocks];
         for row in 0..self.rows {
@@ -138,7 +138,7 @@ impl Q8Matrix {
         (codes, descales)
     }
 
-    pub(crate) fn descale(&self, row: usize, block: usize) -> f32 {
+    pub fn descale(&self, row: usize, block: usize) -> f32 {
         self.descales[((row / PANEL_ROWS) * self.blocks + block) * PANEL_ROWS + row % PANEL_ROWS]
     }
 
@@ -150,7 +150,7 @@ impl Q8Matrix {
     }
 
     /// 每一块都是还原系数为零或码全为零时，整个矩阵的还原值都是零。
-    pub(crate) fn is_zero(&self) -> bool {
+    pub fn is_zero(&self) -> bool {
         let per_block = self.block / STEP;
         (0..self.rows).all(|row| {
             (0..self.blocks).all(|index| {
@@ -169,7 +169,9 @@ impl Q8Matrix {
         }
     }
 
-    pub(crate) unsafe fn compute_rows(
+    /// # Safety
+    /// 调用者须保证 `output` 可安全写入 `activations.len() * stride` 中对应 `rows` 的不重叠位置。
+    pub unsafe fn compute_rows(
         &self,
         activations: &[Activation],
         rows: Range<usize>,
@@ -205,12 +207,7 @@ impl Q8Matrix {
     /// 标量参考：每块的整数点积是精确的（|点积| ≤ 64 × 127 × 127 < 2^24，转成 f32 也精确），
     /// 再按块的顺序累加 `点积 × (权重系数 × 激活系数)`。AVX2 内核对每一行做同样的运算，
     /// 与分组和 token 分块无关，所以两条路径逐位相同。
-    pub(crate) fn row_scalar(
-        &self,
-        activation: &Activation8,
-        row: usize,
-        bias: Option<&[f32]>,
-    ) -> f32 {
+    pub fn row_scalar(&self, activation: &Activation8, row: usize, bias: Option<&[f32]>) -> f32 {
         let per_block = self.block / STEP;
         let mut total = 0.0_f32;
         for index in 0..self.blocks {
@@ -492,7 +489,7 @@ fn finish_row(sum: f32, bias: Option<&[f32]>, row: usize) -> f32 {
 
 /// 一个 token 的 INT8 激活：按块长分块，码按原顺序存放在 32 字节对齐的分段中，补齐部分为零。
 #[derive(Debug, Default)]
-pub(crate) struct Activation8 {
+pub struct Activation8 {
     block: usize,
     chunks: Vec<Chunk>,
     /// 每个码的绝对值（码在 ±127 内，不会溢出）。AVX2 内核直接拿它做 vpmaddubsw 的无符号操作数，
@@ -713,14 +710,9 @@ impl Activation8 {
     }
 }
 
-#[cfg(any(test, feature = "synthetic"))]
-pub(crate) mod test_support {
-    pub(crate) use super::encode;
-}
-
 /// 量化成文件中的字节布局（见 [`matrix_bytes`]）。与 ncnn 的 minmax 分块量化和 llama.cpp 的
 /// Q8_0 相同：每块 absmax / 127 为还原系数，码四舍五入并限制在 ±127。
-pub(crate) fn encode(values: &[f32], rows: usize, columns: usize, block: usize) -> Vec<u8> {
+pub fn encode(values: &[f32], rows: usize, columns: usize, block: usize) -> Vec<u8> {
     let blocks = blocks(columns, block);
     let mut descales = Vec::with_capacity(rows * blocks * SCALE_BYTES);
     let mut codes = vec![0_u8; rows * blocks * block];
@@ -748,7 +740,6 @@ pub(crate) fn encode(values: &[f32], rows: usize, columns: usize, block: usize) 
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::encode;
     use super::*;
     use crate::q4::test_support::pseudo_random;
     use crate::q4::{Linear, Weight, linear, linear_many};
@@ -811,7 +802,7 @@ mod tests {
                 let input = pseudo_random(columns, 99);
                 let bias = pseudo_random(rows, 5);
                 let restored = Weight::Q8(matrix.clone()).into_f32();
-                let expected = crate::ops::linear(&restored, rows, columns, &input, Some(&bias));
+                let expected = crate::linear::linear(&restored, rows, columns, &input, Some(&bias));
                 let actual = linear(&Weight::Q8(matrix), rows, columns, &input, Some(&bias));
                 for (actual, expected) in actual.iter().zip(&expected) {
                     assert!(

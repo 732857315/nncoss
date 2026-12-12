@@ -5,7 +5,7 @@ use crate::pool::{SharedPtr, parallel_for};
 use crate::q8::{Activation8, Q8Matrix};
 use crate::{Error, Result};
 
-pub(crate) const GROUP_SIZE: usize = 32;
+pub const GROUP_SIZE: usize = 32;
 const NIBBLE_BYTES: usize = GROUP_SIZE / 2;
 const SCALE_BYTES: usize = 4;
 const LANES: usize = 8;
@@ -17,7 +17,7 @@ const PARALLEL_WEIGHTS: usize = 65_536;
 const MAX_JOBS: usize = 3;
 
 #[derive(Debug, Clone)]
-pub(crate) enum Weight {
+pub enum Weight {
     F32(Vec<f32>),
     Q4(Q4Matrix),
     Q8(Q8Matrix),
@@ -33,7 +33,7 @@ impl Default for Weight {
 
 impl Weight {
     /// 全部权重为零。Q4 只需检查每行的 scale：scale 为零时整行还原值都是零。
-    pub(crate) fn is_zero(&self) -> bool {
+    pub fn is_zero(&self) -> bool {
         match self {
             Self::F32(values) => values.iter().all(|value| *value == 0.0),
             Self::Q4(matrix) => (0..matrix.rows).all(|row| matrix.row_scale(row) == 0.0),
@@ -87,19 +87,35 @@ impl Weight {
         }
     }
 
-    #[cfg(test)]
     pub fn row(&self, row: usize, columns: usize) -> Vec<f32> {
         let mut output = vec![0.0; columns];
         self.row_into(row, &mut output);
         output
     }
+
+    /// 便捷量化：把行主序 f32 矩阵量化为 Q8（块长 32 或 64）。
+    pub fn quantize_q8(values: &[f32], rows: usize, columns: usize, block: usize) -> Result<Self> {
+        let bytes = crate::q8::encode(values, rows, columns, block);
+        Ok(Self::Q8(Q8Matrix::new(rows, columns, block, bytes)?))
+    }
+
+    /// 便捷量化：把行主序 f32 矩阵量化为 Q4（每 32 列一组）。
+    pub fn quantize_q4(values: &[f32], rows: usize, columns: usize) -> Result<Self> {
+        let bytes = encode(values, rows, columns);
+        Ok(Self::Q4(Q4Matrix::new(rows, columns, bytes)?))
+    }
+
+    /// 便捷转换：把行主序 f32 矩阵无损缩减为 BF16（带宽减半）。
+    pub fn from_f32_as_bf16(values: &[f32]) -> Self {
+        Self::BF16(values.iter().copied().map(Bf16::from_f32).collect())
+    }
 }
 
-pub(crate) const fn groups(columns: usize) -> usize {
+pub const fn groups(columns: usize) -> usize {
     columns.div_ceil(GROUP_SIZE)
 }
 
-pub(crate) fn matrix_bytes(rows: usize, columns: usize) -> Option<usize> {
+pub fn matrix_bytes(rows: usize, columns: usize) -> Option<usize> {
     groups(columns)
         .checked_mul(1 + NIBBLE_BYTES)?
         .checked_add(SCALE_BYTES)?
@@ -108,7 +124,7 @@ pub(crate) fn matrix_bytes(rows: usize, columns: usize) -> Option<usize> {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Q4Matrix {
+pub struct Q4Matrix {
     pub rows: usize,
     pub columns: usize,
     groups: usize,
@@ -136,7 +152,7 @@ impl Q4Matrix {
         Ok(matrix)
     }
 
-    pub(crate) fn row_scale(&self, row: usize) -> f32 {
+    pub fn row_scale(&self, row: usize) -> f32 {
         let offset = row * SCALE_BYTES;
         f32::from_le_bytes(
             self.bytes[offset..offset + SCALE_BYTES]
@@ -155,11 +171,11 @@ impl Q4Matrix {
         &self.bytes[start..start + self.rows * self.groups * NIBBLE_BYTES]
     }
 
-    pub(crate) fn row_codes(&self, row: usize) -> &[u8] {
+    pub fn row_codes(&self, row: usize) -> &[u8] {
         &self.codes()[row * self.groups..(row + 1) * self.groups]
     }
 
-    pub(crate) fn row_nibbles(&self, row: usize) -> &[u8] {
+    pub fn row_nibbles(&self, row: usize) -> &[u8] {
         let width = self.groups * NIBBLE_BYTES;
         &self.nibbles()[row * width..(row + 1) * width]
     }
@@ -591,12 +607,12 @@ fn finish_row(scale: f32, sum: f32, bias: Option<&[f32]>, row: usize) -> f32 {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Activation {
+pub struct Activation {
     codes: Vec<CodeBlock>,
     offsets: Vec<OffsetBlock>,
     scales: Vec<f32>,
     /// INT8 权重使用的 64 元素分块激活，只在有 INT8 矩阵时量化。
-    pub(crate) int8: Activation8,
+    pub int8: Activation8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -806,7 +822,7 @@ fn group_inverse(peak: f32, invalid: u32) -> Option<f32> {
     }
 }
 
-pub(crate) struct Linear<'a> {
+pub struct Linear<'a> {
     pub weight: &'a Weight,
     pub bias: Option<&'a [f32]>,
     pub output: &'a mut [f32],
@@ -821,7 +837,7 @@ struct Plan<'a> {
     first_task: usize,
 }
 
-pub(crate) fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [Linear<'_>]) {
+pub fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [Linear<'_>]) {
     assert!(jobs.len() <= MAX_JOBS);
     let tokens = activations.len();
     assert!(tokens > 0 && inputs.len() % tokens == 0);
@@ -901,7 +917,7 @@ pub(crate) fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: 
         let output = unsafe { plan.output.get().add(start) };
         match plan.weight {
             Weight::F32(values) => unsafe {
-                crate::ops::linear_rows(
+                crate::linear::linear_rows(
                     values,
                     columns,
                     inputs,
@@ -918,7 +934,7 @@ pub(crate) fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: 
                 matrix.compute_rows(activations, start..end, plan.bias, output, plan.rows)
             },
             Weight::BF16(values) => unsafe {
-                crate::ops::linear_rows_bf16(
+                crate::linear::linear_rows_bf16(
                     values,
                     columns,
                     inputs,
@@ -939,7 +955,7 @@ pub(crate) fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: 
     }
 }
 
-pub(crate) fn linear_into(weight: &Weight, input: &[f32], output: &mut [f32]) {
+pub fn linear_into(weight: &Weight, input: &[f32], output: &mut [f32]) {
     linear_many(
         input,
         &mut [Activation::default()],
@@ -951,19 +967,24 @@ pub(crate) fn linear_into(weight: &Weight, input: &[f32], output: &mut [f32]) {
     );
 }
 
-#[cfg(test)]
-pub(crate) fn linear(
+/// 通用多 token / 单 token 量化线性变换：`input` 为 `[tokens][columns]`，返回 `[tokens][rows]`。
+pub fn linear(
     weight: &Weight,
     rows: usize,
     columns: usize,
     input: &[f32],
     bias: Option<&[f32]>,
 ) -> Vec<f32> {
-    debug_assert_eq!(input.len(), columns);
-    let mut output = vec![0.0; rows];
+    if input.is_empty() || rows == 0 {
+        return Vec::new();
+    }
+    assert_eq!(input.len() % columns, 0);
+    let tokens = input.len() / columns;
+    let mut output = vec![0.0; tokens * rows];
+    let mut activations: Vec<Activation> = (0..tokens).map(|_| Activation::default()).collect();
     linear_many(
         input,
-        &mut [Activation::default()],
+        &mut activations,
         &mut [Linear {
             weight,
             bias,
@@ -973,68 +994,65 @@ pub(crate) fn linear(
     output
 }
 
-#[cfg(any(test, feature = "synthetic"))]
-pub(crate) mod test_support {
-    use super::*;
-
-    /// 把行主序的 f32 编码成 Q4（每 32 列一组，奇数组的组码取负，覆盖负的组码）。
-    pub(crate) fn encode(values: &[f32], rows: usize, columns: usize) -> Vec<u8> {
-        let groups = groups(columns);
-        let mut scales = Vec::new();
-        let mut codes = Vec::new();
-        let mut nibbles = Vec::new();
-        for row in 0..rows {
-            let row_values = &values[row * columns..(row + 1) * columns];
-            let steps: Vec<f32> = (0..groups)
-                .map(|group| {
-                    let end = ((group + 1) * GROUP_SIZE).min(columns);
-                    row_values[group * GROUP_SIZE..end]
-                        .iter()
-                        .fold(0.0_f32, |peak, value| peak.max(value.abs()))
-                        / 7.0
-                })
-                .collect();
-            let scale = steps.iter().copied().fold(0.0_f32, f32::max) / 127.0;
-            scales.extend_from_slice(&scale.to_le_bytes());
-            for (group, step) in steps.iter().enumerate() {
-                let magnitude = if *step > 0.0 {
-                    (step / scale).ceil().clamp(1.0, 127.0) as i8
+/// 把行主序的 f32 编码成 Q4（每 32 列一组，奇数组的组码取负，覆盖负的组码）。
+pub fn encode(values: &[f32], rows: usize, columns: usize) -> Vec<u8> {
+    let groups = groups(columns);
+    let mut scales = Vec::new();
+    let mut codes = Vec::new();
+    let mut nibbles = Vec::new();
+    for row in 0..rows {
+        let row_values = &values[row * columns..(row + 1) * columns];
+        let steps: Vec<f32> = (0..groups)
+            .map(|group| {
+                let end = ((group + 1) * GROUP_SIZE).min(columns);
+                row_values[group * GROUP_SIZE..end]
+                    .iter()
+                    .fold(0.0_f32, |peak, value| peak.max(value.abs()))
+                    / 7.0
+            })
+            .collect();
+        let scale = steps.iter().copied().fold(0.0_f32, f32::max) / 127.0;
+        scales.extend_from_slice(&scale.to_le_bytes());
+        for (group, step) in steps.iter().enumerate() {
+            let magnitude = if *step > 0.0 {
+                (step / scale).ceil().clamp(1.0, 127.0) as i8
+            } else {
+                0
+            };
+            let code = if group % 2 == 1 {
+                -magnitude
+            } else {
+                magnitude
+            };
+            codes.push(code as u8);
+            let step = scale * f32::from(code);
+            let mut packed = [0x88_u8; NIBBLE_BYTES];
+            let end = ((group + 1) * GROUP_SIZE).min(columns);
+            for (index, value) in row_values[group * GROUP_SIZE..end].iter().enumerate() {
+                let quantized = if step != 0.0 {
+                    (value / step).round_ties_even().clamp(-8.0, 7.0) as i8
                 } else {
                     0
                 };
-                let code = if group % 2 == 1 {
-                    -magnitude
+                let nibble = (quantized + 8) as u8;
+                if index % 2 == 0 {
+                    packed[index / 2] = (packed[index / 2] & 0xf0) | nibble;
                 } else {
-                    magnitude
-                };
-                codes.push(code as u8);
-                let step = scale * f32::from(code);
-                let mut packed = [0x88_u8; NIBBLE_BYTES];
-                let end = ((group + 1) * GROUP_SIZE).min(columns);
-                for (index, value) in row_values[group * GROUP_SIZE..end].iter().enumerate() {
-                    let quantized = if step != 0.0 {
-                        (value / step).round_ties_even().clamp(-8.0, 7.0) as i8
-                    } else {
-                        0
-                    };
-                    let nibble = (quantized + 8) as u8;
-                    if index % 2 == 0 {
-                        packed[index / 2] = (packed[index / 2] & 0xf0) | nibble;
-                    } else {
-                        packed[index / 2] = (packed[index / 2] & 0x0f) | (nibble << 4);
-                    }
+                    packed[index / 2] = (packed[index / 2] & 0x0f) | (nibble << 4);
                 }
-                nibbles.extend_from_slice(&packed);
             }
+            nibbles.extend_from_slice(&packed);
         }
-        let mut bytes = scales;
-        bytes.extend_from_slice(&codes);
-        bytes.extend_from_slice(&nibbles);
-        bytes.resize(matrix_bytes(rows, columns).unwrap(), 0);
-        bytes
     }
+    let mut bytes = scales;
+    bytes.extend_from_slice(&codes);
+    bytes.extend_from_slice(&nibbles);
+    bytes.resize(matrix_bytes(rows, columns).unwrap(), 0);
+    bytes
+}
 
-    #[cfg(test)]
+#[cfg(test)]
+pub(crate) mod test_support {
     pub(crate) fn pseudo_random(count: usize, seed: u64) -> Vec<f32> {
         let mut state = seed | 1;
         (0..count)
@@ -1050,7 +1068,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{encode, pseudo_random};
+    use super::test_support::pseudo_random;
     use super::*;
 
     fn matrix(rows: usize, columns: usize, seed: u64) -> (Vec<f32>, Q4Matrix) {
@@ -1116,7 +1134,7 @@ mod tests {
             let input = pseudo_random(columns, 99);
             let bias = pseudo_random(rows, 5);
             let restored = Weight::Q4(matrix.clone()).into_f32();
-            let expected = crate::ops::linear(&restored, rows, columns, &input, Some(&bias));
+            let expected = crate::linear::linear(&restored, rows, columns, &input, Some(&bias));
             let actual = linear(&Weight::Q4(matrix), rows, columns, &input, Some(&bias));
             let norm = restored
                 .iter()

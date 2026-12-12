@@ -850,6 +850,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nncoss-core"
+version = "0.1.0"
+
+[[package]]
 name = "nncoss-edit"
 version = "0.1.0"
 dependencies = [
@@ -864,6 +868,7 @@ name = "nncoss-gpu"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "nncoss-core",
  "nncoss-gpuc",
  "nncoss-llm",
  "nncoss-nn",
@@ -892,6 +897,7 @@ dependencies = [
 name = "nncoss-llm"
 version = "0.1.0"
 dependencies = [
+ "nncoss-core",
  "nncoss-nn",
 ]
 
@@ -900,6 +906,7 @@ name = "nncoss-nn"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
+ "nncoss-core",
  "nncoss-gpu",
  "nncoss-llm",
  "rayon",

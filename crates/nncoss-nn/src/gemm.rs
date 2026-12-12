@@ -10,7 +10,7 @@
 //! 乘积（先乘后加，不合并成 FMA），段的结果再加到 C 上（不累加时第一段直接写入）。于是 AVX2、
 //! 通用代码、WASM 与 GPU 内核（nncoss-gpu-kernels 的 `nn` 模块）逐位相同。
 
-use rayon::prelude::*;
+use nncoss_core::pool::{SharedPtr, parallel_for, threads};
 
 #[cfg(target_arch = "wasm32")]
 const MR: usize = 4;
@@ -75,20 +75,6 @@ struct Tile {
     columns: usize,
 }
 
-/// 多个线程写 C 的不同块。
-#[derive(Clone, Copy)]
-struct Output(*mut f32);
-
-unsafe impl Send for Output {}
-unsafe impl Sync for Output {}
-
-impl Output {
-    /// 用方法取指针，闭包捕获的是整个 `Output`（Send、Sync），不是其中的裸指针。
-    fn pointer(self) -> *mut f32 {
-        self.0
-    }
-}
-
 /// C（行步长 `ldc`）(+)= A·B。`accumulate` 为 false 时覆盖 C。
 #[allow(clippy::too_many_arguments)]
 pub fn gemm(
@@ -143,11 +129,12 @@ fn gemm_with(
         }
         return;
     }
-    let parallel = parallel && m * n * k >= SERIAL_WORK && rayon::current_num_threads() > 1;
+    let thread_count = threads();
+    let parallel = parallel && m * n * k >= SERIAL_WORK && thread_count > 1;
     // 块的大小：线程多、矩阵小时切得细一些，让每个线程都有活。
     let (mut mc, mut nc) = (MC.min(round_up(m, MR)), NC.min(round_up(n, NR)));
     if parallel {
-        let wanted = rayon::current_num_threads() * 2;
+        let wanted = thread_count * 2;
         while m.div_ceil(mc) * n.div_ceil(nc) < wanted && (nc > NR * 4 || mc > MR * 2) {
             if nc > NR * 4 && (nc >= mc * 2 || mc <= MR * 2) {
                 nc = round_up(nc / 2, NR);
@@ -167,15 +154,17 @@ fn gemm_with(
             })
         })
         .collect();
-    let output = Output(c.as_mut_ptr());
-    let run = |tile: &Tile| {
+    let output = SharedPtr(c.as_mut_ptr());
+    let run = |index: usize| {
         // 每块只写自己的行列；各块不重叠。
-        unsafe { compute_tile(*tile, k, a, b, output.pointer(), ldc, accumulate) }
+        unsafe { compute_tile(tiles[index], k, a, b, output.get(), ldc, accumulate) }
     };
     if parallel {
-        tiles.par_iter().for_each(run);
+        parallel_for(tiles.len(), &run);
     } else {
-        tiles.iter().for_each(run);
+        for index in 0..tiles.len() {
+            run(index);
+        }
     }
 }
 

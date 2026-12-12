@@ -1,0 +1,11 @@
+[package]
+name = "nncoss-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "吻灵枢（nncoss）零依赖底层计算与存储底座：确定性数学、量化权重与 AVX2/WASM-SIMD128 算子核、统一线程池、随机读存储与采样器"
+
+[lib]
+name = "nncoss_core"
+path = "src/lib.rs"

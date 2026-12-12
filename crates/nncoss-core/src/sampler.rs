@@ -1,3 +1,5 @@
+//! 统一采样器：支持贪心、temperature、top-k、top-p 与推测解码草稿校验，全平台确定性可复现。
+
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -17,8 +19,7 @@ impl Default for SamplingConfig {
     }
 }
 
-/// 按 [`SamplingConfig`] 从 logits 中取下一个 token（与 [`crate::Session`] 内部用的相同）。
-/// 供在其他后端（如 GPU）上算出 logits 的调用方使用。
+/// 按 [`SamplingConfig`] 从 logits 中取下一个 token。
 #[derive(Debug)]
 pub struct Sampler {
     config: SamplingConfig,
@@ -51,7 +52,8 @@ impl Sampler {
         Ok(self.pick(&candidates, total))
     }
 
-    pub(crate) fn sample_with_draft(&mut self, logits: &[f32], draft: u32) -> Result<(bool, u32)> {
+    /// 推测解码的草稿校验采样：保持与直接采样完全相同的目标分布。
+    pub fn sample_with_draft(&mut self, logits: &[f32], draft: u32) -> Result<(bool, u32)> {
         if self.config.temperature == 0.0 {
             check(logits)?;
             let token = greedy(logits)?;
@@ -104,7 +106,7 @@ impl Sampler {
         let maximum = candidates[0].1;
         let mut sum = 0.0;
         for candidate in candidates.iter_mut() {
-            candidate.1 = crate::ops::exp(candidate.1 - maximum);
+            candidate.1 = crate::math::exp(candidate.1 - maximum);
             sum += candidate.1;
         }
         let mut retained = 0;
@@ -189,10 +191,10 @@ impl SplitMix64 {
     }
 
     fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e3779b97f4a7c15);
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut value = self.state;
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         value ^ (value >> 31)
     }
 

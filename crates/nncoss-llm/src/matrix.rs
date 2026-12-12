@@ -1,7 +1,7 @@
 //! 模型文件之外单独使用的矩阵：与模型里的投影矩阵共用同一套 CPU 内核（f32 与 INT8 的 AVX2
 //! 路径、线程池）。用于不在 `.nncossllm` 固定布局里的权重，例如 TTS 的多个输出头。
 
-use crate::model::WritePrecision;
+use crate::WritePrecision;
 use crate::q4::{Activation, Linear, Weight, linear_many};
 use crate::q8::{Q8Matrix, encode};
 use crate::{Error, Result};
@@ -103,7 +103,17 @@ impl Matrix {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::q4::test_support::pseudo_random;
+    fn pseudo_random(count: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed | 1;
+        (0..count)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 40) as f32 / (1_u32 << 23) as f32 - 1.0
+            })
+            .collect()
+    }
 
     fn reference(values: &[f32], rows: usize, columns: usize, input: &[f32]) -> Vec<f32> {
         let tokens = input.len() / columns;

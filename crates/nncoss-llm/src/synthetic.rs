@@ -4,8 +4,8 @@
 
 use crate::math::Bf16;
 use crate::model::MODEL_MAGIC;
-use crate::q4::{Q4Matrix, Weight, test_support::encode as encode_q4};
-use crate::q8::{Q8Matrix, test_support::encode};
+use crate::q4::{Q4Matrix, Weight, encode as encode_q4};
+use crate::q8::{Q8Matrix, encode};
 use crate::{Model, RopeMode};
 
 #[derive(Debug, Clone, Copy)]

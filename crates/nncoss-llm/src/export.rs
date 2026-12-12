@@ -4,13 +4,14 @@
 //! 改排成 8 行一组的面板），bf16 与 f32 直接借用。RoPE 表与 CPU 用同一函数计算。
 //! 这是原型阶段的接口，随推理实现一起变化。
 
-use crate::cache::KvPrecision;
+use crate::KvPrecision;
 use crate::math::Bf16;
 use crate::model::{Config, LayerWeights, Model};
-pub use crate::model::{F32Layer, ModelWriter, WritePrecision, write_f32_model, write_model};
+pub use crate::model::{F32Layer, ModelWriter, write_f32_model, write_model};
 use crate::ops::{rope_frequencies, rope_table as cpu_rope_table};
 use crate::q4::{Q4Matrix, Weight};
 use crate::q8::Q8Matrix;
+pub use nncoss_core::WritePrecision;
 
 /// 一个矩阵：rows × columns，行主序。
 #[derive(Clone, Copy)]
@@ -208,9 +209,9 @@ pub const ATTENTION_CHUNK: usize = crate::ops::ATTENTION_CHUNK;
 
 /// CPU 推理用的 exp（多项式逼近，注意力与 SiLU 都用它），供其他后端核对。
 pub fn exp(value: f32) -> f32 {
-    crate::ops::exp(value)
+    nncoss_core::math::exp(value)
 }
 
 /// RoPE 表用的 f64 数学函数：只用 IEEE 754 的基本运算，原生与 WASM 上的结果逐位相同
 /// （标准库的 exp、sin 等在不同平台上的实现不同）。
-pub use crate::math::{exp as exp64, ln as ln64, pow as pow64, sin_cos as sin_cos64};
+pub use nncoss_core::math::{exp64, ln64, pow64, sin_cos64};

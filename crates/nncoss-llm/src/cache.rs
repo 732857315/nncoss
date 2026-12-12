@@ -1,12 +1,11 @@
-use crate::math::{Bf16, f16_to_f32, f32_to_f16};
-use crate::{Error, Result};
+use crate::math::{Bf16, Scalar, f16_to_f32, f32_to_f16};
+use crate::{Error, KvPrecision, Result};
 
-pub(crate) trait KvValue: Copy + Default + Send + Sync + 'static {
+pub(crate) trait KvValue: Scalar {
     /// 为 true 时每个位置、每个 KV 头另存一个缩放系数，真实值 = 系数 × to_f32()。
     const SCALED: bool = false;
 
     fn from_f32(value: f32) -> Self;
-    fn to_f32(self) -> f32;
 
     fn store(values: &[f32], output: &mut [Self]) {
         for (slot, value) in output.iter_mut().zip(values) {
@@ -25,10 +24,6 @@ impl KvValue for f32 {
     fn from_f32(value: f32) -> Self {
         value
     }
-
-    fn to_f32(self) -> f32 {
-        self
-    }
 }
 
 /// bf16 权重（嵌入与 LM Head）借用同一套点积：`to_f32` 是精确扩展，结果与 f32 权重逐位相同。
@@ -36,23 +31,22 @@ impl KvValue for Bf16 {
     fn from_f32(value: f32) -> Self {
         Bf16::from_f32(value)
     }
-
-    fn to_f32(self) -> f32 {
-        Bf16::to_f32(self)
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(transparent)]
 pub(crate) struct F16(pub u16);
 
+impl Scalar for F16 {
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        f16_to_f32(self.0)
+    }
+}
+
 impl KvValue for F16 {
     fn from_f32(value: f32) -> Self {
         Self(f32_to_f16(value))
-    }
-
-    fn to_f32(self) -> f32 {
-        f16_to_f32(self.0)
     }
 
     fn store(values: &[f32], output: &mut [Self]) {
@@ -76,15 +70,18 @@ impl KvValue for F16 {
 #[repr(transparent)]
 pub(crate) struct I8(pub i8);
 
+impl Scalar for I8 {
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        f32::from(self.0)
+    }
+}
+
 impl KvValue for I8 {
     const SCALED: bool = true;
 
     fn from_f32(value: f32) -> Self {
         Self(value.round().clamp(-127.0, 127.0) as i8)
-    }
-
-    fn to_f32(self) -> f32 {
-        f32::from(self.0)
     }
 
     fn store_row(values: &[f32], output: &mut [Self]) -> f32 {
@@ -227,14 +224,6 @@ unsafe fn store_row_i8_wasm(values: &[f32], output: &mut [I8]) -> f32 {
         output[index] = I8::from_f32(values[index] * inverse);
     }
     peak / 127.0
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KvPrecision {
-    F32,
-    F16,
-    /// 每个位置、每个 KV 头一个 f32 系数加 int8 数值，比 f16 少读约一半。
-    I8,
 }
 
 #[derive(Debug)]

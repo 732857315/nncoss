@@ -2,7 +2,7 @@ use crate::math::Bf16;
 use crate::q4::{Weight, matrix_bytes as q4_matrix_bytes};
 use crate::q8::matrix_bytes as q8_matrix_bytes;
 use crate::sparse::ColumnWeights;
-use crate::{Error, MODEL_FORMAT_VERSION, Result};
+use crate::{Error, MODEL_FORMAT_VERSION, Result, RopeMode, WritePrecision};
 
 pub(crate) const MODEL_MAGIC: &[u8; 8] = b"NNCSLLM\0";
 const MODEL_ARCHITECTURE: u32 = 1;
@@ -30,25 +30,6 @@ const KNOWN_FLAGS: u32 = FLAG_TIED_EMBEDDINGS
 const HEADER_LENGTH: usize = 64;
 const VALUE_LENGTH: usize = 4;
 const BF16_LENGTH: usize = 2;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-pub enum RopeMode {
-    HalfSplit = 0,
-    Interleaved = 1,
-}
-
-impl TryFrom<u32> for RopeMode {
-    type Error = Error;
-
-    fn try_from(value: u32) -> Result<Self> {
-        match value {
-            0 => Ok(Self::HalfSplit),
-            1 => Ok(Self::Interleaved),
-            _ => Err(Error::Unsupported("RoPE 模式")),
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -850,15 +831,6 @@ pub struct F32Layer<'a> {
     pub down: &'a [f32],
 }
 
-/// 写出模型时矩阵的存储方式。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WritePrecision {
-    F32,
-    /// 全部矩阵（投影、嵌入与 LM Head）为 INT8，32 个元素一块，与 GGUF 的 Q8_0 相同；
-    /// 文件约为 f32 的 28%，CPU 与 GPU 都能运行。
-    Int8,
-}
-
 /// 写出 f32 的 `.nncossllm` 模型，见 [`write_model`]。
 pub fn write_f32_model(
     config: &Config,
@@ -1523,7 +1495,7 @@ mod tests {
                     .chunks_exact(4)
                     .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
                     .collect();
-                output.extend(crate::q8::test_support::encode(
+                output.extend(crate::q8::encode(
                     &values,
                     tensor.rows,
                     tensor.columns,

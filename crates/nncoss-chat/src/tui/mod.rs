@@ -9,6 +9,7 @@ mod text;
 mod worker;
 
 use std::io::{self, IsTerminal};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -23,6 +24,8 @@ use ratatui::crossterm::execute;
 
 use app::App;
 use worker::Event as WorkerEvent;
+
+const HISTORY: &str = "tmp/nncoss-chat-history.txt";
 
 fn usage() -> String {
     format!(
@@ -87,8 +90,17 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
         unsafe { std::env::set_var("NNCOSS_THREADS", threads.to_string()) };
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let (commands, events) = worker::spawn(args.engine, args.system, args.tools, Arc::clone(&stop));
-    let mut app = App::new(args.generation, commands, Arc::clone(&stop));
+    let device_options = args.engine.device_options();
+    let (commands, events) = worker::spawn(
+        args.engine,
+        args.system,
+        args.tools,
+        args.knowledge,
+        args.resume,
+        Arc::clone(&stop),
+    );
+    let mut app = App::with_device(args.generation, device_options, commands, Arc::clone(&stop));
+    app.editor.load_history(Path::new(HISTORY));
     app.search = args.search;
     if args.speak {
         app.speak(Speak::Set(true));
@@ -98,6 +110,7 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
     let result = run(&mut terminal, &mut app, &events);
     let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
+    app.editor.save_history(Path::new(HISTORY));
     // 退出时可能还在生成：先停下来，后台线程随进程结束。
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     match result {

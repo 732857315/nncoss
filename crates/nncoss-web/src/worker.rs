@@ -17,6 +17,7 @@ use nncoss_chat::search::{Grounding, Searcher};
 use nncoss_chat::tools::{self, Agent, Step, ToolCall, ToolUse, Toolbox};
 use nncoss_chat::workbench::{MODEL_ROOT, Workbench};
 use nncoss_chat::{Conversation, Device, EngineOptions, Finish, GenerationOptions, Stats, Turn};
+use nncoss_knowledge::KnowledgeBase;
 use serde_json::json;
 
 pub enum Backend {
@@ -40,6 +41,13 @@ pub struct Info {
     pub models: Vec<ModelChoice>,
 }
 
+/// 换模型成功后回报给页面的信息。
+pub struct SwitchedModel {
+    pub path: String,
+    pub description: String,
+    pub context: Option<(usize, usize)>,
+}
+
 pub enum Job {
     Send {
         client: String,
@@ -56,12 +64,22 @@ pub enum Job {
         stop: Arc<AtomicBool>,
         replies: Sender<Piece>,
     },
-    /// 换模型：回复 (文件, 说明) 或错误。
+    /// 重新生成最后一轮（调用方传入去掉最后一轮前的完整历史及最后一轮的提问）。
+    Retry {
+        client: String,
+        model: Option<String>,
+        options: GenerationOptions,
+        tools: bool,
+        history: Vec<Turn>,
+        stop: Arc<AtomicBool>,
+        replies: Sender<Piece>,
+    },
+    /// 换模型：回复切换后的模型信息或错误。
     Switch {
         client: String,
         model: String,
         history: Vec<Turn>,
-        replies: Sender<Result<(String, String), String>>,
+        replies: Sender<Result<SwitchedModel, String>>,
     },
     Reset {
         client: String,
@@ -89,8 +107,12 @@ pub enum Piece {
     Failed(String),
 }
 
-/// 启动推理线程，等默认模型加载完成。
-pub fn spawn(backend: Backend, system: Option<String>) -> Result<(Sender<Job>, Info), String> {
+/// 启动推理线程，等默认模型加载完成（可选挂接本地知识库以启用 `search_knowledge`）。
+pub fn spawn(
+    backend: Backend,
+    system: Option<String>,
+    knowledge: Option<PathBuf>,
+) -> Result<(Sender<Job>, Info), String> {
     let (jobs, inbox) = channel::<Job>();
     let (ready, loaded) = channel::<Result<Info, String>>();
     thread::Builder::new()
@@ -104,7 +126,7 @@ pub fn spawn(backend: Backend, system: Option<String>) -> Result<(Sender<Job>, I
                 }));
                 mock(&inbox);
             }
-            Backend::Engine(options) => serve(options, system, &inbox, &ready),
+            Backend::Engine(options) => serve(options, system, knowledge, &inbox, &ready),
         })
         .map_err(|error| format!("无法创建推理线程：{error}"))?;
     let info = loaded
@@ -168,6 +190,55 @@ fn mock(inbox: &Receiver<Job>) {
                     capacity: 0,
                 });
             }
+            Job::Retry {
+                history,
+                replies,
+                stop,
+                tools,
+                ..
+            } => {
+                let Some(last) = history.last() else {
+                    let _ = replies.send(Piece::Failed("还没有可以重新生成的回复".into()));
+                    continue;
+                };
+                let prompt = last.user.clone();
+                let mut steps = Vec::new();
+                if tools {
+                    let call = ToolCall::new("calculate", json!({"expression": "6*7"}));
+                    let result = Ok("6*7 = 42".to_string());
+                    let _ = replies.send(Piece::Call(call.summary()));
+                    let _ = replies.send(Piece::Result(result.clone()));
+                    steps.push(Step {
+                        thinking: String::new(),
+                        text: format!("<tool_call>\n{}\n</tool_call>", call.raw),
+                        uses: vec![ToolUse { call, result }],
+                    });
+                }
+                let reply = format!("MOCK_REPLY:{prompt}");
+                let _ = replies.send(Piece::Delta {
+                    thinking: false,
+                    text: reply.clone(),
+                });
+                let finish = if stop.load(Ordering::SeqCst) {
+                    Finish::Stopped
+                } else {
+                    Finish::Done
+                };
+                let turn = Turn {
+                    user: prompt,
+                    thinking: String::new(),
+                    reply,
+                    stats: Stats::default(),
+                    finish,
+                    grounding: last.grounding.clone(),
+                    steps,
+                };
+                let _ = replies.send(Piece::Done {
+                    turn: Box::new(turn),
+                    used: 0,
+                    capacity: 0,
+                });
+            }
             Job::Switch { replies, .. } => {
                 let _ = replies.send(Err("模拟模式（--mock）不能换模型".into()));
             }
@@ -179,6 +250,7 @@ fn mock(inbox: &Receiver<Job>) {
 fn serve(
     options: EngineOptions,
     system: Option<String>,
+    knowledge_path: Option<PathBuf>,
     inbox: &Receiver<Job>,
     ready: &Sender<Result<Info, String>>,
 ) {
@@ -187,17 +259,23 @@ fn serve(
         Device::Gpu => 3,
     };
     let mut workbench = Workbench::new(MODEL_ROOT, options.clone());
-    let default = if options.model.is_file() {
-        Ok(options.model.clone())
-    } else {
-        workbench.find(&options.model.to_string_lossy())
-    };
+    let default = workbench.resolve(&options.model);
     let default = match default.and_then(|path| workbench.load(&path).map(|_| path)) {
         Ok(path) => path,
         Err(error) => {
             let _ = ready.send(Err(error));
             return;
         }
+    };
+    let knowledge = match knowledge_path {
+        Some(dir) => match KnowledgeBase::open(&dir) {
+            Ok(base) => Some(Arc::new(base)),
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        },
+        None => None,
     };
     let description = workbench
         .load(&default)
@@ -223,7 +301,7 @@ fn serve(
     let mut conversations: HashMap<String, (Conversation, u64)> = HashMap::new();
     let mut clock = 0u64;
     let searcher = Searcher::new();
-    let toolbox = Toolbox::standard(&workbench);
+    let toolbox = Toolbox::with_knowledge(&workbench, knowledge);
     for job in inbox {
         clock += 1;
         match job {
@@ -239,11 +317,13 @@ fn serve(
                 let result = workbench.find(&model).and_then(|path| {
                     let engine = workbench.load(&path)?;
                     let description = engine.description();
-                    if let Some((conversation, used)) = conversations.get_mut(&client) {
+                    let context = if let Some((conversation, used)) = conversations.get_mut(&client)
+                    {
                         conversation
                             .switch_engine(engine)
                             .map_err(|error| error.to_string())?;
                         *used = clock;
+                        Some(conversation.context())
                     } else {
                         // 还没有对话：先确认历史放得进新模型。
                         let mut conversation = engine
@@ -254,18 +334,22 @@ fn serve(
                                 .restore(history)
                                 .map_err(|error| error.to_string())?;
                         }
+                        let context = Some(conversation.context());
                         insert(&mut conversations, limit, client, conversation, clock);
-                    }
-                    Ok((path.display().to_string(), description))
+                        context
+                    };
+                    Ok(SwitchedModel {
+                        path: path.display().to_string(),
+                        description,
+                        context,
+                    })
                 });
                 let _ = replies.send(result);
             }
-            Job::Send {
+            Job::Retry {
                 client,
                 model,
-                prompt,
                 options,
-                search,
                 tools,
                 history,
                 stop,
@@ -275,6 +359,7 @@ fn serve(
                 let wanted = model.map(PathBuf::from).unwrap_or_else(|| default.clone());
                 let current = conversations.get(&client).is_some_and(|(conversation, _)| {
                     conversation.engine().model_path() == wanted.as_path()
+                        && conversation.turns().len() == history.len()
                 });
                 if !current {
                     conversations.remove(&client);
@@ -294,7 +379,93 @@ fn serve(
                 }
                 let (conversation, used) = conversations.get_mut(&client).expect("刚加入");
                 *used = clock;
-                if let Err(error) = conversation.set_tools(toolbox) {
+                if conversation.tools_enabled() != tools
+                    && let Err(error) = conversation.set_tools(toolbox)
+                {
+                    let _ = replies.send(Piece::Failed(format!("没有改变工具的设置：{error}")));
+                    continue;
+                }
+                let on_event = |event: tools::Event<'_>| {
+                    let _ = match event {
+                        tools::Event::Delta(delta) if delta.call || delta.text.is_empty() => Ok(()),
+                        tools::Event::Delta(delta) => replies.send(Piece::Delta {
+                            thinking: delta.thinking,
+                            text: delta.text.to_string(),
+                        }),
+                        tools::Event::Call(call) => replies.send(Piece::Call(call.summary())),
+                        tools::Event::Output("") => Ok(()),
+                        tools::Event::Output(text) => replies.send(Piece::Output(text.to_string())),
+                        tools::Event::Result(_, result) => {
+                            replies.send(Piece::Result(result.clone()))
+                        }
+                    };
+                    !stop.load(Ordering::SeqCst)
+                };
+                let empty = Toolbox::new();
+                let mut agent = Agent::new(
+                    toolbox.unwrap_or(&empty),
+                    &mut workbench,
+                    &searcher,
+                    options,
+                    on_event,
+                );
+                let piece = match conversation.retry_with(&options, &mut agent) {
+                    Ok(turn) => {
+                        let turn = Box::new(turn.clone());
+                        let (used, capacity) = conversation.context();
+                        Piece::Done {
+                            turn,
+                            used,
+                            capacity,
+                        }
+                    }
+                    Err(error) => Piece::Failed(error.to_string()),
+                };
+                let _ = replies.send(piece);
+            }
+            Job::Send {
+                client,
+                model,
+                prompt,
+                options,
+                search,
+                tools,
+                history,
+                stop,
+                replies,
+            } => {
+                let toolbox = tools.then_some(&toolbox);
+                let wanted = model.map(PathBuf::from).unwrap_or_else(|| default.clone());
+                let current = conversations.get(&client).is_some_and(|(conversation, _)| {
+                    conversation.engine().model_path() == wanted.as_path()
+                });
+                let mut freshly_started = false;
+                if !current {
+                    conversations.remove(&client);
+                    match start(&mut workbench, &wanted, system.as_deref(), toolbox, history) {
+                        Ok(conversation) => {
+                            insert(
+                                &mut conversations,
+                                limit,
+                                client.clone(),
+                                conversation,
+                                clock,
+                            );
+                            freshly_started = true;
+                        }
+                        Err(error) => {
+                            let _ = replies.send(Piece::Failed(error));
+                            continue;
+                        }
+                    }
+                }
+                let (conversation, used) = conversations.get_mut(&client).expect("刚加入");
+                *used = clock;
+                // 刚刚新建并设置过工具时不再重复 rebuild。
+                if !freshly_started
+                    && conversation.tools_enabled() != tools
+                    && let Err(error) = conversation.set_tools(toolbox)
+                {
                     let _ = replies.send(Piece::Failed(format!("没有改变工具的设置：{error}")));
                     continue;
                 }

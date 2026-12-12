@@ -196,7 +196,8 @@ fn the_standard_tools_need_their_arguments() {
             "ask_model",
             "web_search",
             "open_page",
-            "calculate"
+            "calculate",
+            "current_time"
         ]
     );
     let searcher = Searcher::with_http();
@@ -207,6 +208,10 @@ fn the_standard_tools_need_their_arguments() {
         GenerationOptions::default(),
         |_: Event<'_>| true,
     );
+    let now = agent
+        .call(&ToolCall::new("current_time", json!({})))
+        .unwrap();
+    assert!(now.contains('T') && now.contains("Z ("), "{now}");
     for (name, missing) in [
         ("ask_model", "model"),
         ("web_search", "query"),

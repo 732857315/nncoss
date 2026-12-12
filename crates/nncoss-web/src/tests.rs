@@ -654,3 +654,29 @@ fn only_multipart_chat_forms_may_exceed_the_body_limit() {
     let head = request("/chat", "multipart/form-data; boundary=x", MAX_UPLOAD + 1);
     assert_eq!(read_request(head.as_slice()).err().unwrap().0, 413);
 }
+
+#[test]
+fn retry_and_export_work_without_javascript() {
+    let app = app();
+    let first = chat(&app, None, "测试问题");
+    let sid = first.session().unwrap();
+    assert!(first.body.contains("MOCK_REPLY:测试问题"));
+
+    let exported = call(&app, "GET", "/export", Some(&sid), "");
+    assert_eq!(exported.status, 200);
+    assert!(
+        exported
+            .header("Content-Type")
+            .unwrap()
+            .contains("text/markdown")
+    );
+    assert!(exported.body.contains("测试问题"));
+    assert!(exported.body.contains("MOCK_REPLY:测试问题"));
+
+    let retried = call(&app, "POST", "/retry", Some(&sid), "");
+    assert_eq!(retried.status, 200);
+    assert!(retried.body.contains("MOCK_REPLY:测试问题"));
+    assert!(!retried.body.contains("<script"));
+    let page = call(&app, "GET", "/", Some(&sid), "");
+    assert_eq!(page.body.matches("MOCK_REPLY:测试问题").count(), 1);
+}

@@ -821,12 +821,13 @@ version = "0.1.0"
 dependencies = [
  "ctrlc",
  "nncoss-asr",
- "nncoss-gpu",
+ "nncoss-knowledge",
  "nncoss-llm",
  "nncoss-nn",
  "nncoss-tts",
  "ratatui",
  "rustyline",
+ "serde",
  "serde_json",
  "tokenizers",
  "tungstenite",
@@ -946,6 +947,8 @@ dependencies = [
  "nncoss-asr",
  "nncoss-audio",
  "nncoss-chat",
+ "nncoss-knowledge",
+ "nncoss-nn",
  "nncoss-tts",
  "serde_json",
 ]

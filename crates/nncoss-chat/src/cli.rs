@@ -7,10 +7,13 @@
 
 use std::borrow::Cow;
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+use nncoss_knowledge::KnowledgeBase;
 
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::error::ReadlineError;
@@ -28,10 +31,11 @@ use crate::search::{Grounding, Searcher};
 use crate::speech::{Heard, Listener, Narration, audio_path};
 use crate::tools::{self, Agent, Event, ToolCall, Toolbox};
 use crate::workbench::{MODEL_ROOT, ModelInfo, Workbench};
-use crate::{ChatError, Conversation, Finish, GenerationOptions, Turn};
+use crate::{ChatError, Conversation, ConversationSnapshot, Finish, GenerationOptions, Turn};
 
-/// 正在生成时 Ctrl-C 只停止生成；否则退出。
+/// 正在生成时 Ctrl-C 只停止生成；交互空闲时交由 rustyline 正常返回以执行全部析构函数。
 static GENERATING: AtomicBool = AtomicBool::new(false);
+static INTERACTIVE: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 
 const HISTORY: &str = "tmp/nncoss-chat-history.txt";
@@ -86,29 +90,7 @@ impl Style {
 }
 
 fn summary(turn: &Turn) -> String {
-    let stats = &turn.stats;
-    let mut parts = vec![format!("{} 个 token", stats.generated_tokens)];
-    let calls = turn.tool_calls();
-    if calls > 0 {
-        parts.push(format!(
-            "调用工具 {calls} 次（{:.1} s）",
-            stats.tool_time.as_secs_f64()
-        ));
-    }
-    if let Some(rate) = stats.decode_rate() {
-        parts.push(format!("{rate:.1} tokens/s"));
-    }
-    parts.push(format!(
-        "首个 token {:.2} s（prefill {} 个）",
-        stats.first_token.as_secs_f64(),
-        stats.prompt_tokens
-    ));
-    match turn.finish {
-        Finish::Done => {}
-        Finish::Length => parts.push("达到长度上限".into()),
-        Finish::Stopped => parts.push("已停止".into()),
-    }
-    parts.join(" · ")
+    turn.summary(true)
 }
 
 /// 模型列表，当前的模型前加 *。
@@ -302,14 +284,6 @@ fn reply(
     result
 }
 
-/// 命令行给的 --model：文件路径，或模型名。
-fn resolve_model(workbench: &Workbench, model: &Path) -> Result<PathBuf, String> {
-    if model.is_file() {
-        return Ok(model.to_path_buf());
-    }
-    workbench.find(&model.to_string_lossy())
-}
-
 pub fn main(arguments: Vec<String>) -> ExitCode {
     let args = match parse(arguments, true) {
         Ok(Some(args)) => args,
@@ -336,21 +310,23 @@ fn run(args: Args) -> Result<(), String> {
         // 线程池第一次使用时读取 NNCOSS_THREADS；这里还没有其他线程。
         unsafe { std::env::set_var("NNCOSS_THREADS", threads.to_string()) };
     }
+    let interactive = args.prompts.is_empty() && io::stdin().is_terminal();
+    INTERACTIVE.store(interactive, Ordering::SeqCst);
     ctrlc::set_handler(|| {
         if GENERATING.load(Ordering::SeqCst) {
             STOP.store(true, Ordering::SeqCst);
-        } else {
+        } else if !INTERACTIVE.load(Ordering::SeqCst) {
             eprintln!("\x1b[0m");
             std::process::exit(130);
         }
     })
     .map_err(|error| format!("无法设置 Ctrl-C 的处理：{error}"))?;
 
-    let interactive = args.prompts.is_empty() && io::stdin().is_terminal();
     let style = Style::new(interactive && io::stdout().is_terminal());
     let note = Style::new(io::stderr().is_terminal());
+    let device_options = args.engine.device_options();
     let mut workbench = Workbench::new(MODEL_ROOT, args.engine.clone());
-    let model = resolve_model(&workbench, &args.engine.model)?;
+    let model = workbench.resolve(&args.engine.model)?;
     eprintln!("{}正在加载 {} …{}", note.dim, model.display(), note.reset);
     let started = Instant::now();
     let engine = workbench.load(&model)?;
@@ -364,16 +340,44 @@ fn run(args: Args) -> Result<(), String> {
     let mut conversation = engine
         .conversation(args.system.as_deref())
         .map_err(|error| error.to_string())?;
-    let toolbox = Toolbox::standard(&workbench);
-    let mut narration = Narration::default();
+    let knowledge = match &args.knowledge {
+        Some(dir) => {
+            let base = KnowledgeBase::open(dir)?;
+            eprintln!(
+                "{}已挂载知识库 {}（{} 条资料、{} 条笔记）{}",
+                note.dim,
+                dir.display(),
+                base.passages().len(),
+                base.notes().len(),
+                note.reset
+            );
+            Some(Arc::new(base))
+        }
+        None => None,
+    };
+    let toolbox = Toolbox::with_knowledge(&workbench, knowledge.clone());
+    let mut narration = Narration::on_device(device_options);
     if args.speak {
         let notice = narration.enable()?;
         eprintln!("{}{notice}{}", note.dim, note.reset);
     }
-    if args.tools {
+    if args.tools || knowledge.is_some() {
         conversation
             .set_tools(Some(&toolbox))
             .map_err(|error| error.to_string())?;
+    }
+    if let Some(resume_path) = &args.resume {
+        let snapshot = ConversationSnapshot::load(resume_path)?;
+        let turns = snapshot.turns.len();
+        conversation
+            .restore_snapshot(snapshot)
+            .map_err(|error| error.to_string())?;
+        eprintln!(
+            "{}已从 {} 恢复对话（{turns} 轮）{}",
+            note.dim,
+            resume_path.display(),
+            note.reset
+        );
     }
     if interactive {
         return Interactive {
@@ -384,9 +388,10 @@ fn run(args: Args) -> Result<(), String> {
             show_stats: true,
             search: args.search,
             searcher: Searcher::new(),
+            knowledge,
             toolbox,
             narration,
-            listener: Listener::default(),
+            listener: Listener::on_device(device_options),
         }
         .run();
     }
@@ -401,7 +406,7 @@ fn run(args: Args) -> Result<(), String> {
     };
     let (mut stdout, mut stderr) = (io::stdout(), io::stderr());
     let searcher = Searcher::new();
-    let mut listener = Listener::default();
+    let mut listener = Listener::on_device(device_options);
     for prompt in prompts {
         let prompt = match prompt {
             Prompt::Text(text) => text,
@@ -467,7 +472,7 @@ struct ChatHelper {
 
 const COMMAND_NAMES: &[&str] = &[
     "/models", "/model ", "/ask ", "/retry", "/reset", "/think", "/search", "/tools", "/system ",
-    "/set ", "/save", "/speak", "/listen ", "/info", "/stats", "/help", "/exit",
+    "/set ", "/save", "/load ", "/speak", "/listen ", "/info", "/stats", "/help", "/exit",
 ];
 
 impl Completer for ChatHelper {
@@ -480,7 +485,7 @@ impl Completer for ChatHelper {
         context: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
         let before = &line[..position];
-        if before.starts_with("/listen ") {
+        if before.starts_with("/listen ") || before.starts_with("/load ") {
             return self.files.complete(line, position, context);
         }
         let pair = |text: &str| Pair {
@@ -550,6 +555,7 @@ struct Interactive {
     show_stats: bool,
     search: bool,
     searcher: Searcher,
+    knowledge: Option<Arc<KnowledgeBase>>,
     toolbox: Toolbox,
     narration: Narration,
     listener: Listener,
@@ -631,7 +637,18 @@ impl Interactive {
             let _ = editor.add_history_entry(message);
             match commands::parse(message) {
                 Some(Ok(Command::Exit)) => break,
-                Some(Ok(command)) => self.command(command),
+                Some(Ok(command)) => {
+                    let rescanned = matches!(command, Command::Models);
+                    self.command(command);
+                    if rescanned && let Some(helper) = editor.helper_mut() {
+                        helper.models = self
+                            .workbench
+                            .models()
+                            .iter()
+                            .map(|model| model.name.clone())
+                            .collect();
+                    }
+                }
                 Some(Err(error)) => self.error(&error),
                 None => {
                     let grounding = if self.search {
@@ -778,8 +795,23 @@ impl Interactive {
             }
             Command::Model(query) => self.switch(&query),
             Command::Save(file) => {
-                match commands::save(&self.conversation.transcript(), file.as_deref()) {
+                match commands::save_conversation(&self.conversation, file.as_deref()) {
                     Ok(path) => self.notice(&format!("已保存到 {}", path.display())),
+                    Err(error) => self.error(&error),
+                }
+            }
+            Command::Load(file) => {
+                let path = audio_path(&file);
+                match ConversationSnapshot::load(&path).and_then(|snapshot| {
+                    let count = snapshot.turns.len();
+                    self.conversation
+                        .restore_snapshot(snapshot)
+                        .map(|()| count)
+                        .map_err(|error| error.to_string())
+                }) {
+                    Ok(count) => {
+                        self.notice(&format!("已从 {} 恢复对话（{count} 轮）。", path.display()))
+                    }
                     Err(error) => self.error(&error),
                 }
             }
@@ -818,7 +850,7 @@ impl Interactive {
         let on = state.unwrap_or(!self.conversation.tools_enabled());
         let result = if on {
             // 模型列表可能变了：按当前的列表重建。
-            self.toolbox = Toolbox::standard(&self.workbench);
+            self.toolbox = Toolbox::with_knowledge(&self.workbench, self.knowledge.clone());
             self.conversation.set_tools(Some(&self.toolbox))
         } else {
             self.conversation.set_tools(None)

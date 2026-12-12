@@ -52,7 +52,22 @@ impl Markdown {
         if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
             return inline(trimmed[hashes..].trim(), base.add_modifier(Modifier::BOLD));
         }
+        // 分隔线（---、***、___）。
+        if is_horizontal_rule(trimmed) {
+            return cells("────────────────────────", base.add_modifier(Modifier::DIM));
+        }
         let indent = &raw[..raw.len() - trimmed.len()];
+        // 引用块（> ...）。
+        if let Some(rest) = trimmed
+            .strip_prefix("> ")
+            .or_else(|| (trimmed == ">").then_some(""))
+        {
+            let dim = base.add_modifier(Modifier::DIM);
+            let mut out = cells(indent, base);
+            out.extend(cells("│ ", dim));
+            out.extend(inline(rest, dim.add_modifier(Modifier::ITALIC)));
+            return out;
+        }
         if let Some(rest) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
@@ -64,6 +79,26 @@ impl Markdown {
         }
         inline(raw, base)
     }
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let mut marker = None;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch == ' ' {
+            continue;
+        }
+        if matches!(ch, '-' | '*' | '_') {
+            if marker.is_some_and(|prev| prev != ch) {
+                return false;
+            }
+            marker = Some(ch);
+            count += 1;
+        } else {
+            return false;
+        }
+    }
+    count >= 3
 }
 
 /// 行内的 **粗体** 与 `代码`；没有配对的标记照原样显示。

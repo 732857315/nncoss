@@ -11,10 +11,12 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::browser::{Browser, Page, find_browser, needs_verification};
 
 /// 一条搜索结果。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
     pub title: String,
     pub url: String,
@@ -22,7 +24,7 @@ pub struct Source {
 }
 
 /// 一轮的参考资料：放进提问的文字与来源。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grounding {
     pub query: String,
     pub sources: Vec<Source>,

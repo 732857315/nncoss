@@ -422,6 +422,62 @@ pub unsafe extern "C" fn nncoss_runtime_run(
     })
 }
 
+/// 流式回调类型：每产生一段增量结果时调用，返回 0 表示继续，非 0 表示提前停止。
+pub type StreamCallback = unsafe extern "C" fn(
+    context: *mut std::ffi::c_void,
+    json: *const u8,
+    json_length: usize,
+    bytes: *const u8,
+    bytes_length: usize,
+) -> i32;
+
+/// 流式处理一次请求：每产生一段增量结果调用 `callback`（可为空，为空时等同于 [`nncoss_runtime_run`]），
+/// 最终返回完整结果；失败时返回空指针。
+///
+/// # Safety
+///
+/// `model` 来自打开函数且没有关闭；其余指针与长度描述可读的字节；`callback`（若非空）在调用期间有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nncoss_runtime_run_stream(
+    model: *const Model,
+    request: *const u8,
+    request_length: usize,
+    input: *const u8,
+    input_length: usize,
+    callback: Option<StreamCallback>,
+    context: *mut std::ffi::c_void,
+) -> *mut RunResult {
+    guard(std::ptr::null_mut(), || {
+        let model = unsafe { model.as_ref() }.ok_or("模型为空")?;
+        let request = unsafe { json(request, request_length)? };
+        let input = unsafe { bytes(input, input_length)? };
+        let output = match callback {
+            Some(callback) => {
+                let mut forward = |chunk: &nncoss_nn::task::StreamChunk| {
+                    let encoded = serde_json::to_vec(&chunk.json).unwrap_or_default();
+                    let status = unsafe {
+                        callback(
+                            context,
+                            encoded.as_ptr(),
+                            encoded.len(),
+                            chunk.bytes.as_ptr(),
+                            chunk.bytes.len(),
+                        )
+                    };
+                    status == 0
+                };
+                model.task.run_stream(&request, input, &mut forward)?
+            }
+            None => model.task.run(&request, input)?,
+        };
+        let json = serde_json::to_vec(&output.json).map_err(|error| error.to_string())?;
+        Ok(Box::into_raw(Box::new(RunResult {
+            json,
+            bytes: output.bytes,
+        })))
+    })
+}
+
 /// 结果的 JSON。
 ///
 /// # Safety

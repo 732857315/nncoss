@@ -2,7 +2,14 @@
 //! `[T][C]`，二维为 `[H][W][C]`）；卷积按输出切块做 im2col 后交给 [`gemm`](crate::gemm) 的
 //! f32 矩阵乘，各块互不重叠，分给 rayon 的线程。
 
+use std::cell::RefCell;
+
 use rayon::prelude::*;
+
+thread_local! {
+    /// 每个工作线程复用的 im2col 缓冲，避免卷积每个分块都重新向系统申请与清零。
+    static IM2COL: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
 
 use super::{MAX_TILE_ROWS, tile_rows};
 use crate::device::{Array, GpuCache, Param};
@@ -353,25 +360,29 @@ impl Conv1d {
                     );
                     return;
                 }
-                let mut columns = vec![0.0; count * width];
-                for (row, target) in columns.chunks_exact_mut(width).enumerate() {
-                    for tap in 0..kernel {
-                        if let Some(source) = self.source(first + row, tap, left, frames) {
-                            target[tap * inputs..(tap + 1) * inputs]
-                                .copy_from_slice(&x[source * inputs..(source + 1) * inputs]);
+                IM2COL.with(|cell| {
+                    let mut columns = cell.borrow_mut();
+                    columns.clear();
+                    columns.resize(count * width, 0.0);
+                    for (row, target) in columns.chunks_exact_mut(width).enumerate() {
+                        for tap in 0..kernel {
+                            if let Some(source) = self.source(first + row, tap, left, frames) {
+                                target[tap * inputs..(tap + 1) * inputs]
+                                    .copy_from_slice(&x[source * inputs..(source + 1) * inputs]);
+                            }
                         }
                     }
-                }
-                gemm_serial(
-                    count,
-                    outputs,
-                    width,
-                    Matrix::rows(&columns, width),
-                    Matrix::transposed(weight, width),
-                    out,
-                    outputs,
-                    accumulate,
-                );
+                    gemm_serial(
+                        count,
+                        outputs,
+                        width,
+                        Matrix::rows(&columns, width),
+                        Matrix::transposed(weight, width),
+                        out,
+                        outputs,
+                        accumulate,
+                    );
+                });
             });
     }
 }
@@ -768,39 +779,43 @@ impl Conv2d {
                         row.copy_from_slice(bias);
                     }
                 }
-                let mut columns = vec![0.0; count * columns_width];
-                for (row, target) in columns.chunks_exact_mut(columns_width).enumerate() {
-                    let (y, x_out) = ((first + row) / out_width, (first + row) % out_width);
-                    for i in 0..kh {
-                        let Some(source_y) = (y * self.stride.0 + i * self.dilation.0)
-                            .checked_sub(self.padding.0)
-                            .filter(|value| *value < height)
-                        else {
-                            continue;
-                        };
-                        for j in 0..kw {
-                            let Some(source_x) = (x_out * self.stride.1 + j * self.dilation.1)
-                                .checked_sub(self.padding.1)
-                                .filter(|value| *value < width)
+                IM2COL.with(|cell| {
+                    let mut columns = cell.borrow_mut();
+                    columns.clear();
+                    columns.resize(count * columns_width, 0.0);
+                    for (row, target) in columns.chunks_exact_mut(columns_width).enumerate() {
+                        let (y, x_out) = ((first + row) / out_width, (first + row) % out_width);
+                        for i in 0..kh {
+                            let Some(source_y) = (y * self.stride.0 + i * self.dilation.0)
+                                .checked_sub(self.padding.0)
+                                .filter(|value| *value < height)
                             else {
                                 continue;
                             };
-                            let source = (source_y * width + source_x) * inputs;
-                            target[(i * kw + j) * inputs..(i * kw + j + 1) * inputs]
-                                .copy_from_slice(&x[source..source + inputs]);
+                            for j in 0..kw {
+                                let Some(source_x) = (x_out * self.stride.1 + j * self.dilation.1)
+                                    .checked_sub(self.padding.1)
+                                    .filter(|value| *value < width)
+                                else {
+                                    continue;
+                                };
+                                let source = (source_y * width + source_x) * inputs;
+                                target[(i * kw + j) * inputs..(i * kw + j + 1) * inputs]
+                                    .copy_from_slice(&x[source..source + inputs]);
+                            }
                         }
                     }
-                }
-                gemm_serial(
-                    count,
-                    outputs,
-                    columns_width,
-                    Matrix::rows(&columns, columns_width),
-                    Matrix::transposed(&self.weight, columns_width),
-                    out,
-                    outputs,
-                    accumulate,
-                );
+                    gemm_serial(
+                        count,
+                        outputs,
+                        columns_width,
+                        Matrix::rows(&columns, columns_width),
+                        Matrix::transposed(&self.weight, columns_width),
+                        out,
+                        outputs,
+                        accumulate,
+                    );
+                });
             });
         (out, out_height, out_width)
     }

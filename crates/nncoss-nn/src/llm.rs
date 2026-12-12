@@ -13,13 +13,14 @@ use nncoss_llm::{Config, Model, Sampler, SamplingConfig, WritePrecision};
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
+use crate::chat_template::ChatFormat;
 use crate::config::usize_of;
 use crate::decoder::{DecoderShape, build_causal_lm, prebuilt_decoder};
 use crate::device::Device;
 use crate::package::{self, Content, Package, Packed, decoder_format};
 use crate::session::Decoder;
 use crate::source::Source;
-use crate::task::{Options, Output, Request, Task, describe_fields};
+use crate::task::{Options, Output, Request, StreamChunk, Task, describe_fields};
 use crate::tokenizer::load_tokenizer;
 
 /// 模型包的种类。
@@ -71,22 +72,15 @@ pub fn load_decoder(source: &Source, precision: Option<WritePrecision>) -> Resul
     )
 }
 
-/// 常见的结束符：分词器中有哪个就用哪个（Qwen、Llama 等）。
-const END_TOKENS: [&str; 5] = [
-    "<|im_end|>",
-    "<|endoftext|>",
-    "<|eot_id|>",
-    "<|end_of_text|>",
-    "</s>",
-];
-
 /// 请求的字段。
-const FIELDS: [(&str, &str); 8] = [
-    (
-        "prompt",
-        "要续写的文本（与 tokens 二选一）；对话要自己套上模型的模板",
-    ),
+const FIELDS: [(&str, &str); 10] = [
+    ("prompt", "要续写的文本（与 tokens、messages 三选一）"),
     ("tokens", "提示的 token 编号"),
+    (
+        "messages",
+        "对话消息数组 [{\"role\": \"user\", \"content\": \"...\"}]，自动套用模型的聊天模板",
+    ),
+    ("thinking", "messages 模式下是否允许思考过程，默认 false"),
     ("max_tokens", "最多生成的 token 数，默认 64"),
     ("temperature", "温度，默认 0（贪心）"),
     ("top_k", "只在概率最高的 k 个中采样，默认 0（不限）"),
@@ -95,69 +89,71 @@ const FIELDS: [(&str, &str); 8] = [
     ("stop", "生成结束符时停止，默认 true"),
 ];
 
-/// 对话模型作为 [`Task`]：续写文本（或 token）。
+/// 对话模型作为 [`Task`]：续写文本（或 token、对话消息），支持流式回调。
 pub struct TextModel {
     decoder: Decoder,
     device: Device,
     tokenizer: Tokenizer,
+    template: ChatFormat,
+    has_thinking_tag: bool,
     eos: Vec<u32>,
 }
 
 impl TextModel {
     pub fn load(source: &Source, options: &Options) -> Result<Self, String> {
-        let device = Device::open(options.device)?;
+        let device = Device::open_with(&options.device_options())?;
         let (model, tokenizer) = load(source, options.precision)?;
-        let eos = END_TOKENS
-            .iter()
-            .filter_map(|token| tokenizer.token_to_id(token))
-            .collect();
+        let template = ChatFormat::detect(&tokenizer);
+        let has_thinking_tag = tokenizer.token_to_id("</think>").is_some();
+        let eos = template.eos_ids(&tokenizer);
         let decoder = Decoder::from(model);
         decoder.prepare(&device);
         Ok(Self {
             decoder,
             device,
             tokenizer,
+            template,
+            has_thinking_tag,
             eos,
         })
     }
-}
 
-impl Task for TextModel {
-    fn kind(&self) -> &str {
-        KIND
-    }
-
-    fn info(&self) -> Value {
-        let config = self.decoder.config();
-        json!({
-            "kind": KIND,
-            "device": self.device.name(),
-            "gpu_unsupported": self.decoder.gpu_unsupported(&self.device),
-            "format": decoder_format(config),
-            "vocab": config.vocab_size,
-            "layers": config.layer_count,
-            "hidden": config.hidden_size,
-            "max_context": config.max_context,
-            "request": describe_fields(&FIELDS),
-            "input": "不用",
-            "output": {"text": "生成的文本", "tokens": "生成的 token", "prompt_tokens": "提示的 token 数",
-                       "finish": "eos（生成了结束符）或 length（达到 max_tokens）"},
-        })
-    }
-
-    fn run(&self, request: &Value, _input: &[u8]) -> Result<Output, String> {
+    fn execute(
+        &self,
+        request: &Value,
+        mut on_chunk: Option<&mut dyn FnMut(&StreamChunk) -> bool>,
+    ) -> Result<Output, String> {
         let names = FIELDS.map(|(name, _)| name);
         let request = Request::new(request, &names)?;
-        let prompt = match (request.string("prompt")?, request.tokens("tokens")?) {
-            (Some(_), Some(_)) => return Err("prompt 与 tokens 只能给一个".into()),
-            (Some(text), None) => self
+        let raw_prompt = request.string("prompt")?;
+        let raw_tokens = request.tokens("tokens")?;
+        let raw_messages = request.messages("messages")?;
+        let provided = usize::from(raw_prompt.is_some())
+            + usize::from(raw_tokens.is_some())
+            + usize::from(raw_messages.is_some());
+        if provided > 1 {
+            return Err("prompt、tokens 与 messages 只能给一个".into());
+        }
+        let prompt = match (raw_prompt, raw_tokens, raw_messages) {
+            (Some(text), None, None) => self
                 .tokenizer
                 .encode(text, false)
                 .map_err(|error| format!("分词失败：{error}"))?
                 .get_ids()
                 .to_vec(),
-            (None, Some(tokens)) => tokens,
-            (None, None) => return Err("缺少 prompt 或 tokens".into()),
+            (None, Some(tokens), None) => tokens,
+            (None, None, Some(messages)) => {
+                let thinking = request.bool("thinking")?.unwrap_or(false);
+                let rendered =
+                    self.template
+                        .render(&messages, true, !thinking && self.has_thinking_tag);
+                self.tokenizer
+                    .encode(rendered.as_str(), false)
+                    .map_err(|error| format!("分词失败：{error}"))?
+                    .get_ids()
+                    .to_vec()
+            }
+            _ => return Err("缺少 prompt、tokens 或 messages".into()),
         };
         if prompt.is_empty() {
             return Err("提示为空".into());
@@ -178,6 +174,7 @@ impl Task for TextModel {
         session.prefill(&prompt)?;
         let mut tokens = Vec::new();
         let mut finish = "length";
+        let mut emitted = String::new();
         while tokens.len() < max_tokens {
             let token = sampler.sample(session.last_logits()?).map_err(error)?;
             if stop && self.eos.contains(&token) {
@@ -185,6 +182,24 @@ impl Task for TextModel {
                 break;
             }
             tokens.push(token);
+            if let Some(callback) = on_chunk.as_mut() {
+                let decoded = self
+                    .tokenizer
+                    .decode(&tokens, false)
+                    .map_err(|error| format!("解码 token 失败：{error}"))?;
+                let delta = decoded
+                    .strip_prefix(&emitted)
+                    .unwrap_or(&decoded)
+                    .to_string();
+                if !delta.is_empty() && !delta.ends_with('\u{FFFD}') {
+                    emitted.push_str(&delta);
+                    let chunk = StreamChunk::json(json!({"token": token, "delta": delta}));
+                    if !callback(&chunk) {
+                        finish = "stopped";
+                        break;
+                    }
+                }
+            }
             if tokens.len() < max_tokens {
                 session.decode(token)?;
             }
@@ -199,6 +214,45 @@ impl Task for TextModel {
             "prompt_tokens": prompt.len(),
             "finish": finish,
         })))
+    }
+}
+
+impl Task for TextModel {
+    fn kind(&self) -> &str {
+        KIND
+    }
+
+    fn info(&self) -> Value {
+        let config = self.decoder.config();
+        json!({
+            "kind": KIND,
+            "device": self.device.name(),
+            "bit_exact": self.device.bit_exact(),
+            "template": self.template.name(),
+            "gpu_unsupported": self.decoder.gpu_unsupported(&self.device),
+            "format": decoder_format(config),
+            "vocab": config.vocab_size,
+            "layers": config.layer_count,
+            "hidden": config.hidden_size,
+            "max_context": config.max_context,
+            "request": describe_fields(&FIELDS),
+            "input": "不用",
+            "output": {"text": "生成的文本", "tokens": "生成的 token", "prompt_tokens": "提示的 token 数",
+                       "finish": "eos（生成了结束符）、length（达到 max_tokens）或 stopped（流式回调停止）"},
+        })
+    }
+
+    fn run(&self, request: &Value, _input: &[u8]) -> Result<Output, String> {
+        self.execute(request, None)
+    }
+
+    fn run_stream(
+        &self,
+        request: &Value,
+        _input: &[u8],
+        on_chunk: &mut dyn FnMut(&StreamChunk) -> bool,
+    ) -> Result<Output, String> {
+        self.execute(request, Some(on_chunk))
     }
 }
 
@@ -243,14 +297,27 @@ pub fn inspect(path: &Path) -> Result<Config, String> {
 /// 用 `decoder` 替换对话模型包中的解码器，其余文件原样保留，写到 `output`（可以与原来的
 /// 包相同）。
 pub fn replace_decoder(package: &Path, decoder: Vec<u8>, output: &Path) -> Result<Packed, String> {
+    replace_decoder_with_extra(package, decoder, Vec::new(), output)
+}
+
+/// 同 [`replace_decoder`]，额外写入或覆盖 `extra` 中的伴随文件（如 `edits.json`）。
+pub fn replace_decoder_with_extra(
+    package: &Path,
+    decoder: Vec<u8>,
+    extra: Vec<(String, Content)>,
+    output: &Path,
+) -> Result<Packed, String> {
     let original = Package::open(package)?;
     if original.kind() != KIND {
         return Err(format!("{} 不是对话模型的模型包", package.display()));
     }
-    let files = original
+    let extra_names: Vec<&str> = extra.iter().map(|(name, _)| name.as_str()).collect();
+    let mut files = original
         .files()
+        .filter(|name| !extra_names.contains(name))
         .map(|name| Ok((name.to_string(), Content::Bytes(original.read(name)?))))
         .collect::<Result<Vec<_>, String>>()?;
+    files.extend(extra);
     package::assemble(
         output,
         KIND,

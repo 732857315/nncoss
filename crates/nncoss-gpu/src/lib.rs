@@ -4,7 +4,7 @@
 //! tools/build_gpu_kernels.py），生成的 SPIR-V 嵌在本 crate 里。Vulkan 在运行时动态加载，
 //! 没有 Vulkan 的机器上 [`Gpu::new`] 返回错误，其余代码照常编译。macOS 上经 MoltenVK 运行。
 //!
-//! - [`GpuModel`]／[`GpuSession`]：在 GPU 上运行 INT8 与 f32 模型的 prefill 与 decode，逐位复现
+//! - [`GpuModel`]／[`GpuSession`]：在 GPU 上运行 INT8、Q4 与 f32 模型的 prefill 与 decode，逐位复现
 //!   nncoss-llm 的 CPU 推理；
 //! - [`nn`]：nncoss-nn 各种层（矩阵乘、卷积、归一化、激活、注意力……）的 GPU 执行，供所有模型共用；
 //! - [`Q8Matvec`]：单独的 INT8 矩阵乘向量，用于测速。

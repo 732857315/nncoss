@@ -8,7 +8,7 @@ description = "统一的模型运行接口：按模型包的种类加载任意�
 
 [lib]
 name = "nncoss_runtime"
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
 nncoss-asr = { path = "../nncoss-asr" }

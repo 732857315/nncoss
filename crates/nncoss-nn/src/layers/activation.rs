@@ -157,18 +157,13 @@ impl Snake {
         let channels = self.alpha.len();
         let mut out = vec![0.0; x.len()];
         let rows = tile_rows(channels);
+        let alpha: &[f32] = &self.alpha;
+        let inv_beta: &[f32] = &self.inverse_beta;
         out.par_chunks_mut(rows * channels)
             .zip(x.par_chunks(rows * channels))
             .for_each(|(out, x)| {
                 for (out, x) in out.chunks_exact_mut(channels).zip(x.chunks_exact(channels)) {
-                    for (((out, x), alpha), inverse_beta) in out
-                        .iter_mut()
-                        .zip(x)
-                        .zip(self.alpha.iter())
-                        .zip(self.inverse_beta.iter())
-                    {
-                        *out = x + inverse_beta * sin_squared(x * alpha);
-                    }
+                    snake_row(out, x, alpha, inv_beta);
                 }
             });
         out
@@ -187,6 +182,125 @@ impl Snake {
                     .map_err(gpu_error)
             }
         }
+    }
+}
+
+fn snake_row(out: &mut [f32], x: &[f32], alpha: &[f32], inv_beta: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        unsafe { snake_row_avx2(out, x, alpha, inv_beta) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { snake_row_wasm(out, x, alpha, inv_beta) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for (((out, x), alpha), inv_beta) in out.iter_mut().zip(x).zip(alpha).zip(inv_beta) {
+        *out = x + inv_beta * sin_squared(x * alpha);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn snake_row_avx2(out: &mut [f32], x: &[f32], alpha: &[f32], inv_beta: &[f32]) {
+    use std::arch::x86_64::*;
+
+    let round = _mm256_set1_ps(12_582_912.0);
+    let inv_pi = _mm256_set1_ps(std::f32::consts::FRAC_1_PI);
+    let pi_a = _mm256_set1_ps(3.140_625);
+    let pi_b = _mm256_set1_ps(9.670_257_6e-4);
+    let pi_c = _mm256_set1_ps(6.278_329_5e-7);
+    let c1 = _mm256_set1_ps(1.0);
+    let c3 = _mm256_set1_ps(-1.0 / 6.0);
+    let c5 = _mm256_set1_ps(1.0 / 120.0);
+    let c7 = _mm256_set1_ps(-1.0 / 5040.0);
+    let c9 = _mm256_set1_ps(1.0 / 362_880.0);
+    let c11 = _mm256_set1_ps(-1.0 / 39_916_800.0);
+    let c13 = _mm256_set1_ps(1.0 / 6_227_020_800.0);
+
+    let blocks = out.len() / 8;
+    for block in 0..blocks {
+        let offset = block * 8;
+        unsafe {
+            let xv = _mm256_loadu_ps(x.as_ptr().add(offset));
+            let av = _mm256_loadu_ps(alpha.as_ptr().add(offset));
+            let bv = _mm256_loadu_ps(inv_beta.as_ptr().add(offset));
+            let v = _mm256_mul_ps(xv, av);
+            let k = _mm256_sub_ps(_mm256_add_ps(_mm256_mul_ps(v, inv_pi), round), round);
+            let r = _mm256_sub_ps(
+                _mm256_sub_ps(
+                    _mm256_sub_ps(v, _mm256_mul_ps(k, pi_a)),
+                    _mm256_mul_ps(k, pi_b),
+                ),
+                _mm256_mul_ps(k, pi_c),
+            );
+            let r2 = _mm256_mul_ps(r, r);
+            let p = _mm256_add_ps(c11, _mm256_mul_ps(r2, c13));
+            let p = _mm256_add_ps(c9, _mm256_mul_ps(r2, p));
+            let p = _mm256_add_ps(c7, _mm256_mul_ps(r2, p));
+            let p = _mm256_add_ps(c5, _mm256_mul_ps(r2, p));
+            let p = _mm256_add_ps(c3, _mm256_mul_ps(r2, p));
+            let s = _mm256_mul_ps(r, _mm256_add_ps(c1, _mm256_mul_ps(r2, p)));
+            let s2 = _mm256_mul_ps(s, s);
+            _mm256_storeu_ps(
+                out.as_mut_ptr().add(offset),
+                _mm256_add_ps(xv, _mm256_mul_ps(bv, s2)),
+            );
+        }
+    }
+    for index in blocks * 8..out.len() {
+        out[index] = x[index] + inv_beta[index] * sin_squared(x[index] * alpha[index]);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn snake_row_wasm(out: &mut [f32], x: &[f32], alpha: &[f32], inv_beta: &[f32]) {
+    use std::arch::wasm32::*;
+
+    let round = f32x4_splat(12_582_912.0);
+    let inv_pi = f32x4_splat(std::f32::consts::FRAC_1_PI);
+    let pi_a = f32x4_splat(3.140_625);
+    let pi_b = f32x4_splat(9.670_257_6e-4);
+    let pi_c = f32x4_splat(6.278_329_5e-7);
+    let c1 = f32x4_splat(1.0);
+    let c3 = f32x4_splat(-1.0 / 6.0);
+    let c5 = f32x4_splat(1.0 / 120.0);
+    let c7 = f32x4_splat(-1.0 / 5040.0);
+    let c9 = f32x4_splat(1.0 / 362_880.0);
+    let c11 = f32x4_splat(-1.0 / 39_916_800.0);
+    let c13 = f32x4_splat(1.0 / 6_227_020_800.0);
+
+    let blocks = out.len() / 4;
+    for block in 0..blocks {
+        let offset = block * 4;
+        unsafe {
+            let xv = v128_load(x.as_ptr().add(offset).cast());
+            let av = v128_load(alpha.as_ptr().add(offset).cast());
+            let bv = v128_load(inv_beta.as_ptr().add(offset).cast());
+            let v = f32x4_mul(xv, av);
+            let k = f32x4_sub(f32x4_add(f32x4_mul(v, inv_pi), round), round);
+            let r = f32x4_sub(
+                f32x4_sub(f32x4_sub(v, f32x4_mul(k, pi_a)), f32x4_mul(k, pi_b)),
+                f32x4_mul(k, pi_c),
+            );
+            let r2 = f32x4_mul(r, r);
+            let p = f32x4_add(c11, f32x4_mul(r2, c13));
+            let p = f32x4_add(c9, f32x4_mul(r2, p));
+            let p = f32x4_add(c7, f32x4_mul(r2, p));
+            let p = f32x4_add(c5, f32x4_mul(r2, p));
+            let p = f32x4_add(c3, f32x4_mul(r2, p));
+            let s = f32x4_mul(r, f32x4_add(c1, f32x4_mul(r2, p)));
+            let s2 = f32x4_mul(s, s);
+            v128_store(
+                out.as_mut_ptr().add(offset).cast(),
+                f32x4_add(xv, f32x4_mul(bv, s2)),
+            );
+        }
+    }
+    for index in blocks * 4..out.len() {
+        out[index] = x[index] + inv_beta[index] * sin_squared(x[index] * alpha[index]);
     }
 }
 

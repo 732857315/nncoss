@@ -5,7 +5,7 @@
 //! 队列中的命令太多或新分配的显存太多时先提交一次，限制峰值占用。内核见 nncoss-gpu-kernels 的
 //! `nn` 模块，与 nncoss-nn 在 CPU 上逐位相同（除法、开方与乘加逐位相同的设备上）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -103,6 +103,16 @@ impl DeviceArray {
     /// 读回主机（提交队列中的命令并等待）。
     pub fn download(&self) -> Result<Vec<f32>> {
         self.context.download(self)
+    }
+
+    /// 零拷贝截短到前 `len` 个元素（复用同一块显存）。
+    pub fn truncate(&self, len: usize) -> Self {
+        assert!(len <= self.len, "truncate 超出长度");
+        Self {
+            block: self.block.clone(),
+            len,
+            context: self.context.clone(),
+        }
     }
 }
 
@@ -217,7 +227,7 @@ impl Context {
         if let Some(pipeline) = pipelines.get(kernel.entry) {
             return Ok(pipeline.clone());
         }
-        let pipeline = Arc::new(self.gpu.pipeline(kernel)?);
+        let pipeline = self.gpu.cached_pipeline(kernel)?;
         pipelines.insert(kernel.entry, pipeline.clone());
         Ok(pipeline)
     }
@@ -356,6 +366,9 @@ impl Context {
             .filter(|op| matches!(op, Op::Dispatch { .. }))
             .count();
         let recording = self.gpu.record(dispatches, |r| {
+            // 按缓冲区数据依赖插入 COMPUTE→COMPUTE 屏障：互不冲突的调度（如 Q/K/V、gate/up）
+            // 无需串行等待，提升 GPU 并行度；每个 nn 内核的输出固定在倒数第二个绑定。
+            let mut dirty: HashSet<ash::vk::Buffer> = HashSet::new();
             for op in &ops {
                 match op {
                     Op::Dispatch {
@@ -363,9 +376,22 @@ impl Context {
                         buffers,
                         groups,
                     } => {
-                        let buffers: Vec<&Buffer> =
-                            buffers.iter().map(|block| block.buffer()).collect();
-                        r.dispatch(pipeline, &buffers, *groups)?;
+                        let mut refs = [buffers[0].buffer(); 8];
+                        for (slot, block) in refs.iter_mut().zip(buffers.iter()) {
+                            *slot = block.buffer();
+                        }
+                        let bound = &refs[..buffers.len()];
+                        let output_index = buffers.len().saturating_sub(2);
+                        let hazard = bound
+                            .iter()
+                            .take(output_index + 1)
+                            .any(|buffer| dirty.contains(&buffer.raw()));
+                        if hazard {
+                            r.compute_barrier();
+                            dirty.clear();
+                        }
+                        r.dispatch_unordered(pipeline, bound, *groups)?;
+                        dirty.insert(bound[output_index].raw());
                     }
                     Op::Copy {
                         source,
@@ -373,13 +399,16 @@ impl Context {
                         target,
                         target_offset,
                         bytes,
-                    } => r.copy_region(
-                        source.buffer(),
-                        *source_offset,
-                        target.buffer(),
-                        *target_offset,
-                        *bytes,
-                    ),
+                    } => {
+                        r.copy_region(
+                            source.buffer(),
+                            *source_offset,
+                            target.buffer(),
+                            *target_offset,
+                            *bytes,
+                        );
+                        dirty.clear();
+                    }
                 }
             }
             Ok(())
@@ -414,25 +443,34 @@ impl Context {
         Ok(target)
     }
 
-    /// 常驻显存的数据（权重）：立即上传，不进缓冲池。
+    /// 常驻显存的数据（权重）：经队列批量上传，不进缓冲池，避免加载时逐张量同步等待。
     pub fn constant(&self, data: &[f32]) -> Result<DeviceArray> {
-        let buffer = if data.is_empty() {
-            self.gpu.zeroed(4)?
-        } else {
-            self.gpu.upload(bytes_of(data))?
-        };
-        Ok(self.array(
-            Arc::new(Block {
-                buffer: Some(buffer),
-                place: Place::Device,
-                class: 0,
-                pool: None,
+        let bytes = bytes_of(data);
+        let target = Arc::new(Block {
+            buffer: Some(if bytes.is_empty() {
+                self.gpu.zeroed(4)?
+            } else {
+                self.gpu.buffer(bytes.len())?
             }),
-            data.len(),
-        ))
+            place: Place::Device,
+            class: 0,
+            pool: None,
+        });
+        if !bytes.is_empty() {
+            let staging = self.block(bytes.len(), Place::Upload)?;
+            staging.buffer().write(0, bytes);
+            self.push(Op::Copy {
+                source: staging,
+                source_offset: 0,
+                target: target.clone(),
+                target_offset: 0,
+                bytes: bytes.len(),
+            })?;
+        }
+        Ok(self.array(target, data.len()))
     }
 
-    /// 读回主机：提交队列并等待。
+    /// 读回主机：提交队列并等待，直接读入目标 Vec<f32>，无中间字节复制。
     pub fn download(&self, array: &DeviceArray) -> Result<Vec<f32>> {
         if array.len == 0 {
             return Ok(Vec::new());
@@ -447,9 +485,9 @@ impl Context {
             bytes,
         })?;
         self.flush()?;
-        let mut data = vec![0u8; bytes];
-        staging.buffer().read(0, &mut data);
-        Ok(crate::floats(&data))
+        let mut data = vec![0.0_f32; array.len];
+        staging.buffer().read_f32(0, &mut data);
+        Ok(data)
     }
 
     /// 第 offset 个起的 len 个（复制）。

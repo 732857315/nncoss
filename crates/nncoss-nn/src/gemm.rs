@@ -12,9 +12,15 @@
 
 use rayon::prelude::*;
 
+#[cfg(target_arch = "wasm32")]
+const MR: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
 const MR: usize = 6;
+#[cfg(target_arch = "wasm32")]
+const NR: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
 const NR: usize = 16;
-/// k 方向一次打包的长度。
+/// k 方向一次打包的长度（各架构与 GPU 逐位一致的分段长度）。
 const KC: usize = 256;
 /// 一块 C 最多的行数与列数（行是 MR 的倍数，列是 NR 的倍数）。
 const MC: usize = 96;
@@ -49,6 +55,7 @@ impl<'a> Matrix<'a> {
         }
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn at(&self, row: usize, column: usize) -> f32 {
         if self.transposed {
@@ -244,30 +251,38 @@ fn pack(
     width: usize,
     columns: bool,
 ) {
+    // columns ^ transposed 为真时，沿 offset 方向在内存中连续，可直接块复制。
+    let contiguous = columns != source.transposed;
     for (panel, chunk) in packed[..count.div_ceil(width) * width * kc]
         .chunks_exact_mut(width * kc)
         .enumerate()
     {
         let first = start + panel * width;
         let valid = width.min(start + count - first);
-        for p in 0..kc {
-            let slots = &mut chunk[p * width..(p + 1) * width];
-            for (offset, slot) in slots.iter_mut().enumerate() {
-                *slot = if offset < valid {
-                    if columns {
-                        source.at(depth + p, first + offset)
-                    } else {
-                        source.at(first + offset, depth + p)
-                    }
-                } else {
-                    0.0
-                };
+        if contiguous {
+            for p in 0..kc {
+                let slots = &mut chunk[p * width..(p + 1) * width];
+                let base = (depth + p) * source.stride + first;
+                slots[..valid].copy_from_slice(&source.data[base..base + valid]);
+                if valid < width {
+                    slots[valid..].fill(0.0);
+                }
+            }
+        } else {
+            for p in 0..kc {
+                let slots = &mut chunk[p * width..(p + 1) * width];
+                for (offset, slot) in slots[..valid].iter_mut().enumerate() {
+                    *slot = source.data[(first + offset) * source.stride + depth + p];
+                }
+                if valid < width {
+                    slots[valid..].fill(0.0);
+                }
             }
         }
     }
 }
 
-/// 6×16 的块：block[i][j] = Σ_p a[p][i] · b[p][j]。
+/// MR×NR 的块：block[i][j] = Σ_p a[p][i] · b[p][j]（先乘后加，不合并 FMA）。
 fn kernel(kc: usize, a: &[f32], b: &[f32], block: &mut [f32; MR * NR]) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -276,7 +291,40 @@ fn kernel(kc: usize, a: &[f32], b: &[f32], block: &mut [f32; MR * NR]) {
             return;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { kernel_wasm(kc, a, b, block) };
+        return;
+    }
+    #[allow(unreachable_code)]
     kernel_generic(kc, a, b, block);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn kernel_wasm(kc: usize, a: &[f32], b: &[f32], block: &mut [f32; MR * NR]) {
+    use std::arch::wasm32::*;
+
+    debug_assert!(a.len() >= kc * MR && b.len() >= kc * NR);
+    let (a, b) = (a.as_ptr(), b.as_ptr());
+    // MR = 4, NR = 8：8 个累加器 + 2 个 B + 1 个 A = 11 个 v128，在 16 寄存器后端零溢出。
+    let mut acc = [f32x4_splat(0.0); 2 * MR];
+    for p in 0..kc {
+        unsafe {
+            let low = v128_load(b.add(p * NR).cast());
+            let high = v128_load(b.add(p * NR + 4).cast());
+            for i in 0..MR {
+                let value = f32x4_splat(*a.add(p * MR + i));
+                acc[2 * i] = f32x4_add(acc[2 * i], f32x4_mul(value, low));
+                acc[2 * i + 1] = f32x4_add(acc[2 * i + 1], f32x4_mul(value, high));
+            }
+        }
+    }
+    for i in 0..MR {
+        unsafe {
+            v128_store(block.as_mut_ptr().add(i * NR).cast(), acc[2 * i]);
+            v128_store(block.as_mut_ptr().add(i * NR + 4).cast(), acc[2 * i + 1]);
+        }
+    }
 }
 
 fn kernel_generic(kc: usize, a: &[f32], b: &[f32], block: &mut [f32; MR * NR]) {

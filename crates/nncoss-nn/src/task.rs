@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use nncoss_llm::WritePrecision;
 
-use crate::device::DeviceKind;
+use crate::device::{DeviceKind, DeviceOptions, GpuPrecision, GpuPreference};
 
 /// 一次调用的结果。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -29,6 +29,22 @@ impl Output {
     }
 }
 
+/// 流式调用中的一段增量输出（如一个文本片段或一句合成的音频）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StreamChunk {
+    pub json: Value,
+    pub bytes: Vec<u8>,
+}
+
+impl StreamChunk {
+    pub fn json(json: Value) -> Self {
+        Self {
+            json,
+            bytes: Vec::new(),
+        }
+    }
+}
+
 /// 一个加载好的模型。
 pub trait Task: Send + Sync {
     /// 模型的种类，与模型包清单中的 kind 相同（llm、asr、tts……）。
@@ -39,6 +55,18 @@ pub trait Task: Send + Sync {
 
     /// 处理一次请求。
     fn run(&self, request: &Value, input: &[u8]) -> Result<Output, String>;
+
+    /// 流式处理一次请求：每产生一段增量结果回调 `on_chunk`，回调返回 false 时提前停止。
+    /// 未覆写的模型退化为一次性 [`Self::run`]。
+    fn run_stream(
+        &self,
+        request: &Value,
+        input: &[u8],
+        on_chunk: &mut dyn FnMut(&StreamChunk) -> bool,
+    ) -> Result<Output, String> {
+        let _ = on_chunk;
+        self.run(request, input)
+    }
 }
 
 /// 加载选项。
@@ -48,10 +76,24 @@ pub struct Options {
     pub precision: Option<WritePrecision>,
     /// 在哪个设备上运行（默认 CPU；WASM 上只有 CPU）。
     pub device: DeviceKind,
+    /// GPU 浮点精度模式：默认与 CPU 逐位相同，可选近似模式以解锁非精确舍入设备。
+    pub gpu_precision: GpuPrecision,
+    /// GPU 设备偏好：默认优先独立显卡。
+    pub gpu_preference: GpuPreference,
 }
 
 impl Options {
-    /// 由 JSON 读选项：`{"precision": "int8" | "f32", "device": "cpu" | "gpu"}`，字段都可以省略。
+    /// 组合成供 [`Device::open_with`](crate::Device::open_with) 使用的设备选项。
+    pub fn device_options(&self) -> DeviceOptions {
+        DeviceOptions {
+            kind: self.device,
+            precision: self.gpu_precision,
+            preference: self.gpu_preference,
+        }
+    }
+
+    /// 由 JSON 读选项：`{"precision": "int8"|"f32", "device": "cpu"|"gpu", "gpu_precision": "exact"|"approximate",
+    /// "gpu_preference": "discrete"|"integrated", "approximate": true|false}`，字段都可以省略。
     pub fn from_json(value: &Value) -> Result<Self, String> {
         let mut options = Self::default();
         if value.is_null() {
@@ -67,6 +109,22 @@ impl Options {
                 "device" => {
                     let name = field.as_str().ok_or("device 必须是字符串")?;
                     options.device = DeviceKind::parse(name)?;
+                }
+                "gpu_precision" => {
+                    let name = field.as_str().ok_or("gpu_precision 必须是字符串")?;
+                    options.gpu_precision = GpuPrecision::parse(name)?;
+                }
+                "gpu_preference" => {
+                    let name = field.as_str().ok_or("gpu_preference 必须是字符串")?;
+                    options.gpu_preference = GpuPreference::parse(name)?;
+                }
+                "approximate" => {
+                    let enabled = field.as_bool().ok_or("approximate 必须是 true 或 false")?;
+                    options.gpu_precision = if enabled {
+                        GpuPrecision::Approximate
+                    } else {
+                        GpuPrecision::Exact
+                    };
                 }
                 other => return Err(format!("未知的加载选项 {other}")),
             }
@@ -157,6 +215,35 @@ impl<'a> Request<'a> {
             })
             .transpose()
     }
+
+    pub fn messages(
+        &self,
+        key: &str,
+    ) -> Result<Option<Vec<crate::chat_template::ChatMessage>>, String> {
+        self.field(key)
+            .map(|value| {
+                let items = value
+                    .as_array()
+                    .ok_or_else(|| format!("{key} 必须是消息对象数组"))?;
+                let mut messages = Vec::with_capacity(items.len());
+                for item in items {
+                    let obj = item
+                        .as_object()
+                        .ok_or_else(|| format!("{key} 中的每一项必须是 JSON 对象"))?;
+                    let role = obj
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("{key} 的消息缺少字符串字段 role"))?;
+                    let content = obj
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("{key} 的消息缺少字符串字段 content"))?;
+                    messages.push(crate::chat_template::ChatMessage::new(role, content));
+                }
+                Ok(messages)
+            })
+            .transpose()
+    }
 }
 
 /// 说明中常用的一项：字段名 → 说明。
@@ -210,6 +297,41 @@ mod tests {
             DeviceKind::Gpu
         );
         assert!(Options::from_json(&json!({"device": "tpu"})).is_err());
+        let approx = Options::from_json(&json!({
+            "device": "gpu",
+            "approximate": true,
+            "gpu_preference": "integrated"
+        }))
+        .unwrap();
+        assert_eq!(approx.gpu_precision, GpuPrecision::Approximate);
+        assert_eq!(approx.gpu_preference, GpuPreference::Integrated);
+        assert_eq!(
+            Options::from_json(&json!({"gpu_precision": "exact"}))
+                .unwrap()
+                .gpu_precision,
+            GpuPrecision::Exact
+        );
+        assert!(Options::from_json(&json!({"gpu_precision": "fast"})).is_err());
+        assert!(Options::from_json(&json!({"gpu_preference": "any"})).is_err());
         assert!(Options::from_json(&json!({"speed": 1})).is_err());
+    }
+
+    #[test]
+    fn request_messages_parse_and_validate() {
+        let value = json!({
+            "messages": [
+                {"role": "system", "content": "你是助手"},
+                {"role": "user", "content": "你好"}
+            ]
+        });
+        let request = Request::new(&value, &["messages"]).unwrap();
+        let messages = request.messages("messages").unwrap().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[1].content, "你好");
+
+        let bad = json!({"messages": [{"role": "user"}]});
+        let request = Request::new(&bad, &["messages"]).unwrap();
+        assert!(request.messages("messages").is_err());
     }
 }

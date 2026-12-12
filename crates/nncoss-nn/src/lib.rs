@@ -9,6 +9,7 @@
 //!   [`Scope`] 加前缀；
 //! - [`config`]：读 Hugging Face 的 JSON 配置；
 //! - [`tokenizer`]：由 `tokenizer.json`，或由 `vocab.json` + `merges.txt` 组装字节级 BPE 分词器；
+//! - [`chat_template`]：根据分词器自动识别与渲染聊天模板（ChatML、Llama 3、Mistral、Raw）；
 //! - [`layers`]：线性层、一维／二维／转置卷积（步长、膨胀、填充、分组）、LayerNorm／RMSNorm、
 //!   激活、SnakeBeta、嵌入与码本、多头注意力（RoPE、QK-norm、各种掩码）、MLP、Pre-norm 块、
 //!   正弦位置编码；
@@ -21,6 +22,7 @@
 //!
 //! 激活统一按时间主序存放：一维序列为 `[T][C]`（每个时间步一行），二维特征为 `[H][W][C]`。
 
+pub mod chat_template;
 pub mod clock;
 pub mod config;
 pub mod decoder;
@@ -41,8 +43,11 @@ pub mod tokenizer;
 mod wasm_random;
 pub mod weights;
 
+pub use chat_template::{ChatFormat, ChatMessage, QWEN_NO_THINKING};
 pub use decoder::{DecoderShape, DecoderSpec, Embedding, Head, build_causal_lm, build_decoder};
-pub use device::{Array, Device, DeviceKind, Param};
+pub use device::{
+    Array, Device, DeviceKind, DeviceOptions, GpuPrecision, GpuPreference, Param, supports_gpu,
+};
 pub use nncoss_llm::WritePrecision;
 pub use package::{Content, Package, Packed, pack};
 pub use session::{Decoder, DecoderSession};

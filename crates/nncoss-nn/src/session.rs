@@ -11,9 +11,9 @@
 
 use std::sync::Arc;
 #[cfg(nncoss_gpu)]
-use std::sync::{Mutex, OnceLock, Weak};
+use std::sync::{Mutex, Weak};
 
-use nncoss_llm::{Config, Model, Session};
+use nncoss_llm::{Config, Model, SamplingConfig, Session};
 
 use crate::device::Device;
 
@@ -26,12 +26,16 @@ const GPU_CONTEXT_STEP: usize = 256;
 
 #[cfg(nncoss_gpu)]
 type Idle = Mutex<Vec<Box<nncoss_gpu::GpuSession>>>;
+#[cfg(nncoss_gpu)]
+type GpuCacheSlot = Option<(usize, Result<Arc<nncoss_gpu::GpuModel>, String>)>;
 
 /// 一个解码器模型，以及（用过 GPU 时）它在显存中的副本与空闲的会话。
 pub struct Decoder {
-    model: Arc<Model>,
+    config: Config,
+    /// 常驻主机内存的权重；经 [`Decoder::into_gpu_only`] 仅保留显存副本时为 None。
+    model: Option<Arc<Model>>,
     #[cfg(nncoss_gpu)]
-    gpu: OnceLock<Result<Arc<nncoss_gpu::GpuModel>, String>>,
+    gpu: Mutex<GpuCacheSlot>,
     #[cfg(nncoss_gpu)]
     idle: Arc<Idle>,
 }
@@ -44,36 +48,85 @@ impl From<Model> for Decoder {
 
 impl Decoder {
     pub fn new(model: Arc<Model>) -> Self {
+        let config = model.config().clone();
         Self {
-            model,
+            config,
+            model: Some(model),
             #[cfg(nncoss_gpu)]
-            gpu: OnceLock::new(),
+            gpu: Mutex::new(None),
             #[cfg(nncoss_gpu)]
             idle: Arc::default(),
         }
     }
 
-    pub fn model(&self) -> &Arc<Model> {
-        &self.model
+    /// 把权重上传到 GPU 后立即释放主机内存中的副本（适合纯 GPU 对话，避免双倍内存占用）。
+    pub fn into_gpu_only(model: Model, device: &Device) -> Result<Self, String> {
+        #[cfg(nncoss_gpu)]
+        {
+            let Device::Gpu(context) = device else {
+                return Err("into_gpu_only 需要 GPU 设备".into());
+            };
+            let config = model.config().clone();
+            let uploaded = Arc::new(
+                nncoss_gpu::GpuModel::new(context.gpu(), &model)
+                    .map_err(|error| error.to_string())?,
+            );
+            let id = context.gpu().device_id();
+            drop(model);
+            Ok(Self {
+                config,
+                model: None,
+                gpu: Mutex::new(Some((id, Ok(uploaded)))),
+                idle: Arc::default(),
+            })
+        }
+        #[cfg(not(nncoss_gpu))]
+        {
+            let _ = (model, device);
+            Err("这个平台（WASM）没有 GPU".into())
+        }
+    }
+
+    pub fn model(&self) -> Option<&Arc<Model>> {
+        self.model.as_ref()
     }
 
     pub fn config(&self) -> &Config {
-        self.model.config()
+        &self.config
     }
 
-    /// 显存中的模型（第一次调用时上传）。
+    /// 取嵌入表的第 `token` 行写入 `output`（需要保留主机权重副本）。
+    pub fn embedding_into(&self, token: u32, output: &mut [f32]) -> Result<(), String> {
+        let model = self
+            .model
+            .as_ref()
+            .ok_or_else(|| "该解码器仅保留了 GPU 显存副本，无法在主机上查嵌入表".to_string())?;
+        model
+            .embedding_into(token, output)
+            .map_err(|error| error.to_string())
+    }
+
+    /// 显存中的模型（第一次在该设备上调用时上传；切换设备时自动对应缓存）。
     #[cfg(nncoss_gpu)]
     fn on_gpu(
         &self,
         context: &crate::device::Context,
     ) -> Result<Arc<nncoss_gpu::GpuModel>, String> {
-        self.gpu
-            .get_or_init(|| {
-                nncoss_gpu::GpuModel::new(context.gpu(), &self.model)
-                    .map(Arc::new)
-                    .map_err(|error| error.to_string())
-            })
-            .clone()
+        let id = context.gpu().device_id();
+        let mut guard = self.gpu.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((cached, result)) = guard.as_ref()
+            && *cached == id
+        {
+            return result.clone();
+        }
+        let Some(model) = self.model.as_ref() else {
+            return Err("该解码器仅保留了另一块 GPU 上的权重副本".into());
+        };
+        let result = nncoss_gpu::GpuModel::new(context.gpu(), model)
+            .map(Arc::new)
+            .map_err(|error| error.to_string());
+        *guard = Some((id, result.clone()));
+        result
     }
 
     /// 准备在 `device` 上运行：GPU 上现在就上传模型（不支持时什么也不做，之后在 CPU 上运行），
@@ -93,20 +146,38 @@ impl Decoder {
     }
 
     /// 在 `device` 上的会话，最多 `max_context` 个位置（0 为模型的上限；GPU 上不超过
-    /// [`gpu_context_limit`]，并取整到 256 的倍数）。GPU 上优先复用空闲的会话。
+    /// [`gpu_context_limit`]，并取整到 256 的倍数）。GPU 不支持时自动回退 CPU（若主机副本存在）。
     pub fn session(&self, device: &Device, max_context: usize) -> Result<DecoderSession, String> {
+        self.open_session(device, max_context, true)
+    }
+
+    /// 同 [`Self::session`]，但在 GPU 设备上绝不静默回退到 CPU。
+    pub fn session_strict(
+        &self,
+        device: &Device,
+        max_context: usize,
+    ) -> Result<DecoderSession, String> {
+        self.open_session(device, max_context, false)
+    }
+
+    fn open_session(
+        &self,
+        device: &Device,
+        max_context: usize,
+        allow_fallback: bool,
+    ) -> Result<DecoderSession, String> {
         let maximum = if max_context == 0 {
-            self.config().max_context
+            self.config.max_context
         } else {
             max_context
         };
         match device {
             #[cfg(nncoss_gpu)]
-            Device::Gpu(context) => {
-                if let Ok(model) = self.on_gpu(context) {
+            Device::Gpu(context) => match self.on_gpu(context) {
+                Ok(model) => {
                     let capacity = maximum
                         .next_multiple_of(GPU_CONTEXT_STEP)
-                        .min(self.config().max_context)
+                        .min(self.config.max_context)
                         .min(gpu_context_limit());
                     let session = match self.take_idle(capacity) {
                         Some(session) => session,
@@ -115,14 +186,18 @@ impl Decoder {
                                 .map_err(|error| error.to_string())?,
                         ),
                     };
-                    return Ok(DecoderSession::Gpu(GpuSession {
+                    Ok(DecoderSession::Gpu(GpuSession {
                         session: Some(session),
                         idle: Arc::downgrade(&self.idle),
-                    }));
+                    }))
                 }
+                Err(error) if !allow_fallback || self.model.is_none() => Err(error),
+                Err(_) => self.cpu_session(maximum),
+            },
+            _ => {
+                let _ = allow_fallback;
                 self.cpu_session(maximum)
             }
-            _ => self.cpu_session(maximum),
         }
     }
 
@@ -141,7 +216,11 @@ impl Decoder {
     }
 
     fn cpu_session(&self, max_context: usize) -> Result<DecoderSession, String> {
-        Session::new(self.model.clone(), max_context)
+        let model = self
+            .model
+            .as_ref()
+            .ok_or_else(|| "该解码器仅保留了 GPU 显存副本，无法创建 CPU 会话".to_string())?;
+        Session::new(model.clone(), max_context)
             .map(|session| DecoderSession::Cpu(Box::new(session)))
             .map_err(|error| error.to_string())
     }
@@ -293,6 +372,60 @@ impl DecoderSession {
     /// 最后一个位置经过最终 RMSNorm 的隐藏状态。
     pub fn hidden_state(&mut self) -> Result<&[f32], String> {
         each!(self, session => session.hidden_state())
+    }
+
+    /// CPU 会话的可变引用（设置 KV 精度、输入稀疏化或推测解码等 CPU 专属选项时使用）。
+    pub fn as_cpu_mut(&mut self) -> Option<&mut Session> {
+        match self {
+            Self::Cpu(session) => Some(session),
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(_) => None,
+        }
+    }
+
+    /// 统一的流式生成（CPU 复用 `Session::generate_with` 以保留推测解码与稀疏化，GPU 走同步循环）：
+    /// prefill `prompt` 后逐个采样并回调 `on_token`，回调返回 false 或遇到 `eos` 时停止，
+    /// 所有返回的非 EOS token 均已提交进 KV Cache。
+    pub fn generate_with(
+        &mut self,
+        sampling: SamplingConfig,
+        seed: u64,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        eos: &[u32],
+        #[cfg_attr(not(nncoss_gpu), allow(unused_mut))] mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<Vec<u32>, String> {
+        match self {
+            Self::Cpu(session) => {
+                session
+                    .set_sampler(sampling, seed)
+                    .map_err(|error| error.to_string())?;
+                session
+                    .generate_with(prompt, max_new_tokens, eos, on_token)
+                    .map_err(|error| error.to_string())
+            }
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(session) => {
+                let mut sampler =
+                    nncoss_llm::Sampler::new(sampling, seed).map_err(|error| error.to_string())?;
+                session.prefill(prompt).map_err(|error| error.to_string())?;
+                let mut generated = Vec::new();
+                while generated.len() < max_new_tokens {
+                    let logits = session.last_logits().map_err(|error| error.to_string())?;
+                    let token = sampler.sample(logits).map_err(|error| error.to_string())?;
+                    if eos.contains(&token) {
+                        break;
+                    }
+                    generated.push(token);
+                    let keep_going = on_token(token);
+                    session.decode(token).map_err(|error| error.to_string())?;
+                    if !keep_going {
+                        break;
+                    }
+                }
+                Ok(generated)
+            }
+        }
     }
 }
 

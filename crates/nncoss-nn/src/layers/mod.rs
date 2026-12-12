@@ -27,7 +27,7 @@ pub use conv::{Conv1d, Conv2d, ConvTranspose1d, Padding};
 pub use deltanet::{DeltaNetConfig, DeltaNetState, GatedDeltaNet};
 pub use embedding::Embedding;
 pub use hyper::HyperConnection;
-pub use linear::Linear;
+pub use linear::{Linear, LinearPrecision};
 pub use mlp::Mlp;
 pub use moe::{ExpertBank, InMemoryExperts, SparseMoe};
 pub use norm::{GroupedRmsNorm, LayerNorm, Norm, NormKind, RmsNorm, RmsNormGated};

@@ -353,7 +353,7 @@ fn the_workbench_lists_finds_and_caches_models() {
         ("Alpha-0.1B", "alpha-f32"),
         ("Alpha-0.1B-int8", "alpha-int8"),
     ] {
-        nncoss_nn::llm::assemble(
+        nncoss_llm::assemble(
             Content::Bytes(SPEC.bytes()),
             Content::Bytes(tokenizer.clone()),
             Vec::new(),

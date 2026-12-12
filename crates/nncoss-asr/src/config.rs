@@ -2,9 +2,10 @@
 //! preprocessor_config.json（梅尔特征）。
 
 use nncoss_audio::MelConfig;
+use nncoss_llm::DecoderShape;
+use nncoss_nn::Source;
 use nncoss_nn::config::{Value, str_of, u32_of, usize_of};
 use nncoss_nn::layers::Activation;
-use nncoss_nn::{DecoderShape, Source};
 
 /// 音频编码器的尺寸。
 #[derive(Debug, Clone, PartialEq)]

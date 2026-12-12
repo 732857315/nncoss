@@ -9,7 +9,7 @@ use nncoss_core::Weight;
 use nncoss_core::pool::parallel_map;
 use nncoss_core::q4::{Activation as QuantActivation, Linear as QuantJob, linear_many};
 
-use super::{Activation, Linear, Mlp};
+use super::{Activation, Linear, LinearPrecision, Mlp};
 use crate::device::Array;
 use crate::gemm::{Matrix, gemm_serial};
 use crate::math::{exp, sigmoid, silu};
@@ -135,6 +135,99 @@ impl InMemoryExperts {
             intermediate_size,
             experts,
         })
+    }
+
+    /// 按指定精度加载专家权重：自动识别 3D 打包格式（`gate_up_proj` + `down_proj`）与
+    /// 逐专家 2D 格式（`{e}.{gate_proj,up_proj,down_proj}.weight`），`Bf16` 直读、`Q8`/`Q4` 即时量化。
+    pub fn load_as(scope: &Scope, name: &str, precision: LinearPrecision) -> Result<Self, String> {
+        let sub = scope.scope(name);
+        if sub.contains("gate_up_proj") {
+            match precision {
+                LinearPrecision::F32 => Self::load(scope, name),
+                LinearPrecision::Bf16 => Self::load_bf16(scope, name),
+                LinearPrecision::Q8(block) => Self::load_bf16(scope, name)?.quantize_q8(block),
+                LinearPrecision::Q4 => Self::load_bf16(scope, name)?.quantize_q4(),
+            }
+        } else if sub.contains("0.gate_proj.weight") {
+            Self::load_unfused(&sub, precision)
+        } else {
+            Err(format!(
+                "在 {} 下未找到 3D 打包（gate_up_proj）或逐专家（0.gate_proj.weight）权重",
+                sub.prefix()
+            ))
+        }
+    }
+
+    /// 加载逐专家拆分格式：`{e}.gate_proj.weight`、`{e}.up_proj.weight`、`{e}.down_proj.weight`。
+    fn load_unfused(sub: &Scope, precision: LinearPrecision) -> Result<Self, String> {
+        let mut count = 0usize;
+        while sub.contains(&format!("{count}.gate_proj.weight")) {
+            count += 1;
+        }
+        if count == 0 {
+            return Err(format!("{} 下没有逐专家权重", sub.prefix()));
+        }
+        let first_shape = sub.shape("0.gate_proj.weight")?;
+        let [intermediate_size, hidden_size] = first_shape[..] else {
+            return Err(format!(
+                "{} 的形状 {first_shape:?} 不是二维矩阵",
+                sub.name("0.gate_proj.weight")
+            ));
+        };
+        let mut experts = Vec::with_capacity(count);
+        for e in 0..count {
+            let esp = sub.scope(&e.to_string());
+            let (gu, down) = match precision {
+                LinearPrecision::F32 => {
+                    let mut gate =
+                        esp.tensor("gate_proj.weight", &[intermediate_size, hidden_size])?;
+                    let up = esp.tensor("up_proj.weight", &[intermediate_size, hidden_size])?;
+                    gate.extend_from_slice(&up);
+                    let down = esp.tensor("down_proj.weight", &[hidden_size, intermediate_size])?;
+                    (Weight::F32(gate), Weight::F32(down))
+                }
+                LinearPrecision::Bf16 => {
+                    let mut gate = esp.load_bf16("gate_proj.weight")?;
+                    let up = esp.load_bf16("up_proj.weight")?;
+                    let down = esp.load_bf16("down_proj.weight")?;
+                    if gate.shape != [intermediate_size, hidden_size]
+                        || up.shape != [intermediate_size, hidden_size]
+                        || down.shape != [hidden_size, intermediate_size]
+                    {
+                        return Err(format!("专家 {e} 的权重形状不符"));
+                    }
+                    gate.data.extend_from_slice(&up.data);
+                    (Weight::BF16(gate.data), Weight::BF16(down.data))
+                }
+                LinearPrecision::Q8(block) => {
+                    let mut gate =
+                        esp.tensor("gate_proj.weight", &[intermediate_size, hidden_size])?;
+                    let up = esp.tensor("up_proj.weight", &[intermediate_size, hidden_size])?;
+                    gate.extend_from_slice(&up);
+                    let down = esp.tensor("down_proj.weight", &[hidden_size, intermediate_size])?;
+                    let gu_q =
+                        Weight::quantize_q8(&gate, 2 * intermediate_size, hidden_size, block)
+                            .map_err(|error| error.to_string())?;
+                    let down_q = Weight::quantize_q8(&down, hidden_size, intermediate_size, block)
+                        .map_err(|error| error.to_string())?;
+                    (gu_q, down_q)
+                }
+                LinearPrecision::Q4 => {
+                    let mut gate =
+                        esp.tensor("gate_proj.weight", &[intermediate_size, hidden_size])?;
+                    let up = esp.tensor("up_proj.weight", &[intermediate_size, hidden_size])?;
+                    gate.extend_from_slice(&up);
+                    let down = esp.tensor("down_proj.weight", &[hidden_size, intermediate_size])?;
+                    let gu_q = Weight::quantize_q4(&gate, 2 * intermediate_size, hidden_size)
+                        .map_err(|error| error.to_string())?;
+                    let down_q = Weight::quantize_q4(&down, hidden_size, intermediate_size)
+                        .map_err(|error| error.to_string())?;
+                    (gu_q, down_q)
+                }
+            };
+            experts.push((gu, down));
+        }
+        Self::from_weights(hidden_size, intermediate_size, experts)
     }
 
     /// 量化全部专家权重为 Q8（块长 32 或 64）。
@@ -356,7 +449,7 @@ impl SparseMoe {
         top_k: usize,
         norm_topk_prob: bool,
     ) -> Result<Self, String> {
-        Self::load_with(scope, name, top_k, norm_topk_prob, false)
+        Self::load_as(scope, name, top_k, norm_topk_prob, LinearPrecision::F32)
     }
 
     /// 同 [`load`](Self::load)，专家与共享专家以紧凑 BF16 权重直读（节省 50% 内存）。
@@ -366,31 +459,23 @@ impl SparseMoe {
         top_k: usize,
         norm_topk_prob: bool,
     ) -> Result<Self, String> {
-        Self::load_with(scope, name, top_k, norm_topk_prob, true)
+        Self::load_as(scope, name, top_k, norm_topk_prob, LinearPrecision::Bf16)
     }
 
-    fn load_with(
+    /// 按指定精度加载常驻内存 MoE 层（路由 gate 与 shared_expert_gate 始终保持 f32）。
+    pub fn load_as(
         scope: &Scope,
         name: &str,
         top_k: usize,
         norm_topk_prob: bool,
-        bf16: bool,
+        precision: LinearPrecision,
     ) -> Result<Self, String> {
         let sub = scope.scope(name);
-        let experts = Arc::new(if bf16 {
-            InMemoryExperts::load_bf16(&sub, "experts")?
-        } else {
-            InMemoryExperts::load(&sub, "experts")?
-        });
-        // 路由 gate 很轻量（num_experts × hidden），保持 f32 精度避免路由边界漂移。
+        let experts = Arc::new(InMemoryExperts::load_as(&sub, "experts", precision)?);
         let gate =
             Linear::load_checked(&sub, "gate", experts.num_experts(), experts.hidden_size())?;
         let shared = if sub.contains("shared_expert.gate_proj.weight") {
-            let mlp = if bf16 {
-                Mlp::load_bf16(&sub.scope("shared_expert"), Activation::Silu)?
-            } else {
-                Mlp::load(&sub.scope("shared_expert"), Activation::Silu)?
-            };
+            let mlp = Mlp::load_as(&sub.scope("shared_expert"), Activation::Silu, precision)?;
             let s_gate =
                 Linear::load_checked(&sub, "shared_expert_gate", 1, experts.hidden_size())?;
             Some((mlp, s_gate))

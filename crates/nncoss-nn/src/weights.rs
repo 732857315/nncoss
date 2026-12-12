@@ -146,16 +146,16 @@ impl Weights {
         &self.key
     }
 
-    /// 生成模型包时的记录。
-    pub(crate) fn recorder(&self) -> Option<&Recorder> {
+    /// 生成模型包时的记录（供 `nncoss-llm` 等上层解码器加载器写入预编译解码器）。
+    pub fn recorder(&self) -> Option<&Recorder> {
         match &self.link {
             Link::Recording(recorder) => Some(recorder),
             _ => None,
         }
     }
 
-    /// 模型包中以 `prefix` 为前缀的预先转换好的解码器。
-    pub(crate) fn prebuilt(&self, prefix: &str) -> Option<(&Arc<Package>, &DecoderEntry)> {
+    /// 模型包中以 `prefix` 为前缀的预先转换好的解码器位置。
+    pub fn prebuilt(&self, prefix: &str) -> Option<(&Arc<Package>, &DecoderEntry)> {
         match &self.link {
             Link::Package(package) => package
                 .decoder(&self.key, prefix)
@@ -165,7 +165,7 @@ impl Weights {
     }
 
     /// 建立解码器期间：这时读的张量只给解码器用（生成模型包时不另存）。
-    pub(crate) fn decoder_phase(&self) -> Option<PhaseGuard<'_>> {
+    pub fn decoder_phase(&self) -> Option<PhaseGuard<'_>> {
         self.recorder().map(Recorder::enter)
     }
 

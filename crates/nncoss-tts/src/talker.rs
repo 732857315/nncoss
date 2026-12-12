@@ -6,12 +6,13 @@
 //! 输出头。talker 的提示由文本投影与控制码嵌入相加而成（与官方 `generate` 的非流式文本输入
 //! 相同），因此以嵌入向量输入 Session。
 
-use nncoss_llm::{Matrix, Sampler, SamplingConfig, WritePrecision};
+use nncoss_llm::{
+    Decoder, DecoderSession, DecoderSpec, Embedding, Head, Matrix, Sampler, SamplingConfig,
+    WritePrecision, build_decoder,
+};
 use nncoss_nn::layers::{Activation, Linear};
 use nncoss_nn::tensor::add;
-use nncoss_nn::{
-    Decoder, DecoderSession, DecoderSpec, Device, Embedding, Head, Source, Weights, build_decoder,
-};
+use nncoss_nn::{Device, Source, Weights};
 
 use crate::config::{GenerationDefaults, TalkerConfig};
 

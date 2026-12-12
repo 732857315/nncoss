@@ -256,23 +256,7 @@ pub(crate) fn hadamard_heads(values: &mut [f32], head_dim: usize) {
     }
 }
 
-pub(crate) fn rope_frequencies(head_dim: usize, theta: f32) -> Vec<f32> {
-    (0..head_dim / 2)
-        .map(|index| {
-            let power = (2 * index) as f32 / head_dim as f32;
-            1.0 / crate::math::pow64(f64::from(theta), f64::from(power)) as f32
-        })
-        .collect()
-}
-
-pub(crate) fn rope_table(frequencies: &[f32], position: usize, table: &mut Vec<(f32, f32)>) {
-    table.clear();
-    table.extend(frequencies.iter().map(|frequency| {
-        let angle = position as f32 * frequency;
-        let (sine, cosine) = crate::math::sin_cos64(f64::from(angle));
-        (sine as f32, cosine as f32)
-    }));
-}
+pub(crate) use nncoss_core::dense::{rope_frequencies, rope_table_into as rope_table};
 
 pub(crate) fn apply_rope_table(
     values: &mut [f32],

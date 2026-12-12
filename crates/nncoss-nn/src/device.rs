@@ -122,7 +122,7 @@ impl DeviceOptions {
 }
 
 /// 检查解码器配置是否在 GPU 内核支持范围内（不打开设备，供模型列表与切换前核对）。
-pub fn supports_gpu(config: &nncoss_llm::Config) -> Result<(), String> {
+pub fn supports_gpu(config: &nncoss_core::dense::Config) -> Result<(), String> {
     #[cfg(nncoss_gpu)]
     {
         nncoss_gpu::supports(config).map_err(|error| error.to_string())

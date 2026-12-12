@@ -3,7 +3,7 @@
 use nncoss_core::pool::parallel_chunks_mut;
 
 use super::activation::Activation;
-use super::linear::Linear;
+use super::linear::{Linear, LinearPrecision};
 use crate::device::Array;
 #[cfg(nncoss_gpu)]
 use crate::device::{DeviceArray, gpu_error};
@@ -49,14 +49,23 @@ impl Mlp {
 
     /// 以紧凑 BF16 权重直读门控 MLP（`gate_proj` / `up_proj` / `down_proj`）。
     pub fn load_bf16(scope: &Scope, activation: Activation) -> Result<Self, String> {
+        Self::load_as(scope, activation, LinearPrecision::Bf16)
+    }
+
+    /// 按指定精度加载 MLP（`F32` / `Bf16` / `Q8` / `Q4`）。
+    pub fn load_as(
+        scope: &Scope,
+        activation: Activation,
+        precision: LinearPrecision,
+    ) -> Result<Self, String> {
         if scope.contains("gate_proj.weight") {
-            let gate = Linear::load_bf16(scope, "gate_proj")?;
-            let up = Linear::load_bf16(scope, "up_proj")?;
-            let down = Linear::load_bf16(scope, "down_proj")?;
+            let gate = Linear::load_as(scope, "gate_proj", precision)?;
+            let up = Linear::load_as(scope, "up_proj", precision)?;
+            let down = Linear::load_as(scope, "down_proj", precision)?;
             Self::new_gated(scope, gate, up, down, activation)
         } else {
-            let first = Linear::load_bf16(scope, "fc1")?;
-            let second = Linear::load_bf16(scope, "fc2")?;
+            let first = Linear::load_as(scope, "fc1", precision)?;
+            let second = Linear::load_as(scope, "fc2", precision)?;
             if second.inputs() != first.outputs() {
                 return Err(format!("{}：MLP 的形状不一致", scope.prefix()));
             }

@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nncoss_llm::WritePrecision;
+use nncoss_core::WritePrecision;
 
 use crate::config::Value;
 use crate::package::{self, Package, Recorder};

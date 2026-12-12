@@ -7,7 +7,7 @@
 
 use nncoss_core::pool::parallel_chunks_mut;
 
-use super::{GroupedRmsNorm, Linear};
+use super::{GroupedRmsNorm, Linear, LinearPrecision};
 use crate::device::Array;
 use crate::math::{sigmoid, silu};
 use crate::weights::Scope;
@@ -69,11 +69,38 @@ impl HyperConnection {
         eps: f32,
         use_combine: bool,
     ) -> Result<Self, String> {
+        Self::load_as(
+            scope,
+            name,
+            hc_count,
+            hidden_size,
+            eps,
+            use_combine,
+            LinearPrecision::F32,
+        )
+    }
+
+    /// 按指定线性层精度加载 HyperConnection。
+    pub fn load_as(
+        scope: &Scope,
+        name: &str,
+        hc_count: usize,
+        hidden_size: usize,
+        eps: f32,
+        use_combine: bool,
+        precision: LinearPrecision,
+    ) -> Result<Self, String> {
         let sub = scope.scope(name);
         let hc_hidden = hc_count * hidden_size;
         let hc_norm = GroupedRmsNorm::load_zero_centered(&sub, "hc_norm", hidden_size, eps)?;
-        let down = Linear::load(&sub, "input_mix_weight_down")?;
-        let up = Linear::load_checked(&sub, "input_mix_weight_up", hc_hidden, down.outputs())?;
+        let down = Linear::load_as(&sub, "input_mix_weight_down", precision)?;
+        let up = Linear::load_as_checked(
+            &sub,
+            "input_mix_weight_up",
+            hc_hidden,
+            down.outputs(),
+            precision,
+        )?;
         let inject = if use_combine {
             Some(Linear::load_checked(
                 &sub,

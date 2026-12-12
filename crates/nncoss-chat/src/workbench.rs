@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nncoss_llm::Config;
-use nncoss_nn::{llm, match_name, package};
+use nncoss_llm::{self as llm, Config};
+use nncoss_nn::{match_name, package};
 
 use crate::{Device, Engine, EngineOptions};
 

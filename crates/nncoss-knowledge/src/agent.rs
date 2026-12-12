@@ -3,8 +3,8 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::process::Command;
 use std::sync::Arc;
 
-use nncoss_llm::{InputSparsity, KvPrecision, Model, SamplingConfig};
-use nncoss_nn::{ChatFormat, Decoder, DecoderSession, Device};
+use nncoss_llm::{Decoder, DecoderSession, InputSparsity, KvPrecision, Model, SamplingConfig};
+use nncoss_nn::{ChatFormat, Device};
 use serde::Serialize;
 use serde_json::Value;
 use tokenizers::Tokenizer;

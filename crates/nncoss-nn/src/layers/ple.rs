@@ -7,7 +7,9 @@
 
 use std::sync::Arc;
 
-use super::{Activation, CausalConvState, CausalDepthwiseConv1d, GroupedRmsNorm, Linear};
+use super::{
+    Activation, CausalConvState, CausalDepthwiseConv1d, GroupedRmsNorm, Linear, LinearPrecision,
+};
 use crate::device::Array;
 use crate::math::sigmoid;
 use crate::weights::{Scope, Weights};
@@ -341,13 +343,30 @@ impl NgramPle {
         name: &str,
         config: PleConfig,
     ) -> Result<Self, String> {
+        Self::load_as(weights, scope, name, config, LinearPrecision::F32)
+    }
+
+    /// 按指定线性层精度加载 PLE 层。
+    pub fn load_as(
+        weights: Arc<Weights>,
+        scope: &Scope,
+        name: &str,
+        config: PleConfig,
+        precision: LinearPrecision,
+    ) -> Result<Self, String> {
         let sub = scope.scope(name);
         let emb_prefix = sub.name("ple_embedding");
         let table = Arc::new(WeightsNgramTable::from_scope(weights, &emb_prefix)?);
         let hc_hidden = config.hc_count * config.hidden_size;
-        let key_proj = Linear::load_checked(&sub, "key_proj", hc_hidden, config.ple_embed_dim)?;
-        let value_proj =
-            Linear::load_checked(&sub, "value_proj", config.hidden_size, config.ple_embed_dim)?;
+        let key_proj =
+            Linear::load_as_checked(&sub, "key_proj", hc_hidden, config.ple_embed_dim, precision)?;
+        let value_proj = Linear::load_as_checked(
+            &sub,
+            "value_proj",
+            config.hidden_size,
+            config.ple_embed_dim,
+            precision,
+        )?;
         let norm_key = GroupedRmsNorm::load_zero_centered(
             &sub,
             "norm_key",

@@ -178,6 +178,26 @@ impl ChatFormat {
         }
     }
 
+    /// 助手回合的开头引导标记。
+    pub fn assistant_header(self) -> &'static str {
+        match self {
+            Self::ChatMl => "<|im_start|>assistant\n",
+            Self::Llama3 => "<|start_header_id|>assistant<|end_header_id|>\n\n",
+            Self::Mistral => "",
+            Self::Raw => "assistant: ",
+        }
+    }
+
+    /// 一条消息结尾的终止分隔符。
+    pub fn turn_end(self) -> &'static str {
+        match self {
+            Self::ChatMl => "<|im_end|>\n",
+            Self::Llama3 => "<|eot_id|>",
+            Self::Mistral => "</s>",
+            Self::Raw => "\n",
+        }
+    }
+
     /// 单条助手消息在训练时的（前缀, 目标回复+结束符, 结尾分隔符）拆分，供 `nncoss-train` 通用地计算损失掩码：
     /// 只有中间的目标片段计入损失，前缀与结尾分隔符不计入。
     pub fn assistant_turn(

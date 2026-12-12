@@ -5,10 +5,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use nncoss_llm::ModelWriter;
-use nncoss_llm::export::WritePrecision;
+use nncoss_llm::{self as llm, ModelWriter, WritePrecision};
 use nncoss_nn::package::{self, Package, precision_name};
-use nncoss_nn::{Content, MODEL_ROOT, Source, llm, match_name};
+use nncoss_nn::{Content, MODEL_ROOT, Source, match_name};
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 

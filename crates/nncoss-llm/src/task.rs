@@ -1,29 +1,27 @@
-//! 对话模型（decoder-only 语言模型）的模型包：种类 `llm`。
+//! 统一因果语言模型（种类 `llm`）的加载、打包与 [`Task`] 任务实现。
 //!
-//! 包中有分词器 `tokenizer.json`，解码器在 `model.safetensors` 组的 `model` 处，也就是由
-//! Hugging Face 目录生成时 [`build_causal_lm`] 所在的位置。因此同一份 [`load`] 可以加载
-//! Llama／Qwen 结构的 Hugging Face 目录（加载时转换），也可以加载模型包（直接读入）。
-//!
-//! 由 Python 导出、训练或改写得到的解码器（`.nncossllm` 编码）用 [`assemble`] 与分词器
-//! 装成包；包中的解码器可以是 f32、INT8 或 Q4。
+//! 无论标准稠密模型（Llama / Qwen2 / Qwen3 / MNN-Pocket）还是混合／MoE 架构（Qwen4-MoE 等），
+//! 均通过同一 [`KIND`] (`"llm"`)、同一 [`load_any`]／[`TextModel`]／[`pack`] 入口在 CPU、GPU 与
+//! WASM 上运行。
 
 use std::path::Path;
 
-use nncoss_llm::{Config, Model, Sampler, SamplingConfig, WritePrecision};
+use nncoss_nn::chat_template::ChatFormat;
+use nncoss_nn::config::usize_of;
+use nncoss_nn::device::Device;
+use nncoss_nn::package::{self, Content, Package, Packed};
+use nncoss_nn::source::Source;
+use nncoss_nn::task::{Options, Output, Request, StreamChunk, Task, describe_fields};
+use nncoss_nn::tokenizer::load_tokenizer;
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
-use crate::chat_template::ChatFormat;
-use crate::config::usize_of;
-use crate::decoder::{DecoderShape, build_causal_lm, prebuilt_decoder};
-use crate::device::Device;
-use crate::package::{self, Content, Package, Packed, decoder_format};
-use crate::session::Decoder;
-use crate::source::Source;
-use crate::task::{Options, Output, Request, StreamChunk, Task, describe_fields};
-use crate::tokenizer::load_tokenizer;
+use crate::decoder::Decoder;
+use crate::hf::{DecoderShape, build_causal_lm, prebuilt_decoder};
+use crate::modular::{ModularModel, config_eos_ids, is_modular_config};
+use crate::{Config, Model, Sampler, SamplingConfig, WritePrecision};
 
-/// 模型包的种类。
+/// 模型包的种类（全部因果语言模型统一使用 `"llm"`）。
 pub const KIND: &str = "llm";
 /// 解码器所在的组与前缀。
 pub const WEIGHTS: &str = "model.safetensors";
@@ -31,8 +29,7 @@ pub const DECODER: &str = "model";
 /// 包中的分词器。
 pub const TOKENIZER: &str = "tokenizer.json";
 
-/// 加载解码器与分词器：模型包，或者 Hugging Face 目录（解码器按 `precision` 转换，None 时
-/// INT8）。给出 `precision` 而模型包中的格式不同时报错。
+/// 加载稠密解码器与分词器（供需要底层稠密 [`Model`] 的训练／权重改写等工具使用）。
 pub fn load(
     source: &Source,
     precision: Option<WritePrecision>,
@@ -40,18 +37,11 @@ pub fn load(
     source.expect_kind(KIND)?;
     let model = load_decoder(source, precision)?;
     let tokenizer = load_tokenizer(source, None)?;
-    let vocabulary = tokenizer.get_vocab_size(true);
-    if vocabulary > model.config().vocab_size {
-        return Err(format!(
-            "{} 的分词器有 {vocabulary} 个词，模型只有 {} 个，两者不配套",
-            source.path().display(),
-            model.config().vocab_size
-        ));
-    }
+    check_vocab(source, &tokenizer, model.config().vocab_size)?;
     Ok((model, tokenizer))
 }
 
-/// 只加载解码器（见 [`load`]）。
+/// 只加载稠密解码器（见 [`load`]）。
 pub fn load_decoder(source: &Source, precision: Option<WritePrecision>) -> Result<Model, String> {
     source.expect_kind(KIND)?;
     let weights = source.weights(WEIGHTS)?;
@@ -70,6 +60,64 @@ pub fn load_decoder(source: &Source, precision: Option<WritePrecision>) -> Resul
         usize_of(&config, "max_position_embeddings").unwrap_or(32_768),
         source.precision(precision),
     )
+}
+
+/// 统一加载任意因果语言模型解码器（自动识别稠密快路径与混合／MoE 架构）。
+pub fn load_any_decoder(
+    source: &Source,
+    precision: Option<WritePrecision>,
+) -> Result<Decoder, String> {
+    source.expect_kind(KIND)?;
+    let weights = source.weights(WEIGHTS)?;
+    let scope = weights.scope(DECODER);
+    if let Some(model) = prebuilt_decoder(&scope, precision)? {
+        return Ok(Decoder::from(model));
+    }
+    let config = source.json("config.json")?;
+    if is_modular_config(&config) {
+        drop(weights);
+        let modular = ModularModel::load(source, precision)?;
+        return Ok(Decoder::from(modular));
+    }
+    let shape = DecoderShape::from_hf(&config)?;
+    let model = build_causal_lm(
+        &scope,
+        &weights.scope(""),
+        "lm_head.weight",
+        &shape,
+        config["tie_word_embeddings"].as_bool().unwrap_or(false),
+        usize_of(&config, "max_position_embeddings").unwrap_or(32_768),
+        source.precision(precision),
+    )?;
+    Ok(Decoder::from(model))
+}
+
+/// 统一加载任意因果语言模型解码器、分词器与配置声明的 EOS 编号列表。
+pub fn load_any(
+    source: &Source,
+    precision: Option<WritePrecision>,
+) -> Result<(Decoder, Tokenizer, Vec<u32>), String> {
+    source.expect_kind(KIND)?;
+    let decoder = load_any_decoder(source, precision)?;
+    let tokenizer = load_tokenizer(source, None)?;
+    check_vocab(source, &tokenizer, decoder.config().vocab_size)?;
+    let config_eos = source
+        .json("config.json")
+        .ok()
+        .map(|cfg| config_eos_ids(&cfg))
+        .unwrap_or_default();
+    Ok((decoder, tokenizer, config_eos))
+}
+
+fn check_vocab(source: &Source, tokenizer: &Tokenizer, model_vocab: usize) -> Result<(), String> {
+    let vocabulary = tokenizer.get_vocab_size(true);
+    if vocabulary > model_vocab {
+        return Err(format!(
+            "{} 的分词器有 {vocabulary} 个词，模型只有 {model_vocab} 个，两者不配套",
+            source.path().display(),
+        ));
+    }
+    Ok(())
 }
 
 /// 请求的字段。
@@ -102,11 +150,15 @@ pub struct TextModel {
 impl TextModel {
     pub fn load(source: &Source, options: &Options) -> Result<Self, String> {
         let device = Device::open_with(&options.device_options())?;
-        let (model, tokenizer) = load(source, options.precision)?;
+        let (decoder, tokenizer, config_eos) = load_any(source, options.precision)?;
         let template = ChatFormat::detect(&tokenizer);
         let has_thinking_tag = tokenizer.token_to_id("</think>").is_some();
-        let eos = template.eos_ids(&tokenizer);
-        let decoder = Decoder::from(model);
+        let mut eos = template.eos_ids(&tokenizer);
+        for id in config_eos {
+            if !eos.contains(&id) {
+                eos.push(id);
+            }
+        }
         decoder.prepare(&device);
         Ok(Self {
             decoder,
@@ -158,7 +210,7 @@ impl TextModel {
         if prompt.is_empty() {
             return Err("提示为空".into());
         }
-        let error = |error: nncoss_llm::Error| error.to_string();
+        let error = |error: crate::Error| error.to_string();
         let max_tokens = request.usize("max_tokens")?.unwrap_or(64);
         let config = SamplingConfig {
             temperature: request.f32("temperature")?.unwrap_or(0.0),
@@ -167,7 +219,6 @@ impl TextModel {
         };
         let mut sampler = Sampler::new(config, request.u64("seed")?.unwrap_or(0)).map_err(error)?;
         let stop = request.bool("stop")?.unwrap_or(true);
-        // 上下文只留这次要用的（GPU 上 KV Cache 按它分配）。
         let needed =
             (prompt.len().saturating_add(max_tokens)).min(self.decoder.config().max_context);
         let mut session = self.decoder.session(&self.device, needed)?;
@@ -230,7 +281,7 @@ impl Task for TextModel {
             "bit_exact": self.device.bit_exact(),
             "template": self.template.name(),
             "gpu_unsupported": self.decoder.gpu_unsupported(&self.device),
-            "format": decoder_format(config),
+            "format": self.decoder.format_name(),
             "vocab": config.vocab_size,
             "layers": config.layer_count,
             "hidden": config.hidden_size,
@@ -256,15 +307,19 @@ impl Task for TextModel {
     }
 }
 
-/// 由 Hugging Face 目录生成对话模型的模型包，解码器按 `precision` 预先转换好。
+/// 供 `nncoss-runtime` 注册的统一 `"llm"` 任务加载入口。
+pub fn load_task(source: &Source, options: &Options) -> Result<Box<dyn Task>, String> {
+    Ok(Box::new(TextModel::load(source, options)?))
+}
+
+/// 由 Hugging Face 目录生成统一 `kind = "llm"` 模型包（稠密转 `.nncossllm`，混合／MoE 存原张量）。
 pub fn pack(directory: &Path, output: &Path, precision: WritePrecision) -> Result<Packed, String> {
     package::pack(directory, output, KIND, |source| {
-        load(source, Some(precision))
+        load_any(source, Some(precision))
     })
 }
 
-/// 把解码器（`.nncossllm` 编码）与分词器装成对话模型的模型包；`extra` 是另外放进包的文件，
-/// 例如训练记录 train.json。
+/// 把解码器（`.nncossllm` 编码）与分词器装成对话模型的模型包。
 pub fn assemble(
     decoder: Content,
     tokenizer: Content,
@@ -281,7 +336,7 @@ pub fn assemble(
     )
 }
 
-/// 对话模型包中解码器的配置（只读清单与解码器的头部）；不是对话模型包时报错。
+/// 对话模型包中解码器的配置（只读清单与解码器的头部或 `config.json`）；不是对话模型包时报错。
 pub fn inspect(path: &Path) -> Result<Config, String> {
     let package = Package::open(path)?;
     if package.kind() != KIND {
@@ -291,11 +346,21 @@ pub fn inspect(path: &Path) -> Result<Config, String> {
             package.kind()
         ));
     }
-    package.decoder_config(WEIGHTS, DECODER)
+    if package.decoder(WEIGHTS, DECODER).is_some() {
+        return package.decoder_config(WEIGHTS, DECODER);
+    }
+    let config: Value = serde_json::from_slice(&package.read("config.json")?)
+        .map_err(|error| format!("解析 {} 的 config.json 失败：{error}", path.display()))?;
+    let modular = crate::modular::ModularConfig::from_hf(&config)?;
+    let precision = if modular.native_bf16 {
+        nncoss_nn::layers::LinearPrecision::Bf16
+    } else {
+        nncoss_nn::layers::LinearPrecision::F32
+    };
+    Ok(modular.summary_config(precision))
 }
 
-/// 用 `decoder` 替换对话模型包中的解码器，其余文件原样保留，写到 `output`（可以与原来的
-/// 包相同）。
+/// 用 `decoder` 替换对话模型包中的解码器，其余文件原样保留。
 pub fn replace_decoder(package: &Path, decoder: Vec<u8>, output: &Path) -> Result<Packed, String> {
     replace_decoder_with_extra(package, decoder, Vec::new(), output)
 }
@@ -344,12 +409,81 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use nncoss_llm::Session;
+    use crate::Session;
+    use crate::hf::{DecoderSpec, Embedding, Head, build_decoder};
+
+    const CONFIG: &str = r#"{"hidden_size": 8, "intermediate_size": 16, "num_hidden_layers": 2,
+        "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 4,
+        "rms_norm_eps": 1e-6, "rope_theta": 10000, "vocab_size": 16}"#;
 
     const TOKENIZER_JSON: &str = r#"{"version": "1.0", "truncation": null, "padding": null,
         "added_tokens": [], "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
         "post_processor": null, "decoder": null,
         "model": {"type": "WordLevel", "vocab": {"a": 0, "b": 1, "[UNK]": 2}, "unk_token": "[UNK]"}}"#;
+
+    fn write_safetensors(path: &Path, header: &str, data: &[u8]) {
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(data);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn model_directory(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("config.json"), CONFIG).unwrap();
+        std::fs::write(dir.join("unused.txt"), "不会进包").unwrap();
+        let mut tensors: Vec<(String, Vec<usize>)> = vec![
+            ("model.embed_tokens.weight".into(), vec![16, 8]),
+            ("model.norm.weight".into(), vec![8]),
+            ("lm_head.weight".into(), vec![16, 8]),
+        ];
+        for layer in 0..2 {
+            for (name, shape) in [
+                ("input_layernorm.weight", vec![8]),
+                ("post_attention_layernorm.weight", vec![8]),
+                ("self_attn.q_proj.weight", vec![8, 8]),
+                ("self_attn.k_proj.weight", vec![4, 8]),
+                ("self_attn.v_proj.weight", vec![4, 8]),
+                ("self_attn.o_proj.weight", vec![8, 8]),
+                ("self_attn.q_norm.weight", vec![4]),
+                ("self_attn.k_norm.weight", vec![4]),
+                ("mlp.gate_proj.weight", vec![16, 8]),
+                ("mlp.up_proj.weight", vec![16, 8]),
+                ("mlp.down_proj.weight", vec![8, 16]),
+            ] {
+                tensors.push((format!("model.layers.{layer}.{name}"), shape));
+            }
+        }
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        let mut seed = 1u32;
+        for (name, shape) in &tensors {
+            let count: usize = shape.iter().product();
+            let start = data.len();
+            for _ in 0..count {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let value = (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            header.insert(
+                name.clone(),
+                json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+            );
+        }
+        let start = data.len();
+        for value in [1.0f32, -2.0, 0.5, 3.0, -0.25, 8.0] {
+            data.extend_from_slice(&((value.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        header.insert(
+            "extra.weight".into(),
+            json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": [start, data.len()]}),
+        );
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            &Value::Object(header).to_string(),
+            &data,
+        );
+    }
 
     fn logits(model: Model) -> Vec<f32> {
         let mut session = Session::new(Arc::new(model), 0).unwrap();
@@ -364,12 +498,11 @@ mod tests {
     #[test]
     fn packages_load_like_directories_and_decoders_can_be_replaced() {
         let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp"))
-            .join(format!("nncoss-nn-llm-{}", std::process::id()));
+            .join(format!("nncoss-llm-pkg-{}", std::process::id()));
         let dir = root.join("Tiny-Qwen3");
-        package::tests::model_directory(&dir);
+        model_directory(&dir);
         std::fs::write(dir.join(TOKENIZER), TOKENIZER_JSON).unwrap();
 
-        // 由目录生成的包与目录加载出同样的模型与分词器；目录默认按 INT8 转换。
         let int8 = root.join("tiny-int8.nncoss");
         let packed = pack(&dir, &int8, WritePrecision::Int8).unwrap();
         assert_eq!((packed.files, packed.tensors, packed.decoders), (2, 0, 1));
@@ -380,7 +513,6 @@ mod tests {
         assert_eq!((config.layer_count, config.int8), (2, true));
         assert!(open(&int8, Some(WritePrecision::F32)).is_err());
 
-        // 解码器与分词器另外组装，其他文件一起放进包。
         let decoder = decoder_bytes(&int8).unwrap();
         let assembled = root.join("assembled.nncoss");
         assemble(
@@ -392,7 +524,6 @@ mod tests {
         .unwrap();
         assert_eq!(decoder_bytes(&assembled).unwrap(), decoder);
 
-        // 换成 f32 的解码器，其他文件原样保留。
         let f32 = root.join("tiny-f32.nncoss");
         pack(&dir, &f32, WritePrecision::F32).unwrap();
         let replaced = root.join("replaced.nncoss");
@@ -405,7 +536,6 @@ mod tests {
             logits(open(&dir, Some(WritePrecision::F32)).unwrap().0)
         );
 
-        // 别的种类的包不是对话模型。
         let other = root.join("other.nncoss");
         package::assemble(
             &other,
@@ -418,5 +548,43 @@ mod tests {
         assert!(decoder_bytes(&other).is_err());
         assert!(open(&other, None).is_err());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn embedding_tables_read_from_tensors_match_given_values() {
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp"))
+            .join(format!("nncoss-llm-emb-{}", std::process::id()));
+        model_directory(&dir);
+        let source = Source::open(&dir).unwrap();
+        let shape = DecoderShape::from_hf(&source.json("config.json").unwrap()).unwrap();
+        let weights = source.weights("model.safetensors").unwrap();
+        let (layers, root) = (weights.scope("model"), weights.scope(""));
+        let run = |vocab: usize, embedding: Embedding| {
+            let spec = DecoderSpec {
+                shape: &shape,
+                vocab,
+                max_context: 16,
+                embedding,
+                head: Head::Tied,
+                precision: WritePrecision::F32,
+            };
+            let model = Arc::new(build_decoder(&layers, spec).unwrap());
+            let mut session = Session::new(model, 0).unwrap();
+            session.prefill(&[1, 5, vocab as u32 - 1, 2]).unwrap();
+            session.last_logits().unwrap().to_vec()
+        };
+        let first = root.tensor("model.embed_tokens.weight", &[16, 8]).unwrap();
+        let second = root.tensor("lm_head.weight", &[16, 8]).unwrap();
+        let names = vec!["model.embed_tokens.weight".to_string()];
+        assert_eq!(
+            run(16, Embedding::Tensors(root.clone(), names)),
+            run(16, Embedding::Values(first.clone()))
+        );
+        let names = vec!["model.embed_tokens.weight".into(), "lm_head.weight".into()];
+        assert_eq!(
+            run(32, Embedding::Tensors(root.clone(), names)),
+            run(32, Embedding::Values([first, second].concat()))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

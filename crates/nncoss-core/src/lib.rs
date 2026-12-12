@@ -11,6 +11,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod dense;
 pub mod error;
 pub mod format;
 pub mod linear;

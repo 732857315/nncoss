@@ -48,16 +48,15 @@ pub fn load_tokenizer(source: &Source, pre: Option<&PreTokenizer>) -> Result<Tok
                 )
             })
         }
-        None if source.contains("tokenizer-compat/tokenizer.json") => {
-            Tokenizer::from_bytes(source.read("tokenizer-compat/tokenizer.json")?).map_err(
-                |error| {
-                    format!(
-                        "读取 {} 的 tokenizer-compat/tokenizer.json 失败：{error}",
-                        source.path().display()
-                    )
-                },
+        None if source.contains("tokenizer-compat/tokenizer.json") => Tokenizer::from_bytes(
+            source.read("tokenizer-compat/tokenizer.json")?,
+        )
+        .map_err(|error| {
+            format!(
+                "读取 {} 的 tokenizer-compat/tokenizer.json 失败：{error}",
+                source.path().display()
             )
-        }
+        }),
         None => byte_level_bpe(source, &PreTokenizer::Qwen2),
         Some(pre) => byte_level_bpe(source, pre),
     }

@@ -3,9 +3,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use nncoss_edit::{Edit, ModelFile, Target, diff_models, merge_models};
-use nncoss_llm::Model;
+use nncoss_llm::{self as llm, Model};
+use nncoss_nn::Content;
 use nncoss_nn::package::parse_precision;
-use nncoss_nn::{Content, llm};
 
 const USAGE: &str = "用法：
   nncoss-edit inspect <模型.nncoss>

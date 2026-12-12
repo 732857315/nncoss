@@ -746,7 +746,7 @@ impl Gpu {
             // 分子是常量的除法，驱动可能另外优化。
             rounded &= at(2) == (1.0 / x).to_bits() && at(9) == (127.0 / x).to_bits();
             arithmetic &= at(10) == (x * y + x).to_bits();
-            arithmetic &= at(3) == nncoss_llm::export::exp(x).to_bits();
+            arithmetic &= at(3) == nncoss_core::math::exp(x).to_bits();
         }
         Ok(Probe {
             rounded,

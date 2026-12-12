@@ -3,12 +3,11 @@
 //! 清单中的种类（kind）选出加载函数，经同一套 C ABI 开放给原生程序与 WASM 宿主，命令行的
 //! `nncoss run` 也走这里。新的模型只要实现 [`Task`]、在 nncoss-runtime 的注册表中加一行，
 //! 就能在 CPU、WASM 与 GPU 上用同一个接口调用，不需要另写绑定：模型的前向用
-//! [`Array`](crate::Array) 与各层的 `run`、解码器用 [`Decoder`](crate::Decoder) 写一次，设备由
-//! 加载选项 [`Options::device`] 决定。
+//! [`Array`](crate::Array) 与各层的 `run` 写一次，设备由加载选项 [`Options::device`] 决定。
 
 use serde_json::{Value, json};
 
-use nncoss_llm::WritePrecision;
+use nncoss_core::WritePrecision;
 
 use crate::device::{DeviceKind, DeviceOptions, GpuPrecision, GpuPreference};
 

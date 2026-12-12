@@ -9,7 +9,7 @@
 
 use nncoss_core::pool::{parallel_chunks_mut, parallel_map};
 
-use super::{Linear, RmsNorm};
+use super::{Linear, LinearPrecision, RmsNorm};
 use crate::device::Array;
 use crate::math::{exp, pow64, sigmoid, sin_cos64};
 use crate::weights::Scope;
@@ -196,9 +196,19 @@ impl QsaIndexer {
     }
 
     pub fn load(scope: &Scope, name: &str, cfg: &QsaConfig) -> Result<Self, String> {
+        Self::load_as(scope, name, cfg, LinearPrecision::F32)
+    }
+
+    pub fn load_as(
+        scope: &Scope,
+        name: &str,
+        cfg: &QsaConfig,
+        precision: LinearPrecision,
+    ) -> Result<Self, String> {
         let sub = scope.scope(name);
         let out_dim = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
-        let qk = Linear::load_checked(&sub, "index_qk_proj", out_dim, cfg.hidden_size)?;
+        let qk =
+            Linear::load_as_checked(&sub, "index_qk_proj", out_dim, cfg.hidden_size, precision)?;
         let q_norm = RmsNorm::load_zero_centered(&sub, "q_layernorm", cfg.rms_norm_eps)?;
         let k_norm = RmsNorm::load_zero_centered(&sub, "k_layernorm", cfg.rms_norm_eps)?;
         Self::new(cfg, qk, q_norm, k_norm)
@@ -369,16 +379,28 @@ impl QsaAttention {
     }
 
     pub fn load(scope: &Scope, name: &str, config: QsaConfig) -> Result<Self, String> {
+        Self::load_as(scope, name, config, LinearPrecision::F32)
+    }
+
+    pub fn load_as(
+        scope: &Scope,
+        name: &str,
+        config: QsaConfig,
+        precision: LinearPrecision,
+    ) -> Result<Self, String> {
         let sub = scope.scope(name);
         let q_dim = config.num_heads * config.head_dim;
         let kv_dim = config.num_kv_heads * config.head_dim;
-        let q_proj = Linear::load_checked(&sub, "q_proj", q_dim * 2, config.hidden_size)?;
-        let k_proj = Linear::load_checked(&sub, "k_proj", kv_dim, config.hidden_size)?;
-        let v_proj = Linear::load_checked(&sub, "v_proj", kv_dim, config.hidden_size)?;
-        let o_proj = Linear::load_checked(&sub, "o_proj", config.hidden_size, q_dim)?;
+        let q_proj =
+            Linear::load_as_checked(&sub, "q_proj", q_dim * 2, config.hidden_size, precision)?;
+        let k_proj =
+            Linear::load_as_checked(&sub, "k_proj", kv_dim, config.hidden_size, precision)?;
+        let v_proj =
+            Linear::load_as_checked(&sub, "v_proj", kv_dim, config.hidden_size, precision)?;
+        let o_proj = Linear::load_as_checked(&sub, "o_proj", config.hidden_size, q_dim, precision)?;
         let q_norm = RmsNorm::load_zero_centered(&sub, "q_norm", config.rms_norm_eps)?;
         let k_norm = RmsNorm::load_zero_centered(&sub, "k_norm", config.rms_norm_eps)?;
-        let indexer = QsaIndexer::load(&sub, "indexer", &config)?;
+        let indexer = QsaIndexer::load_as(&sub, "indexer", &config, precision)?;
         Self::new(
             config, q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, indexer,
         )

@@ -14,6 +14,16 @@ use crate::device::{DeviceArray, GpuWeight, gpu_error, optional_on};
 use crate::gemm::{Matrix, gemm, gemm_serial};
 use crate::weights::Scope;
 
+/// 线性层加载精度：按需在读取时直读 BF16 或逐矩阵流式量化为 Q8 / Q4，避免全模型膨胀为 f32。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinearPrecision {
+    #[default]
+    F32,
+    Bf16,
+    Q8(usize),
+    Q4,
+}
+
 #[derive(Debug, Clone)]
 pub struct Linear {
     weight: WeightParam,
@@ -90,6 +100,45 @@ impl Linear {
         let layer = Self::load_bf16(scope, name)?;
         check_linear_shape(scope, name, layer.outputs, layer.inputs, outputs, inputs)?;
         Ok(layer)
+    }
+
+    /// 按指定精度加载线性层（`Bf16` 零放大直读；`Q8`／`Q4` 逐矩阵即时量化后释放临时 f32）。
+    pub fn load_as(scope: &Scope, name: &str, precision: LinearPrecision) -> Result<Self, String> {
+        match precision {
+            LinearPrecision::F32 => Self::load(scope, name),
+            LinearPrecision::Bf16 => Self::load_bf16(scope, name),
+            LinearPrecision::Q8(block) => Self::load(scope, name)?.quantize_q8(block),
+            LinearPrecision::Q4 => Self::load(scope, name)?.quantize_q4(),
+        }
+    }
+
+    /// 同 [`load_as`](Self::load_as)，并检查形状。
+    pub fn load_as_checked(
+        scope: &Scope,
+        name: &str,
+        outputs: usize,
+        inputs: usize,
+        precision: LinearPrecision,
+    ) -> Result<Self, String> {
+        let layer = Self::load_as(scope, name, precision)?;
+        check_linear_shape(scope, name, layer.outputs, layer.inputs, outputs, inputs)?;
+        Ok(layer)
+    }
+
+    /// 还原权重的第 `row` 行写入 `output`（长度须为 `inputs`，用于共享词嵌入与 LM Head）。
+    pub fn row_into(&self, row: usize, output: &mut [f32]) -> Result<(), String> {
+        if row >= self.outputs {
+            return Err(format!("行号 {row} 超出线性层输出维 {}", self.outputs));
+        }
+        if output.len() != self.inputs {
+            return Err(format!(
+                "输出缓冲区长度 {} 与线性层输入维 {} 不符",
+                output.len(),
+                self.inputs
+            ));
+        }
+        self.weight.weight().row_into(row, output);
+        Ok(())
     }
 
     /// 转为 BF16 存储（带宽减半，保留偏置）。

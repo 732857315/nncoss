@@ -2,106 +2,23 @@ use crate::math::Bf16;
 use crate::q4::{Weight, matrix_bytes as q4_matrix_bytes};
 use crate::q8::matrix_bytes as q8_matrix_bytes;
 use crate::sparse::ColumnWeights;
-use crate::{Error, MODEL_FORMAT_VERSION, Result, RopeMode, WritePrecision};
+use crate::{Error, Result, WritePrecision};
 
-pub(crate) const MODEL_MAGIC: &[u8; 8] = b"NNCSLLM\0";
-const MODEL_ARCHITECTURE: u32 = 1;
-const FLAG_TIED_EMBEDDINGS: u32 = 1;
-const FLAG_QKV_BIAS: u32 = 2;
-const FLAG_QK_NORM: u32 = 4;
-const FLAG_Q4_WEIGHTS: u32 = 8;
-/// 7 个投影矩阵为分块 INT8（见 q8.rs），默认 64 元素一块；嵌入、LM Head 与归一化默认为 f32。
-const FLAG_INT8_WEIGHTS: u32 = 32;
-/// 与 FLAG_INT8_WEIGHTS 一起使用：块长改为 32（GGUF Q8_0）。
-const FLAG_INT8_BLOCK32: u32 = 64;
-/// 与 FLAG_INT8_WEIGHTS 一起使用：嵌入与 LM Head 也用同样的 INT8 分块（GGUF Q8_0 模型的做法）。
-const FLAG_INT8_EMBEDDINGS: u32 = 128;
-/// 嵌入与 LM Head 以 bf16 存储，每个值 2 字节。ncnn 模型的嵌入本来就是 bf16，原样保留即可，
-/// 计算时精确扩展成 f32：结果与存成 f32 的同一模型逐位相同，LM Head 每个 token 少读一半字节。
-const FLAG_BF16_EMBEDDINGS: u32 = 256;
-const KNOWN_FLAGS: u32 = FLAG_TIED_EMBEDDINGS
-    | FLAG_QKV_BIAS
-    | FLAG_QK_NORM
-    | FLAG_Q4_WEIGHTS
-    | FLAG_INT8_WEIGHTS
-    | FLAG_INT8_BLOCK32
-    | FLAG_INT8_EMBEDDINGS
-    | FLAG_BF16_EMBEDDINGS;
-const HEADER_LENGTH: usize = 64;
+pub(crate) use nncoss_core::dense::MODEL_MAGIC;
+pub use nncoss_core::dense::{
+    Config, HEADER_BYTES, INTERMEDIATE_SIZE_OFFSET, LAYER_COUNT_OFFSET, MODEL_FORMAT_VERSION,
+    read_header,
+};
+#[cfg(test)]
+use nncoss_core::dense::{FLAG_BF16_EMBEDDINGS, FLAG_Q4_WEIGHTS};
+use nncoss_core::dense::{
+    FLAG_INT8_BLOCK32, FLAG_INT8_EMBEDDINGS, FLAG_INT8_WEIGHTS, FLAG_QK_NORM, FLAG_QKV_BIAS,
+    FLAG_TIED_EMBEDDINGS, MODEL_ARCHITECTURE,
+};
+
+const HEADER_LENGTH: usize = HEADER_BYTES;
 const VALUE_LENGTH: usize = 4;
 const BF16_LENGTH: usize = 2;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Config {
-    pub vocab_size: usize,
-    pub hidden_size: usize,
-    pub intermediate_size: usize,
-    pub layer_count: usize,
-    pub head_count: usize,
-    pub kv_head_count: usize,
-    pub head_dim: usize,
-    pub max_context: usize,
-    pub norm_eps: f32,
-    pub rope_theta: f32,
-    pub rope_mode: RopeMode,
-    pub tied_embeddings: bool,
-    pub qkv_bias: bool,
-    pub qk_norm: bool,
-    pub quantized: bool,
-    /// 投影矩阵为 INT8；与 Q4（`quantized`）互斥。
-    pub int8: bool,
-    /// INT8 的块长（32 或 64）；不是 INT8 模型时为 0。
-    pub int8_block: usize,
-    /// 嵌入与 LM Head 也为 INT8。
-    pub int8_embeddings: bool,
-    /// 嵌入与 LM Head 为 bf16；与 Q4、INT8 嵌入互斥。
-    pub bf16_embeddings: bool,
-}
-
-impl Config {
-    fn validate(&self) -> Result<()> {
-        if self.vocab_size == 0
-            || self.hidden_size == 0
-            || self.intermediate_size == 0
-            || self.layer_count == 0
-            || self.head_count == 0
-            || self.kv_head_count == 0
-            || self.head_dim == 0
-            || self.max_context == 0
-        {
-            return Err(Error::InvalidModel("模型维度必须为非零值"));
-        }
-        if self.head_dim % 2 != 0 {
-            return Err(Error::InvalidModel("RoPE head_dim 必须为偶数"));
-        }
-        if self.head_count % self.kv_head_count != 0 {
-            return Err(Error::InvalidModel(
-                "head_count 必须能被 kv_head_count 整除",
-            ));
-        }
-        self.head_count
-            .checked_mul(self.head_dim)
-            .ok_or(Error::InvalidModel("Q 维度溢出"))?;
-        self.kv_head_count
-            .checked_mul(self.head_dim)
-            .ok_or(Error::InvalidModel("K/V 维度溢出"))?;
-        if !self.norm_eps.is_finite() || self.norm_eps <= 0.0 {
-            return Err(Error::InvalidModel("norm_eps 必须为正有限值"));
-        }
-        if !self.rope_theta.is_finite() || self.rope_theta <= 0.0 {
-            return Err(Error::InvalidModel("rope_theta 必须为正有限值"));
-        }
-        Ok(())
-    }
-
-    pub fn q_dim(&self) -> usize {
-        self.head_count * self.head_dim
-    }
-
-    pub fn kv_dim(&self) -> usize {
-        self.kv_head_count * self.head_dim
-    }
-}
 
 #[derive(Debug, Default)]
 pub(crate) struct LayerWeights {
@@ -132,11 +49,6 @@ impl LayerWeights {
         self.mlp_skipped = self.down_proj.is_zero();
     }
 }
-
-/// 头部中层数字段（`layer_count: u32`）的字节偏移。
-pub const LAYER_COUNT_OFFSET: usize = 28;
-/// 头部中中间层宽度字段（`intermediate_size: u32`）的字节偏移。
-pub const INTERMEDIATE_SIZE_OFFSET: usize = 24;
 
 #[derive(Debug)]
 pub struct Model {
@@ -190,85 +102,8 @@ impl Model {
     }
 }
 
-/// 模型文件开头固定长度的头部字节数（见 [`read_header`]）。
-pub const HEADER_BYTES: usize = HEADER_LENGTH;
-
-/// 只读模型文件开头的 [`HEADER_BYTES`] 个字节，得到配置（不加载权重），用于列出与检查模型。
-pub fn read_header(bytes: &[u8]) -> Result<Config> {
-    parse_header(
-        bytes
-            .get(..HEADER_LENGTH)
-            .ok_or(Error::InvalidModel("模型头部被截断"))?,
-    )
-}
-
 fn parse_header(bytes: &[u8]) -> Result<Config> {
-    let mut reader = Reader::new(bytes);
-    if reader.take(MODEL_MAGIC.len())? != MODEL_MAGIC {
-        return Err(Error::InvalidModel("magic 不匹配"));
-    }
-    let version = reader.read_u32()?;
-    if version != MODEL_FORMAT_VERSION {
-        return Err(Error::Unsupported("模型格式版本"));
-    }
-    let architecture = reader.read_u32()?;
-    if architecture != MODEL_ARCHITECTURE {
-        return Err(Error::Unsupported("模型架构"));
-    }
-    let vocab_size = reader.read_u32()? as usize;
-    let hidden_size = reader.read_u32()? as usize;
-    let intermediate_size = reader.read_u32()? as usize;
-    let layer_count = reader.read_u32()? as usize;
-    let head_count = reader.read_u32()? as usize;
-    let kv_head_count = reader.read_u32()? as usize;
-    let head_dim = reader.read_u32()? as usize;
-    let max_context = reader.read_u32()? as usize;
-    let flags = reader.read_u32()?;
-    if flags & !KNOWN_FLAGS != 0 {
-        return Err(Error::Unsupported("模型 flags"));
-    }
-    if flags & FLAG_Q4_WEIGHTS != 0 && flags & FLAG_INT8_WEIGHTS != 0 {
-        return Err(Error::InvalidModel("Q4 与 INT8 权重不能同时使用"));
-    }
-    if flags & FLAG_INT8_WEIGHTS == 0 && flags & (FLAG_INT8_BLOCK32 | FLAG_INT8_EMBEDDINGS) != 0 {
-        return Err(Error::InvalidModel("INT8 块长与嵌入标志需要 INT8 权重"));
-    }
-    if flags & FLAG_BF16_EMBEDDINGS != 0 && flags & (FLAG_Q4_WEIGHTS | FLAG_INT8_EMBEDDINGS) != 0 {
-        return Err(Error::InvalidModel(
-            "bf16 嵌入不能与 Q4 权重或 INT8 嵌入同时使用",
-        ));
-    }
-    let int8 = flags & FLAG_INT8_WEIGHTS != 0;
-    let rope_mode = RopeMode::try_from(reader.read_u32()?)?;
-    let norm_eps = reader.read_f32()?;
-    let rope_theta = reader.read_f32()?;
-    let config = Config {
-        vocab_size,
-        hidden_size,
-        intermediate_size,
-        layer_count,
-        head_count,
-        kv_head_count,
-        head_dim,
-        max_context,
-        norm_eps,
-        rope_theta,
-        rope_mode,
-        tied_embeddings: flags & FLAG_TIED_EMBEDDINGS != 0,
-        qkv_bias: flags & FLAG_QKV_BIAS != 0,
-        qk_norm: flags & FLAG_QK_NORM != 0,
-        quantized: flags & FLAG_Q4_WEIGHTS != 0,
-        int8,
-        int8_block: match (int8, flags & FLAG_INT8_BLOCK32 != 0) {
-            (false, _) => 0,
-            (true, true) => 32,
-            (true, false) => 64,
-        },
-        int8_embeddings: flags & FLAG_INT8_EMBEDDINGS != 0,
-        bf16_embeddings: flags & FLAG_BF16_EMBEDDINGS != 0,
-    };
-    config.validate()?;
-    Ok(config)
+    nncoss_core::dense::parse_header(bytes)
 }
 
 fn area(rows: usize, columns: usize) -> Result<usize> {
@@ -777,39 +612,6 @@ impl ModelLoader {
             assembly.close_tensor(position, total)?;
         }
         Ok(())
-    }
-}
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
-    }
-
-    fn take(&mut self, length: usize) -> Result<&'a [u8]> {
-        let end = self
-            .position
-            .checked_add(length)
-            .ok_or(Error::InvalidModel("模型长度溢出"))?;
-        if end > self.bytes.len() {
-            return Err(Error::InvalidModel("模型数据被截断"));
-        }
-        let output = &self.bytes[self.position..end];
-        self.position = end;
-        Ok(output)
-    }
-
-    fn read_u32(&mut self) -> Result<u32> {
-        let bytes = self.take(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    fn read_f32(&mut self) -> Result<f32> {
-        Ok(f32::from_bits(self.read_u32()?))
     }
 }
 

@@ -21,14 +21,10 @@ pub type Loader = fn(&Source, &Options) -> Result<Box<dyn Task>, String>;
 
 /// 已注册的模型种类与加载函数。
 pub const MODELS: &[(&str, Loader)] = &[
-    (nncoss_nn::llm::KIND, load_llm),
+    (nncoss_llm::KIND, nncoss_llm::load_task),
     (nncoss_asr::KIND, nncoss_asr::load_task),
     (nncoss_tts::KIND, nncoss_tts::load_task),
 ];
-
-fn load_llm(source: &Source, options: &Options) -> Result<Box<dyn Task>, String> {
-    Ok(Box::new(nncoss_nn::llm::TextModel::load(source, options)?))
-}
 
 /// 已注册的种类。
 pub fn kinds() -> Vec<&'static str> {

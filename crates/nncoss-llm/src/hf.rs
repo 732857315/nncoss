@@ -1,18 +1,23 @@
-//! 把 Hugging Face 的 Llama／Qwen 结构的解码器（`layers.{i}.input_layernorm`、`self_attn.*`、
-//! `mlp.*`、`norm`）逐层写成 nncoss-llm 模型，用它的 KV 缓存、INT8 与多线程推理。
+//! 把 Hugging Face 的稠密 Llama／Qwen 结构解码器（`layers.{i}.input_layernorm`、`self_attn.*`、
+//! `mlp.*`、`norm`）逐层写成 `.nncossllm` 融合模型，用它的 KV Cache、INT8/Q4 与多线程推理。
 //! 偏置（Qwen2）与 QK-norm（Qwen3）按张量是否存在自动识别；嵌入与输出层由调用者给出，
-//! 可以是普通的词嵌入，也可以是别的表（例如语音码本的嵌入）。
+//! 可以是普通词嵌入，也可以是语音码本嵌入（供 `nncoss-asr` / `nncoss-tts` 复用）。
 //!
-//! 权重来自 nncoss 模型包时，直接读入包中预先转换好的模型；为生成模型包而加载时，写出的
-//! 模型交给包，这期间读的张量只算解码器用的（见 [`crate::package`]）。
+//! 权重来自 `.nncoss` 模型包时，直接分块流式读入包中预先转换好的解码器；为生成模型包而加载时，
+//! 写出的模型交给 `Recorder`，这期间读的张量不再另存。
 
-use nncoss_llm::{Config, F32Layer, Model, ModelLoader, ModelWriter, RopeMode, WritePrecision};
+use std::io::Write;
 
-use crate::config::{Value, f32_of, usize_of};
-use crate::package::precision_name;
-use crate::weights::Scope;
+use nncoss_nn::config::{Value, f32_of, usize_of};
+use nncoss_nn::package::{DecoderEntry, Package, precision_name};
+use nncoss_nn::weights::Scope;
 
-/// 解码器的尺寸。
+use crate::{Config, F32Layer, Model, ModelLoader, ModelWriter, RopeMode, WritePrecision};
+
+/// 流式读入模型包中预编译解码器的分块大小。
+const LOAD_CHUNK: usize = 8 << 20;
+
+/// 稠密解码器的尺寸。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecoderShape {
     pub hidden: usize,
@@ -66,7 +71,7 @@ pub enum Head<'a> {
     Tensor(Scope<'a>, String),
 }
 
-/// 要建立的解码器。
+/// 要建立的稠密解码器规格。
 pub struct DecoderSpec<'a> {
     pub shape: &'a DecoderShape,
     /// 嵌入表的行数（输入 token 的个数），也是输出层的行数（与嵌入共享时）。
@@ -78,6 +83,27 @@ pub struct DecoderSpec<'a> {
     pub precision: WritePrecision,
 }
 
+/// 从模型包中分块流式读入预先转换好的 `.nncossllm` 解码器，不在内存中另存整份文件。
+fn load_prebuilt_from_package(package: &Package, entry: &DecoderEntry) -> Result<Model, String> {
+    let fail = |error: String| format!("读取 {} 的解码器失败：{error}", package.path().display());
+    let length = usize::try_from(entry.length()).map_err(|error| fail(error.to_string()))?;
+    let storage = package.storage();
+    let mut loader = ModelLoader::new(length);
+    let mut chunk = vec![0u8; LOAD_CHUNK.min(length)];
+    let mut done = 0;
+    while done < length {
+        let part = &mut chunk[..LOAD_CHUNK.min(length - done)];
+        storage
+            .read_at(entry.offset() + done as u64, part)
+            .map_err(fail)?;
+        loader
+            .write_all(part)
+            .map_err(|error| fail(error.to_string()))?;
+        done += part.len();
+    }
+    loader.finish().map_err(|error| fail(error.to_string()))
+}
+
 /// 模型包中 `scope` 处预先转换好的解码器；给出 `precision` 时检查格式相同。不是模型包或
 /// 没有时为 None。
 pub fn prebuilt_decoder(
@@ -87,19 +113,19 @@ pub fn prebuilt_decoder(
     let Some((package, entry)) = scope.weights().prebuilt(scope.prefix()) else {
         return Ok(None);
     };
-    if let Some(precision) = precision {
-        if entry.format != precision_name(precision) {
-            return Err(format!(
-                "{} 中的 {} 是 {}，不能按 {} 加载（请用 Hugging Face 模型目录，或生成 {} 的模型包）",
-                package.path().display(),
-                scope.prefix(),
-                entry.format,
-                precision_name(precision),
-                precision_name(precision)
-            ));
-        }
+    if let Some(precision) = precision
+        && entry.format != precision_name(precision)
+    {
+        return Err(format!(
+            "{} 中的 {} 是 {}，不能按 {} 加载（请用 Hugging Face 模型目录，或生成 {} 的模型包）",
+            package.path().display(),
+            scope.prefix(),
+            entry.format,
+            precision_name(precision),
+            precision_name(precision)
+        ));
     }
-    package.load_decoder(entry).map(Some)
+    load_prebuilt_from_package(package, entry).map(Some)
 }
 
 /// 同 [`prebuilt_decoder`]，并检查尺寸与模型的配置一致。
@@ -138,7 +164,7 @@ fn prebuilt(
     Ok(Some(model))
 }
 
-/// 由 `scope`（含 `layers.{i}.*` 与 `norm.weight`，例如 `model`）建立模型：逐层读出、转换并
+/// 由 `scope`（含 `layers.{i}.*` 与 `norm.weight`，例如 `model`）建立稠密模型：逐层读出、转换并
 /// 直接加载，不同时持有全部层的 f32 权重，也不另存整个模型文件。
 pub fn build_decoder(scope: &Scope, spec: DecoderSpec) -> Result<Model, String> {
     if let Some(model) = prebuilt(scope, spec.shape, Some(spec.vocab), spec.precision)? {
@@ -180,8 +206,6 @@ pub fn build_decoder(scope: &Scope, spec: DecoderSpec) -> Result<Model, String> 
                     return Err(format!("{} 不是宽度为 hidden 的二维表", table.name(name)));
                 }
                 if values.is_empty() {
-                    // 第一张表直接用它的存储，不复制：词嵌入通常只有一张，而且很大（Qwen3 约
-                    // 600 MB），复制会让两份同时占内存。其余的表一次留够位置再接在后面。
                     values = tensor.data;
                     values.reserve_exact((spec.vocab * shape.hidden).saturating_sub(values.len()));
                 } else {
@@ -215,7 +239,6 @@ pub fn build_decoder(scope: &Scope, spec: DecoderSpec) -> Result<Model, String> 
         recorder.decoder(weights.key(), &name, bytes);
         return Ok(model);
     }
-    // 写出的字节直接交给加载器，不在内存中另存整个模型文件。
     let mut loader = ModelLoader::new(length);
     write(
         scope,
@@ -239,7 +262,7 @@ fn write(
     embedding: Vec<f32>,
     head: Head,
     precision: WritePrecision,
-    out: &mut dyn std::io::Write,
+    out: &mut dyn Write,
 ) -> Result<(), String> {
     let name = scope.prefix();
     let fail = |error: std::io::Error| format!("建立 {name} 失败：{error}");
@@ -358,47 +381,5 @@ mod tests {
         let shape = DecoderShape::from_hf(&value).unwrap();
         assert_eq!((shape.kv_heads, shape.head_dim), (4, 16));
         assert_eq!(shape.rope_theta, 1e6);
-    }
-
-    #[test]
-    fn embedding_tables_read_from_tensors_match_given_values() {
-        use std::sync::Arc;
-
-        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp"))
-            .join(format!("nncoss-nn-embedding-{}", std::process::id()));
-        crate::package::tests::model_directory(&dir);
-        let source = crate::Source::open(&dir).unwrap();
-        let shape = DecoderShape::from_hf(&source.json("config.json").unwrap()).unwrap();
-        let weights = source.weights("model.safetensors").unwrap();
-        let (layers, root) = (weights.scope("model"), weights.scope(""));
-        let logits = |vocab: usize, embedding: Embedding| {
-            let spec = DecoderSpec {
-                shape: &shape,
-                vocab,
-                max_context: 16,
-                embedding,
-                head: Head::Tied,
-                precision: WritePrecision::F32,
-            };
-            let model = Arc::new(build_decoder(&layers, spec).unwrap());
-            let mut session = nncoss_llm::Session::new(model, 0).unwrap();
-            session.prefill(&[1, 5, vocab as u32 - 1, 2]).unwrap();
-            session.last_logits().unwrap().to_vec()
-        };
-        let first = root.tensor("model.embed_tokens.weight", &[16, 8]).unwrap();
-        let second = root.tensor("lm_head.weight", &[16, 8]).unwrap();
-        // 一张表：直接用读出的存储。
-        let names = vec!["model.embed_tokens.weight".to_string()];
-        assert_eq!(
-            logits(16, Embedding::Tensors(root.clone(), names)),
-            logits(16, Embedding::Values(first.clone()))
-        );
-        // 两张表按行依次拼接。
-        let names = vec!["model.embed_tokens.weight".into(), "lm_head.weight".into()];
-        assert_eq!(
-            logits(32, Embedding::Tensors(root.clone(), names)),
-            logits(32, Embedding::Values([first, second].concat()))
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -8,7 +8,9 @@
 
 use nncoss_core::pool::parallel_chunks_mut;
 
-use super::{Activation, CausalConvState, CausalDepthwiseConv1d, Linear, RmsNormGated};
+use super::{
+    Activation, CausalConvState, CausalDepthwiseConv1d, Linear, LinearPrecision, RmsNormGated,
+};
 use crate::device::Array;
 use crate::math::{exp, sigmoid, softplus};
 use crate::weights::Scope;
@@ -138,12 +140,24 @@ impl GatedDeltaNet {
     }
 
     pub fn load(scope: &Scope, name: &str, config: DeltaNetConfig) -> Result<Self, String> {
+        Self::load_as(scope, name, config, LinearPrecision::F32)
+    }
+
+    /// 按指定线性层精度加载 GatedDeltaNet（小投影 `in_proj_a`/`in_proj_b` 保持 f32 精度）。
+    pub fn load_as(
+        scope: &Scope,
+        name: &str,
+        config: DeltaNetConfig,
+        precision: LinearPrecision,
+    ) -> Result<Self, String> {
         let sub = scope.scope(name);
         let key_dim = config.num_k_heads * config.head_k_dim;
         let value_dim = config.num_v_heads * config.head_v_dim;
         let conv_dim = key_dim * 2 + value_dim;
-        let in_proj_qkv = Linear::load_checked(&sub, "in_proj_qkv", conv_dim, config.hidden_size)?;
-        let in_proj_z = Linear::load_checked(&sub, "in_proj_z", value_dim, config.hidden_size)?;
+        let in_proj_qkv =
+            Linear::load_as_checked(&sub, "in_proj_qkv", conv_dim, config.hidden_size, precision)?;
+        let in_proj_z =
+            Linear::load_as_checked(&sub, "in_proj_z", value_dim, config.hidden_size, precision)?;
         let in_proj_b =
             Linear::load_checked(&sub, "in_proj_b", config.num_v_heads, config.hidden_size)?;
         let in_proj_a =
@@ -152,7 +166,8 @@ impl GatedDeltaNet {
         let a_log = sub.tensor("A_log", &[config.num_v_heads])?;
         let dt_bias = sub.tensor("dt_bias", &[config.num_v_heads])?;
         let norm = RmsNormGated::load(&sub, "norm", config.rms_norm_eps, config.output_gate)?;
-        let out_proj = Linear::load_checked(&sub, "out_proj", config.hidden_size, value_dim)?;
+        let out_proj =
+            Linear::load_as_checked(&sub, "out_proj", config.hidden_size, value_dim, precision)?;
         Self::new(
             config,
             in_proj_qkv,

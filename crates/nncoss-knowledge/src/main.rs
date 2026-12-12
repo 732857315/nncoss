@@ -8,8 +8,8 @@ use nncoss_knowledge::{
     Agent, AgentConfig, KnowledgeBase, opening_prompt, prefetch_prompt, probe_transcript_on,
     reference_prompt,
 };
-use nncoss_llm::KvPrecision;
-use nncoss_nn::{Decoder, Device, DeviceKind, DeviceOptions, GpuPrecision, GpuPreference};
+use nncoss_llm::{Decoder, KvPrecision};
+use nncoss_nn::{Device, DeviceKind, DeviceOptions, GpuPrecision, GpuPreference};
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
@@ -190,15 +190,15 @@ fn required<T: Clone>(value: &Option<T>, name: &str) -> Result<T, String> {
         .ok_or_else(|| format!("缺少 {name}\n\n{USAGE}"))
 }
 
-/// 对话模型的模型包（`.nncoss`）中的解码器、设备与分词器。
+/// 对话模型的模型包（`.nncoss`）或目录中的解码器、设备与分词器。
 fn engine(options: &Options) -> Result<(Arc<Decoder>, Device, Tokenizer), String> {
     let device = Device::open_with(&options.device)?;
     let source = nncoss_nn::Source::open(&required(&options.model, "--model")?)?;
-    let (model, tokenizer) = nncoss_nn::llm::load(&source, None)?;
+    let (decoder, tokenizer, _) = nncoss_llm::load_any(&source, None)?;
     let decoder = if device.is_gpu() {
-        Decoder::into_gpu_only(model, &device)?
+        decoder.into_gpu_preferred(&device)?
     } else {
-        Decoder::from(model)
+        decoder
     };
     Ok((Arc::new(decoder), device, tokenizer))
 }

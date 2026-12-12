@@ -25,10 +25,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nncoss_audio::MelSpectrogram;
+use nncoss_llm::{Decoder, DecoderSession, build_causal_lm};
 use nncoss_nn::clock::Stopwatch;
 use nncoss_nn::config::{ids_of, usize_of};
 use nncoss_nn::tokenizer::{self, PreTokenizer, Tokenizer};
-use nncoss_nn::{Decoder, DecoderSession, Device, Packed, Source, build_causal_lm};
+use nncoss_nn::{Device, Packed, Source};
 
 pub use config::{AsrConfig, EncoderConfig, encoder_positions, normalize_language};
 pub use encoder::AudioEncoder;

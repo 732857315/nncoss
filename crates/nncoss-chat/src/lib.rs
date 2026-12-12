@@ -16,10 +16,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nncoss_llm::{Config, InputSparsity, KvPrecision, Model, SamplingConfig};
+use nncoss_llm::{
+    Config, Decoder, DecoderSession, InputSparsity, KvPrecision, Model, SamplingConfig,
+};
 use nncoss_nn::{
-    Decoder, DecoderSession, Device as NnDevice, DeviceKind, DeviceOptions, GpuPrecision,
-    GpuPreference,
+    ChatFormat, Device as NnDevice, DeviceKind, DeviceOptions, GpuPrecision, GpuPreference,
 };
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
@@ -183,13 +184,15 @@ struct Special {
     call_end: Option<u32>,
 }
 
-/// 加载好的模型与分词器（CPU 与 GPU 共用 `nncoss_nn::Decoder` 与统一设备上下文）。
+/// 加载好的模型与分词器（CPU 与 GPU 共用 `nncoss_llm::Decoder` 与统一设备上下文）。
 pub struct Engine {
     decoder: Decoder,
     nn_device: NnDevice,
     device: Device,
     config: Config,
     tokenizer: Tokenizer,
+    template: ChatFormat,
+    has_thinking_tag: bool,
     special: Special,
     model_path: PathBuf,
     device_name: String,
@@ -199,41 +202,58 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// 加载模型包中的解码器与分词器（也可以是 Hugging Face 的 Qwen3 目录）。
+    /// 加载模型包或 Hugging Face 目录（支持 Qwen2/3/4-MoE、Llama、Mistral 等统一 `llm` 模型）。
     pub fn load(options: &EngineOptions) -> Result<Self, String> {
         let source = nncoss_nn::Source::open(&options.model)?;
-        let (model, tokenizer) = nncoss_nn::llm::load(&source, None)?;
+        let (decoder, tokenizer, config_eos) = nncoss_llm::load_any(&source, None)?;
         drop(source);
-        Self::from_parts(model, tokenizer, options)
+        Self::from_decoder(decoder, tokenizer, config_eos, options)
     }
 
-    /// 用已经加载的模型与分词器（`options` 中只用 device、gpu_context 等选项与 model 的文件名）。
+    /// 用已经加载的稠密模型与分词器（`options` 中只用 device、gpu_context 等选项与 model 的文件名）。
     pub fn from_parts(
         model: Model,
         tokenizer: Tokenizer,
         options: &EngineOptions,
     ) -> Result<Self, String> {
-        let config = model.config().clone();
+        Self::from_decoder(Decoder::from(model), tokenizer, Vec::new(), options)
+    }
+
+    /// 用统一 [`Decoder`]、分词器与可选配置 EOS 构造对话引擎。
+    pub fn from_decoder(
+        decoder: Decoder,
+        tokenizer: Tokenizer,
+        config_eos: Vec<u32>,
+        options: &EngineOptions,
+    ) -> Result<Self, String> {
+        let config = decoder.config().clone();
+        let template = ChatFormat::detect(&tokenizer);
         let id = |token: &str| tokenizer.token_to_id(token);
-        let Some(end) = id("<|im_end|>") else {
-            return Err("分词器中没有 <|im_end|>：目前只支持 Qwen 系列的聊天模型".into());
-        };
-        let mut eos = vec![end];
-        eos.extend(id("<|endoftext|>"));
+        let mut eos = template.eos_ids(&tokenizer);
+        for extra in config_eos {
+            if !eos.contains(&extra) {
+                eos.push(extra);
+            }
+        }
+        let think_start = id("<think>");
+        let think_end = id("</think>");
+        let has_thinking_tag = template == ChatFormat::ChatMl && think_end.is_some();
         let special = Special {
             eos,
-            think_start: id("<think>"),
-            think_end: id("</think>"),
+            think_start,
+            think_end,
             call_start: id("<tool_call>"),
             call_end: id("</tool_call>"),
         };
         let nn_device = NnDevice::open_with(&options.device_options())?;
         let (decoder, device_name) = match options.device {
-            Device::Cpu => (Decoder::from(model), "CPU".to_string()),
+            Device::Cpu => (decoder, "CPU".to_string()),
             Device::Gpu => {
-                // 权重上传到显存后释放主机内存中的副本，并与 TTS／ASR 共用同一 Vulkan 设备。
-                let decoder = Decoder::into_gpu_only(model, &nn_device).map_err(|error| {
-                    format!("{error}（GPU 支持 INT8、Q4 与 f32 模型，例如 {DEFAULT_INT8_MODEL}）")
+                // 稠密模型上传显存后释放主机副本；模块化模型通过通用层上下文按需懒上传。
+                let decoder = decoder.into_gpu_preferred(&nn_device).map_err(|error| {
+                    format!(
+                        "{error}（GPU 支持 INT8、Q4、BF16 与 f32 模型，例如 {DEFAULT_INT8_MODEL}）"
+                    )
                 })?;
                 let label = if nn_device.bit_exact() {
                     format!("GPU（{}）", nn_device.name())
@@ -249,6 +269,8 @@ impl Engine {
             device: options.device,
             config,
             tokenizer,
+            template,
+            has_thinking_tag,
             special,
             model_path: options.model.clone(),
             device_name,
@@ -256,6 +278,18 @@ impl Engine {
             kv_precision: options.kv_precision,
             sparsity: options.sparsity,
         })
+    }
+
+    pub fn template(&self) -> ChatFormat {
+        self.template
+    }
+
+    fn no_thinking_prefix(&self, thinking: bool) -> &'static str {
+        if !thinking && self.has_thinking_tag {
+            NO_THINKING
+        } else {
+            ""
+        }
     }
 
     pub fn config(&self) -> &Config {
@@ -724,33 +758,36 @@ impl Conversation {
         options: &GenerationOptions,
         host: &mut dyn Host,
     ) -> Result<&Turn, ChatError> {
+        let template = self.engine.template;
+        let has_thinking_tag = self.engine.has_thinking_tag;
+        let turn_end = template.turn_end();
+        let assistant_header = template.assistant_header();
+        let no_think = self.engine.no_thinking_prefix(options.thinking);
         let mut text = String::new();
         if self.session.position() == 0 {
+            text.push_str(template.conversation_prefix());
             if let Some(system) = self.system_block() {
-                text.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
+                text.push_str(&template.non_assistant_turn("system", &system));
             }
         }
         text.push_str(&self.pending);
-        text.push_str(&format!(
-            "<|im_start|>user\n{}{user}<|im_end|>\n<|im_start|>assistant\n",
-            grounding.context
-        ));
-        if !options.thinking {
-            text.push_str(NO_THINKING);
-        }
+        let user_content = format!("{}{user}", grounding.context);
+        text.push_str(&template.non_assistant_turn("user", &user_content));
+        text.push_str(assistant_header);
+        text.push_str(no_think);
         let started = Instant::now();
         let mut steps: Vec<Step> = Vec::new();
         let mut stats = Stats::default();
         let mut first_token = None;
-        // 下一轮开头补上的文字：回复结尾的 <|im_end|>；调用工具后被打断时，还有没写进 KV Cache
+        // 下一轮开头补上的文字：回复结尾的终止符；调用工具后被打断时，还有没写进 KV Cache
         // 的工具结果与空的回答（与按文字重放的一样）。
-        let mut pending = "<|im_end|>\n".to_string();
+        let mut pending = turn_end.to_string();
         let interrupted = |text: &str| {
             let mut pending = text.to_string();
-            if options.thinking {
+            if options.thinking && has_thinking_tag {
                 pending.push_str(NO_THINKING);
             }
-            pending.push_str("<|im_end|>\n");
+            pending.push_str(turn_end);
             pending
         };
         let (thinking, reply, finish) = loop {
@@ -829,12 +866,9 @@ impl Conversation {
             }
             stats.tool_time += tools_started.elapsed();
             text = format!(
-                "<|im_end|>\n{}<|im_start|>assistant\n",
+                "{turn_end}{}{assistant_header}{no_think}",
                 tools::responses_text(&uses)
             );
-            if !options.thinking {
-                text.push_str(NO_THINKING);
-            }
             steps.push(Step {
                 thinking: output.thinking,
                 text: output.reply,
@@ -972,7 +1006,12 @@ impl Conversation {
     fn rebuild(&mut self) -> Result<(), ChatError> {
         self.session = self.engine.new_session()?;
         self.pending.clear();
-        let text = history_text(self.system_block().as_deref(), &self.turns);
+        let text = history_text_for(
+            self.engine.template,
+            self.engine.has_thinking_tag,
+            self.system_block().as_deref(),
+            &self.turns,
+        );
         if text.is_empty() {
             return Ok(());
         }
@@ -981,32 +1020,67 @@ impl Conversation {
     }
 }
 
-/// 对话的完整文字（每一轮都以 <|im_end|> 结束）：调用工具的各步是 assistant 消息加上
-/// 交回结果的 user 消息，与 Qwen3 的聊天模板相同。
+#[cfg(test)]
 fn history_text(system: Option<&str>, turns: &[Turn]) -> String {
+    history_text_for(ChatFormat::ChatMl, true, system, turns)
+}
+
+/// 按识别的对话模板拼出完整历史文本（每轮以模板终止符结束）。
+fn history_text_for(
+    template: ChatFormat,
+    has_thinking_tag: bool,
+    system: Option<&str>,
+    turns: &[Turn],
+) -> String {
     let mut text = String::new();
+    if system.is_some() || !turns.is_empty() {
+        text.push_str(template.conversation_prefix());
+    }
     if let Some(system) = system {
-        text.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
+        text.push_str(&template.non_assistant_turn("system", system));
     }
     for turn in turns {
-        text.push_str(&format!("<|im_start|>user\n{}<|im_end|>\n", turn.prompt()));
+        text.push_str(&template.non_assistant_turn("user", &turn.prompt()));
         for step in &turn.steps {
-            text.push_str(&assistant_text(&step.thinking, &step.text));
+            text.push_str(&assistant_text(
+                template,
+                has_thinking_tag,
+                &step.thinking,
+                &step.text,
+            ));
             text.push_str(&tools::responses_text(&step.uses));
         }
-        text.push_str(&assistant_text(&turn.thinking, &turn.reply));
+        text.push_str(&assistant_text(
+            template,
+            has_thinking_tag,
+            &turn.thinking,
+            &turn.reply,
+        ));
     }
     text
 }
 
-/// 一条 assistant 消息（没有思考时是空的思考块，同不思考时的开头）。
-fn assistant_text(thinking: &str, text: &str) -> String {
+/// 一条 assistant 消息（支持思考块的模型无思考时附空思考块）。
+fn assistant_text(
+    template: ChatFormat,
+    has_thinking_tag: bool,
+    thinking: &str,
+    text: &str,
+) -> String {
     let think = if thinking.is_empty() {
-        NO_THINKING.to_string()
+        if has_thinking_tag {
+            NO_THINKING.to_string()
+        } else {
+            String::new()
+        }
     } else {
         format!("<think>\n{thinking}\n</think>\n\n")
     };
-    format!("<|im_start|>assistant\n{think}{text}<|im_end|>\n")
+    format!(
+        "{}{think}{text}{}",
+        template.assistant_header(),
+        template.turn_end()
+    )
 }
 
 /// 把生成的 token 分成思考与回答两段，各自增量解码成文字。

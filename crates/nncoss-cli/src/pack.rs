@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use nncoss_llm as llm;
 use nncoss_nn::package::{EXTENSION, find_all, parse_precision, precision_name};
-use nncoss_nn::{Content, Package, Packed, Source, WritePrecision, llm};
+use nncoss_nn::{Content, Package, Packed, Source, WritePrecision};
 
 const USAGE: &str = "\
 用法: nncoss pack [选项] <模型目录或解码器文件>
@@ -42,6 +43,8 @@ type Packer = fn(&Path, &Path, WritePrecision) -> Result<Packed, String>;
 const PACKERS: &[(&str, &str, Packer)] = &[
     ("qwen3", "Qwen3", llm::pack),
     ("qwen2", "Qwen2", llm::pack),
+    ("qwen4_moe", "Qwen4-MoE", llm::pack),
+    ("qwen4_moe_text", "Qwen4-MoE", llm::pack),
     ("llama", "Llama", llm::pack),
     ("mistral", "Mistral", llm::pack),
     ("qwen3_asr", "Qwen3-ASR", nncoss_asr::pack),

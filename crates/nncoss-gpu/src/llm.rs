@@ -21,10 +21,11 @@
 //!   是 16 的倍数。
 //! - head_dim 为 16 的倍数、2 的幂且不超过 256；上下文不超过 16 × 256 个位置。
 
-use nncoss_llm::export::{
-    ATTENTION_CHUNK, Q4Tensor, Tensor, TensorView, default_kv_precision, rope_table,
+use nncoss_core::dense::{
+    ATTENTION_CHUNK, Config, DenseModelView, Q4Tensor, Tensor, TensorView, default_kv_precision,
+    rope_table,
 };
-use nncoss_llm::{Config, KvPrecision, Model, RopeMode};
+use nncoss_core::{KvPrecision, RopeMode};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -667,7 +668,7 @@ pub struct GpuModel {
 
 impl GpuModel {
     /// 检查模型是否在支持范围内，并把权重上传到显存。
-    pub fn new(gpu: &Gpu, model: &Model) -> Result<Self> {
+    pub fn new(gpu: &Gpu, model: &impl DenseModelView) -> Result<Self> {
         let config = model.config().clone();
         let kind = check(&config)?;
         let block = match kind {

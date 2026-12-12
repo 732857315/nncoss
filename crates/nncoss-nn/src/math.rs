@@ -31,6 +31,22 @@ pub fn silu(x: f32) -> f32 {
     x / (1.0 + exp(-x))
 }
 
+/// σ(x) = 1 / (1 + e^{−x})。
+#[inline(always)]
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + exp(-x))
+}
+
+/// softplus(x) = ln(1 + e^x)，x > 20 时直接返回 x 防止上溢（与 PyTorch `F.softplus` 默认阈值一致）。
+#[inline(always)]
+pub fn softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        ln64(1.0 + exp64(f64::from(x))) as f32
+    }
+}
+
 /// 高斯误差函数（Abramowitz–Stegun 7.1.26，近似本身的绝对误差小于 1.5e−7），f32 计算，
 /// GPU 没有 f64 也能逐位复现。
 #[inline(always)]
@@ -88,6 +104,12 @@ mod tests {
         assert!(worst[4] < 1e-14, "log10 最大误差 {}", worst[4]);
         assert_eq!(silu(0.0), 0.0);
         assert!((silu(1.0) - 0.731_058_6).abs() < 1e-6);
+        assert!((sigmoid(0.0) - 0.5).abs() < 1e-6);
+        assert!((sigmoid(4.0) - 0.982_013_76).abs() < 1e-6);
+        assert!((sigmoid(-4.0) - 0.017_986_21).abs() < 1e-6);
+        assert!((softplus(0.0) - std::f32::consts::LN_2).abs() < 1e-6);
+        assert_eq!(softplus(25.0), 25.0);
+        assert!(softplus(-20.0) > 0.0 && softplus(-20.0) < 1e-8);
     }
 
     /// 参照：erf 的级数（|x| ≤ 10 时收敛，f64 计算）。

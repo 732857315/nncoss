@@ -4,10 +4,12 @@
 mod activation;
 mod attention;
 mod block;
+mod causal_conv;
 mod conv;
 mod embedding;
 #[cfg(all(test, nncoss_gpu))]
 mod gpu_tests;
+mod hyper;
 mod linear;
 mod mlp;
 mod norm;
@@ -16,11 +18,13 @@ mod position;
 pub use activation::{Activation, Snake, erf, gelu, silu, sin_squared};
 pub use attention::{Attention, AttentionNames, Mask, Rope, RopeTable};
 pub use block::{Block, BlockConfig, BlockNames};
+pub use causal_conv::{CausalConvState, CausalDepthwiseConv1d};
 pub use conv::{Conv1d, Conv2d, ConvTranspose1d, Padding};
 pub use embedding::Embedding;
+pub use hyper::HyperConnection;
 pub use linear::Linear;
 pub use mlp::Mlp;
-pub use norm::{LayerNorm, Norm, NormKind, RmsNorm};
+pub use norm::{GroupedRmsNorm, LayerNorm, Norm, NormKind, RmsNorm, RmsNormGated};
 pub use position::sinusoids;
 
 /// 一次 im2col 或逐行运算的目标大小（f32 个数）：约 1 MB，留在 L2／L3 中。

@@ -22,6 +22,8 @@ pub enum Activation {
     GeluTanh,
     /// SiLU（swish）：x·σ(x)。
     Silu,
+    /// Sigmoid：σ(x) = 1 / (1 + e^{−x})。
+    Sigmoid,
 }
 
 impl Activation {
@@ -33,6 +35,7 @@ impl Activation {
             "gelu" => Self::Gelu,
             "gelu_new" | "gelu_pytorch_tanh" | "gelu_fast" => Self::GeluTanh,
             "silu" | "swish" => Self::Silu,
+            "sigmoid" => Self::Sigmoid,
             other => return Err(format!("不支持的激活函数 {other}")),
         })
     }
@@ -48,6 +51,7 @@ impl Activation {
                 0.5 * x * (1.0 + math::tanh(C * (x + 0.044_715 * x * x * x)))
             }
             Self::Silu => silu(x),
+            Self::Sigmoid => math::sigmoid(x),
         }
     }
 
@@ -80,13 +84,20 @@ impl Activation {
             Self::Gelu => Some(Kernel::Gelu),
             Self::GeluTanh => Some(Kernel::GeluTanh),
             Self::Silu => Some(Kernel::Silu),
+            Self::Sigmoid => None,
         }
     }
 
     #[cfg(nncoss_gpu)]
     pub(crate) fn gpu(self, x: &DeviceArray) -> Result<DeviceArray, String> {
         match self.kernel() {
-            None => Ok(x.clone()),
+            None if self == Self::Identity => Ok(x.clone()),
+            None => {
+                // Sigmoid 暂无独立 SPIR-V 内核，在 CPU 上计算后写回以保持逐位一致。
+                let mut data = x.download().map_err(gpu_error)?;
+                self.apply(&mut data);
+                x.context().upload(&data).map_err(gpu_error)
+            }
             Some(kernel) => x.context().activation(x, kernel).map_err(gpu_error),
         }
     }

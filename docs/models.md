@@ -281,7 +281,7 @@ python3 tools/ncnn_int8_to_nncoss.py model/qwen3_0.6b_int8 model/Qwen3-0.6B/qwen
 
 ## 直接改写权重得到的模型
 
-`nncoss-edit` 按改动计划改写 Q4 模型包中解码器的行 scale 或删除整层，分词器原样保留，几秒内完成，结果是确定的。用法见 [README](../README.md#知识库与权重改写实验)。目前保留的改写模型：
+`nncoss-edit` 按改动计划改写对话模型包中解码器的权重（支持 f32、Q4、INT8 块长 32／64 与 bf16 嵌入）或删除整层／置零子层，并支持 `diff` 与 `merge`，分词器原样保留，几秒内完成，结果是确定的。用法见 [README](../README.md#知识库与权重改写实验)。目前保留的 Q4 改写实验模型：
 
 ```bash
 cargo build -p nncoss-edit --release
@@ -369,3 +369,19 @@ target/release/nncoss-edit apply --input model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss \
 | 文件 | 字节数 | SHA-256 | 解码器的 SHA-256 |
 |---|---|---|---|
 | `Qwen3-0.6B/qwen3-0.6b-q4-lora.nncoss` | 682,177,920 | `a91abd44ca025b0d3e4bc0df72ef69e4f36a01e2dc6bf84008264d31fb14caa9` | `7c68f52264092214c9895dfc411e6a2be8293cf12166deb0acc99f09a380e0d2` |
+
+## Qwen4-MoE 原生 GGUF（本地大参数量实测）
+
+`nncoss` 通过纯 Rust 分片 GGUF 读取器直接加载 `qwen4exp`／`qwen4moe` 架构模型，无须额外转换为 `.nncoss` 或外部 `tokenizer.json`；独立 `token_embd.weight` 与 `per_layer_token_embd.weight`（PLE N-gram 表）零常驻内存按行直读，3D 专家经跨层共享有界 LRU 缓存（默认 2 GiB，可通过 `NNCOSS_EXPERT_CACHE_MB` 调整）按需分页，使 35B-A3B（56.8B 总参）可在 16 GiB 内存主机运行。
+
+| 本地路径 | 来源 | 字节数 | 说明 |
+|---|---|---:|---|
+| `model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.gguf` | ModelScope `zonqio/Qwen4-35B-A3B-Uncen-GGUF`（`Qwen4-35B-A3B-Q4_K_S.gguf`，Heretic 去审查全 256 专家版） | 34,694,258,848 | 40 主干层 + 1 MTP（自动跳过）、256 专家（top-8）、1M 上下文、248,320 词表，912 个张量（`Q4_K`/`Q5_K`/`Q6_K`/`Q5_0`/`BF16`/`F16`/`F32`） |
+
+直接运行（`model/` 下自动发现）：
+
+```bash
+NNCOSS_EXPERT_CACHE_MB=4096 target/release/nncoss chat --model Qwen4-35B-A3B-Q4_K_S --prompt "用两句话介绍 WebAssembly 的核心优势。"
+NNCOSS_EXPERT_CACHE_MB=4096 target/release/nncoss run --model model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.gguf --stream \
+  '{"messages":[{"role":"user","content":"What is the capital of France? Answer in one sentence."}],"max_tokens":32,"temperature":0,"thinking":false}'
+```

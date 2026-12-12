@@ -4,14 +4,20 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 publish = false
+description = "吻灵枢（nncoss）统一因果语言模型引擎：稠密融合快路径（Llama/Qwen2/Qwen3）与架构驱动混合／MoE 路径（Qwen4-MoE 等）共用同一 Decoder/Session/Task 接口"
 
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[dependencies]
+nncoss-core = { path = "../nncoss-core" }
+nncoss-nn = { path = "../nncoss-nn" }
+serde_json = "1"
+tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+nncoss-gpu = { path = "../nncoss-gpu" }
+
 [features]
 # 测试用的合成模型（nncoss_llm::synthetic），供其他 crate 与 CPU 推理对拍。
 synthetic = []
-
-[dev-dependencies]
-# 只给示例（bench）读 nncoss 模型包；库本身不依赖它（nncoss-nn 依赖本 crate）。
-nncoss-nn = { path = "../nncoss-nn" }

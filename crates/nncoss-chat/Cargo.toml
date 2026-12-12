@@ -22,12 +22,13 @@ path = "src/bin/nncoss-tui.rs"
 [dependencies]
 ctrlc = "3.4"
 nncoss-asr = { path = "../nncoss-asr" }
-nncoss-gpu = { path = "../nncoss-gpu" }
+nncoss-knowledge = { path = "../nncoss-knowledge" }
 nncoss-llm = { path = "../nncoss-llm" }
 nncoss-nn = { path = "../nncoss-nn" }
 nncoss-tts = { path = "../nncoss-tts" }
 ratatui = "0.29"
 rustyline = "17"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }

@@ -9,9 +9,11 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use nncoss_asr::{AsrModel, Options, SAMPLE_RATE};
+use nncoss_nn::{Device, DeviceOptions};
 
 pub struct Hearing {
     path: PathBuf,
+    device: DeviceOptions,
     model: Mutex<Option<AsrModel>>,
 }
 
@@ -23,10 +25,16 @@ pub struct Heard {
 }
 
 impl Hearing {
-    /// `path` 为 Qwen3-ASR 的模型包或模型目录（此时不加载）。
+    /// `path` 为 Qwen3-ASR 的模型包或模型目录（此时不加载，默认在 CPU 上运行）。
     pub fn new(path: &Path) -> Self {
+        Self::new_on(path, DeviceOptions::default())
+    }
+
+    /// 同 [`Self::new`]，按 `device` 选择运行设备（与对话模型共享同一 Vulkan GPU）。
+    pub fn new_on(path: &Path, device: DeviceOptions) -> Self {
         Self {
             path: path.to_path_buf(),
+            device,
             model: Mutex::new(None),
         }
     }
@@ -44,7 +52,8 @@ impl Hearing {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if model.is_none() {
-            *model = Some(AsrModel::load(&self.path, None)?);
+            let device = Device::open_with(&self.device)?;
+            *model = Some(AsrModel::load(&self.path, None)?.on_device(device));
         }
         let model = model.as_ref().expect("刚刚加载");
         let started = Instant::now();

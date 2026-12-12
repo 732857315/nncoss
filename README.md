@@ -31,7 +31,7 @@ WASM 承载可移植的计算与扩展模块；LLVM 负责优化与目标代码�
 
 ## 快速开始
 
-本段只介绍当前可运行的 LLM 原型。需要 Rust 1.85+、Python 3.11（本机验证版本）以及对应平台的 C/C++ 构建工具；使用 `modelbook/` 中的 Git LFS 资料时另需 Git LFS，仅下载并运行下列模型不需要。x86_64 原生目标在检测到 AVX2 时启用向量化与线程池，其他原生架构和 wasm32 当前使用标量路径。以下以 `python3` 指向 Python 3.11 为例；在启用 PEP 668 或不允许向环境安装包的系统上，先执行 `python3.11 -m venv tmp/infer-env`，并用 `tmp/infer-env/bin/python` 替代后续命令中的 `python3`。
+本段只介绍当前可运行的 LLM 原型。需要 Rust 1.85+、Python 3.11（本机验证版本）以及对应平台的 C/C++ 构建工具；使用 `modelbook/` 中的 Git LFS 资料时另需 Git LFS，仅下载并运行下列模型不需要。x86_64 原生目标在检测到 AVX2 时启用向量化与线程池，`wasm32-unknown-unknown` 默认启用 WASM SIMD128（与标量参考逐位一致），其他原生架构使用标量路径。以下以 `python3` 指向 Python 3.11 为例；在启用 PEP 668 或不允许向环境安装包的系统上，先执行 `python3.11 -m venv tmp/infer-env`，并用 `tmp/infer-env/bin/python` 替代后续命令中的 `python3`。
 
 ```bash
 git clone https://github.com/732857315/nncoss && cd nncoss
@@ -133,7 +133,7 @@ WASM 模块 ◀── 符合接口约定的外部 WASM 扩展
 - **GPU 加速**：编译器识别满足内核协议的计算部分，再交给 LLVM 的 GPU 后端。协议需定义线程索引、地址空间、共享内存、同步与可用操作；模型控制逻辑和设备调度保留在宿主侧。未满足约束的操作应使用已声明的 CPU 实现或报告不支持。后端约束可参考 [LLVM NVPTX 文档](https://llvm.org/docs/NVPTXUsage.html)。
 - **依赖边界**：内置计算路径以 Rust 实现为基础，编译器依赖 LLVM 开发库，GPU 后端依赖对应驱动。人类贡献的其他语言实现需声明自身工具链与运行依赖，并遵守相同接口协议。
 
-下面是 Rust 实现启用 WASM SIMD 的配置草案。发布时需分别提供基础与加速配置，并声明所需 WASM 特性；原生编译器与各宿主适配另行构建：
+仓库的 `.cargo/config.toml` 已为 `wasm32-unknown-unknown` 默认启用 `+simd128`；下面给出配合 LTO 裁剪发布体积的配置草案。发布时需分别提供基础与加速配置，并声明所需 WASM 特性；原生编译器与各宿主适配另行构建：
 
 ```toml
 # .cargo/config.toml
@@ -400,14 +400,14 @@ console.log("识别结果：", logits.argmax());
 
 ## WASM LLM 推理原型
 
-`crates/nncoss-llm` 参考 [ncnn 的 KV Cache 设计](https://github.com/Tencent/ncnn/wiki/kvcache)与 [ncnn_llm](https://github.com/futz12/ncnn_llm) 的嵌入／decoder／LM Head 拆分方式。当前可运行代码是 Rust 实现：标量路径作为参考与 WASM 后端，x86_64 原生目标在检测到 AVX2 时启用向量化内核与线程池；采用会话持有的 KV Cache、prefill 与单 token decode，并复用绑定嵌入权重作为 LM Head；目标部署架构默认复用 ncnn 的 WASM 图执行与 KV Cache，但 ncnn 后端尚未接入，现有 `.wasm` 产物不包含 ncnn。
+`crates/nncoss-llm` 参考 [ncnn 的 KV Cache 设计](https://github.com/Tencent/ncnn/wiki/kvcache)与 [ncnn_llm](https://github.com/futz12/ncnn_llm) 的嵌入／decoder／LM Head 拆分方式。当前可运行代码是 Rust 实现：标量路径作为参考与回退后端，x86_64 原生目标在检测到 AVX2 时启用向量化内核与线程池，`wasm32-unknown-unknown` 启用逐位一致的 WASM SIMD128 内核；采用会话持有的 KV Cache、prefill 与单 token decode，并复用绑定嵌入权重作为 LM Head；目标部署架构默认复用 ncnn 的 WASM 图执行与 KV Cache，但 ncnn 后端尚未接入，现有 `.wasm` 产物不包含 ncnn。
 
 ### 已实现范围
 
 | 能力 | 当前实现 |
 |------|----------|
 | 模型结构 | 单 batch decoder-only；RMSNorm、RoPE、GQA、SwiGLU；可选 QKV bias、QK norm；绑定或独立 LM Head |
-| 数值与算子 | f32 行主序矩阵乘按 16 通道分组求和，x86_64 AVX2 与标量路径逐位一致，同一行权重对批内多个 token 复用并预取下一行；稳定 softmax 与 SiLU；可选 Q4 权重或 64 元素分块 INT8 权重，与按组 int8 激活做整数点积；x86_64 AVX2 内核与原生线程池，与标量路径逐位一致；RoPE 与指数函数使用不依赖平台 libm 的实现 |
+| 数值与算子 | f32 行主序矩阵乘按 16 通道分组求和，x86_64 AVX2、WASM SIMD128 与标量路径逐位一致，同一行权重对批内多个 token 复用并预取下一行；稳定 softmax 与 SiLU；可选 Q4 权重、块长 32／64 的 INT8 权重及 bf16／INT8 嵌入，与按组 int8 激活做整数点积；x86_64 AVX2、WASM SIMD128 内核与原生线程池均与标量路径逐位一致；RoPE 与指数函数使用不依赖平台 libm 的实现 |
 | 会话 | 多 token prefill、单 token decode、KV Cache 几何增长与容量复用、reset、EOS 停止 |
 | 采样 | 贪心、temperature、top-k、top-p；可复现的 SplitMix64 随机序列 |
 | 调用接口 | Rust API 与版本为 1 的 WASM／原生 C ABI；模型可整块从内存加载，或按声明的总长度分块流式加载；会话独立持有权重生命周期 |
@@ -491,7 +491,7 @@ python3 tools/check_real_llm.py --hf-model model/Qwen3-0.6B
 
 `tools/export_llm.py --outtype q4` 提供项目内的 Q4 权重编码，不改变模型 ABI 或分块加载协议。矩阵按 32 列分组，每个矩阵依次保存三段数据：每行一个 f32 行 scale、每组一个 i8 组倍率（可为负）、每组 16 字节的 4-bit 打包值，末尾补零到 4 字节对齐；权重还原值为 `行 scale × 组倍率 × q`，`q ∈ [-8, 7]`，平均约 4.25 bit／权重。导出器对每组尝试 17 个候选步长与两种符号，用最小二乘重新拟合步长并取还原误差最小者，在 Qwen3-0.6B 上比按 absmax/7 取整的权重相对均方误差低约 32%。Norm 与 bias 保持 f32，嵌入查表和 LM Head 共用同一编码。
 
-推理时线性层的输入按同样的 32 列分组量化为 int8（每组一个 f32 scale），组内做整数点积后乘以 `组倍率 × 输入 scale` 累加。x86_64 在运行时检测到 AVX2 时使用向量化内核和常驻线程池（默认取物理核数，最多 8 个，可用环境变量 `NNCOSS_THREADS` 覆盖），每个线程顺序读取一段连续的权重行；prefill 每批 32 个 token，内核外层按每 4 个 token 一组、内层逐行计算，这组 token 的激活（约 4 KB）留在 L1，同一段权重行对各组 token 复用、从 L2 重读，注意力把每个 KV 头的历史位置切成固定的 256 个位置一块，按块分别计算局部最大值、指数和与未归一化输出，再按块的顺序合并；单 token decode 时（KV 头 × 块）并行，长上下文下 6 个线程负载均衡，prefill 每块的 K/V 对整批 token 复用。指数小于 e^-41 的注意力权重视为 0，以免产生非规格化浮点数拖慢计算，对结果的影响低于 f32 精度。分块与合并顺序与线程数无关，标量与 AVX2 路径逐位一致。KV Cache 按 `[KV 头][位置][head_dim]` 连续存放；Q4 模型的 KV Cache 以 f16 存储（Qwen3-0.6B 每个位置 114,688 字节），f32 模型保持 f32（每个位置 229,376 字节），f16 与 f32 之间的转换使用软件实现的就近舍入，原生目标在支持 F16C 时批量转换，两者逐位一致。其他目标（包括 WASM）使用标量实现。另有可选的 int8 KV Cache，见下文。向量化与标量路径按相同的通道划分和求和顺序计算，RoPE 的幂与正余弦、softmax 与 SiLU 的指数使用只依赖 IEEE 754 基本运算的实现，因此原生与 WASM 的 logits 逐位一致；批量 prefill 与逐 token decode 的结果也逐位一致。
+推理时线性层的输入按同样的 32 列分组量化为 int8（每组一个 f32 scale），组内做整数点积后乘以 `组倍率 × 输入 scale` 累加。x86_64 在运行时检测到 AVX2 时使用向量化内核和常驻线程池（默认取物理核数，最多 8 个，可用环境变量 `NNCOSS_THREADS` 覆盖），每个线程顺序读取一段连续的权重行；prefill 每批 32 个 token，内核外层按每 4 个 token 一组、内层逐行计算，这组 token 的激活（约 4 KB）留在 L1，同一段权重行对各组 token 复用、从 L2 重读，注意力把每个 KV 头的历史位置切成固定的 256 个位置一块，按块分别计算局部最大值、指数和与未归一化输出，再按块的顺序合并；单 token decode 时（KV 头 × 块）并行，长上下文下 6 个线程负载均衡，prefill 每块的 K/V 对整批 token 复用。指数小于 e^-41 的注意力权重视为 0，以免产生非规格化浮点数拖慢计算，对结果的影响低于 f32 精度。分块与合并顺序与线程数无关，标量与 AVX2 路径逐位一致。KV Cache 按 `[KV 头][位置][head_dim]` 连续存放；Q4 模型的 KV Cache 以 f16 存储（Qwen3-0.6B 每个位置 114,688 字节），f32 模型保持 f32（每个位置 229,376 字节），f16 与 f32 之间的转换使用软件实现的就近舍入，原生目标在支持 F16C 时批量转换，WASM 在启用 SIMD128 时以向量路径转换，三者逐位一致。WASM 使用 SIMD128 向量内核，其他原生架构使用标量实现。另有可选的 int8 KV Cache，见下文。向量化与标量路径按相同的通道划分和求和顺序计算，RoPE 的幂与正余弦、softmax 与 SiLU 的指数使用只依赖 IEEE 754 基本运算的实现，因此原生与 WASM 的 logits 逐位一致；批量 prefill 与逐 token decode 的结果也逐位一致。
 
 ```bash
 python3 tools/export_llm.py --model model/Qwen3-0.6B --output model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss --outtype q4
@@ -526,7 +526,7 @@ cargo run -p nncoss-llm --release --example bench -- --model model/Qwen3-0.6B/qw
 
 int8 的误差约为 f16 的 2.5 倍，但远小于 Q4 权重本身的误差（平均 KL 0.111）。速度收益只在长上下文时出现；测量时机器上同时运行着其他任务，两轮结果互相矛盾，所以还没有可靠的速度数据，默认仍使用 f16。
 
-**decode 时的输入通道稀疏化（可选，实验性）**：`Session::set_input_sparsity(InputSparsity)` 让每个 token 只保留矩阵乘法输入中绝对值最大的一部分通道，被丢弃的通道对应的权重列不再读取。作用于三部分：q/k/v 投影的输入（`attention`）、gate/up 投影的输入（`mlp`）和输出层的输入（`head`），三者约占每步权重读取量的四分之三；o 与 down 只有 1024 行，按列跳读时每个线程每列只读 128 字节，比稠密内核更慢，所以始终完整计算。实现上为 Q4 矩阵另存一份按列存放的副本：每行的 scale 与每行每 32 列的 code 与原矩阵相同，只是半字节按列连续存放，q/k/v 与 gate/up 按行拼接，使每列成为 2–3 KB 的连续数据。因此结果等于把丢弃的通道置零后用原矩阵计算，只有浮点求和顺序不同。第一次启用时建立副本，内存约增加 240 MB（Qwen3-0.6B）。稀疏化只用于逐 token decode；prefill 与推测解码的两 token 校验仍完整计算。默认关闭，只支持 Q4 模型。文本形式为单个比例（三部分相同）或 `attn=0.15,mlp=0.15,head=0.3`，`bench`、`nncoss-know` 与测评脚本的 `--sparsity` 都用这种写法。
+**decode 时的输入通道稀疏化（可选，实验性）**：`Session::set_input_sparsity(InputSparsity)` 让每个 token 只保留矩阵乘法输入中绝对值最大的一部分通道，被丢弃的通道对应的权重列不再读取。作用于三部分：q/k/v 投影的输入（`attention`）、gate/up 投影的输入（`mlp`）和输出层的输入（`head`），三者约占每步权重读取量的四分之三；o 与 down 只有 1024 行，按列跳读时每个线程每列只读 128 字节，比稠密内核更慢，所以始终完整计算。实现上为 Q4 矩阵另存一份按列存放的副本：每行的 scale 与每行每 32 列的 code 与原矩阵相同，只是半字节按列连续存放，q/k/v 与 gate/up 按行拼接，使每列成为 2–3 KB 的连续数据。因此结果等于把丢弃的通道置零后用原矩阵计算，只有浮点求和顺序不同。第一次启用某一部分时按需建立对应的按列副本（`qkv`、`gate_up` 与 `head` 相互独立，三部分全开约增加 240 MB，Qwen3-0.6B）。稀疏化同时作用于逐 token decode 与推测解码的两 token 校验（两 token 校验与单 token 稀疏 decode 逐位一致）；prefill 仍完整计算。默认关闭，只支持 Q4 模型。文本形式为单个比例（三部分相同）或 `attn=0.15,mlp=0.15,head=0.3`，`bench`、`nncoss-know` 与测评脚本的 `--sparsity` 都用这种写法。
 
 在约 1500 token 的真实对话上以完整计算为参照（方法同上表），以及在 24 token prompt、128 token decode 上交替测 4 轮的速度中位数：
 
@@ -538,7 +538,7 @@ int8 的误差约为 f16 的 2.5 倍，但远小于 Q4 权重本身的误差（�
 | 40% / 40% / 40% | 30% | 0.209 | 0.772 | 1.26 倍 |
 | 10% / 10% / 10% | 8% | — | — | 0.94 倍 |
 
-测速时机器处于温度降频（CPU 速度上限在 42%–100% 之间变化），稠密 decode 只有约 45 tokens/s，倍数仅供参考。丢 10% 时选择通道等固定开销超过省下的读取，反而更慢。这些误差都不小：丢 25% 的 KL 约为 Q4 量化本身（0.111）的一半；但在高考单选题上（贪心，不用工具），三部分各丢 25% 不降正确率：108 道测验题上都是 41.7%，另外 373 道题上为 41.3% 对 40.5%，见[实验记录](docs/brain-experiments.md#64-逐-token-的动态结构)。实际生成时提速比上表小：`Session::generate` 默认开启的推测解码会把约 56% 的前向变成两 token 的校验，校验仍完整计算，373 道题的测评用时只少 2.6%。
+测速时机器处于温度降频（CPU 速度上限在 42%–100% 之间变化），稠密 decode 只有约 45 tokens/s，倍数仅供参考。丢 10% 时选择通道等固定开销超过省下的读取，反而更慢。这些误差都不小：丢 25% 的 KL 约为 Q4 量化本身（0.111）的一半；但在高考单选题上（贪心，不用工具），三部分各丢 25% 不降正确率：108 道测验题上都是 41.7%，另外 373 道题上为 41.3% 对 40.5%，见[实验记录](docs/brain-experiments.md#64-逐-token-的动态结构)。实际生成时，当年测得的提速比上表小：当时推测解码的两 token 校验仍完整计算，373 道题的测评用时只少 2.6%；此后两 token 校验也已支持输入通道稀疏化（与单 token 稀疏 decode 逐位一致）。
 
 `tools/check_q4_llm.py` 在内置的 7 段文本（中英文问答、故事、邮件、数学推导、JSON 与 Rust 代码）上按 teacher forcing 比较 Q4 与 f32 模型的下一 token 分布，共 908 个位置。本地 Q4 模型按下文的校准量化与蒸馏生成，top-1 一致率为 0.859，平均 KL(f32‖Q4) 为 0.111，困惑度从 9.489 升至 9.676（比值 1.020）。脚本默认阈值按这组结果留出余量，只用于发现回归；不经校准导出的 Q4 达不到默认阈值。该脚本需要 numpy、tokenizers 与本地导出的模型，不纳入 CI。
 
@@ -573,25 +573,25 @@ python3 tools/distill_q4_llm.py --model model/Qwen3-0.6B --input tmp/qwen3-0.6b-
 
 模型 flags 的第 5 位（值 32）表示 INT8 权重：7 个投影矩阵（q、k、v、o、gate、up、down）按块量化，每块一个 f32 还原系数，码限制在 [-127, 127]，还原值为 `码 × 还原系数`。默认每 64 个元素一块，与 ncnn 的 weight block quant（8 bit、block_size 64）相同；第 6 位（值 64）把块长改为 32，与 GGUF 的 Q8_0 相同（Q8_0 的 f16 系数无损展开成 f32）；第 7 位（值 128）让嵌入与 LM Head 也用同样的 INT8 分块，否则它们与 Norm、bias 一样为 f32。第 6、7 位只能与第 5 位一起使用，INT8 与 Q4（第 4 位）不能同时使用。第 8 位（值 256）让嵌入与 LM Head 以 bf16 存储（每个值 2 字节），不能与 Q4 或第 7 位同时使用：计算时每个值精确扩展成 f32，乘加顺序与 f32 内核相同，结果与存成 f32 时逐位相同，而 decode 时 LM Head 每个 token 少读一半字节。每个 INT8 矩阵依次保存两段数据：`rows × blocks` 个 f32 还原系数，`rows × blocks × 块长` 个 int8 码（每行补零到整块）。
 
-推理时线性层的输入按同样的块长量化为 int8（还原系数为块内 absmax / 127，码四舍五入远离零，与 ncnn 和 llama.cpp 相同；x86_64 用 AVX2 量化，与标量逐位一致）。载入时 INT8 矩阵改排成面板：每 8 行一组，按列每 4 个一步，一步 32 字节。x86_64 检测到 AVX2 时，每步读一次权重，供最多 4 个 token 共用，每个 token 把 4 个激活码广播到 8 行，用 `vpsignb`／`vpmaddubsw`／`vpmaddwd` 求整数点积，8 个 lane 分别累加 8 行；块末每行乘以 `权重系数 × 激活系数` 后累加。每块的整数点积是精确的，标量路径（包括 WASM）按同样的块顺序累加，与 AVX2 路径逐位一致，也与分组和 token 分块无关。INT8 模型的 KV Cache 默认为 f16。
+推理时线性层的输入按同样的块长量化为 int8（还原系数为块内 absmax / 127，码四舍五入远离零，与 ncnn 和 llama.cpp 相同；x86_64 用 AVX2 量化，与标量逐位一致）。载入时 INT8 矩阵改排成面板：每 8 行一组，按列每 4 个一步，一步 32 字节。x86_64 检测到 AVX2 时，每步读一次权重，供最多 4 个 token 共用，每个 token 把 4 个激活码广播到 8 行，用 `vpsignb`／`vpmaddubsw`／`vpmaddwd` 求整数点积，8 个 lane 分别累加 8 行；块末每行乘以 `权重系数 × 激活系数` 后累加。每块的整数点积是精确的，标量路径与 WASM SIMD128 路径按同样的块顺序累加，与 AVX2 路径逐位一致，也与分组和 token 分块无关。INT8 模型的 KV Cache 默认为 f16。
 
-模型可从两处原样转换（见[模型说明](docs/models.md)）：`tools/ncnn_int8_to_nncoss.py` 读取 ncnn_llm 的 INT8 Qwen3 模型（块长 64，嵌入默认原样保留为 bf16），`tools/gguf_to_nncoss.py` 读取 Qwen3 结构的 GGUF（Q8_0 写成块长 32 的 INT8，F32／F16／BF16 写成 f32，嵌入与输出层字节相同时写成共用 LM Head）。`export_llm.py` 还不能直接导出 INT8；`nncoss-edit` 拒绝 INT8 模型与 bf16 嵌入的模型；WASM 的 INT8 路径能运行，但尚未做 SIMD 优化，也未纳入原生／WASM 对拍。
+模型可从两处原样转换（见[模型说明](docs/models.md)）：`tools/ncnn_int8_to_nncoss.py` 读取 ncnn_llm 的 INT8 Qwen3 模型（块长 64，嵌入默认原样保留为 bf16），`tools/gguf_to_nncoss.py` 读取 Qwen3 结构的 GGUF（Q8_0 写成块长 32 的 INT8，F32／F16／BF16 写成 f32，嵌入与输出层字节相同时写成共用 LM Head）。`export_llm.py` 还不能直接导出 INT8；`nncoss-edit` 已支持 INT8（块长 32／64）与 bf16 嵌入的模型改写；WASM 的 INT8 路径已启用 SIMD128 优化，并通过 `tools/check_wasm_models.py --tiny` 纳入原生／WASM 逐位对拍。
 
 ### 命令行对话（原生与 WASM）
 
 `crates/nncoss-chat` 提供 Rust 编写的命令行对话与全屏的终端界面，以及它们与网页界面共用的对话引擎与模型工作台；`crates/nncoss-cli` 把三者合成统一命令 `nncoss`：`nncoss chat`、`nncoss tui`、`nncoss web` 与 `nncoss models`。原来的 `nncoss-chat`、`nncoss-tui`、`nncoss-web` 仍可直接运行。
 
 - **模型工作台**：
-  - `nncoss models` 列出 `model/` 与其下一层子目录中的对话模型包（`.nncoss`，只读清单与解码器的头部），显示格式、参数量、大小与可以运行的设备；之后列出语音识别与语音合成的模型包。
-  - `--model` 也可以给 Hugging Face 的 Qwen3 目录，加载时转成 INT8；`nncoss pack <目录>` 把它预先转成模型包。
+  - `nncoss models`（加 `--json` 输出 JSON）列出 `model/` 与其下一层子目录中的对话模型包（`.nncoss`，只读清单与解码器的头部），显示格式、参数量、大小与可以运行的设备；之后列出语音识别与语音合成的模型包。
+  - `--model` 也可以给 Hugging Face 目录（支持 `qwen3`、`qwen2`、`llama`、`mistral`），加载时转成 INT8；`nncoss pack <目录>` 把它预先转成模型包。
   - `--model` 可以写文件路径，也可以写模型名或名字的一部分。
   - 对话中可以换模型，已有的对话在新模型上按文字重放后接着说；历史放不进新模型的上下文时留在原来的模型上。
 - **对话**：
-  - 按 Qwen3 的聊天模板多轮对话，KV Cache 跨轮保留，每轮只 prefill 新的部分。
+  - 按分词器自动识别聊天模板（ChatML、Llama 3、Mistral 或 Raw）进行多轮对话，KV Cache 跨轮保留，每轮只 prefill 新的部分。
 - 回复逐个 token 流式输出：多字节字符凑齐后才输出，思考与回答分开显示。
 - 回复默认不限长度，直到模型结束或上下文用满（`--decode` 可设上限）；生成时按 Ctrl-C 停止，已生成的部分留在对话里，可以接着说；空闲时 Ctrl-C 或 Ctrl-D 退出。
-- 默认在 CPU 上运行 Q4 模型（没有时用 f32）；`--gpu` 在独立显卡上运行 INT8 或 f32 模型，不指定 `--model` 时用 INT8（见 [GPU](docs/gpu.md)）。
-- 分词器默认依次取模型同目录的 `tokenizer.json`、名字是本目录名开头的同级目录中的（如 `Qwen3-0.6B-ncnn-int8` 用 `Qwen3-0.6B` 的），都没有时用 `model/Qwen3-0.6B/tokenizer.json`；与模型的词表不配套时报错。
+- 默认在 CPU 上运行 Q4 模型（没有时用 f32）；`--gpu` 在 GPU 上运行 INT8、Q4 或 f32 模型（支持 `--approximate` 与 `--gpu-preference discrete|integrated`），不指定 `--model` 时优先 INT8（见 [GPU](docs/gpu.md)），并与语音合成／语音识别共用同一 GPU 设备实例。
+- 支持 `--kv-precision f32|f16|i8`、`--knowledge <目录>`（挂接本地知识库）与 `--resume <文件.json>`（恢复已保存的对话快照）。
 
 ```bash
 cargo build --release -p nncoss-cli
@@ -611,11 +611,12 @@ target/release/nncoss chat --gpu --think                     # GPU 上的 INT8 �
 | `/reset`、`/system [文本]` | 清空对话；换系统提示并清空对话 |
 | `/think [on\|off]` | 切换思考模式 |
 | `/search [on\|off]` | 联网搜索：提问前先找资料，回答后列出来源 |
-| `/tools [on\|off]` | 工具：模型可以调用其他模型、联网搜索、打开网页与计算（见[工具](#工具模型互相调用)） |
+| `/tools [on\|off]` | 工具：模型可以调用其他模型、联网搜索、打开网页、计算、查询时间与检索知识库（见[工具](#工具模型互相调用)） |
 | `/ask <模型> <问题>` | 直接问另一个模型，回答不进入当前对话 |
 | `/set [项 值]` | 查看或修改 temperature、top-k、top-p、decode、seed |
-| `/save [文件]` | 保存对话为 Markdown（默认 `tmp/conversations/`） |
-| `/speak [on\|off\|说话人]` | 朗读回答，或换说话人（见[文本转语音](#文本转语音nncoss-tts)） |
+| `/save [文件]` | 保存对话为 Markdown 或 `.json` 快照（默认 `tmp/conversations/`） |
+| `/load <文件.json>` | 从 `.json` 快照恢复对话历史 |
+| `/speak [on\|off\|list\|说话人]` | 朗读回答、列出或切换说话人（见[文本转语音](#文本转语音nncoss-tts)） |
 | `/listen <音频文件>` | 语音输入：识别文件里的话，作为消息发出（见[语音识别](#语音识别nncoss-asr)） |
 | `/info`、`/stats [on\|off]` | 当前的模型、上下文与设置；每轮后的统计 |
 | `/help`、`/exit` | 显示命令；退出 |
@@ -629,9 +630,9 @@ target/release/nncoss tui
 target/release/nncoss tui --gpu --think
 ```
 
-上方是对话，回复流式显示，并按简单的 Markdown 排版（标题、列表、粗体、行内代码与代码块）；下方是多行输入框。模型在后台线程中运行，生成时界面照常响应。主要按键：
+上方是对话，回复流式显示，并按简单的 Markdown 排版（标题、引用、分隔线、列表、粗体、行内代码与代码块）；下方是多行输入框。模型在后台线程中运行，生成时界面照常响应。主要按键：
 
-- 发送与输入：Enter 发送；Alt+Enter 或 Ctrl+J 换行；↑↓ 在输入中移动，在首行或末行时翻看输入历史。
+- 发送与输入：Enter 发送；Alt+Enter 或 Ctrl+J 换行；Tab 补全斜杠命令；↑↓ 在输入中移动，在首行或末行时翻看持久化的输入历史（`tmp/nncoss-chat-history.txt`）。
 - 模型：F2 打开模型列表，↑↓ 选择、Enter 换模型，对话接着用；也可以输入上表的命令。
 - 联网与工具：Ctrl+S 切换联网搜索，来源列在回答下方；F3 切换工具，工具调用与结果显示在回答之前。
 - 生成与对话：Esc 停止生成，空闲时停止朗读；Ctrl+R 重新生成上一轮；Ctrl+L 清空对话；Ctrl+T 切换思考模式；Ctrl+O 展开或收起思考过程。
@@ -677,6 +678,8 @@ target/release/nncoss chat --search --prompt "2025年诺贝尔物理学奖颁给
   | `web_search` | 用搜索引擎搜索，返回前几条结果与网页摘录（同[联网搜索](#联网搜索)） |
   | `open_page` | 打开公网上的 http／https 网页，返回标题与正文；不打开本机与局域网的地址 |
   | `calculate` | 计算数学表达式：整数的加减乘、整除、取余、乘方与阶乘精确计算 |
+  | `current_time` | 返回当前日期、时间与星期（ISO-8601 格式） |
+  | `search_knowledge` | 挂接 `--knowledge <目录>` 后自动启用，在本地知识库中检索相关段落 |
 
 - **格式**：沿用 Qwen3 的聊天模板。工具的 JSON Schema 写在系统提示的 `# Tools` 一节，模型输出 `<tool_call>`，结果以 `<tool_response>` 交回。
   - 调用与结果记在这一轮里，重新生成、换模型与重放历史时照样带上。
@@ -727,15 +730,15 @@ target/release/nncoss-web
 - **流式显示**：回复边生成边发给浏览器（响应不带长度，以关闭连接结束），逐段显示。对话区停在最新的内容，输入框固定在底部；回车发送，发送后输入框保持焦点。
 - **排版**：结束后显示排好版的 Markdown（标题、列表、粗体、代码、表格等），所有文字都先转义。
 - **思考与停止**：勾选“思考”时，思考过程实时显示，之后收起。生成时出现“停止”按钮，离开或停止加载页面也会停止生成，已生成的部分保留在对话中。
-- **会话**：每轮下方显示 token 数、速度与首个 token 的时间，标题栏显示模型、设备与已用的上下文。浏览器通过 HttpOnly Cookie 保持独立的会话与 KV Cache。
+- **会话与导出**：每轮下方显示 token 数、速度与首个 token 的时间，标题栏显示模型、设备与已用的上下文，并支持无 JS 的重试上一轮（`POST /retry`）与导出 Markdown（`GET /export`）。浏览器通过 HttpOnly Cookie 保持独立的会话与 KV Cache。
 - **刷新不重发**：页面带序号，刷新后重新提交表单不会再发一次。
 - **换模型**：标题栏可以选本地的模型（`--gpu` 时只列 GPU 能运行的），每个会话可以用不同的模型，换模型后对话接着用。
 - **联网**：勾选“联网”时先搜索（见[联网搜索](#联网搜索)），回答下方列出来源链接。
-- **工具**：勾选“工具”时模型可以调用工具（见[工具](#工具模型互相调用)），每次调用是回答之前可以展开的一块，生成中展开、之后收起。
-- **朗读**：`model/` 下有语音模型时，每个回答下面有一个播放器（见[文本转语音](#文本转语音nncoss-tts)）。按下播放时服务端合成整段回答，返回支持 Range 的 WAV，合成过的缓存；第一次播放要先加载语音模型。`--speak` 时刚生成完的回答自动播放。
-- **语音输入**：`model/` 下有识别模型时，输入框旁有“语音”文件选择，手机上可以直接录音（见[语音识别](#语音识别nncoss-asr)）。语音随表单上传（`multipart/form-data`，最大 32 MiB），服务端识别成文字后作为消息发出，同时输入的文字放在前面；第一次上传时加载识别模型。
+- **工具**：勾选“工具”时模型可以调用工具（见[工具](#工具模型互相调用)），传入 `--knowledge <目录>` 时一并开放本地知识库检索，每次调用是回答之前可以展开的一块，生成中展开、之后收起。
+- **朗读**：`model/` 下有语音模型时，每个回答下面有一个播放器（见[文本转语音](#文本转语音nncoss-tts)），与对话共享同一计算设备。按下播放时服务端合成整段回答，返回支持 Range 的 WAV，合成过的缓存；第一次播放要先加载语音模型。`--speak` 时刚生成完的回答自动播放。
+- **语音输入**：`model/` 下有识别模型时，输入框旁有“语音”文件选择，手机上可以直接录音（见[语音识别](#语音识别nncoss-asr)），与对话共享同一计算设备。语音随表单上传（`multipart/form-data`，最大 32 MiB），服务端识别成文字后作为消息发出，同时输入的文字放在前面；第一次上传时加载识别模型。
 
-模型在一个推理线程中运行，一次生成一个回复，其他会话排队。默认模型与 `nncoss-chat` 相同，Q4 优先、没有时用 f32；`--gpu` 在独立显卡上运行 INT8 或 f32 模型，GPU 上同时保留的对话不超过 3 个（每个对话占一份 KV Cache 显存），被释放的对话再发消息时按历史重放。其余参数与 `nncoss-chat` 相同，另有 `--host`、`--port`、`--mock`：
+模型在一个推理线程中运行，一次生成一个回复，其他会话排队。默认模型与 `nncoss-chat` 相同，Q4 优先、没有时用 f32；`--gpu` 在 GPU 上运行 INT8、Q4 或 f32 模型，GPU 上同时保留的对话不超过 3 个（每个对话占一份 KV Cache 显存），被释放的对话再发消息时按历史重放。其余参数与 `nncoss-chat` 相同，另有 `--host`、`--port`、`--mock`：
 
 ```bash
 target/release/nncoss-web --think --decode 4096
@@ -754,23 +757,24 @@ python3 tools/check_web_ui.py
 `crates/nncoss-train` 在 CPU 上训练 nncoss-llm 能运行的模型，前向与反向都用 Rust 实现；`nncoss train` 是它的命令。
 
 - **训练方式**：
-  - 从头训练：`--init tiny|small|base`。Qwen3 结构，随机初始化，训练全部参数；词表取自分词器。
+  - 从头训练：`--init tiny|small|base`（可用 `--hidden`、`--layers`、`--heads`、`--kv-heads`、`--intermediate` 覆写结构）。Qwen3 结构，随机初始化，训练全部参数；词表取自分词器。
   - 全参数微调：`--model … --method full`，在已有模型上继续训练或做后训练。
   - LoRA：`--model …`（默认方式）。冻结原模型，只训练加在 q、k、v、o、gate、up、down 上的低秩适配器，保存时并入权重。
-- **原模型**：f32、bf16、INT8 与 Q4 都可以，统一还原成 f32 训练。`--model` 可以写名字的一部分，分词器的找法与对话相同。
+- **原模型**：支持模型包（f32、bf16、INT8 与 Q4）与 Hugging Face 目录，统一还原成 f32 训练。`--model` 可以写名字的一部分，分词器的找法与对话相同。
 - **数据**：
   - `.txt` 纯文本：每个 token 都学，切成 `--length` 个 token 的片段。
   - `.jsonl` 对话：每行 `{"messages": [...]}`、`{"prompt": …, "response": …}`（也认 Alpaca 的 instruction／input／output）或 `{"text": …}`。
-  - 对话数据按 `nncoss chat` 用的 Qwen3 模板拼好，只学助手的回答。
+  - 对话数据按分词器自动识别聊天模板（ChatML、Llama 3、Mistral 或 Raw），只学助手的回答；`--val-split <比例>` 可按确定性切分留出验证集，配合 `--eval-every` 自动保留验证损失最优的模型（`<输出>-best.nncoss`）。
 - **计算**：
   - 前向与推理是同一套计算：RMSNorm、Q/K 归一化、同一张 RoPE 表、分组查询注意力、SwiGLU。
   - 反向逐个算子手写，注意力的概率在反向时重新计算。
-  - 矩阵乘打包成面板后用 AVX2/FMA 的 6×16 微内核，在 i7-9750H 上约 200 GFLOPS。
-  - 优化器是 AdamW，加梯度裁剪；学习率先升温，再余弦下降。
+  - 矩阵乘复用 `nncoss-nn` 的分块微内核（AVX2 先乘后加，与标量／WASM 运算顺序一致）。
+  - 优化器是 AdamW（两级并行步进），加确定性梯度裁剪；学习率先升温，再余弦下降。
   - 一批样本按 `--rows` 分成几次前向，梯度累加，以控制内存。
-- **输出**：
+- **输出与断点续训**：
   - 默认写到 `model/<名字>.nncoss`：一个模型包，装着训练出的解码器、分词器与 `train.json`（设置与每步的损失）。解码器直接写进包里，不另存中间文件。`nncoss models` 与对话中的 `/model` 直接可用。
-  - `--save int8` 写成全部矩阵 Q8_0 的 INT8 模型，约为 f32 的 28%，CPU 与 GPU 都能运行；原模型是量化的时默认如此。
+  - `--save int8` 写成全部矩阵 Q8_0 的 INT8 模型，约为 f32 的 28%，CPU 与 GPU 都能运行；原模型是量化的时默认如此。`--save-every N` 写出带步数后缀的 `<输出>-step<N>.nncoss`，不覆盖最终输出。
+  - `--checkpoint <目录>` 与 `--resume <目录>` 支持原子断点保存与精确恢复（含全参数／LoRA 权重、AdamW 一二阶矩、步数与数据采样随机状态，续训与不中断逐位一致）。
   - 训练中按 Ctrl-C，做完这一步后保存。
 - **验证**（`cargo test -p nncoss-train`，用合成模型，不需要下载）：
   - 训练的前向与推理的 logits 逐位置相差小于 2×10⁻⁴。
@@ -794,7 +798,7 @@ target/release/nncoss train --init tiny --data corpus.txt --length 256 --steps 1
   - 输出 671 MB 的 INT8 模型，CPU 与 GPU 上都回答“我是吻灵枢（nncoss）助手……”，没见过的问法也一样；一般问题照常回答。
 - **从头训练**：tiny（42M 参数，大部分是 15 万词的嵌入）在 README 文本上约 450 token/s，40 步后损失从 12.0 降到 6.4。
 
-GPU 训练、断点续训与更快的反向是后续工作。
+GPU 训练与更快的反向仍是后续工作。
 
 ### 通用部件（nncoss-nn 与 nncoss-audio）
 
@@ -824,7 +828,7 @@ GPU 训练、断点续训与更快的反向是后续工作。
   - 直接读取 Hugging Face 的模型目录（`config.json`、`model.safetensors`、`vocab.json`、`merges.txt` 与 `speech_tokenizer/`），不需要 Python。下载方法见[模型说明](docs/models.md#语音合成模型)。
   - `nncoss pack <目录>` 把它转成 nncoss 模型包（[格式](docs/format.md)）：一个 1.79 GB 的文件，talker 与预测器已经转成 INT8，加载从约 6 s 缩短到约 2.7 s，输出与从目录加载逐字节相同。`model/` 下有模型包时优先使用。
 - **计算**：
-  - talker（28 层 Qwen3）与多码本预测器（5 层）在加载时逐层转成 nncoss-llm 模型，用它的 CPU 推理。默认 INT8（Q8_0 分块），`--precision f32` 只用于对拍。
+  - talker（28 层 Qwen3）与多码本预测器（5 层）在加载时逐层转成 nncoss-llm 模型，经 `nncoss-nn` 解码器会话在 CPU 或 GPU（`--device gpu`／`--gpu`）上推理。默认 INT8（Q8_0 分块），`--precision f32` 只用于对拍。
   - 文本投影与声码器保持 f32。声码器包括 RVQ 还原、滑动窗口 Transformer、ConvNeXt 与 SnakeBeta 卷积上采样，全部由 [nncoss-nn](#通用部件nncoss-nn-与-nncoss-audio) 的通用层组成。
   - 采样与官方实现相同：重复惩罚、温度、top-k、top-p，参数取自模型的 `generation_config.json`。声码器按官方方式解码，每块 300 帧，带 25 帧上下文。
 - **长文本**：按句切开逐句合成，每合成完一句就可以先播放；`--markdown` 时先略去代码块、链接地址、表格线与强调符号。
@@ -881,7 +885,7 @@ tmp/tts-env/bin/python -I tools/check_tts.py
 - **计算**：
   - 特征：Whisper 的 128 维对数梅尔特征。
   - 音频编码器（f32）：每 100 帧一块，经三层步长 2 的二维卷积下采样，再接 18 层 Transformer，注意力限制在约 8 秒的窗口内。全部由 [nncoss-nn](#通用部件nncoss-nn-与-nncoss-audio) 的通用层组成。
-  - 文本解码器：28 层 Qwen3，加载时逐层转成 nncoss-llm 模型，默认 INT8，`--precision f32` 只用于对拍。提示中的音频占位符换成编码器的输出，贪心解码。
+  - 文本解码器：28 层 Qwen3，加载时逐层转成 nncoss-llm 模型，默认 INT8（支持 `--device gpu`／`--gpu`），`--precision f32` 只用于对拍。提示中的音频占位符换成编码器的输出，贪心解码。
 - **长音频**：超过 5 分钟时在安静处切块，逐块识别后拼接。`--chunk-seconds` 改变块长。
 - **上下文**：`--context` 给出专有名词、人名等，帮助识别。例如在测试录音中，“吻灵枢”默认识别成“稳灵书”，加上 `--context 吻灵枢` 后识别正确。
 - **对话中的语音输入**：
@@ -931,7 +935,7 @@ tmp/tts-env/bin/python -I tools/check_asr.py --audio 录音.wav --language Chine
 
 ### 统一运行接口（nncoss-runtime）
 
-每种模型（对话 llm、语音识别 asr、语音合成 tts）实现同一个接口：请求是 JSON 加上可选的输入字节，结果是 JSON 加上可选的输出字节。`nncoss-runtime` 只有一张“种类 → 加载函数”的注册表，同一份代码有三种入口：命令 `nncoss run`、原生动态库的 C ABI、WASM 模块 `nncoss_runtime.wasm`（唯一的导入是宿主提供的按位置读取函数，模型包不必整个放进模块内存）。新的模型 crate 实现这个接口、在注册表里加一行，就在三种入口与 CPU、GPU 上都可用。
+每种模型（对话 llm、语音识别 asr、语音合成 tts）实现同一个接口：请求是 JSON 加上可选的输入字节，结果是 JSON 加上可选的输出字节，并支持流式回调。`nncoss-runtime` 只有一张“种类 → 加载函数”的注册表，同一份代码有三种入口：命令 `nncoss run`（支持 `--stream` 与 `messages`）、原生动态库与静态库的 C ABI（含 `nncoss_runtime_run_stream`）、WASM 模块 `nncoss_runtime.wasm`（唯一的导入是宿主提供的按位置读取函数，模型包不必整个放进模块内存）。新的模型 crate 实现这个接口、在注册表里加一行，就在三种入口与 CPU、GPU 上都可用。
 
 ```bash
 cargo build --release -p nncoss-cli
@@ -967,7 +971,7 @@ python3 tools/bench_wasm_llm.py --preset small
 
 ### 导出模型
 
-Qwen3 的 Hugging Face 目录用 `nncoss pack <目录>` 直接转成模型包（Rust，不需要 Python；解码器 INT8，`--precision f32` 为 f32）。需要 Q4，或者是其他 Llama／Qwen 结构时，用 `tools/export_llm.py` 把本地 safetensors 模型导出成对话模型包，分词器默认取模型目录中的 `tokenizer.json`（`--tokenizer` 可指定）。导出环境需要 `torch` 与 `safetensors`：
+`qwen3`、`qwen2`、`llama`、`mistral`、`qwen3_asr` 与 `qwen3_tts` 的 Hugging Face 目录用 `nncoss pack <目录>` 直接转成模型包（Rust，不需要 Python；解码器 INT8，`--precision f32` 为 f32）。需要 Q4 时，用 `tools/export_llm.py` 把本地 safetensors 模型导出成对话模型包，分词器默认取模型目录中的 `tokenizer.json`（`--tokenizer` 可指定）。导出环境需要 `torch` 与 `safetensors`：
 
 ```bash
 target/release/nncoss pack model/Qwen3-0.6B                         # → model/Qwen3-0.6B-int8.nncoss
@@ -1037,7 +1041,7 @@ fn load(path: &str) -> Result<Model, Box<dyn std::error::Error>> {
 
 分块加载接口是 ABI 版本 1 的增量扩展，已有接口的签名与行为不变；宿主可通过导出符号是否存在判断其可用性。分块可以在任意字节处切分，累计写入不得超过声明的总长度。加载器报告模型格式、长度或分配错误后即释放已解析的权重，后续写入与 `finish` 返回同一错误；空句柄、空指针等参数错误不改变加载器状态。数据未写满就调用 `finish` 按截断处理。`finish` 无论成败只能调用一次，加载器句柄始终需要 `nncoss_llm_model_loader_free` 释放，模型句柄的生命周期与加载器无关。
 
-当前已实现 Q4 权重量化与原生多线程；尚未实现 WASM SIMD、WASM 多线程、浏览器 JavaScript 宿主和流式文本绑定；GPU 推理见下文，支持 INT8、Q4 与 f32 模型。f32 权重约占每个参数 4 字节，Q4 约 0.53 字节，模型、KV Cache 与临时张量必须共同满足 wasm32 地址空间及宿主内存限制；超过 `isize::MAX` 字节的模型文件在 wasm32 上只能分块加载，权重总量接近或超过 4 GiB 的模型无法以当前 f32 格式装入 wasm32。
+当前已实现 Q4／INT8 权重量化、原生多线程、WASM SIMD128（与标量参考逐位一致）与统一运行时的流式 C ABI（`nncoss_runtime_run_stream`）及静态库产物；尚未实现 WASM 多线程与浏览器 JavaScript 宿主；GPU 推理见下文，支持 INT8、Q4 与 f32 模型。f32 权重约占每个参数 4 字节，Q4 约 0.53 字节，模型、KV Cache 与临时张量必须共同满足 wasm32 地址空间及宿主内存限制；超过 `isize::MAX` 字节的模型文件在 wasm32 上只能分块加载，权重总量接近或超过 4 GiB 的模型无法以当前 f32 格式装入 wasm32。
 
 ### GPU 推理（Vulkan）
 
@@ -1055,11 +1059,11 @@ cargo run --release -p nncoss-gpu --example llm -- --model model.nncoss --tokens
 
 ### 外部知识库：nncoss-knowledge
 
-`crates/nncoss-knowledge` 提供命令行 `nncoss-know`，用 `nncoss-llm` 原生后端运行 Qwen3，并把知识库作为工具交给模型使用：
+`crates/nncoss-knowledge` 提供命令行 `nncoss-know`，经 `nncoss-nn` 在 CPU 或 GPU（`--device gpu`／`--gpu`）上运行解码器，并把知识库作为工具交给模型使用：
 
-- **知识库**：段落与模型自己写的笔记分别保存在 `passages.jsonl` 与 `notes.jsonl`，检索用 BM25，中文按相邻两字切分，英文与数字按词切分，笔记的得分加权 1.5 倍。
-- **工具**：`search_knowledge` 检索，`write_note` 记笔记，可选的 `browse` 用 curl 打开网页并提取正文；调用格式是 Qwen3 的工具调用模板。模型抄进参数的 LaTeX 反斜杠不构成合法 JSON 转义时，会改成字面反斜杠后再解析；工具轮数用尽时，告诉模型直接作答，再给它一次机会。
-- **笔记依据检查**：笔记里的检索词至少 60% 要出现在本题检索到的课本段落里，否则拒绝记录，避免把模型的臆测写进知识库。作答后若检索过资料，会再请模型归纳一条笔记（`--no-learn` 关闭）。
+- **知识库**：段落与模型自己写的笔记分别保存在 `passages.jsonl` 与 `notes.jsonl`，检索对全角／上下标／希腊字母做归一化，采用加权多粒度中文分词（trigram／bigram／非停用词 unigram）、高频模板词剪枝、BM25F 字段加权（来源与笔记问题加权，习题段落降权）、近重复抑制与结构化多查询 RRF 融合，并支持 `--source` 按来源过滤。
+- **工具**：`search_knowledge` 检索，`write_note` 记笔记，可选的 `browse` 用 curl 打开公网网页并提取正文（拦截本机、私网、链路本地与云元数据地址及 DNS 解析结果，防止 SSRF）；调用格式沿用模型聊天模板并自动检测 EOS。模型抄进参数的 LaTeX 反斜杠不构成合法 JSON 转义时，会改成字面反斜杠后再解析；重复调用同一工具会被拦截，工具轮数用尽时告诉模型直接作答，再给它一次机会。
+- **笔记依据检查**：按 IDF 加权检验笔记里的检索词依据度（至少 60% 出现在本题检索到的段落里），否则拒绝记录，避免把模型的臆测写进知识库。作答后若检索过资料，会再请模型归纳一条笔记（`--no-learn` 关闭）。
 - **对照条件**：`--no-tools` 不提供工具；`--prefetch` 在作答前先用题目自动检索一次，作为“必然查到资料”的对照，配合 `--tool-rounds 0 --no-learn` 时模型只读这次预取的资料、各题互不影响；`--reference` 同样先用题目检索一次，但把查到的段落作为参考资料写在问题前面，不经过工具调用，配合 `--no-tools --no-learn` 时模型只读资料、不能再检索（1.7B 在 `--prefetch` 条件下常常坚持再次调用工具而不作答，见[实验记录 5.9](docs/brain-experiments.md#59-17b只读资料的两种写法)）；`--reply-prefix TEXT` 让第一轮回复由给定文字开头，模型接着写；`--think` 开启思考模式（默认按 Qwen 推荐的 temperature 0.6、top-k 20、top-p 0.95 采样，非思考模式默认贪心）；思考写满一轮的 token 仍未结束时，框架补上“思考时间有限，我现在根据已有的思考直接给出答案。”与 `</think>`，再让模型用最多 `--think-answer-tokens`（默认 512）个 token 作答。
 - **把握不足才查书（单选题）**：`--consult-below P` 先不用工具作答，再在同一会话里追问“你的最终答案是哪个选项？只回答一个字母”，读出模型给 A–D 的概率；最高概率不低于 P 时采用这次回答，否则按其余选项（如 `--prefetch` 或 `--reference`）查资料重新作答。两次作答的记录都留在 transcript 中，`batch` 输出的 `confidence` 与 `consulted` 记录追问的把握和是否查了资料。阈值 0.8 在两组高考题上合计没有净收益（[实验记录 5.6](docs/brain-experiments.md#56-先自己作答没把握才查书)），这一方式只用于实验。
 
@@ -1078,16 +1082,18 @@ target/release/nncoss-know probe --model <模型.nncoss> --input <batch 结果.j
 
 ### 权重改写：nncoss-edit
 
-`crates/nncoss-edit` 提供命令行 `nncoss-edit`，按 JSON 改动计划直接改写对话模型包中的解码器，分词器等其余内容原样保留，不做任何训练：
+`crates/nncoss-edit` 提供命令行 `nncoss-edit`，按 JSON 改动计划直接改写对话模型包中的解码器（支持 f32、Q4、INT8 块长 32／64 与 bf16 嵌入），分词器等其余内容原样保留并在写出包时记录 `edits.json` 或 `merge.json`，不做任何训练：
 
-- **缩放**：`{"op": "scale", "target": ..., "layer": ..., "index": [...], "factor": ...}`。`mlp` 的第 i 个神经元对应 up_proj 的第 i 行（SwiGLU 对 up 是线性的，缩放这一行等于缩放该神经元的输出）；`kv_head` 对应 v_proj 中该头的全部行；另可缩放 `q_norm`、`k_norm`、`attn_norm`、`ffn_norm`、`final_norm` 的单个元素和词嵌入 `token` 的行。Q4 文件只改每行的 f32 scale，因此不接受负数因子。
-- **删层**：`{"op": "drop_layers", "layers": [...]}` 删除整层，其余张量逐字节保留，层号随后重新连续编号。
-- 改动后默认用 `nncoss-llm` 的加载器检查模型能否加载，再原子地写出新文件。
+- **缩放**：`{"op": "scale", "target": ..., "layer": ..., "index": [...], "factor": ...}`。支持 `mlp`（`up_proj` 行）、`gate`（`gate_proj` 行）、`kv_head`（`v_proj` 行）、`q_head`（`o_proj` 按块对齐的列）、`q_norm`、`k_norm`、`attn_norm`、`ffn_norm`、`final_norm`、`q_bias`、`k_bias`、`v_bias`、`token` 与 `lm_head`。写回前原子校验重复索引与浮点溢出；Q4 行 scale 不接受负数因子，INT8 负因子通过取反量化码保持还原系数非负。
+- **删层与子层置零**：`{"op": "drop_layers", "layers": [...]}` 删除整层并重编号；`{"op": "drop_sublayer", "layer": ..., "part": "attn"|"mlp"}` 置零指定子层（推理时跳过）。
+- **比较与融合**：`diff` 逐张量比较两个模型的差异；`merge` 按权重 `alpha` 线性融合两个同结构模型并支持 `--precision f32|int8`；`apply` 支持 `--dry-run` 预检。改动后默认用 `nncoss-llm` 的加载器检查模型能否加载，再原子地写出新文件。
 
 ```bash
 cargo build -p nncoss-edit --release
 target/release/nncoss-edit inspect model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss
 target/release/nncoss-edit apply --input <模型> --output <新模型> --plan <改动.json> --edit '{"op": "drop_layers", "layers": [20]}'
+target/release/nncoss-edit diff <模型A.nncoss> <模型B.nncoss>
+target/release/nncoss-edit merge --a <模型A.nncoss> --b <模型B.nncoss> --alpha 0.5 --output <融合模型.nncoss>
 ```
 
 ### 测评与测量脚本
@@ -1209,18 +1215,18 @@ nncoss migrate resnet50.safetensors --model resnet50 \
 nncoss/
 ├── Cargo.toml              # workspace
 ├── crates/
-│   ├── nncoss-llm/         # f32／Q4 decoder-only 推理原型，WASM 与原生，C ABI
+│   ├── nncoss-llm/         # f32／INT8／Q4 decoder-only 推理原型，WASM（SIMD128）与原生，C ABI
 │   ├── nncoss-cli/         # 统一命令 nncoss：chat、tui、web、train、tts、asr、run、pack、models
-│   ├── nncoss-runtime/     # 统一运行接口：种类 → 加载函数的注册表，nncoss run、原生 C ABI 与 WASM 模块
-│   ├── nncoss-nn/          # 通用部件：模型来源与模型包、权重读取、各种层、HF 解码器加载、分词器、矩阵乘
+│   ├── nncoss-runtime/     # 统一运行接口：种类 → 加载函数的注册表，nncoss run、原生动态／静态库 C ABI 与 WASM 模块
+│   ├── nncoss-nn/          # 通用部件：模型来源与模型包、权重读取、各种层、聊天模板、设备抽象、任务接口、HF 解码器、分词器、矩阵乘
 │   ├── nncoss-audio/       # 音频部件：WAV、重采样、梅尔频谱、播放
-│   ├── nncoss-train/       # 训练：从头训练、全参数微调与 LoRA（CPU，Rust 实现的前向与反向）
-│   ├── nncoss-tts/         # 文本转语音：Qwen3-TTS 的 talker、多码本预测器与声码器（CPU）
-│   ├── nncoss-asr/         # 语音识别：Qwen3-ASR 的音频编码器与文本解码器（CPU）
+│   ├── nncoss-train/       # 训练：从头训练、全参数微调、LoRA 与断点续训（CPU，Rust 实现的前向与反向）
+│   ├── nncoss-tts/         # 文本转语音：Qwen3-TTS 的 talker、多码本预测器与声码器（CPU／GPU／WASM）
+│   ├── nncoss-asr/         # 语音识别：Qwen3-ASR 的音频编码器与文本解码器（CPU／GPU／WASM）
 │   ├── nncoss-chat/        # 命令行、终端界面、对话引擎、模型工作台与工具（CPU／GPU，流式输出）
-│   ├── nncoss-web/         # 本地浏览器对话界面，原生后端
-│   ├── nncoss-knowledge/   # 外部知识库、检索与笔记，命令行 nncoss-know
-│   ├── nncoss-edit/        # 直接改写模型包中解码器的权重与删层，命令行 nncoss-edit
+│   ├── nncoss-web/         # 本地浏览器对话界面（零 JS），原生后端
+│   ├── nncoss-knowledge/   # 外部知识库、BM25F/RRF 检索与笔记（CPU／GPU），命令行 nncoss-know
+│   ├── nncoss-edit/        # 改写模型包中解码器的权重、删层与 diff／merge，命令行 nncoss-edit
 │   ├── nncoss-gpu-kernels/ # GPU 内核（no_std Rust）：decode、prefill，经 LLVM 编译为 SPIR-V
 │   ├── nncoss-gpuc/        # 把内核的 LLVM IR 改写为 SPIR-V 后端的形式
 │   └── nncoss-gpu/         # Vulkan 运行时与 GpuModel/GpuSession，嵌入生成的 SPIR-V

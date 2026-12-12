@@ -1,5 +1,5 @@
 use crate::model::MODEL_MAGIC;
-use crate::q4::test_support::encode;
+use crate::q4::encode;
 use crate::q4::{Q4Matrix, Weight};
 use crate::{Model, RopeMode};
 
@@ -196,7 +196,7 @@ fn quantize(weight: &mut Weight, rows: usize, columns: usize) {
 
 fn quantize_int8(weight: &mut Weight, rows: usize, columns: usize, block: usize) {
     let values = std::mem::take(weight).into_f32();
-    let bytes = crate::q8::test_support::encode(&values, rows, columns, block);
+    let bytes = crate::q8::encode(&values, rows, columns, block);
     *weight = Weight::Q8(crate::q8::Q8Matrix::new(rows, columns, block, bytes).unwrap());
 }
 

@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::Instant;
 
+use nncoss_knowledge::KnowledgeBase;
 use serde_json::json;
 
 use crate::commands;
@@ -16,7 +17,7 @@ use crate::search::{Grounding, Searcher};
 use crate::speech::Listener;
 use crate::tools::{self, Agent, Host, ToolCall, Toolbox};
 use crate::workbench::{MODEL_ROOT, ModelInfo, Workbench};
-use crate::{Conversation, EngineOptions, GenerationOptions, Turn};
+use crate::{Conversation, ConversationSnapshot, EngineOptions, GenerationOptions, Turn};
 
 pub enum Command {
     Send {
@@ -50,6 +51,8 @@ pub enum Command {
     /// 重新扫描模型目录。
     Models,
     Save(Option<String>),
+    /// 从 JSON 快照恢复对话。
+    Load(PathBuf),
 }
 
 pub enum Event {
@@ -102,6 +105,13 @@ pub enum Event {
         capacity: usize,
         message: String,
     },
+    /// 从快照恢复后的完整轮次。
+    Restored {
+        turns: Vec<Turn>,
+        used: usize,
+        capacity: usize,
+        message: String,
+    },
     Models(Vec<ModelInfo>),
     /// 开始加载另一个模型。
     Switching(String),
@@ -121,31 +131,37 @@ pub fn spawn(
     options: EngineOptions,
     system: Option<String>,
     tools: bool,
+    knowledge: Option<PathBuf>,
+    resume: Option<PathBuf>,
     stop: Arc<AtomicBool>,
 ) -> (Sender<Command>, Receiver<Event>) {
     let (commands, inbox) = channel::<Command>();
     let (outbox, events) = channel::<Event>();
     thread::Builder::new()
         .name("nncoss-chat".into())
-        .spawn(move || run(options, system, tools, &inbox, &outbox, &stop))
+        .spawn(move || {
+            run(
+                options, system, tools, knowledge, resume, &inbox, &outbox, &stop,
+            )
+        })
         .expect("无法创建后台线程");
     (commands, events)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     options: EngineOptions,
     system: Option<String>,
     tools: bool,
+    knowledge_path: Option<PathBuf>,
+    resume_path: Option<PathBuf>,
     inbox: &Receiver<Command>,
     outbox: &Sender<Event>,
     stop: &AtomicBool,
 ) {
+    let device_options = options.device_options();
     let mut workbench = Workbench::new(MODEL_ROOT, options.clone());
-    let path = if options.model.is_file() {
-        Ok(options.model.clone())
-    } else {
-        workbench.find(&options.model.to_string_lossy())
-    };
+    let path = workbench.resolve(&options.model);
     let engine = match path.and_then(|path| workbench.load(&path)) {
         Ok(engine) => engine,
         Err(error) => {
@@ -160,8 +176,18 @@ fn run(
             return;
         }
     };
-    let mut toolbox = Toolbox::standard(&workbench);
-    if tools {
+    let knowledge = match knowledge_path {
+        Some(dir) => match KnowledgeBase::open(&dir) {
+            Ok(base) => Some(Arc::new(base)),
+            Err(error) => {
+                let _ = outbox.send(Event::Error(format!("加载知识库失败：{error}")));
+                None
+            }
+        },
+        None => None,
+    };
+    let mut toolbox = Toolbox::with_knowledge(&workbench, knowledge.clone());
+    if tools || knowledge.is_some() {
         if let Err(error) = conversation.set_tools(Some(&toolbox)) {
             let _ = outbox.send(Event::Error(format!("没有打开工具：{error}")));
         }
@@ -175,8 +201,11 @@ fn run(
         models: workbench.models().to_vec(),
         tools: conversation.tools_enabled(),
     });
+    if let Some(path) = resume_path {
+        let _ = outbox.send(load_snapshot(&mut conversation, &path));
+    }
     let searcher = Searcher::new();
-    let mut listener = Listener::default();
+    let mut listener = Listener::on_device(device_options);
     for command in inbox {
         let event = match command {
             Command::Send {
@@ -252,7 +281,7 @@ fn run(
             Command::Tools(on) => {
                 let result = if on {
                     // 模型列表可能变了：按当前的列表重建。
-                    toolbox = Toolbox::standard(&workbench);
+                    toolbox = Toolbox::with_knowledge(&workbench, knowledge.clone());
                     conversation.set_tools(Some(&toolbox))
                 } else {
                     conversation.set_tools(None)
@@ -298,15 +327,37 @@ fn run(
             }
             Command::Switch(query) => switch(&mut workbench, &mut conversation, outbox, &query),
             Command::Save(file) => {
-                match commands::save(&conversation.transcript(), file.as_deref()) {
+                match commands::save_conversation(&conversation, file.as_deref()) {
                     Ok(path) => Event::Notice(format!("已保存到 {}", path.display())),
                     Err(error) => Event::Error(error),
                 }
             }
+            Command::Load(path) => load_snapshot(&mut conversation, &path),
         };
         if outbox.send(event).is_err() {
             return;
         }
+    }
+}
+
+fn load_snapshot(conversation: &mut Conversation, path: &Path) -> Event {
+    match ConversationSnapshot::load(path).and_then(|snapshot| {
+        conversation
+            .restore_snapshot(snapshot)
+            .map_err(|error| error.to_string())
+    }) {
+        Ok(()) => {
+            let turns = conversation.turns().to_vec();
+            let count = turns.len();
+            let (used, capacity) = conversation.context();
+            Event::Restored {
+                turns,
+                used,
+                capacity,
+                message: format!("已从 {} 恢复对话（{count} 轮）。", path.display()),
+            }
+        }
+        Err(error) => Event::Error(error),
     }
 }
 

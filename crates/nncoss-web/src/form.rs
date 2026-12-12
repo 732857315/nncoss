@@ -1,7 +1,41 @@
 //! 表单：`application/x-www-form-urlencoded`（只有文字）与 `multipart/form-data`（可以带
 //! 上传的文件，见 RFC 7578）。
 
-use crate::percent_decode;
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &[u8]) -> Result<Vec<u8>, ()> {
+    let mut output = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        match input[index] {
+            b'+' => {
+                output.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                if index + 2 >= input.len() {
+                    return Err(());
+                }
+                let high = hex_value(input[index + 1]).ok_or(())?;
+                let low = hex_value(input[index + 2]).ok_or(())?;
+                output.push((high << 4) | low);
+                index += 3;
+            }
+            byte => {
+                output.push(byte);
+                index += 1;
+            }
+        }
+    }
+    Ok(output)
+}
 
 pub struct Field {
     pub name: String,

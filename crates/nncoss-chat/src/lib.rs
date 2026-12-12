@@ -1,23 +1,28 @@
 //! 本地对话：加载对话模型的 nncoss 模型包（`.nncoss`，解码器与分词器在同一个文件里），按
-//! Qwen3 的聊天模板在 CPU 或 GPU 上流式生成。
+//! 分词器自动识别的聊天模板（ChatML／Llama 3／Mistral／Raw）经 `nncoss-nn` 在 CPU 或 GPU 上流式生成。
 //!
-//! 命令行 `nncoss-chat` 用它，终端界面与网页界面计划改用同一套接口。[`Engine`] 加载一次模型，
-//! 可以开多个 [`Conversation`]；[`Conversation::send`] 每生成一个 token 回调一次（思考与回答
-//! 分开），回调返回 false 时停止，已生成的部分留在对话里，可以接着说。
+//! 命令行 `nncoss-chat`、终端界面 `nncoss-tui` 与网页界面 `nncoss-web` 共用这一套接口。
+//! [`Engine`] 加载一次模型，可以开多个 [`Conversation`]；[`Conversation::send`] 每生成一个 token
+//! 回调一次（思考与回答分开），回调返回 false 时停止，已生成的部分留在对话里，可以接着说。
 //!
 //! 对话的 KV Cache 一直保留：每一轮只 prefill 新的部分（上一轮回复的结尾与这一轮的提问）。
-//! 生成出错时按文字重放整个对话，恢复到出错前的状态。
+//! 生成出错时按文字重放整个对话，恢复到出错前的状态；支持 [`ConversationSnapshot`] 保存与恢复。
 //!
 //! 打开工具（[`Conversation::set_tools`]）后，[`Conversation::send_with`] 在一轮之内让模型调用
-//! 工具（其他模型、联网搜索、打开网页、计算，见 [`tools`]），结果交回模型接着回答。
+//! 工具（其他模型、联网搜索、打开网页、计算、查询时间与本地知识库检索，见 [`tools`]），结果交回模型接着回答。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nncoss_gpu::{Gpu, GpuModel, GpuSession, Preference};
-use nncoss_llm::{Config, Model, Sampler, SamplingConfig, Session};
+use nncoss_llm::{
+    Config, Decoder, DecoderSession, InputSparsity, KvPrecision, Model, SamplingConfig,
+};
+use nncoss_nn::{
+    ChatFormat, Device as NnDevice, DeviceKind, DeviceOptions, GpuPrecision, GpuPreference,
+};
+use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
 pub mod browser;
@@ -73,6 +78,32 @@ pub struct EngineOptions {
     pub device: Device,
     /// GPU 上每个对话的最大位置数（CPU 用模型的上限）。
     pub gpu_context: usize,
+    /// GPU 允许近似浮点舍入（硬件不支持逐位精确时打开）。
+    pub approximate: bool,
+    /// GPU 设备偏好：默认优先独立显卡。
+    pub gpu_preference: GpuPreference,
+    /// CPU 上的 KV Cache 精度（None 使用默认 f32）。
+    pub kv_precision: Option<KvPrecision>,
+    /// CPU decode 阶段的输入稀疏化配置（None 关闭）。
+    pub sparsity: Option<InputSparsity>,
+}
+
+impl EngineOptions {
+    /// 转换成供 `nncoss-nn`（LLM／TTS／ASR 共用）打开设备的选项。
+    pub fn device_options(&self) -> DeviceOptions {
+        DeviceOptions {
+            kind: match self.device {
+                Device::Cpu => DeviceKind::Cpu,
+                Device::Gpu => DeviceKind::Gpu,
+            },
+            precision: if self.approximate {
+                GpuPrecision::Approximate
+            } else {
+                GpuPrecision::Exact
+            },
+            preference: self.gpu_preference,
+        }
+    }
 }
 
 impl Default for EngineOptions {
@@ -81,6 +112,10 @@ impl Default for EngineOptions {
             model: default_model(Device::Cpu),
             device: Device::Cpu,
             gpu_context: DEFAULT_GPU_CONTEXT,
+            approximate: false,
+            gpu_preference: GpuPreference::Discrete,
+            kv_precision: None,
+            sparsity: None,
         }
     }
 }
@@ -149,77 +184,112 @@ struct Special {
     call_end: Option<u32>,
 }
 
-enum Backend {
-    Cpu(Arc<Model>),
-    Gpu(Arc<GpuModel>),
-}
-
-/// 加载好的模型与分词器。
+/// 加载好的模型与分词器（CPU 与 GPU 共用 `nncoss_llm::Decoder` 与统一设备上下文）。
 pub struct Engine {
-    backend: Backend,
+    decoder: Decoder,
+    nn_device: NnDevice,
+    device: Device,
     config: Config,
     tokenizer: Tokenizer,
+    template: ChatFormat,
+    has_thinking_tag: bool,
     special: Special,
     model_path: PathBuf,
     device_name: String,
     gpu_context: usize,
+    kv_precision: Option<KvPrecision>,
+    sparsity: Option<InputSparsity>,
 }
 
 impl Engine {
-    /// 加载模型包中的解码器与分词器（也可以是 Hugging Face 的 Qwen3 目录）。
+    /// 加载模型包或 Hugging Face 目录（支持 Qwen2/3/4-MoE、Llama、Mistral 等统一 `llm` 模型）。
     pub fn load(options: &EngineOptions) -> Result<Self, String> {
         let source = nncoss_nn::Source::open(&options.model)?;
-        let (model, tokenizer) = nncoss_nn::llm::load(&source, None)?;
+        let (decoder, tokenizer, config_eos) = nncoss_llm::load_any(&source, None)?;
         drop(source);
-        Self::from_parts(model, tokenizer, options)
+        Self::from_decoder(decoder, tokenizer, config_eos, options)
     }
 
-    /// 用已经加载的模型与分词器（`options` 中只用 device、gpu_context 与 model 的文件名）。
+    /// 用已经加载的稠密模型与分词器（`options` 中只用 device、gpu_context 等选项与 model 的文件名）。
     pub fn from_parts(
         model: Model,
         tokenizer: Tokenizer,
         options: &EngineOptions,
     ) -> Result<Self, String> {
-        let config = model.config().clone();
+        Self::from_decoder(Decoder::from(model), tokenizer, Vec::new(), options)
+    }
+
+    /// 用统一 [`Decoder`]、分词器与可选配置 EOS 构造对话引擎。
+    pub fn from_decoder(
+        decoder: Decoder,
+        tokenizer: Tokenizer,
+        config_eos: Vec<u32>,
+        options: &EngineOptions,
+    ) -> Result<Self, String> {
+        let config = decoder.config().clone();
+        let template = ChatFormat::detect(&tokenizer);
         let id = |token: &str| tokenizer.token_to_id(token);
-        let Some(end) = id("<|im_end|>") else {
-            return Err("分词器中没有 <|im_end|>：目前只支持 Qwen 系列的聊天模型".into());
-        };
-        let mut eos = vec![end];
-        eos.extend(id("<|endoftext|>"));
+        let mut eos = template.eos_ids(&tokenizer);
+        for extra in config_eos {
+            if !eos.contains(&extra) {
+                eos.push(extra);
+            }
+        }
+        let think_start = id("<think>");
+        let think_end = id("</think>");
+        let has_thinking_tag = template == ChatFormat::ChatMl && think_end.is_some();
         let special = Special {
             eos,
-            think_start: id("<think>"),
-            think_end: id("</think>"),
+            think_start,
+            think_end,
             call_start: id("<tool_call>"),
             call_end: id("</tool_call>"),
         };
-        let (backend, device_name) = match options.device {
-            Device::Cpu => (Backend::Cpu(Arc::new(model)), "CPU".to_string()),
+        let nn_device = NnDevice::open_with(&options.device_options())?;
+        let (decoder, device_name) = match options.device {
+            Device::Cpu => (decoder, "CPU".to_string()),
             Device::Gpu => {
-                let gpu = Gpu::new(Preference::Discrete).map_err(|error| {
+                // 稠密模型上传显存后释放主机副本；模块化模型通过通用层上下文按需懒上传。
+                let decoder = decoder.into_gpu_preferred(&nn_device).map_err(|error| {
                     format!(
-                        "没有可用的 GPU：{error}（macOS 上经 MoltenVK 运行，环境变量见 docs/gpu.md）"
+                        "{error}（GPU 支持 INT8、Q4、BF16 与 f32 模型，例如 {DEFAULT_INT8_MODEL}）"
                     )
                 })?;
-                let name = format!("GPU（{}）", gpu.name());
-                let uploaded = GpuModel::new(&gpu, &model).map_err(|error| {
-                    format!("{error}（GPU 支持 INT8、Q4 与 f32 模型，例如 {DEFAULT_INT8_MODEL}）")
-                })?;
-                // 权重已在显存中，释放内存中的一份。
-                drop(model);
-                (Backend::Gpu(Arc::new(uploaded)), name)
+                let label = if nn_device.bit_exact() {
+                    format!("GPU（{}）", nn_device.name())
+                } else {
+                    format!("GPU（{}，近似）", nn_device.name())
+                };
+                (decoder, label)
             }
         };
         Ok(Self {
-            backend,
+            decoder,
+            nn_device,
+            device: options.device,
             config,
             tokenizer,
+            template,
+            has_thinking_tag,
             special,
             model_path: options.model.clone(),
             device_name,
             gpu_context: options.gpu_context,
+            kv_precision: options.kv_precision,
+            sparsity: options.sparsity,
         })
+    }
+
+    pub fn template(&self) -> ChatFormat {
+        self.template
+    }
+
+    fn no_thinking_prefix(&self, thinking: bool) -> &'static str {
+        if !thinking && self.has_thinking_tag {
+            NO_THINKING
+        } else {
+            ""
+        }
     }
 
     pub fn config(&self) -> &Config {
@@ -245,10 +315,7 @@ impl Engine {
     }
 
     pub fn device(&self) -> Device {
-        match self.backend {
-            Backend::Cpu(_) => Device::Cpu,
-            Backend::Gpu(_) => Device::Gpu,
-        }
+        self.device
     }
 
     /// 开始一个新对话，可带系统提示。对话持有引擎的引用计数，换模型见 [`Conversation::switch_engine`]。
@@ -266,23 +333,25 @@ impl Engine {
         })
     }
 
-    fn new_session(&self) -> Result<Backed, ChatError> {
-        Ok(match &self.backend {
-            Backend::Cpu(model) => Backed::Cpu(Box::new(
-                Session::new(model.clone(), 0)
-                    .map_err(|error| ChatError::Generation(error.to_string()))?,
-            )),
-            Backend::Gpu(model) => {
-                let capacity = self.gpu_context.min(self.config.max_context);
-                Backed::Gpu(
-                    Box::new(
-                        GpuSession::new(model.clone(), capacity)
-                            .map_err(|error| ChatError::Generation(error.to_string()))?,
-                    ),
-                    capacity,
-                )
+    fn new_session(&self) -> Result<DecoderSession, ChatError> {
+        let limit = match self.device {
+            Device::Cpu => 0,
+            Device::Gpu => self.gpu_context.min(self.config.max_context),
+        };
+        let mut session = self
+            .decoder
+            .session_strict(&self.nn_device, limit)
+            .map_err(ChatError::Generation)?;
+        if let Some(cpu) = session.as_cpu_mut() {
+            if let Some(precision) = self.kv_precision {
+                cpu.set_kv_precision(precision);
             }
-        })
+            if let Some(sparsity) = self.sparsity {
+                cpu.set_input_sparsity(sparsity)
+                    .map_err(|error| ChatError::Generation(error.to_string()))?;
+            }
+        }
+        Ok(session)
     }
 
     fn encode(&self, text: &str) -> Result<Vec<u32>, ChatError> {
@@ -293,24 +362,8 @@ impl Engine {
     }
 }
 
-/// 一个对话的 KV Cache 所在的会话。
-enum Backed {
-    Cpu(Box<Session>),
-    /// GPU 会话与它的位置上限。
-    Gpu(Box<GpuSession>, usize),
-}
-
-impl Backed {
-    fn position(&self) -> usize {
-        match self {
-            Backed::Cpu(session) => session.position(),
-            Backed::Gpu(session, _) => session.position(),
-        }
-    }
-}
-
 /// 一轮问答的统计。
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Stats {
     /// 这一轮 prefill 的 token 数（上一轮的结尾、系统提示与这一轮的提问）。
     pub prompt_tokens: usize,
@@ -340,7 +393,7 @@ impl Stats {
 }
 
 /// 为什么结束。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Finish {
     /// 模型输出了结束标记。
     Done,
@@ -350,7 +403,7 @@ pub enum Finish {
     Stopped,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Turn {
     pub user: String,
     /// 最后的思考（没有思考时为空）；调用工具之前的思考在 `steps` 里。
@@ -374,6 +427,68 @@ impl Turn {
     /// 这一轮调用工具的次数。
     pub fn tool_calls(&self) -> usize {
         self.steps.iter().map(|step| step.uses.len()).sum()
+    }
+
+    /// 供命令行、终端界面与网页共用的单行统计摘要。
+    pub fn summary(&self, include_prefill: bool) -> String {
+        let stats = &self.stats;
+        let mut parts = vec![format!("{} 个 token", stats.generated_tokens)];
+        let calls = self.tool_calls();
+        if calls > 0 {
+            parts.push(format!(
+                "调用工具 {calls} 次（{:.1} s）",
+                stats.tool_time.as_secs_f64()
+            ));
+        }
+        if let Some(rate) = stats.decode_rate() {
+            parts.push(format!("{rate:.1} tokens/s"));
+        }
+        if include_prefill {
+            parts.push(format!(
+                "首个 token {:.2} s（prefill {} 个）",
+                stats.first_token.as_secs_f64(),
+                stats.prompt_tokens
+            ));
+        } else {
+            parts.push(format!(
+                "首个 token {:.2} s",
+                stats.first_token.as_secs_f64()
+            ));
+        }
+        match self.finish {
+            Finish::Done => {}
+            Finish::Length => parts.push("达到长度上限".into()),
+            Finish::Stopped => parts.push("已停止".into()),
+        }
+        parts.join(" · ")
+    }
+}
+
+/// 可持久化的对话快照（`/save *.json` 与 `/load`／`--resume` 使用）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConversationSnapshot {
+    pub version: u32,
+    pub model: String,
+    pub system: Option<String>,
+    pub turns: Vec<Turn>,
+}
+
+impl ConversationSnapshot {
+    pub const VERSION: u32 = 1;
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("无法读取对话快照 {}：{error}", path.display()))?;
+        let snapshot: Self = serde_json::from_str(&text)
+            .map_err(|error| format!("对话快照 {} 格式无效：{error}", path.display()))?;
+        if snapshot.version != Self::VERSION {
+            return Err(format!(
+                "不支持的对话快照版本 {}（支持 {}）",
+                snapshot.version,
+                Self::VERSION
+            ));
+        }
+        Ok(snapshot)
     }
 }
 
@@ -412,7 +527,7 @@ struct Output {
 
 pub struct Conversation {
     engine: Arc<Engine>,
-    session: Backed,
+    session: DecoderSession,
     system: Option<String>,
     /// 系统提示中工具的一节（打开工具时）与各个工具的名字。
     tools: Option<String>,
@@ -520,17 +635,36 @@ impl Conversation {
         text
     }
 
+    /// 导出可恢复的结构化快照。
+    pub fn snapshot(&self) -> ConversationSnapshot {
+        ConversationSnapshot {
+            version: ConversationSnapshot::VERSION,
+            model: self.engine.model_path().display().to_string(),
+            system: self.system.clone(),
+            turns: self.turns.clone(),
+        }
+    }
+
+    /// 按快照恢复系统提示与全部轮次；失败时保持原对话不变。
+    pub fn restore_snapshot(&mut self, snapshot: ConversationSnapshot) -> Result<(), ChatError> {
+        let prev_system = std::mem::replace(&mut self.system, snapshot.system);
+        let prev_turns = std::mem::replace(&mut self.turns, snapshot.turns);
+        if let Err(error) = self.rebuild() {
+            self.system = prev_system;
+            self.turns = prev_turns;
+            let _ = self.rebuild();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn system(&self) -> Option<&str> {
         self.system.as_deref()
     }
 
     /// 已用与可用的位置数。
     pub fn context(&self) -> (usize, usize) {
-        let capacity = match &self.session {
-            Backed::Cpu(_) => self.engine.config.max_context,
-            Backed::Gpu(_, capacity) => *capacity,
-        };
-        (self.session.position(), capacity)
+        (self.session.position(), self.session.capacity())
     }
 
     /// 清空对话（保留系统提示与工具）。
@@ -542,17 +676,19 @@ impl Conversation {
     }
 
     /// 打开（给出工具箱）或关闭工具。工具写在系统提示里，所以按文字重放已有的各轮；
-    /// 重放失败（例如超出上下文）时保持原样并返回错误。
+    /// 重放失败（例如超出上下文）时保持原样（含工具名列表）并返回错误。
     pub fn set_tools(&mut self, toolbox: Option<&Toolbox>) -> Result<(), ChatError> {
         let toolbox = toolbox.filter(|toolbox| !toolbox.is_empty());
-        self.tool_names = toolbox.map(Toolbox::names).unwrap_or_default();
+        let names = toolbox.map(Toolbox::names).unwrap_or_default();
         let tools = toolbox.map(Toolbox::prompt);
-        if tools == self.tools {
+        if tools == self.tools && names == self.tool_names {
             return Ok(());
         }
-        let previous = std::mem::replace(&mut self.tools, tools);
+        let previous_tools = std::mem::replace(&mut self.tools, tools);
+        let previous_names = std::mem::replace(&mut self.tool_names, names);
         if let Err(error) = self.rebuild() {
-            self.tools = previous;
+            self.tools = previous_tools;
+            self.tool_names = previous_names;
             self.rebuild()?;
             return Err(error);
         }
@@ -622,33 +758,36 @@ impl Conversation {
         options: &GenerationOptions,
         host: &mut dyn Host,
     ) -> Result<&Turn, ChatError> {
+        let template = self.engine.template;
+        let has_thinking_tag = self.engine.has_thinking_tag;
+        let turn_end = template.turn_end();
+        let assistant_header = template.assistant_header();
+        let no_think = self.engine.no_thinking_prefix(options.thinking);
         let mut text = String::new();
         if self.session.position() == 0 {
+            text.push_str(template.conversation_prefix());
             if let Some(system) = self.system_block() {
-                text.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
+                text.push_str(&template.non_assistant_turn("system", &system));
             }
         }
         text.push_str(&self.pending);
-        text.push_str(&format!(
-            "<|im_start|>user\n{}{user}<|im_end|>\n<|im_start|>assistant\n",
-            grounding.context
-        ));
-        if !options.thinking {
-            text.push_str(NO_THINKING);
-        }
+        let user_content = format!("{}{user}", grounding.context);
+        text.push_str(&template.non_assistant_turn("user", &user_content));
+        text.push_str(assistant_header);
+        text.push_str(no_think);
         let started = Instant::now();
         let mut steps: Vec<Step> = Vec::new();
         let mut stats = Stats::default();
         let mut first_token = None;
-        // 下一轮开头补上的文字：回复结尾的 <|im_end|>；调用工具后被打断时，还有没写进 KV Cache
+        // 下一轮开头补上的文字：回复结尾的终止符；调用工具后被打断时，还有没写进 KV Cache
         // 的工具结果与空的回答（与按文字重放的一样）。
-        let mut pending = "<|im_end|>\n".to_string();
+        let mut pending = turn_end.to_string();
         let interrupted = |text: &str| {
             let mut pending = text.to_string();
-            if options.thinking {
+            if options.thinking && has_thinking_tag {
                 pending.push_str(NO_THINKING);
             }
-            pending.push_str("<|im_end|>\n");
+            pending.push_str(turn_end);
             pending
         };
         let (thinking, reply, finish) = loop {
@@ -727,12 +866,9 @@ impl Conversation {
             }
             stats.tool_time += tools_started.elapsed();
             text = format!(
-                "<|im_end|>\n{}<|im_start|>assistant\n",
+                "{turn_end}{}{assistant_header}{no_think}",
                 tools::responses_text(&uses)
             );
-            if !options.thinking {
-                text.push_str(NO_THINKING);
-            }
             steps.push(Step {
                 thinking: output.thinking,
                 text: output.reply,
@@ -792,28 +928,14 @@ impl Conversation {
             |delta: Delta<'_>| host.delta(delta),
             self.tools.is_some(),
         );
-        let generated = match &mut self.session {
-            Backed::Cpu(session) => session
-                .set_sampler(options.sampling, seed)
-                .and_then(|()| {
-                    session.generate_with(&prompt, limit, &engine.special.eos, |token| {
-                        stream.push(token, started)
-                    })
-                })
-                .map_err(|error| error.to_string()),
-            Backed::Gpu(session, _) => Sampler::new(options.sampling, seed)
-                .map_err(|error| error.to_string())
-                .and_then(|mut sampler| {
-                    generate_gpu(
-                        session,
-                        &mut sampler,
-                        &prompt,
-                        limit,
-                        &engine.special.eos,
-                        |token| stream.push(token, started),
-                    )
-                }),
-        };
+        let generated = self.session.generate_with(
+            options.sampling,
+            seed,
+            &prompt,
+            limit,
+            &engine.special.eos,
+            |token| stream.push(token, started),
+        );
         let finished = generated
             .map_err(ChatError::Generation)
             .and_then(|generated| {
@@ -860,11 +982,7 @@ impl Conversation {
         let tokens = self.engine.encode(reply)?;
         let mut all = prompt.to_vec();
         all.extend_from_slice(&tokens);
-        match &mut self.session {
-            Backed::Cpu(session) => session.prefill(&all).map_err(|error| error.to_string()),
-            Backed::Gpu(session, _) => session.prefill(&all).map_err(|error| error.to_string()),
-        }
-        .map_err(ChatError::Generation)?;
+        self.session.prefill(&all).map_err(ChatError::Generation)?;
         let stopped = !host.delta(Delta {
             thinking: false,
             call: reply.contains("<tool_call>"),
@@ -888,72 +1006,81 @@ impl Conversation {
     fn rebuild(&mut self) -> Result<(), ChatError> {
         self.session = self.engine.new_session()?;
         self.pending.clear();
-        let text = history_text(self.system_block().as_deref(), &self.turns);
+        let text = history_text_for(
+            self.engine.template,
+            self.engine.has_thinking_tag,
+            self.system_block().as_deref(),
+            &self.turns,
+        );
         if text.is_empty() {
             return Ok(());
         }
         let tokens = self.engine.encode(&text)?;
-        match &mut self.session {
-            Backed::Cpu(session) => session.prefill(&tokens).map_err(|error| error.to_string()),
-            Backed::Gpu(session, _) => session.prefill(&tokens).map_err(|error| error.to_string()),
-        }
-        .map_err(ChatError::Generation)
+        self.session.prefill(&tokens).map_err(ChatError::Generation)
     }
 }
 
-/// 对话的完整文字（每一轮都以 <|im_end|> 结束）：调用工具的各步是 assistant 消息加上
-/// 交回结果的 user 消息，与 Qwen3 的聊天模板相同。
+#[cfg(test)]
 fn history_text(system: Option<&str>, turns: &[Turn]) -> String {
+    history_text_for(ChatFormat::ChatMl, true, system, turns)
+}
+
+/// 按识别的对话模板拼出完整历史文本（每轮以模板终止符结束）。
+fn history_text_for(
+    template: ChatFormat,
+    has_thinking_tag: bool,
+    system: Option<&str>,
+    turns: &[Turn],
+) -> String {
     let mut text = String::new();
+    if system.is_some() || !turns.is_empty() {
+        text.push_str(template.conversation_prefix());
+    }
     if let Some(system) = system {
-        text.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
+        text.push_str(&template.non_assistant_turn("system", system));
     }
     for turn in turns {
-        text.push_str(&format!("<|im_start|>user\n{}<|im_end|>\n", turn.prompt()));
+        text.push_str(&template.non_assistant_turn("user", &turn.prompt()));
         for step in &turn.steps {
-            text.push_str(&assistant_text(&step.thinking, &step.text));
+            text.push_str(&assistant_text(
+                template,
+                has_thinking_tag,
+                &step.thinking,
+                &step.text,
+            ));
             text.push_str(&tools::responses_text(&step.uses));
         }
-        text.push_str(&assistant_text(&turn.thinking, &turn.reply));
+        text.push_str(&assistant_text(
+            template,
+            has_thinking_tag,
+            &turn.thinking,
+            &turn.reply,
+        ));
     }
     text
 }
 
-/// 一条 assistant 消息（没有思考时是空的思考块，同不思考时的开头）。
-fn assistant_text(thinking: &str, text: &str) -> String {
+/// 一条 assistant 消息（支持思考块的模型无思考时附空思考块）。
+fn assistant_text(
+    template: ChatFormat,
+    has_thinking_tag: bool,
+    thinking: &str,
+    text: &str,
+) -> String {
     let think = if thinking.is_empty() {
-        NO_THINKING.to_string()
+        if has_thinking_tag {
+            NO_THINKING.to_string()
+        } else {
+            String::new()
+        }
     } else {
         format!("<think>\n{thinking}\n</think>\n\n")
     };
-    format!("<|im_start|>assistant\n{think}{text}<|im_end|>\n")
-}
-
-/// GPU 上的生成：每个 token 先回调再写入 KV Cache；停止时这个 token 也已写入。
-fn generate_gpu(
-    session: &mut GpuSession,
-    sampler: &mut Sampler,
-    prompt: &[u32],
-    limit: usize,
-    eos: &[u32],
-    mut on_token: impl FnMut(u32) -> bool,
-) -> Result<Vec<u32>, String> {
-    session.prefill(prompt).map_err(|error| error.to_string())?;
-    let mut generated = Vec::new();
-    while generated.len() < limit {
-        let logits = session.last_logits().map_err(|error| error.to_string())?;
-        let token = sampler.sample(logits).map_err(|error| error.to_string())?;
-        if eos.contains(&token) {
-            break;
-        }
-        generated.push(token);
-        let keep = on_token(token);
-        session.decode(token).map_err(|error| error.to_string())?;
-        if !keep {
-            break;
-        }
-    }
-    Ok(generated)
+    format!(
+        "{}{think}{text}{}",
+        template.assistant_header(),
+        template.turn_end()
+    )
 }
 
 /// 把生成的 token 分成思考与回答两段，各自增量解码成文字。

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nncoss_asr::{AsrModel, Options as AsrOptions};
+use nncoss_nn::{Device, DeviceOptions};
 use nncoss_tts::Narrator;
 use nncoss_tts::cli::resolve_model;
 
@@ -17,10 +18,19 @@ use crate::commands::Speak;
 #[derive(Default)]
 pub struct Narration {
     narrator: Option<Narrator>,
+    device: DeviceOptions,
     enabled: bool,
 }
 
 impl Narration {
+    pub fn on_device(device: DeviceOptions) -> Self {
+        Self {
+            narrator: None,
+            device,
+            enabled: false,
+        }
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
@@ -29,7 +39,7 @@ impl Narration {
     fn narrator(&mut self) -> Result<&mut Narrator, String> {
         if self.narrator.is_none() {
             let path = resolve_model(None)?;
-            self.narrator = Some(Narrator::new(&path)?);
+            self.narrator = Some(Narrator::new_on(&path, self.device)?);
         }
         Ok(self.narrator.as_mut().expect("刚刚建立"))
     }
@@ -56,6 +66,22 @@ impl Narration {
             Speak::Toggle if self.enabled => Ok(self.disable()),
             Speak::Toggle | Speak::Set(true) => self.enable(),
             Speak::Set(false) => Ok(self.disable()),
+            Speak::List => {
+                let narrator = self.narrator()?;
+                let current = narrator.voice().speaker.clone();
+                let speakers: Vec<String> = narrator
+                    .speakers()
+                    .into_iter()
+                    .map(|name| {
+                        if name == current {
+                            format!("{name}（当前）")
+                        } else {
+                            name
+                        }
+                    })
+                    .collect();
+                Ok(format!("可用说话人：{}", speakers.join("、")))
+            }
             Speak::Speaker(name) => {
                 let name = self.narrator()?.set_speaker(&name)?;
                 self.enabled = true;
@@ -114,6 +140,7 @@ impl Narration {
 #[derive(Default)]
 pub struct Listener {
     model: Option<AsrModel>,
+    device: DeviceOptions,
 }
 
 /// 识别出的一段话。
@@ -124,6 +151,13 @@ pub struct Heard {
 }
 
 impl Listener {
+    pub fn on_device(device: DeviceOptions) -> Self {
+        Self {
+            model: None,
+            device,
+        }
+    }
+
     pub fn is_loaded(&self) -> bool {
         self.model.is_some()
     }
@@ -132,7 +166,8 @@ impl Listener {
     pub fn load(&mut self) -> Result<&AsrModel, String> {
         if self.model.is_none() {
             let path = nncoss_asr::cli::resolve_model(None)?;
-            self.model = Some(AsrModel::load(&path, None)?);
+            let device = Device::open_with(&self.device)?;
+            self.model = Some(AsrModel::load(&path, None)?.on_device(device));
         }
         Ok(self.model.as_ref().expect("刚刚加载"))
     }

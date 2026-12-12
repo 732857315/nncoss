@@ -8,18 +8,21 @@
 //! 模型的 crate 用 `Array` 与各层的 `run` 写一次前向，就同时支持所有设备；新加的层只要在
 //! 这里的两条路径上各实现一次。
 
+#[cfg(nncoss_gpu)]
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
 #[cfg(nncoss_gpu)]
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(nncoss_gpu)]
-pub use nncoss_gpu::nn::{Context, DeviceArray};
+pub use nncoss_gpu::nn::{Context, DeviceArray, QuantWeight};
 
 use crate::tensor;
+use nncoss_core::Weight;
 
 /// 设备的种类：加载选项与命令行中的 `cpu`、`gpu`。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum DeviceKind {
     #[default]
     Cpu,
@@ -43,6 +46,94 @@ impl DeviceKind {
     }
 }
 
+/// GPU 对浮点结果的要求：默认与 CPU 逐位相同，近似模式直接用设备原生除法、开方与乘加。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum GpuPrecision {
+    #[default]
+    Exact,
+    Approximate,
+}
+
+impl GpuPrecision {
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "exact" => Ok(Self::Exact),
+            "approximate" | "approx" => Ok(Self::Approximate),
+            other => Err(format!(
+                "未知的 GPU 精度模式 {other}（可用：exact、approximate）"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Approximate => "approximate",
+        }
+    }
+}
+
+/// 优先选择独立显卡或集成显卡。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum GpuPreference {
+    #[default]
+    Discrete,
+    Integrated,
+}
+
+impl GpuPreference {
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "discrete" => Ok(Self::Discrete),
+            "integrated" => Ok(Self::Integrated),
+            other => Err(format!(
+                "未知的 GPU 偏好 {other}（可用：discrete、integrated）"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Discrete => "discrete",
+            Self::Integrated => "integrated",
+        }
+    }
+}
+
+/// 完整的设备选择参数：设备种类、GPU 浮点精度模式与独显／集显偏好。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct DeviceOptions {
+    pub kind: DeviceKind,
+    pub precision: GpuPrecision,
+    pub preference: GpuPreference,
+}
+
+impl DeviceOptions {
+    pub fn cpu() -> Self {
+        Self::default()
+    }
+
+    pub fn gpu() -> Self {
+        Self {
+            kind: DeviceKind::Gpu,
+            ..Self::default()
+        }
+    }
+}
+
+/// 检查解码器配置是否在 GPU 内核支持范围内（不打开设备，供模型列表与切换前核对）。
+pub fn supports_gpu(config: &nncoss_core::dense::Config) -> Result<(), String> {
+    #[cfg(nncoss_gpu)]
+    {
+        nncoss_gpu::supports(config).map_err(|error| error.to_string())
+    }
+    #[cfg(not(nncoss_gpu))]
+    {
+        let _ = config;
+        Err("这个平台（WASM）没有 GPU".into())
+    }
+}
+
 /// 计算设备。
 #[derive(Clone)]
 pub enum Device {
@@ -58,34 +149,62 @@ impl fmt::Debug for Device {
 }
 
 #[cfg(nncoss_gpu)]
-static GPU: OnceLock<Result<Arc<Context>, String>> = OnceLock::new();
+type GpuCacheMap = HashMap<(GpuPreference, GpuPrecision), Result<Arc<Context>, String>>;
+
+#[cfg(nncoss_gpu)]
+static GPUS: OnceLock<Mutex<GpuCacheMap>> = OnceLock::new();
 
 impl Device {
     pub fn open(kind: DeviceKind) -> Result<Self, String> {
-        match kind {
+        Self::open_with(&DeviceOptions {
+            kind,
+            ..DeviceOptions::default()
+        })
+    }
+
+    /// 按完整的 [`DeviceOptions`] 打开设备（同一配置在进程内复用同一个 GPU 上下文）。
+    pub fn open_with(options: &DeviceOptions) -> Result<Self, String> {
+        match options.kind {
             DeviceKind::Cpu => Ok(Self::Cpu),
-            DeviceKind::Gpu => Self::gpu(),
+            DeviceKind::Gpu => Self::gpu_with(options.preference, options.precision),
         }
     }
 
-    /// 进程共用的 GPU：第一次调用时打开（优先用独立显卡）。
+    /// 进程共用的 GPU：第一次调用时打开（优先用独立显卡，精确舍入模式）。
     pub fn gpu() -> Result<Self, String> {
+        Self::gpu_with(GpuPreference::Discrete, GpuPrecision::Exact)
+    }
+
+    /// 按偏好与精度模式打开进程共用的 GPU。
+    pub fn gpu_with(preference: GpuPreference, precision: GpuPrecision) -> Result<Self, String> {
         #[cfg(nncoss_gpu)]
         {
-            GPU.get_or_init(|| {
-                nncoss_gpu::Gpu::new(nncoss_gpu::Preference::Discrete)
+            let map = GPUS.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut guard = map.lock().unwrap_or_else(|error| error.into_inner());
+            let entry = guard.entry((preference, precision)).or_insert_with(|| {
+                let pref = match preference {
+                    GpuPreference::Discrete => nncoss_gpu::Preference::Discrete,
+                    GpuPreference::Integrated => nncoss_gpu::Preference::Integrated,
+                };
+                let prec = match precision {
+                    GpuPrecision::Exact => nncoss_gpu::Precision::Exact,
+                    GpuPrecision::Approximate => nncoss_gpu::Precision::Approximate,
+                };
+                nncoss_gpu::Gpu::with_precision(pref, prec)
                     .map(Context::new)
                     .map_err(|error| {
                         format!(
                             "没有可用的 GPU：{error}（macOS 上经 MoltenVK 运行，环境变量见 docs/gpu.md）"
                         )
                     })
-            })
-            .clone()
-            .map(Self::Gpu)
+            });
+            entry.clone().map(Self::Gpu)
         }
         #[cfg(not(nncoss_gpu))]
-        Err("这个平台（WASM）没有 GPU".into())
+        {
+            let _ = (preference, precision);
+            Err("这个平台（WASM）没有 GPU".into())
+        }
     }
 
     pub fn kind(&self) -> DeviceKind {
@@ -96,12 +215,27 @@ impl Device {
         }
     }
 
-    /// 显示用的名字：`CPU` 或 `GPU（设备名）`。
+    /// GPU 运算是否与 CPU 逐位相同（CPU 恒为 true）。
+    pub fn bit_exact(&self) -> bool {
+        match self {
+            Self::Cpu => true,
+            #[cfg(nncoss_gpu)]
+            Self::Gpu(context) => context.gpu().bit_exact(),
+        }
+    }
+
+    /// 显示用的名字：`CPU` 或 `GPU（设备名）`（近似模式附标注）。
     pub fn name(&self) -> String {
         match self {
             Self::Cpu => "CPU".into(),
             #[cfg(nncoss_gpu)]
-            Self::Gpu(context) => format!("GPU（{}）", context.gpu().name()),
+            Self::Gpu(context) => {
+                if context.gpu().bit_exact() {
+                    format!("GPU（{}）", context.gpu().name())
+                } else {
+                    format!("GPU（{}，近似）", context.gpu().name())
+                }
+            }
         }
     }
 
@@ -288,7 +422,7 @@ impl Array {
         }
     }
 
-    /// 只留前 len 个（在主机上时不复制）。
+    /// 只留前 len 个（在主机与 GPU 上均零拷贝）。
     pub fn truncate(self, len: usize) -> Result<Array, String> {
         match self {
             Self::Host(mut data) => {
@@ -296,7 +430,7 @@ impl Array {
                 Ok(Self::Host(data))
             }
             #[cfg(nncoss_gpu)]
-            gpu => gpu.slice(0, len.min(gpu.len())),
+            Self::Gpu(array) => Ok(Self::Gpu(array.truncate(len.min(array.len())))),
         }
     }
 
@@ -402,11 +536,181 @@ impl Param {
         self.data
     }
 
+    /// 取前 `len` 个元素并放到 `device` 上：GPU 上常驻权重只上传一次，随后零拷贝截短复用。
+    pub fn prefix_on(&self, device: &Device, len: usize) -> Result<Array, String> {
+        if len > self.data.len() {
+            return Err(format!("取前 {len} 个超出参数长度 {}", self.data.len()));
+        }
+        match device {
+            Device::Cpu => Ok(Array::Host(self.data[..len].to_vec())),
+            #[cfg(nncoss_gpu)]
+            Device::Gpu(context) => Ok(Array::Gpu(self.on(context)?.truncate(len))),
+        }
+    }
+
     /// 显存中的副本（第一次用到时上传）。
     #[cfg(nncoss_gpu)]
     pub(crate) fn on(&self, context: &Arc<Context>) -> Result<DeviceArray, String> {
         self.gpu
             .get(context, || std::borrow::Cow::Borrowed(&self.data))
+    }
+}
+
+/// 量化感知权重参数：统一承载 `F32` / `BF16` / `Q8` / `Q4`，首次在 GPU 使用时按类型懒上传并缓存。
+#[derive(Clone)]
+pub struct WeightParam {
+    weight: Box<Weight>,
+    rows: usize,
+    columns: usize,
+    #[cfg_attr(not(nncoss_gpu), allow(dead_code))]
+    gpu: GpuWeightCache,
+}
+
+impl fmt::Debug for WeightParam {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.weight.as_ref() {
+            Weight::F32(_) => "F32",
+            Weight::BF16(_) => "BF16",
+            Weight::Q8(_) => "Q8",
+            Weight::Q4(_) => "Q4",
+            Weight::Gguf(m) => m.ty.name(),
+        };
+        write!(
+            formatter,
+            "WeightParam({kind} {}×{})",
+            self.rows, self.columns
+        )
+    }
+}
+
+impl WeightParam {
+    pub fn new(weight: Weight, rows: usize, columns: usize) -> Result<Self, String> {
+        let expected = rows
+            .checked_mul(columns)
+            .ok_or_else(|| "权重矩阵尺寸溢出".to_string())?;
+        if rows == 0 || columns == 0 {
+            return Err(format!("权重矩阵维度 {rows}×{columns} 必须大于 0"));
+        }
+        match &weight {
+            Weight::F32(values) if values.len() != expected => {
+                return Err(format!(
+                    "F32 权重长度 {} 与 {rows}×{columns} 不符",
+                    values.len()
+                ));
+            }
+            Weight::BF16(values) if values.len() != expected => {
+                return Err(format!(
+                    "BF16 权重长度 {} 与 {rows}×{columns} 不符",
+                    values.len()
+                ));
+            }
+            Weight::Q8(matrix) if (matrix.rows, matrix.columns) != (rows, columns) => {
+                return Err(format!(
+                    "Q8 权重形状 {}×{} 与 {rows}×{columns} 不符",
+                    matrix.rows, matrix.columns
+                ));
+            }
+            Weight::Q4(matrix) if (matrix.rows, matrix.columns) != (rows, columns) => {
+                return Err(format!(
+                    "Q4 权重形状 {}×{} 与 {rows}×{columns} 不符",
+                    matrix.rows, matrix.columns
+                ));
+            }
+            Weight::Gguf(matrix) if (matrix.rows, matrix.columns) != (rows, columns) => {
+                return Err(format!(
+                    "GGUF {} 权重形状 {}×{} 与 {rows}×{columns} 不符",
+                    matrix.ty.name(),
+                    matrix.rows,
+                    matrix.columns
+                ));
+            }
+            _ => {}
+        }
+        Ok(Self {
+            weight: Box::new(weight),
+            rows,
+            columns,
+            gpu: GpuWeightCache::default(),
+        })
+    }
+
+    pub fn from_f32(values: Vec<f32>, rows: usize, columns: usize) -> Result<Self, String> {
+        Self::new(Weight::F32(values), rows, columns)
+    }
+
+    pub fn weight(&self) -> &Weight {
+        self.weight.as_ref()
+    }
+
+    pub fn as_f32(&self) -> Option<&[f32]> {
+        match self.weight.as_ref() {
+            Weight::F32(values) => Some(values),
+            _ => None,
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn on(&self, context: &Arc<Context>) -> Result<GpuWeight, String> {
+        self.gpu.get(context, || match self.weight.as_ref() {
+            Weight::F32(values) => context
+                .constant(values)
+                .map(GpuWeight::F32)
+                .map_err(gpu_error),
+            Weight::BF16(values) => context
+                .upload_bf16(values, self.rows, self.columns)
+                .map(GpuWeight::Quant)
+                .map_err(gpu_error),
+            Weight::Q8(matrix) => context
+                .upload_q8(matrix)
+                .map(GpuWeight::Quant)
+                .map_err(gpu_error),
+            Weight::Q4(matrix) => context
+                .upload_q4(matrix)
+                .map(GpuWeight::Quant)
+                .map_err(gpu_error),
+            Weight::Gguf(_) => Ok(GpuWeight::HostFallback),
+        })
+    }
+}
+
+#[cfg(nncoss_gpu)]
+#[derive(Clone)]
+pub(crate) enum GpuWeight {
+    F32(DeviceArray),
+    Quant(QuantWeight),
+    HostFallback,
+}
+
+#[derive(Clone, Default)]
+struct GpuWeightCache {
+    #[cfg(nncoss_gpu)]
+    cell: OnceLock<(usize, GpuWeight)>,
+}
+
+#[cfg(nncoss_gpu)]
+impl GpuWeightCache {
+    fn get(
+        &self,
+        context: &Arc<Context>,
+        make: impl FnOnce() -> Result<GpuWeight, String>,
+    ) -> Result<GpuWeight, String> {
+        let key = Arc::as_ptr(context) as usize;
+        if let Some((cached, weight)) = self.cell.get()
+            && *cached == key
+        {
+            return Ok(weight.clone());
+        }
+        let weight = make()?;
+        let _ = self.cell.set((key, weight.clone()));
+        Ok(weight)
     }
 }
 

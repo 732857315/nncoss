@@ -1,4 +1,8 @@
+//! 全框架统一的底层错误类型与 FFI 状态码映射。
+
 use std::fmt::{Display, Formatter};
+
+pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -16,7 +20,7 @@ pub enum Error {
 }
 
 impl Error {
-    pub(crate) fn code(&self) -> i32 {
+    pub fn code(&self) -> i32 {
         match self {
             Self::InvalidArgument(_) => -1,
             Self::InvalidModel(_) => -2,

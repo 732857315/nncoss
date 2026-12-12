@@ -6,10 +6,11 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use crate::commands::{self, Command as Slash};
-use crate::speech::Narration;
+use crate::speech::{Narration, audio_path};
 use crate::tools::truncate;
 use crate::workbench::ModelInfo;
-use crate::{Finish, GenerationOptions, Turn};
+use crate::{GenerationOptions, Turn};
+use nncoss_nn::DeviceOptions;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -167,9 +168,24 @@ const HELP: &[(&str, &str)] = &[
     ("F1", "显示／关闭本帮助"),
 ];
 
+const COMMAND_NAMES: &[&str] = &[
+    "/models", "/model ", "/ask ", "/retry", "/reset", "/think", "/search", "/tools", "/system ",
+    "/set ", "/save", "/load ", "/speak", "/listen ", "/info", "/stats", "/help", "/exit",
+];
+
 impl App {
+    #[cfg(test)]
     pub fn new(
         options: GenerationOptions,
+        commands: Sender<Command>,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
+        Self::with_device(options, DeviceOptions::default(), commands, stop)
+    }
+
+    pub fn with_device(
+        options: GenerationOptions,
+        device: DeviceOptions,
         commands: Sender<Command>,
         stop: Arc<AtomicBool>,
     ) -> Self {
@@ -180,7 +196,7 @@ impl App {
             options,
             search: false,
             tools: false,
-            narration: Narration::default(),
+            narration: Narration::on_device(device),
             quit: false,
             description: "正在加载模型…".into(),
             model: String::new(),
@@ -349,9 +365,7 @@ impl App {
             }
             Event::Failed(error) => {
                 self.state = State::Ready;
-                if let Some(message) = self.streaming_reply() {
-                    message.streaming = false;
-                }
+                self.finish_failed_reply();
                 self.error(error);
             }
             Event::ToolCall(call) => {
@@ -386,7 +400,9 @@ impl App {
             }
             Event::Asked(result) => {
                 self.state = State::Ready;
-                if let Some(message) = self.streaming_reply() {
+                if result.is_err() {
+                    self.finish_failed_reply();
+                } else if let Some(message) = self.streaming_reply() {
                     message.streaming = false;
                 }
                 if let Err(error) = result {
@@ -401,6 +417,9 @@ impl App {
             } => {
                 self.tools = on;
                 (self.used, self.capacity) = (used, capacity);
+                if self.state == State::Loading {
+                    self.state = State::Ready;
+                }
                 self.notice(message);
             }
             Event::Cleared {
@@ -410,6 +429,43 @@ impl App {
             } => {
                 (self.used, self.capacity) = (used, capacity);
                 self.messages.clear();
+                self.notice(message);
+            }
+            Event::Restored {
+                turns,
+                used,
+                capacity,
+                message,
+            } => {
+                (self.used, self.capacity) = (used, capacity);
+                if self.state == State::Loading {
+                    self.state = State::Ready;
+                }
+                self.messages.clear();
+                for turn in &turns {
+                    self.messages.push(Message::new(Role::User, &turn.user));
+                    let mut reply = Message::new(Role::Assistant, &turn.reply);
+                    reply.thinking = turn
+                        .steps
+                        .iter()
+                        .map(|step| step.thinking.as_str())
+                        .chain([turn.thinking.as_str()])
+                        .filter(|thinking| !thinking.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    reply.tools = ToolView::from_turn(turn);
+                    reply.stats = Some(summary(turn));
+                    reply.sources = turn
+                        .grounding
+                        .sources
+                        .iter()
+                        .enumerate()
+                        .map(|(index, source)| {
+                            format!("[{}] {}  {}", index + 1, source.title, source.url)
+                        })
+                        .collect();
+                    self.messages.push(reply);
+                }
                 self.notice(message);
             }
         }
@@ -489,7 +545,7 @@ impl App {
             KeyCode::Enter if alt || shift || control => self.editor.insert('\n'),
             KeyCode::Enter => self.submit(),
             KeyCode::Char(character) if !control => self.editor.insert(character),
-            KeyCode::Tab => self.editor.insert(' '),
+            KeyCode::Tab => self.complete_tab(),
             KeyCode::Backspace => self.editor.backspace(),
             KeyCode::Delete => self.editor.delete(),
             KeyCode::Left => self.editor.left(),
@@ -541,7 +597,85 @@ impl App {
         }
     }
 
-    /// 去掉上一轮的回复，重新生成。
+    /// 清理失败或中断后尚未输出任何内容的占位回复，避免界面留下空白的“助手”气泡。
+    fn finish_failed_reply(&mut self) {
+        if let Some(index) = self
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::Assistant && message.streaming)
+        {
+            let empty = {
+                let message = &mut self.messages[index];
+                message.streaming = false;
+                message.text.is_empty() && message.thinking.is_empty() && message.tools.is_empty()
+            };
+            if empty {
+                self.messages.remove(index);
+            }
+        }
+    }
+
+    /// Tab 补全：单行以 `/` 开头时补全命令或 `/model `、`/ask ` 后的模型名，否则插入空格。
+    fn complete_tab(&mut self) {
+        let text = self.editor.text().to_string();
+        if text.contains('\n') || !text.starts_with('/') {
+            self.editor.insert(' ');
+            return;
+        }
+        for prefix in ["/model ", "/ask "] {
+            if let Some(rest) = text.strip_prefix(prefix) {
+                if rest.contains(char::is_whitespace) {
+                    return;
+                }
+                let lower = rest.to_lowercase();
+                let suffix = if prefix == "/ask " { " " } else { "" };
+                let matches: Vec<String> = self
+                    .models
+                    .iter()
+                    .filter(|model| model.name.to_lowercase().starts_with(&lower))
+                    .map(|model| format!("{prefix}{}{suffix}", model.name))
+                    .collect();
+                self.apply_completion(&matches);
+                return;
+            }
+        }
+        if !text.contains(char::is_whitespace) {
+            let matches: Vec<String> = COMMAND_NAMES
+                .iter()
+                .filter(|command| command.starts_with(&text))
+                .map(|command| (*command).to_string())
+                .collect();
+            self.apply_completion(&matches);
+        }
+    }
+
+    fn apply_completion(&mut self, matches: &[String]) {
+        if matches.is_empty() {
+            return;
+        }
+        if matches.len() == 1 {
+            self.editor.set_text(matches[0].clone());
+            return;
+        }
+        // 多候选时补全公共前缀。
+        let first = matches[0].as_str();
+        let mut common = first.len();
+        for item in &matches[1..] {
+            let shared = first
+                .char_indices()
+                .zip(item.char_indices())
+                .take_while(|((_, a), (_, b))| a == b)
+                .last()
+                .map(|((idx, ch), _)| idx + ch.len_utf8())
+                .unwrap_or(0);
+            common = common.min(shared);
+        }
+        if common > self.editor.text().len() {
+            self.editor.set_text(first[..common].to_string());
+        }
+    }
+
+    /// 去掉上一轮的回复（跳过 `/ask` 独立回答），重新生成。
     fn retry(&mut self) {
         if self.state != State::Ready {
             return;
@@ -549,7 +683,7 @@ impl App {
         let Some(index) = self
             .messages
             .iter()
-            .rposition(|message| message.role == Role::Assistant)
+            .rposition(|message| message.role == Role::Assistant && message.label.is_none())
         else {
             self.error("还没有可以重新生成的回复");
             return;
@@ -623,6 +757,12 @@ impl App {
             Slash::Save(file) => {
                 let _ = self.commands.send(Command::Save(file));
             }
+            Slash::Load(file) => {
+                if self.state == State::Ready {
+                    self.state = State::Loading;
+                    let _ = self.commands.send(Command::Load(audio_path(&file)));
+                }
+            }
             Slash::Speak(setting) => self.speak(setting),
             Slash::Listen(argument) => self.listen(&argument),
             Slash::Set(None) => self.notice(commands::settings(&self.options)),
@@ -684,6 +824,7 @@ impl App {
             });
             return;
         }
+        self.state = State::Loading;
         let _ = self.commands.send(Command::Tools(on));
     }
 
@@ -1135,34 +1276,13 @@ fn tool_lines(view: &ToolView, width: usize, lines: &mut Vec<Line<'static>>) {
 }
 
 pub fn summary(turn: &Turn) -> String {
-    let stats = &turn.stats;
-    let mut parts = vec![format!("{} 个 token", stats.generated_tokens)];
-    if turn.tool_calls() > 0 {
-        parts.push(format!(
-            "调用工具 {} 次（{:.1} s）",
-            turn.tool_calls(),
-            stats.tool_time.as_secs_f64()
-        ));
-    }
-    if let Some(rate) = stats.decode_rate() {
-        parts.push(format!("{rate:.1} tokens/s"));
-    }
-    parts.push(format!(
-        "首个 token {:.2} s",
-        stats.first_token.as_secs_f64()
-    ));
-    match turn.finish {
-        Finish::Done => {}
-        Finish::Length => parts.push("达到长度上限".into()),
-        Finish::Stopped => parts.push("已停止".into()),
-    }
-    parts.join(" · ")
+    turn.summary(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Stats;
+    use crate::{Finish, Stats};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyEvent;
@@ -1495,5 +1615,60 @@ mod tests {
         let asked = screen(&mut app, 60, 20);
         assert!(asked.contains("乙（/ask，不进入对话）"), "{asked}");
         assert!(asked.contains("乙的回答"), "{asked}");
+    }
+
+    #[test]
+    fn retry_skips_ask_replies_and_tab_completes_commands() {
+        let (mut app, inbox) = app();
+        app.handle_event(Event::Loaded {
+            description: "测试模型 · CPU".into(),
+            path: "model/甲.nncoss".into(),
+            used: 0,
+            capacity: 100,
+            models: Vec::new(),
+            tools: false,
+        });
+        // 正常问答一轮。
+        typed(&mut app, "第一问");
+        app.handle_key(key(KeyCode::Enter));
+        let _ = inbox.try_recv();
+        app.handle_event(Event::Done {
+            turn: Box::new(Turn {
+                user: "第一问".into(),
+                thinking: String::new(),
+                reply: "第一答".into(),
+                stats: Stats::default(),
+                finish: Finish::Done,
+                grounding: Default::default(),
+                steps: Vec::new(),
+            }),
+            used: 10,
+            capacity: 100,
+        });
+        // 插入一条 /ask 回复。
+        typed(&mut app, "/ask 乙 旁问");
+        app.handle_key(key(KeyCode::Enter));
+        let _ = inbox.try_recv();
+        app.handle_event(Event::Delta {
+            thinking: false,
+            text: "旁答".into(),
+            tokens: 1,
+        });
+        app.handle_event(Event::Asked(Ok(())));
+        // Ctrl+R 重试应当移除“第一答”，保留“旁答”。
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(matches!(inbox.try_recv(), Ok(Command::Retry { .. })));
+        assert!(app.messages.iter().any(|m| m.text == "旁答"));
+        assert!(!app.messages.iter().any(|m| m.text == "第一答"));
+        // 失败且尚无输出时自动清理空占位气泡。
+        let before_fail = app.messages.len();
+        app.handle_event(Event::Failed("超时".into()));
+        // 占位气泡被移除，新增 1 条错误消息，总数不变。
+        assert_eq!(app.messages.len(), before_fail);
+        assert_eq!(app.messages.last().unwrap().role, Role::Error);
+        // Tab 补全命令。
+        typed(&mut app, "/ret");
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.editor.text(), "/retry");
     }
 }

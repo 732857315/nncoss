@@ -1,5 +1,9 @@
 //! 内置的工具。
 
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use nncoss_knowledge::{Kind, KnowledgeBase};
 use serde_json::json;
 
 use super::{Context, Spec, Tool, ToolCall, calc, truncate};
@@ -231,5 +235,120 @@ impl Tool for Calculate {
     fn call(&self, call: &ToolCall, _context: &mut Context<'_>) -> Result<String, String> {
         let expression = call.required("expression")?;
         calc::evaluate(expression).map(|value| format!("{expression} = {value}"))
+    }
+}
+
+/// 查询当前 UTC 日期与时间（纯 Rust 标准库计算，零外部依赖）。
+pub struct CurrentTime;
+
+impl Tool for CurrentTime {
+    fn spec(&self) -> Spec {
+        Spec {
+            name: "current_time".into(),
+            description: "Return the current UTC date, time, weekday and Unix timestamp.".into(),
+            parameters: json!({"type": "object", "properties": {}, "required": []}),
+        }
+    }
+
+    fn call(&self, _call: &ToolCall, _context: &mut Context<'_>) -> Result<String, String> {
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_secs();
+        let days = (seconds / 86_400) as i64;
+        let rem = seconds % 86_400;
+        let hour = rem / 3600;
+        let minute = (rem % 3600) / 60;
+        let second = rem % 60;
+        let (year, month, day) = civil_from_days(days);
+        const WEEKDAYS: [&str; 7] = [
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+        ];
+        let weekday = WEEKDAYS[days.rem_euclid(7) as usize];
+        Ok(format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z ({weekday}, unix={seconds})"
+        ))
+    }
+}
+
+/// Howard Hinnant 公历转换：自 1970-01-01 起的天数 → `(年, 月, 日)`。
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = y + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// 检索本地知识库（`--knowledge <目录>`）。
+pub struct SearchKnowledge {
+    base: Arc<KnowledgeBase>,
+}
+
+impl SearchKnowledge {
+    pub fn new(base: Arc<KnowledgeBase>) -> Self {
+        Self { base }
+    }
+}
+
+impl Tool for SearchKnowledge {
+    fn spec(&self) -> Spec {
+        Spec {
+            name: "search_knowledge".into(),
+            description: "Search the local offline knowledge base (textbooks, algorithm wiki, and \
+                          verified notes) and return the most relevant passages."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keywords or question to search."},
+                    "limit": {"type": "integer", "description": "Maximum passages to return (1-8, default 4)."},
+                },
+                "required": ["query"],
+            }),
+        }
+    }
+
+    fn call(&self, call: &ToolCall, _context: &mut Context<'_>) -> Result<String, String> {
+        let query = call.required("query")?;
+        let limit = call
+            .arguments
+            .get("limit")
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| (n as usize).clamp(1, 8))
+            .unwrap_or(4);
+        let hits = self.base.search(query, limit);
+        if hits.is_empty() {
+            return Ok(format!("知识库中未找到与“{query}”相关的内容。"));
+        }
+        let formatted: Vec<String> = hits
+            .iter()
+            .enumerate()
+            .map(|(index, hit)| {
+                let kind = match hit.kind {
+                    Kind::Note => "笔记",
+                    Kind::Passage => "资料",
+                };
+                format!(
+                    "[{}]（{kind} · {}）\n{}",
+                    index + 1,
+                    hit.source,
+                    truncate(&hit.text, 600)
+                )
+            })
+            .collect();
+        Ok(formatted.join("\n\n"))
     }
 }

@@ -134,7 +134,7 @@ impl Comparison {
 fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let source = nncoss_nn::Source::open(std::path::Path::new(&options.model))?;
-    let model = Arc::new(nncoss_nn::llm::load_decoder(&source, None)?);
+    let model = Arc::new(nncoss_llm::load_decoder(&source, None)?);
     let load = started.elapsed().as_secs_f64();
     let mut gpu = Gpu::with_precision(options.preference, options.precision)?;
     if let Some(dot) = options.dot

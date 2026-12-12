@@ -4,24 +4,41 @@
 mod activation;
 mod attention;
 mod block;
+mod causal_conv;
 mod conv;
+mod deltanet;
 mod embedding;
 #[cfg(all(test, nncoss_gpu))]
 mod gpu_tests;
+mod hyper;
 mod linear;
 mod mlp;
+mod moe;
 mod norm;
+mod ple;
 mod position;
+mod qsa;
 
 pub use activation::{Activation, Snake, erf, gelu, silu, sin_squared};
 pub use attention::{Attention, AttentionNames, Mask, Rope, RopeTable};
 pub use block::{Block, BlockConfig, BlockNames};
+pub use causal_conv::{CausalConvState, CausalDepthwiseConv1d};
 pub use conv::{Conv1d, Conv2d, ConvTranspose1d, Padding};
+pub use deltanet::{DeltaNetConfig, DeltaNetState, GatedDeltaNet, HeadGrouping};
 pub use embedding::Embedding;
-pub use linear::Linear;
+pub use hyper::HyperConnection;
+pub use linear::{Linear, LinearPrecision};
 pub use mlp::Mlp;
-pub use norm::{LayerNorm, Norm, NormKind, RmsNorm};
+pub use moe::{
+    ExpertBank, ExpertCacheStats, InMemoryExperts, PagedExpertCache, PagedQuantExperts, SparseMoe,
+};
+pub use norm::{GroupedRmsNorm, LayerNorm, Norm, NormKind, RmsNorm, RmsNormGated};
+pub use ple::{
+    GgufNgramTable, InMemoryNgramTable, NgramPle, NgramTable, PleConfig, PleState,
+    WeightsNgramTable, build_layer_multipliers, find_nth_prime_after, splitmix64,
+};
 pub use position::sinusoids;
+pub use qsa::{PartialRope, QsaAttention, QsaCache, QsaConfig, QsaIndexer};
 
 /// 一次 im2col 或逐行运算的目标大小（f32 个数）：约 1 MB，留在 L2／L3 中。
 const TILE_VALUES: usize = 1 << 18;

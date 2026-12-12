@@ -21,10 +21,11 @@
 //!   是 16 的倍数。
 //! - head_dim 为 16 的倍数、2 的幂且不超过 256；上下文不超过 16 × 256 个位置。
 
-use nncoss_llm::export::{
-    ATTENTION_CHUNK, Q4Tensor, Tensor, TensorView, default_kv_precision, rope_table,
+use nncoss_core::dense::{
+    ATTENTION_CHUNK, Config, DenseModelView, Q4Tensor, Tensor, TensorView, default_kv_precision,
+    rope_table,
 };
-use nncoss_llm::{Config, KvPrecision, Model, RopeMode};
+use nncoss_core::{KvPrecision, RopeMode};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -39,7 +40,7 @@ use crate::{
     MATVEC_NORM_SWIGLU_DOT, MATVEC_NORM_SWIGLU32, MATVEC_NORM_SWIGLU32_DOT, MATVEC_NORM32,
     MATVEC_NORM32_DOT, MATVEC_QUANTIZE_ADD, MATVEC_QUANTIZE_ADD_DOT, MATVEC_QUANTIZE_ADD32,
     MATVEC_QUANTIZE_ADD32_DOT, MERGE_ROWS, NORM_ROWS, Pipeline, QK_ROPE_CACHE, QK_ROPE_CACHE_F32,
-    RMS_NORM, Recording, Result, SWIGLU_ROWS, bytes_of, floats,
+    RMS_NORM, Recording, Result, SWIGLU_ROWS, bytes_of,
 };
 use crate::{
     EMBED_Q4, GEMM_Q4, GEMM_Q4_ADD, GEMM_Q4_ADD_DOT, GEMM_Q4_DOT, GEMM_Q4_SWIGLU,
@@ -254,27 +255,13 @@ struct RowsMatrix {
 impl RowsMatrix {
     fn new(gpu: &Gpu, matrix: &RowMajor, block: usize) -> Result<Self> {
         let blocks = matrix.blocks(block);
-        let vectors = block / 16;
-        let groups = matrix.rows.div_ceil(64);
-        let mut codes = vec![128u8; groups * 64 * matrix.width];
-        let mut descales = vec![0.0f32; groups * blocks * 64];
-        for row in 0..matrix.rows {
-            let (group, slot) = (row / 64, row % 64);
-            for index in 0..blocks {
-                descales[(group * blocks + index) * 64 + slot] =
-                    matrix.descales[row * blocks + index];
-                for part in 0..vectors {
-                    let unit = ((group * blocks + index) * vectors + part) * 64 + slot;
-                    let source = row * matrix.width + index * block + part * 16;
-                    for (target, code) in codes[unit * 16..unit * 16 + 16]
-                        .iter_mut()
-                        .zip(&matrix.codes[source..source + 16])
-                    {
-                        *target = (*code as i16 + 128) as u8;
-                    }
-                }
-            }
-        }
+        let (codes, descales) = crate::nn::pack_q8_rows(
+            &matrix.codes,
+            &matrix.descales,
+            matrix.rows,
+            matrix.width,
+            block,
+        );
         Ok(Self {
             codes: gpu.upload(&codes)?,
             descales: gpu.upload(bytes_of(&descales))?,
@@ -296,8 +283,7 @@ struct PrefillWeights {
     down: RowsMatrix,
 }
 
-/// Q4 矩阵一个行块的行数（见内核 `q4` 模块）。
-const Q4_BLOCK_ROWS: usize = 64;
+use crate::nn::{Q4_BLOCK_ROWS, tile_bf16};
 /// Q4 prefill 的 GEMM 每组的行数。
 const Q4_GEMM_ROWS: usize = 16;
 /// Q4 每组的列数。
@@ -551,23 +537,8 @@ fn upload_table(gpu: &Gpu, view: TensorView<'_>, block: usize, name: &str) -> Re
         Tensor::F32(_) => Table::F32(upload_dense(gpu, &[view], name)?),
         Tensor::Int8(_) => Table::Int8(upload_int8(gpu, &[view], block, name)?),
         Tensor::Q4(_) => Table::Q4(upload_q4_rows(gpu, &[view], name)?),
+        Tensor::Gguf(_) => return Err(unsupported("GPU 稠密快路径暂不支持原生 GGUF 分块表")),
     })
-}
-
-/// bf16 表改排成分块布局（与内核 `tiled_bf16_word` 相同）：每 32 行一组，组内按 16 列一步，
-/// 每步 32 行 × 16 个 bf16 连续存放；行数补齐到 32 的倍数，补齐的行为零。
-fn tile_bf16(bits: &[u16], rows: usize, columns: usize) -> Vec<u16> {
-    let steps = columns / 16;
-    let mut tiled = vec![0u16; rows.div_ceil(32) * 32 * columns];
-    for row in 0..rows {
-        let (group, slot) = (row / 32, row % 32);
-        for step in 0..steps {
-            let target = ((group * steps + step) * 32 + slot) * 16;
-            let source = row * columns + step * 16;
-            tiled[target..target + 16].copy_from_slice(&bits[source..source + 16]);
-        }
-    }
-    tiled
 }
 
 /// 投影矩阵的类型，决定 KV Cache 的精度（INT8 与 Q4 模型 f16，f32 模型 f32）与所用的内核。
@@ -615,11 +586,12 @@ struct Layer {
 }
 
 struct Pipelines {
-    embed: Pipeline,
-    rms_norm: Pipeline,
-    bf16: Pipeline,
-    rope: Pipeline,
-    attention: Pipeline,
+    embed: Arc<Pipeline>,
+    rms_norm: Arc<Pipeline>,
+    /// 只有 LM Head 为 bf16 时才建立。
+    bf16: Option<Arc<Pipeline>>,
+    rope: Arc<Pipeline>,
+    attention: Arc<Pipeline>,
     /// INT8 投影矩阵或 INT8 的 LM Head 用到时建立。
     int8: Option<Int8Pipelines>,
     /// Q4 模型建立。
@@ -629,39 +601,39 @@ struct Pipelines {
 }
 
 struct Int8Pipelines {
-    norm: Pipeline,
-    norm_swiglu: Pipeline,
-    quantize_add: Pipeline,
-    merge_add: Pipeline,
-    loaded: Pipeline,
-    norm_rows: Pipeline,
-    swiglu_rows: Pipeline,
-    finish_rows: Pipeline,
-    gemm: Pipeline,
-    gemm_add: Pipeline,
+    norm: Arc<Pipeline>,
+    norm_swiglu: Arc<Pipeline>,
+    quantize_add: Arc<Pipeline>,
+    merge_add: Arc<Pipeline>,
+    loaded: Arc<Pipeline>,
+    norm_rows: Arc<Pipeline>,
+    swiglu_rows: Arc<Pipeline>,
+    finish_rows: Arc<Pipeline>,
+    gemm: Arc<Pipeline>,
+    gemm_add: Arc<Pipeline>,
 }
 
 struct Q4Pipelines {
-    norm: Pipeline,
-    norm_swiglu: Pipeline,
-    quantize_add: Pipeline,
-    merge_add: Pipeline,
-    loaded: Pipeline,
-    quantize_rows: Pipeline,
-    merge: Pipeline,
-    gemm: Pipeline,
-    gemm_add: Pipeline,
-    gemm_swiglu: Pipeline,
+    norm: Arc<Pipeline>,
+    norm_swiglu: Arc<Pipeline>,
+    quantize_add: Arc<Pipeline>,
+    merge_add: Arc<Pipeline>,
+    loaded: Arc<Pipeline>,
+    quantize_rows: Arc<Pipeline>,
+    merge: Arc<Pipeline>,
+    gemm: Arc<Pipeline>,
+    gemm_add: Arc<Pipeline>,
+    gemm_swiglu: Arc<Pipeline>,
 }
 
 struct DensePipelines {
-    matvec: Pipeline,
-    matvec_add: Pipeline,
-    matvec_swiglu: Pipeline,
-    gemm: Pipeline,
-    gemm_add: Pipeline,
-    gemm_swiglu: Pipeline,
-    merge: Pipeline,
+    matvec: Arc<Pipeline>,
+    matvec_add: Arc<Pipeline>,
+    matvec_swiglu: Arc<Pipeline>,
+    gemm: Arc<Pipeline>,
+    gemm_add: Arc<Pipeline>,
+    gemm_swiglu: Arc<Pipeline>,
+    merge: Arc<Pipeline>,
 }
 
 impl Pipelines {
@@ -697,7 +669,7 @@ pub struct GpuModel {
 
 impl GpuModel {
     /// 检查模型是否在支持范围内，并把权重上传到显存。
-    pub fn new(gpu: &Gpu, model: &Model) -> Result<Self> {
+    pub fn new(gpu: &Gpu, model: &impl DenseModelView) -> Result<Self> {
         let config = model.config().clone();
         let kind = check(&config)?;
         let block = match kind {
@@ -773,7 +745,7 @@ impl GpuModel {
             // 每个内核：块长 64、块长 32，各有不用与用整数点积指令的两个版本。
             let pick = |plain: [Kernel; 2], dot: [Kernel; 2]| {
                 let kernels = if gpu.integer_dot() { dot } else { plain };
-                gpu.pipeline(kernels[usize::from(block != 64)])
+                gpu.cached_pipeline(kernels[usize::from(block != 64)])
             };
             Some(Int8Pipelines {
                 norm: pick(
@@ -796,9 +768,9 @@ impl GpuModel {
                     [MATVEC_LOADED, MATVEC_LOADED32],
                     [MATVEC_LOADED_DOT, MATVEC_LOADED32_DOT],
                 )?,
-                norm_rows: gpu.pipeline(NORM_ROWS)?,
-                swiglu_rows: gpu.pipeline(SWIGLU_ROWS)?,
-                finish_rows: gpu.pipeline(FINISH_ROWS)?,
+                norm_rows: gpu.cached_pipeline(NORM_ROWS)?,
+                swiglu_rows: gpu.cached_pipeline(SWIGLU_ROWS)?,
+                finish_rows: gpu.cached_pipeline(FINISH_ROWS)?,
                 gemm: pick([GEMM64, GEMM32], [GEMM64_DOT, GEMM32_DOT])?,
                 gemm_add: pick([GEMM64_ADD, GEMM32_ADD], [GEMM64_ADD_DOT, GEMM32_ADD_DOT])?,
             })
@@ -808,7 +780,7 @@ impl GpuModel {
         let q4 = if kind == Kind::Q4 {
             // 每个内核有不用与用整数点积指令的两个版本。
             let pick = |plain: Kernel, dot: Kernel| {
-                gpu.pipeline(if gpu.integer_dot() { dot } else { plain })
+                gpu.cached_pipeline(if gpu.integer_dot() { dot } else { plain })
             };
             Some(Q4Pipelines {
                 norm: pick(MATVEC_Q4_NORM, MATVEC_Q4_NORM_DOT)?,
@@ -816,8 +788,8 @@ impl GpuModel {
                 quantize_add: pick(MATVEC_Q4_QUANTIZE_ADD, MATVEC_Q4_QUANTIZE_ADD_DOT)?,
                 merge_add: pick(MATVEC_Q4_MERGE_ADD, MATVEC_Q4_MERGE_ADD_DOT)?,
                 loaded: pick(MATVEC_Q4_LOADED, MATVEC_Q4_LOADED_DOT)?,
-                quantize_rows: gpu.pipeline(QUANTIZE_ROWS_Q4)?,
-                merge: gpu.pipeline(MERGE_ROWS)?,
+                quantize_rows: gpu.cached_pipeline(QUANTIZE_ROWS_Q4)?,
+                merge: gpu.cached_pipeline(MERGE_ROWS)?,
                 gemm: pick(GEMM_Q4, GEMM_Q4_DOT)?,
                 gemm_add: pick(GEMM_Q4_ADD, GEMM_Q4_ADD_DOT)?,
                 gemm_swiglu: pick(GEMM_Q4_SWIGLU, GEMM_Q4_SWIGLU_DOT)?,
@@ -827,33 +799,38 @@ impl GpuModel {
         };
         let dense = if kind == Kind::Dense || matches!(head_table, Table::F32(_)) {
             Some(DensePipelines {
-                matvec: gpu.pipeline(DENSE_MATVEC)?,
-                matvec_add: gpu.pipeline(DENSE_MATVEC_ADD)?,
-                matvec_swiglu: gpu.pipeline(DENSE_MATVEC_SWIGLU)?,
-                gemm: gpu.pipeline(DENSE_GEMM)?,
-                gemm_add: gpu.pipeline(DENSE_GEMM_ADD)?,
-                gemm_swiglu: gpu.pipeline(DENSE_GEMM_SWIGLU)?,
-                merge: gpu.pipeline(MERGE_ROWS)?,
+                matvec: gpu.cached_pipeline(DENSE_MATVEC)?,
+                matvec_add: gpu.cached_pipeline(DENSE_MATVEC_ADD)?,
+                matvec_swiglu: gpu.cached_pipeline(DENSE_MATVEC_SWIGLU)?,
+                gemm: gpu.cached_pipeline(DENSE_GEMM)?,
+                gemm_add: gpu.cached_pipeline(DENSE_GEMM_ADD)?,
+                gemm_swiglu: gpu.cached_pipeline(DENSE_GEMM_SWIGLU)?,
+                merge: gpu.cached_pipeline(MERGE_ROWS)?,
             })
         } else {
             None
         };
         let f32_cache = kind == Kind::Dense;
+        let bf16 = if matches!(head_table, Table::Bf16(_)) {
+            Some(gpu.cached_pipeline(BF16_MATVEC)?)
+        } else {
+            None
+        };
         let pipelines = Pipelines {
-            embed: gpu.pipeline(match embedding {
+            embed: gpu.cached_pipeline(match embedding {
                 Table::Bf16(_) => EMBED_BF16,
                 Table::F32(_) => EMBED_F32,
                 Table::Int8(_) => EMBED_Q8,
                 Table::Q4(_) => EMBED_Q4,
             })?,
-            rms_norm: gpu.pipeline(RMS_NORM)?,
-            bf16: gpu.pipeline(BF16_MATVEC)?,
-            rope: gpu.pipeline(if f32_cache {
+            rms_norm: gpu.cached_pipeline(RMS_NORM)?,
+            bf16,
+            rope: gpu.cached_pipeline(if f32_cache {
                 QK_ROPE_CACHE_F32
             } else {
                 QK_ROPE_CACHE
             })?,
-            attention: gpu.pipeline(if f32_cache { ATTENTION_F32 } else { ATTENTION })?,
+            attention: gpu.cached_pipeline(if f32_cache { ATTENTION_F32 } else { ATTENTION })?,
             int8,
             q4,
             dense,
@@ -1100,13 +1077,15 @@ impl GpuSession {
                 config.max_context
             )));
         }
+        let vocab = config.vocab_size;
+        let hidden_size = config.hidden_size;
         let scratch = Scratch::new(&model, max_context)?;
         let recording = scratch.record(&model, &|_| true, DEFAULT_IO)?;
         Ok(Self {
             model,
             capacity: max_context,
             position: 0,
-            logits: Vec::new(),
+            logits: vec![0.0; vocab],
             has_logits: false,
             seconds: 0.0,
             recording,
@@ -1116,7 +1095,7 @@ impl GpuSession {
             finishers: HashMap::new(),
             compute_logits: true,
             capture_hidden: false,
-            hidden: Vec::new(),
+            hidden: vec![0.0; hidden_size],
             has_hidden: false,
         })
     }
@@ -1152,20 +1131,15 @@ impl GpuSession {
         Ok(&self.variants[&io])
     }
 
-    /// 读回这一步的结果（logits 与隐藏状态）。
+    /// 读回这一步的结果（logits 与隐藏状态），直接写入预分配缓冲区，无中间分配与二次复制。
     fn collect(&mut self, io: Io) {
-        let config = &self.model.config;
         self.has_logits = io.logits;
         if io.logits {
-            let mut bytes = vec![0; config.vocab_size * 4];
-            self.scratch.logits_host.read(0, &mut bytes);
-            self.logits = floats(&bytes);
+            self.scratch.logits_host.read_f32(0, &mut self.logits);
         }
         self.has_hidden = io.hidden;
         if io.hidden {
-            let mut bytes = vec![0; config.hidden_size * 4];
-            self.scratch.hidden_host.read(0, &mut bytes);
-            self.hidden = floats(&bytes);
+            self.scratch.hidden_host.read_f32(0, &mut self.hidden);
         }
     }
 
@@ -1235,9 +1209,7 @@ impl GpuSession {
                 self.finishers.insert(io, recording);
             }
             self.model.gpu.run(&self.finishers[&io])?;
-            let mut bytes = vec![0; self.model.config.hidden_size * 4];
-            self.scratch.hidden_host.read(0, &mut bytes);
-            self.hidden = floats(&bytes);
+            self.scratch.hidden_host.read_f32(0, &mut self.hidden);
             self.has_hidden = true;
         }
         Ok(&self.hidden)
@@ -2064,7 +2036,7 @@ impl Scratch {
                     norm(&mut dispatch, Stage::Head, &model.final_norm)?;
                     dispatch(
                         Stage::Head,
-                        &pipelines.bf16,
+                        pipelines.bf16.as_ref().expect("bf16 LM Head 已建立管线"),
                         &[table, &self.normalized, &self.logits, p(indices.head)],
                         groups(config.vocab_size, 32),
                     )?;
@@ -2172,7 +2144,7 @@ impl Prefill {
         })
     }
 
-    /// `tokens` 个位置一批的命令（第一次用到时录制）。
+    /// `tokens` 个位置一批的命令（第一次用到时录制；非常规尾批缓存上限 8 个，避免显存无限增长）。
     fn recording(
         &mut self,
         model: &GpuModel,
@@ -2182,6 +2154,9 @@ impl Prefill {
     ) -> Result<&Recording> {
         let key = (tokens, embedded);
         if !self.batches.contains_key(&key) {
+            if self.batches.len() >= 8 {
+                self.batches.retain(|&(size, _), _| size == PREFILL_BATCH);
+            }
             let batch = self.record(model, scratch, tokens, &|_| true, embedded)?;
             self.batches.insert(key, batch);
         }

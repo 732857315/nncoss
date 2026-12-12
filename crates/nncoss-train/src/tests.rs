@@ -443,3 +443,155 @@ fn micro_batches_respect_the_row_budget_and_sampling_covers_every_example() {
     assert_eq!(sampler.take(3).len(), 3);
     assert_eq!(sampler.epoch, 1);
 }
+
+#[test]
+fn checkpoint_save_and_resume_matches_uninterrupted_training() {
+    let model = SPEC.model(SyntheticWeights::F32);
+    let base_params = Params::from_model(&model);
+    let examples: Vec<Example> = (0..6)
+        .map(|index| {
+            let tokens: Vec<u32> = (0..12)
+                .map(|position| ((position * 3 + index) % 11) as u32 + 1)
+                .collect();
+            Example {
+                weights: vec![1.0; tokens.len()],
+                tokens,
+            }
+        })
+        .collect();
+    let root = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tmp/test-train-ckpt"
+    ));
+
+    for (tag, method) in [
+        ("full", Method::Full),
+        (
+            "lora",
+            Method::Lora {
+                rank: 3,
+                alpha: 6.0,
+                targets: [true, false, true, false, true, false, false],
+            },
+        ),
+    ] {
+        let options = TrainOptions {
+            method,
+            batch: 2,
+            rows: 32,
+            learning_rate: 5e-3,
+            warmup: 2,
+            steps: 6,
+            ..TrainOptions::default()
+        };
+        // 连续训练 6 步。
+        let mut continuous = Trainer::new(base_params.clone(), options, 32);
+        let mut continuous_sampler = Sampler::new(examples.len(), options.seed);
+        for _ in 0..6 {
+            let chosen: Vec<&Example> = continuous_sampler
+                .take(options.batch)
+                .into_iter()
+                .map(|i| &examples[i])
+                .collect();
+            continuous.train_step(&chosen);
+        }
+
+        // 先训 3 步 → 保存断点 → 新建 Trainer 恢复 → 再训 3 步。
+        let dir = root.join(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut first_half = Trainer::new(base_params.clone(), options, 32);
+        let mut first_sampler = Sampler::new(examples.len(), options.seed);
+        for _ in 0..3 {
+            let chosen: Vec<&Example> = first_sampler
+                .take(options.batch)
+                .into_iter()
+                .map(|i| &examples[i])
+                .collect();
+            first_half.train_step(&chosen);
+        }
+        let extra = serde_json::json!({"note": tag});
+        first_half
+            .save_checkpoint(&dir, &first_sampler, &extra)
+            .unwrap();
+
+        let mut resumed = Trainer::new(base_params.clone(), options, 32);
+        let (mut resumed_sampler, restored_extra) = resumed.load_checkpoint(&dir).unwrap();
+        assert_eq!(restored_extra["note"], tag);
+        assert_eq!(resumed.steps_done(), 3);
+        for _ in 3..6 {
+            let chosen: Vec<&Example> = resumed_sampler
+                .take(options.batch)
+                .into_iter()
+                .map(|i| &examples[i])
+                .collect();
+            resumed.train_step(&chosen);
+        }
+
+        assert_eq!(resumed.merged(), continuous.merged());
+        assert_eq!(resumed.evaluate(&examples), continuous.evaluate(&examples));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn val_split_is_deterministic_and_disjoint() {
+    let examples: Vec<Example> = (0..10)
+        .map(|i| Example {
+            tokens: vec![i as u32, (i + 1) as u32],
+            weights: vec![1.0, 1.0],
+        })
+        .collect();
+    let (t1, v1) = data::split(examples.clone(), 0.2, 42).unwrap();
+    let (t2, v2) = data::split(examples, 0.2, 42).unwrap();
+    assert_eq!(t1, t2);
+    assert_eq!(v1, v2);
+    assert_eq!(t1.len(), 8);
+    assert_eq!(v1.len(), 2);
+    for item in &v1 {
+        assert!(!t1.contains(item));
+    }
+    assert!(data::split(t1, 0.0, 42).is_err());
+}
+
+#[test]
+fn llama3_chat_template_trains_only_assistant_replies() {
+    let mut alphabet: Vec<char> = ByteLevel::alphabet().into_iter().collect();
+    alphabet.sort_unstable();
+    let vocab: Vocab = alphabet
+        .iter()
+        .enumerate()
+        .map(|(index, character)| (character.to_string(), index as u32))
+        .collect();
+    let model = BPE::builder()
+        .vocab_and_merges(vocab, Vec::new())
+        .build()
+        .unwrap();
+    let mut tokenizer = Tokenizer::new(model);
+    tokenizer.with_pre_tokenizer(Some(ByteLevel::new(false, false, false)));
+    tokenizer.with_decoder(Some(ByteLevelDecoder::default()));
+    let specials: Vec<AddedToken> = [
+        "<|begin_of_text|>",
+        "<|start_header_id|>",
+        "<|end_header_id|>",
+        "<|eot_id|>",
+    ]
+    .iter()
+    .map(|token| AddedToken::from(*token, true))
+    .collect();
+    tokenizer.add_special_tokens(&specials);
+
+    let line = r#"{"prompt": "hi", "response": "hello"}"#;
+    let examples = data::chat_examples(line, &tokenizer, 256).unwrap();
+    assert_eq!(examples.len(), 1);
+    let trained_ids: Vec<u32> = examples[0]
+        .tokens
+        .iter()
+        .zip(&examples[0].weights)
+        .filter(|(_, w)| **w != 0.0)
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(
+        tokenizer.decode(&trained_ids, false).unwrap(),
+        "hello<|eot_id|>"
+    );
+}

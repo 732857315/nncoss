@@ -2,10 +2,10 @@
 //!
 //! 每种模型在自己的 crate 里实现 [`Task`]（nncoss_nn::task），这里只有一张注册表：模型包
 //! 清单中的种类（kind）→ 加载函数。加载后的模型都用同一个请求接口调用（请求是 JSON 加可选的
-//! 输入字节，结果是 JSON 加可选的输出字节），并经 [`abi`] 的 C ABI 开放：编译成原生动态库
-//! 供任意语言调用，编译成 `wasm32-unknown-unknown` 的模块供 WASM 宿主调用（模型包的字节由
-//! 宿主按位置提供，见 [`abi`]）。新的模型 crate 实现 [`Task`] 并在 [`MODELS`] 中加一行，
-//! 就在所有目标上可用。
+//! 输入字节，结果是 JSON 加可选的输出字节，支持流式回调），并经 [`abi`] 的 C ABI 开放：编译成
+//! 原生动态库与静态库供任意语言调用，编译成 `wasm32-unknown-unknown` 的模块供 WASM 宿主调用
+//! （模型包的字节由宿主按位置提供，见 [`abi`]）。新的模型 crate 实现 [`Task`] 并在 [`MODELS`] 中
+//! 加一行，就在所有目标上可用。
 
 pub mod abi;
 
@@ -21,14 +21,10 @@ pub type Loader = fn(&Source, &Options) -> Result<Box<dyn Task>, String>;
 
 /// 已注册的模型种类与加载函数。
 pub const MODELS: &[(&str, Loader)] = &[
-    (nncoss_nn::llm::KIND, load_llm),
+    (nncoss_llm::KIND, nncoss_llm::load_task),
     (nncoss_asr::KIND, nncoss_asr::load_task),
     (nncoss_tts::KIND, nncoss_tts::load_task),
 ];
-
-fn load_llm(source: &Source, options: &Options) -> Result<Box<dyn Task>, String> {
-    Ok(Box::new(nncoss_nn::llm::TextModel::load(source, options)?))
-}
 
 /// 已注册的种类。
 pub fn kinds() -> Vec<&'static str> {

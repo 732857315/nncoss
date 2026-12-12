@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nncoss_llm::WritePrecision;
+use nncoss_core::{Gguf, WritePrecision};
 
 use crate::config::Value;
 use crate::package::{self, Package, Recorder};
@@ -23,6 +23,7 @@ enum Inner {
         recorder: Option<Arc<Recorder>>,
     },
     Package(Arc<Package>),
+    Gguf(Arc<Gguf>),
 }
 
 /// 模型中的文件名：相对路径，用 `/` 分隔，不含 `.`、`..` 与空的部分。
@@ -41,15 +42,23 @@ pub fn check_name(name: &str) -> Result<(), String> {
 }
 
 impl Source {
-    /// 目录按 Hugging Face 的模型目录读，文件按 nncoss 模型包读。
+    /// 目录按 Hugging Face 模型目录（或仅含 `.gguf` 的分片目录）读，文件自动识别 `.gguf` 与 `.nncoss` 模型包。
     pub fn open(path: &Path) -> Result<Self, String> {
         let inner = if path.is_dir() {
-            Inner::Directory {
-                root: path.to_path_buf(),
-                recorder: None,
+            if !path.join("config.json").is_file() && dir_has_gguf(path) {
+                Inner::Gguf(Arc::new(Gguf::open(path)?))
+            } else {
+                Inner::Directory {
+                    root: path.to_path_buf(),
+                    recorder: None,
+                }
             }
         } else if path.is_file() {
-            Inner::Package(Arc::new(Package::open(path)?))
+            if is_gguf_file(path) {
+                Inner::Gguf(Arc::new(Gguf::open(path)?))
+            } else {
+                Inner::Package(Arc::new(Package::open(path)?))
+            }
         } else {
             return Err(format!("找不到模型 {}", path.display()));
         };
@@ -58,16 +67,36 @@ impl Source {
         })
     }
 
-    /// 存放在 `storage` 中的模型包：WASM 中由宿主按位置提供字节，原生平台上也可以是内存中的包。
+    /// 存放在 `storage` 中的模型包或 GGUF：自动按魔数识别，WASM 与原生内存共用。
     pub fn from_storage(storage: Arc<dyn Storage>) -> Result<Self, String> {
+        let mut magic = [0u8; 4];
+        let inner = if storage.len() >= 4
+            && storage.read_at(0, &mut magic).is_ok()
+            && Gguf::is_magic(&magic)
+        {
+            Inner::Gguf(Arc::new(Gguf::from_storage(storage)?))
+        } else {
+            Inner::Package(Arc::new(Package::from_storage(storage)?))
+        };
         Ok(Self {
-            inner: Arc::new(Inner::Package(Arc::new(Package::from_storage(storage)?))),
+            inner: Arc::new(inner),
         })
     }
 
-    /// 模型的种类：模型包清单中的 kind；Hugging Face 目录没有记录，为 None。
+    /// 直接以已打开的 [`Gguf`]（单文件或多分片）构造模型来源。
+    pub fn from_gguf(gguf: Arc<Gguf>) -> Self {
+        Self {
+            inner: Arc::new(Inner::Gguf(gguf)),
+        }
+    }
+
+    /// 模型的种类：模型包清单中的 kind；GGUF 恒为 `"llm"`；Hugging Face 目录为 None。
     pub fn kind(&self) -> Option<&str> {
-        self.package().map(Package::kind)
+        match &*self.inner {
+            Inner::Package(package) => Some(package.kind()),
+            Inner::Gguf(_) => Some("llm"),
+            Inner::Directory { .. } => None,
+        }
     }
 
     pub(crate) fn recording(root: &Path, recorder: Arc<Recorder>) -> Self {
@@ -83,6 +112,7 @@ impl Source {
         match &*self.inner {
             Inner::Directory { root, .. } => root,
             Inner::Package(package) => package.path(),
+            Inner::Gguf(gguf) => gguf.path(),
         }
     }
 
@@ -90,17 +120,29 @@ impl Source {
     pub fn package(&self) -> Option<&Package> {
         match &*self.inner {
             Inner::Package(package) => Some(package),
-            Inner::Directory { .. } => None,
+            Inner::Directory { .. } | Inner::Gguf(_) => None,
+        }
+    }
+
+    /// 是 GGUF 来源时返回它。
+    pub fn gguf(&self) -> Option<&Arc<Gguf>> {
+        match &*self.inner {
+            Inner::Gguf(gguf) => Some(gguf),
+            Inner::Directory { .. } | Inner::Package(_) => None,
         }
     }
 
     /// 模型包的种类不是 `kind` 时报错（目录不检查）。
     pub fn expect_kind(&self, kind: &str) -> Result<(), String> {
-        match self.package() {
-            Some(package) if package.kind() != kind => Err(format!(
+        match &*self.inner {
+            Inner::Package(package) if package.kind() != kind => Err(format!(
                 "{} 是 {} 的模型包，不是 {kind}",
                 package.path().display(),
                 package.kind()
+            )),
+            Inner::Gguf(gguf) if kind != "llm" => Err(format!(
+                "{} 是 GGUF 语言模型，不是 {kind}",
+                gguf.path().display(),
             )),
             _ => Ok(()),
         }
@@ -118,6 +160,7 @@ impl Source {
             && match &*self.inner {
                 Inner::Directory { root, .. } => root.join(name).is_file(),
                 Inner::Package(package) => package.contains(name),
+                Inner::Gguf(_) => false,
             }
     }
 
@@ -134,6 +177,10 @@ impl Source {
                 Ok(bytes)
             }
             Inner::Package(package) => package.read(name),
+            Inner::Gguf(gguf) => Err(format!(
+                "GGUF {} 中没有伴随文件 {name}",
+                gguf.path().display()
+            )),
         }
     }
 
@@ -173,8 +220,42 @@ impl Source {
                 Ok(weights.with_link(name, link))
             }
             Inner::Package(package) => package.weights(name),
+            Inner::Gguf(gguf) => Err(format!(
+                "GGUF {} 请使用 Source::gguf() 读取张量，而非 safetensors {name}",
+                gguf.path().display()
+            )),
         }
     }
+}
+
+fn is_gguf_file(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+    {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    std::io::Read::read_exact(&mut file, &mut magic).is_ok() && Gguf::is_magic(&magic)
+}
+
+fn dir_has_gguf(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                let path = entry.path();
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// 本地模型的默认目录（相对当前目录）。

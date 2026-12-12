@@ -8,7 +8,7 @@ import nncoss_package
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "crates" / "nncoss-llm" / "tests" / "fixtures" / "tiny_v1.nncossllm"
 TOKENIZER = b'{"version":"1.0","model":{"type":"WordLevel","vocab":{"a":0},"unk_token":"a"}}'
-# `nncoss pack tiny_v1.nncossllm --tokenizer <TOKENIZER>` 写出的文件（Rust 的 nncoss_nn::llm::assemble）。
+# `nncoss pack tiny_v1.nncossllm --tokenizer <TOKENIZER>` 写出的文件（Rust 的 nncoss_llm::assemble）。
 RUST_SHA256 = "2f9648eea12fe83ea38d0106a324f658b9e15d793a676853e6cfb7f22d31bd7d"
 
 

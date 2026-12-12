@@ -1,10 +1,12 @@
 //! 语音合成作为通用的 [`Task`]（见 nncoss_nn::task）：输入文本与说话人，输出 WAV（或 f32 采样）。
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
-use nncoss_nn::task::{Options as LoadOptions, Output, Request, Task, describe_fields};
+use nncoss_nn::task::{
+    Options as LoadOptions, Output, Request, StreamChunk, Task, describe_fields,
+};
 use nncoss_nn::{Device, Source, package::precision_name};
 
 use crate::{DEFAULT_SPEAKER, KIND, Sampling, TtsModel, Voice, wav_bytes};
@@ -31,35 +33,29 @@ const FIELDS: [(&str, &str); 11] = [
 
 /// 加载 TTS 模型，作为 [`Task`]。
 pub fn load_task(source: &Source, options: &LoadOptions) -> Result<Box<dyn Task>, String> {
-    let device = Device::open(options.device)?;
+    let device = Device::open_with(&options.device_options())?;
     Ok(Box::new(
         TtsModel::from_source(source, options.precision)?.on_device(device),
     ))
 }
 
-impl Task for TtsModel {
-    fn kind(&self) -> &str {
-        KIND
+fn encode_samples(samples: &[f32], sample_rate: u32, float: bool) -> Vec<u8> {
+    if float {
+        samples
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    } else {
+        wav_bytes(samples, sample_rate)
     }
+}
 
-    fn info(&self) -> Value {
-        json!({
-            "kind": KIND,
-            "device": self.device().name(),
-            "gpu_unsupported": self.gpu_unsupported(),
-            "precision": precision_name(self.precision()),
-            "sample_rate": self.sample_rate(),
-            "speakers": self.speakers(),
-            "languages": self.languages(),
-            "request": describe_fields(&FIELDS),
-            "input": "不用",
-            "output": {"bytes": "WAV 或 f32 采样（见 format）", "sample_rate": "采样率",
-                       "frames": "帧数", "seconds": "音频时长", "truncated": "是否达到帧数上限",
-                       "codes": "每句的码（codes 为 true 时）"},
-        })
-    }
-
-    fn run(&self, request: &Value, _input: &[u8]) -> Result<Output, String> {
+impl TtsModel {
+    fn execute(
+        &self,
+        request: &Value,
+        mut on_chunk: Option<&mut dyn FnMut(&StreamChunk) -> bool>,
+    ) -> Result<Output, String> {
         let names = FIELDS.map(|(name, _)| name);
         let request = Request::new(request, &names)?;
         let text = request.string("text")?.ok_or("缺少 text")?;
@@ -92,26 +88,34 @@ impl Task for TtsModel {
             "f32" => true,
             other => return Err(format!("format 只能是 wav 或 f32，不是 {other}")),
         };
+        let include_codes = request.bool("codes")?.unwrap_or(false);
         let mut codes = Vec::new();
-        let speech = self.synthesize_sentences(
-            text,
-            &voice,
-            &sampling,
-            &AtomicBool::new(false),
-            |spoken| {
+        let stop = AtomicBool::new(false);
+        let speech = self.synthesize_sentences(text, &voice, &sampling, &stop, |spoken| {
+            if include_codes {
                 codes.push(spoken.speech.codes.clone());
-                true
-            },
-        )?;
-        let bytes = if float {
-            speech
-                .samples
-                .iter()
-                .flat_map(|value| value.to_le_bytes())
-                .collect()
-        } else {
-            wav_bytes(&speech.samples, speech.sample_rate)
-        };
+            }
+            if let Some(callback) = on_chunk.as_mut() {
+                let chunk = StreamChunk {
+                    json: json!({
+                        "index": spoken.index,
+                        "count": spoken.count,
+                        "text": spoken.text,
+                        "sample_rate": spoken.speech.sample_rate,
+                        "frames": spoken.speech.frames,
+                        "seconds": spoken.speech.duration().as_secs_f64(),
+                        "truncated": spoken.speech.truncated,
+                    }),
+                    bytes: encode_samples(&spoken.speech.samples, spoken.speech.sample_rate, float),
+                };
+                if !callback(&chunk) {
+                    stop.store(true, Ordering::Relaxed);
+                    return false;
+                }
+            }
+            true
+        })?;
+        let bytes = encode_samples(&speech.samples, speech.sample_rate, float);
         let mut json = json!({
             "sample_rate": speech.sample_rate,
             "frames": speech.frames,
@@ -120,9 +124,46 @@ impl Task for TtsModel {
             "generate_seconds": speech.generate_time.as_secs_f64(),
             "decode_seconds": speech.decode_time.as_secs_f64(),
         });
-        if request.bool("codes")?.unwrap_or(false) {
+        if include_codes {
             json["codes"] = json!(codes);
         }
         Ok(Output { json, bytes })
+    }
+}
+
+impl Task for TtsModel {
+    fn kind(&self) -> &str {
+        KIND
+    }
+
+    fn info(&self) -> Value {
+        json!({
+            "kind": KIND,
+            "device": self.device().name(),
+            "bit_exact": self.device().bit_exact(),
+            "gpu_unsupported": self.gpu_unsupported(),
+            "precision": precision_name(self.precision()),
+            "sample_rate": self.sample_rate(),
+            "speakers": self.speakers(),
+            "languages": self.languages(),
+            "request": describe_fields(&FIELDS),
+            "input": "不用",
+            "output": {"bytes": "WAV 或 f32 采样（见 format）", "sample_rate": "采样率",
+                       "frames": "帧数", "seconds": "音频时长", "truncated": "是否达到帧数上限",
+                       "codes": "每句的码（codes 为 true 时）"},
+        })
+    }
+
+    fn run(&self, request: &Value, _input: &[u8]) -> Result<Output, String> {
+        self.execute(request, None)
+    }
+
+    fn run_stream(
+        &self,
+        request: &Value,
+        _input: &[u8],
+        on_chunk: &mut dyn FnMut(&StreamChunk) -> bool,
+    ) -> Result<Output, String> {
+        self.execute(request, Some(on_chunk))
     }
 }

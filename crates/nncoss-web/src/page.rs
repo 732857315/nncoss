@@ -8,7 +8,7 @@
 //! - 工具调用是可以展开的一块（生成中展开，历史中收起），在它之前模型说的话照样排版；
 //! - 有语音模型时每个回答下面有一个 `<audio>`，按下播放才合成（见 [`crate::speech`]）。
 
-use nncoss_chat::{Finish, ToolUse, Turn};
+use nncoss_chat::{ToolUse, Turn};
 
 use crate::ModelChoice;
 use crate::markdown::{escape_html, render};
@@ -73,7 +73,10 @@ table { border-collapse: collapse; }
 th, td { border: 1px solid var(--line); padding: 0.3rem 0.6rem; }
 blockquote { margin: 0; padding-left: 0.75rem; border-left: 3px solid var(--line); opacity: 0.85; }
 .composer { order: 2; border-top: 1px solid var(--line);
-  padding: 0.75rem max(1rem, (100% - 48rem) / 2); display: flex; gap: 0.5rem; align-items: center; }
+  padding: 0.75rem max(1rem, (100% - 48rem) / 2); display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+.action-link { padding: 0.55rem 0.9rem; font: inherit; border-radius: 0.6rem; text-decoration: none;
+  border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); background: var(--soft); color: inherit; }
+.action-link:hover { filter: brightness(1.1); }
 .send { flex: 1; display: flex; gap: 0.5rem; align-items: center; }
 .send input[type=text] { flex: 1; min-width: 0; padding: 0.6rem 0.8rem; font: inherit;
   border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); border-radius: 0.6rem;
@@ -155,12 +158,19 @@ pub fn composer(
     tools: bool,
     streaming: bool,
     voice: bool,
+    has_turns: bool,
 ) -> String {
     let checked = if thinking { " checked" } else { "" };
     let searching = if search { " checked" } else { "" };
     let tooling = if tools { " checked" } else { "" };
     let stop = if streaming {
         "<form class=\"stop\" method=\"post\" action=\"/stop\"><button type=\"submit\">停止</button></form>"
+    } else {
+        ""
+    };
+    let history_actions = if has_turns && !streaming {
+        "<form method=\"post\" action=\"/retry\"><button type=\"submit\" title=\"重新生成上一轮回复\">重试</button></form>\
+         <a class=\"action-link\" href=\"/export\" download=\"nncoss-chat.md\" title=\"导出为 Markdown\">导出</a>"
     } else {
         ""
     };
@@ -183,9 +193,9 @@ pub fn composer(
          maxlength=\"4096\" placeholder=\"{placeholder}\" aria-label=\"输入消息\">{upload}\
          <label class=\"think\"><input type=\"checkbox\" name=\"think\"{checked}>思考</label>\
          <label class=\"think\"><input type=\"checkbox\" name=\"search\"{searching}>联网</label>\
-         <label class=\"think\" title=\"模型可以调用其他模型、联网搜索、打开网页与计算\">\
+         <label class=\"think\" title=\"模型可以调用其他模型、联网搜索、打开网页、计算与查询时间\">\
          <input type=\"checkbox\" name=\"tools\"{tooling}>工具</label>\
-         <button type=\"submit\">发送</button></form>{stop}\
+         <button type=\"submit\">发送</button></form>{stop}{history_actions}\
          <form class=\"reset\" method=\"post\" action=\"/reset\"><button type=\"submit\">清空</button></form>\
          </footer>\n"
     )
@@ -211,28 +221,7 @@ pub fn user(text: &str) -> String {
 
 /// 一轮的统计，例如“48 个 token · 52.3 tokens/s · 首个 token 0.11 s”。
 pub fn summary(turn: &Turn) -> String {
-    let stats = &turn.stats;
-    let mut parts = vec![format!("{} 个 token", stats.generated_tokens)];
-    if turn.tool_calls() > 0 {
-        parts.push(format!(
-            "调用工具 {} 次（{:.1} s）",
-            turn.tool_calls(),
-            stats.tool_time.as_secs_f64()
-        ));
-    }
-    if let Some(rate) = stats.decode_rate() {
-        parts.push(format!("{rate:.1} tokens/s"));
-    }
-    parts.push(format!(
-        "首个 token {:.2} s",
-        stats.first_token.as_secs_f64()
-    ));
-    match turn.finish {
-        Finish::Done => {}
-        Finish::Length => parts.push("达到长度上限".into()),
-        Finish::Stopped => parts.push("已停止".into()),
-    }
-    parts.join(" · ")
+    turn.summary(false)
 }
 
 fn thinking(text: &str) -> String {
@@ -441,7 +430,7 @@ impl Streaming {
     }
 
     /// 结束：排好版的回答、语音播放器（`audio`，没有时为空）、统计与 `#done`。
-    pub fn finish(mut self, turn: &Turn, audio: &str) -> String {
+    pub fn finish(mut self, turn: &Turn, audio: &str, context: Option<(usize, usize)>) -> String {
         let mut html = String::new();
         if self.in_tool {
             html.push_str("</div></details>");
@@ -453,12 +442,18 @@ impl Streaming {
             html.push_str("<div class=\"body\"><div class=\"live\">");
             self.in_answer = true;
         }
+        let mut meta = summary(turn);
+        if let Some((used, capacity)) = context
+            && capacity > 0
+        {
+            meta.push_str(&format!(" · 上下文 {used}/{capacity}"));
+        }
         html.push_str(&format!(
             "</div><div class=\"rendered\">{}</div></div>{}{audio}<p class=\"meta\">{}</p></section>\n\
              <div id=\"done\"></div>\n",
             render(&turn.reply),
             sources(turn),
-            escape_html(&summary(turn))
+            escape_html(&meta)
         ));
         html
     }

@@ -821,12 +821,13 @@ version = "0.1.0"
 dependencies = [
  "ctrlc",
  "nncoss-asr",
- "nncoss-gpu",
+ "nncoss-knowledge",
  "nncoss-llm",
  "nncoss-nn",
  "nncoss-tts",
  "ratatui",
  "rustyline",
+ "serde",
  "serde_json",
  "tokenizers",
  "tungstenite",
@@ -840,6 +841,7 @@ version = "0.1.0"
 dependencies = [
  "nncoss-asr",
  "nncoss-chat",
+ "nncoss-llm",
  "nncoss-nn",
  "nncoss-runtime",
  "nncoss-train",
@@ -847,6 +849,10 @@ dependencies = [
  "nncoss-web",
  "serde_json",
 ]
+
+[[package]]
+name = "nncoss-core"
+version = "0.1.0"
 
 [[package]]
 name = "nncoss-edit"
@@ -863,6 +869,7 @@ name = "nncoss-gpu"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "nncoss-core",
  "nncoss-gpuc",
  "nncoss-llm",
  "nncoss-nn",
@@ -891,7 +898,11 @@ dependencies = [
 name = "nncoss-llm"
 version = "0.1.0"
 dependencies = [
+ "nncoss-core",
+ "nncoss-gpu",
  "nncoss-nn",
+ "serde_json",
+ "tokenizers",
 ]
 
 [[package]]
@@ -899,9 +910,8 @@ name = "nncoss-nn"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
+ "nncoss-core",
  "nncoss-gpu",
- "nncoss-llm",
- "rayon",
  "serde_json",
  "tokenizers",
 ]
@@ -946,6 +956,8 @@ dependencies = [
  "nncoss-asr",
  "nncoss-audio",
  "nncoss-chat",
+ "nncoss-knowledge",
+ "nncoss-nn",
  "nncoss-tts",
  "serde_json",
 ]

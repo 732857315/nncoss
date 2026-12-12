@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use nncoss_nn::{Device, DeviceOptions};
 use nncoss_tts::{TtsModel, Voice, text, wav_bytes};
 
 /// 缓存的语音段数。
@@ -18,6 +19,7 @@ pub struct Speech {
     voice: Voice,
     /// 刚生成完的回答自动播放（`--speak`）。
     autoplay: bool,
+    device: DeviceOptions,
     model: Mutex<Option<TtsModel>>,
     cache: Mutex<VecDeque<(u64, Arc<Vec<u8>>)>>,
 }
@@ -41,12 +43,18 @@ fn digest(parts: &[&str]) -> u64 {
 }
 
 impl Speech {
-    /// `path` 为 Qwen3-TTS 的模型包或模型目录（此时不加载）。
+    /// `path` 为 Qwen3-TTS 的模型包或模型目录（此时不加载，默认在 CPU 上运行）。
     pub fn new(path: &Path, autoplay: bool) -> Self {
+        Self::new_on(path, autoplay, DeviceOptions::default())
+    }
+
+    /// 同 [`Self::new`]，按 `device` 选择运行设备（与对话模型共享同一 Vulkan GPU）。
+    pub fn new_on(path: &Path, autoplay: bool, device: DeviceOptions) -> Self {
         Self {
             path: path.to_path_buf(),
             voice: Voice::default(),
             autoplay,
+            device,
             model: Mutex::new(None),
             cache: Mutex::new(VecDeque::new()),
         }
@@ -85,7 +93,8 @@ impl Speech {
             return Ok(wav);
         }
         if model.is_none() {
-            *model = Some(TtsModel::load(&self.path, None)?);
+            let device = Device::open_with(&self.device)?;
+            *model = Some(TtsModel::load(&self.path, None)?.on_device(device));
         }
         let model = model.as_ref().expect("刚刚加载");
         let speech = model.synthesize_sentences(

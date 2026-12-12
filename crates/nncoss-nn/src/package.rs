@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nncoss_llm::{Config, HEADER_BYTES, Model, ModelLoader, WritePrecision, read_header};
+use nncoss_core::WritePrecision;
+use nncoss_core::dense::{Config, HEADER_BYTES, read_header};
 use serde_json::{Value, json};
 
 use crate::safetensors::{Dtype, TensorInfo};
@@ -31,7 +32,7 @@ const FORMAT: &str = "nncoss-package";
 const ALIGN: u64 = 64;
 /// 清单长度的上限，防止损坏的文件申请过大内存。
 const MAX_MANIFEST: u64 = 64 << 20;
-/// 读预先转换的解码器时每次读的字节数。
+/// 写模型包时的缓冲大小。
 const CHUNK: usize = 8 << 20;
 
 fn align(offset: u64) -> u64 {
@@ -84,10 +85,20 @@ struct Span {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct DecoderEntry {
+pub struct DecoderEntry {
     /// 见 [`decoder_format`]。
-    pub(crate) format: String,
+    pub format: String,
     span: Span,
+}
+
+impl DecoderEntry {
+    pub fn offset(&self) -> u64 {
+        self.span.offset
+    }
+
+    pub fn length(&self) -> u64 {
+        self.span.length
+    }
 }
 
 #[derive(Default)]
@@ -224,7 +235,7 @@ impl Package {
     }
 
     /// 包的字节所在。
-    pub(crate) fn storage(&self) -> Arc<dyn Storage> {
+    pub fn storage(&self) -> Arc<dyn Storage> {
         Arc::clone(&self.storage)
     }
 
@@ -272,7 +283,7 @@ impl Package {
         self.format().and_then(precision_from)
     }
 
-    pub(crate) fn decoder(&self, key: &str, prefix: &str) -> Option<&DecoderEntry> {
+    pub fn decoder(&self, key: &str, prefix: &str) -> Option<&DecoderEntry> {
         self.groups.get(key)?.decoders.get(prefix)
     }
 
@@ -323,26 +334,6 @@ impl Package {
             .collect();
         Weights::from_package(self, key, tensors)
     }
-
-    /// 读入预先转换好的解码器（分块交给加载器，不在内存中另存整个文件）。
-    pub(crate) fn load_decoder(&self, entry: &DecoderEntry) -> Result<Model, String> {
-        let fail = |error: String| format!("读取 {} 的解码器失败：{error}", self.path().display());
-        let length = usize::try_from(entry.span.length).map_err(|error| fail(error.to_string()))?;
-        let mut loader = ModelLoader::new(length);
-        let mut chunk = vec![0; CHUNK.min(length)];
-        let mut done = 0;
-        while done < length {
-            let part = &mut chunk[..CHUNK.min(length - done)];
-            self.storage
-                .read_at(entry.span.offset + done as u64, part)
-                .map_err(fail)?;
-            loader
-                .write_all(part)
-                .map_err(|error| fail(error.to_string()))?;
-            done += part.len();
-        }
-        loader.finish().map_err(|error| fail(error.to_string()))
-    }
 }
 
 /// 模型包的种类（只读清单）；不是模型包时为 None。
@@ -389,7 +380,7 @@ pub fn find_all(root: &Path) -> Vec<PathBuf> {
 
 /// 生成模型包时的记录：读过的文件与张量，以及写出的解码器。
 #[derive(Default)]
-pub(crate) struct Recorder {
+pub struct Recorder {
     /// 包中的文件名 → 实际的文件。
     files: Mutex<BTreeMap<String, PathBuf>>,
     /// (权重文件, 张量名) → 是否在建立解码器之外用到。
@@ -401,7 +392,7 @@ pub(crate) struct Recorder {
 }
 
 /// 建立解码器期间；离开时恢复。
-pub(crate) struct PhaseGuard<'a>(&'a Recorder);
+pub struct PhaseGuard<'a>(&'a Recorder);
 
 impl Drop for PhaseGuard<'_> {
     fn drop(&mut self) {
@@ -410,7 +401,7 @@ impl Drop for PhaseGuard<'_> {
 }
 
 impl Recorder {
-    pub(crate) fn enter(&self) -> PhaseGuard<'_> {
+    pub fn enter(&self) -> PhaseGuard<'_> {
         self.depth.fetch_add(1, Ordering::SeqCst);
         PhaseGuard(self)
     }
@@ -426,7 +417,7 @@ impl Recorder {
             .or_insert(false) |= outside;
     }
 
-    pub(crate) fn decoder(&self, key: &str, prefix: &str, bytes: Vec<u8>) {
+    pub fn decoder(&self, key: &str, prefix: &str, bytes: Vec<u8>) {
         lock(&self.decoders).insert((key.to_string(), prefix.to_string()), bytes);
     }
 
@@ -783,166 +774,80 @@ fn write_items(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use crate::decoder::{DecoderShape, build_causal_lm};
-    use nncoss_llm::Session;
 
-    const CONFIG: &str = r#"{"hidden_size": 8, "intermediate_size": 16, "num_hidden_layers": 2,
-        "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 4,
-        "rms_norm_eps": 1e-6, "rope_theta": 10000, "vocab_size": 16}"#;
-
-    /// 一个很小的 Qwen3 结构的 Hugging Face 目录：解码器（f32）、共享的 lm_head 与一个另外用的
-    /// 张量（bf16）。
-    pub(crate) fn model_directory(dir: &Path) {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("config.json"), CONFIG).unwrap();
+    #[test]
+    fn packages_hold_read_files_and_tensors_and_reject_corrupted_archives() {
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp"))
+            .join(format!("nncoss-nn-package-{}", std::process::id()));
+        let dir = root.join("Tiny-Tensors");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"name":"demo"}"#).unwrap();
         std::fs::write(dir.join("unused.txt"), "不会进包").unwrap();
-        let mut tensors: Vec<(String, Vec<usize>)> = vec![
-            ("model.embed_tokens.weight".into(), vec![16, 8]),
-            ("model.norm.weight".into(), vec![8]),
-            ("lm_head.weight".into(), vec![16, 8]),
-        ];
-        for layer in 0..2 {
-            for (name, shape) in [
-                ("input_layernorm.weight", vec![8]),
-                ("post_attention_layernorm.weight", vec![8]),
-                ("self_attn.q_proj.weight", vec![8, 8]),
-                ("self_attn.k_proj.weight", vec![4, 8]),
-                ("self_attn.v_proj.weight", vec![4, 8]),
-                ("self_attn.o_proj.weight", vec![8, 8]),
-                ("self_attn.q_norm.weight", vec![4]),
-                ("self_attn.k_norm.weight", vec![4]),
-                ("mlp.gate_proj.weight", vec![16, 8]),
-                ("mlp.up_proj.weight", vec![16, 8]),
-                ("mlp.down_proj.weight", vec![8, 16]),
-            ] {
-                tensors.push((format!("model.layers.{layer}.{name}"), shape));
-            }
-        }
-        let mut header = serde_json::Map::new();
+
         let mut data = Vec::new();
-        let mut seed = 1u32;
-        for (name, shape) in &tensors {
-            let count: usize = shape.iter().product();
-            let start = data.len();
-            for _ in 0..count {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let value = (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
-                data.extend_from_slice(&value.to_le_bytes());
-            }
-            header.insert(
-                name.clone(),
-                json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
-            );
-        }
-        let start = data.len();
         for value in [1.0f32, -2.0, 0.5, 3.0, -0.25, 8.0] {
             data.extend_from_slice(&((value.to_bits() >> 16) as u16).to_le_bytes());
         }
-        header.insert(
-            "extra.weight".into(),
-            json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": [start, data.len()]}),
-        );
+        for value in [4.0f32, 5.0] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
         crate::safetensors::tests::write(
             &dir.join("model.safetensors"),
-            &Value::Object(header).to_string(),
+            r#"{"used.weight":{"dtype":"BF16","shape":[2,3],"data_offsets":[0,12]},"unused.weight":{"dtype":"F32","shape":[2],"data_offsets":[12,20]}}"#,
             &data,
         );
-    }
 
-    /// 模型 crate 的加载函数：配置、解码器与另外用的张量都经 Source 读。
-    fn load(source: &Source, precision: WritePrecision) -> Result<(Model, Vec<f32>), String> {
-        source.expect_kind("test")?;
-        let shape = DecoderShape::from_hf(&source.json("config.json")?)?;
-        let weights = source.weights("model.safetensors")?;
-        let model = build_causal_lm(
-            &weights.scope("model"),
-            &weights.scope(""),
-            "lm_head.weight",
-            &shape,
-            true,
-            32,
-            precision,
-        )?;
-        Ok((model, weights.tensor("extra.weight", &[2, 3])?))
-    }
+        let load = |source: &Source| -> Result<(String, Vec<f32>), String> {
+            source.expect_kind("test")?;
+            let cfg = source.json("config.json")?;
+            let name = cfg["name"].as_str().unwrap_or_default().to_string();
+            let weights = source.weights("model.safetensors")?;
+            let used = weights.tensor("used.weight", &[2, 3])?;
+            Ok((name, used))
+        };
 
-    fn logits(model: Model) -> Vec<f32> {
-        let mut session = Session::new(Arc::new(model), 0).unwrap();
-        session.prefill(&[1, 5, 9, 2]).unwrap();
-        session.last_logits().unwrap().to_vec()
-    }
+        let output = dir.join("tiny.nncoss");
+        let packed = pack(&dir, &output, "test", load).unwrap();
+        assert_eq!((packed.files, packed.tensors, packed.decoders), (1, 1, 0));
+        assert_eq!(packed.bytes, std::fs::metadata(&output).unwrap().len());
 
-    #[test]
-    fn packages_hold_what_the_loader_reads_and_load_identically() {
-        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp"))
-            .join(format!("nncoss-nn-package-{}", std::process::id()));
-        let dir = root.join("Tiny-Model");
-        model_directory(&dir);
-        for precision in [WritePrecision::F32, WritePrecision::Int8] {
-            let output = dir.join(format!("tiny-{}.nncoss", precision_name(precision)));
-            let packed = pack(&dir, &output, "test", |source| load(source, precision)).unwrap();
-            // 只有读过的文件与张量：解码器的 2×11 个张量、norm 与嵌入都在解码器里，共享时不读的
-            // lm_head 与没有读过的文件不进包。
-            assert_eq!((packed.files, packed.tensors, packed.decoders), (1, 1, 1));
-            assert_eq!(packed.absorbed, 2 * 11 + 2);
-            assert_eq!(packed.bytes, std::fs::metadata(&output).unwrap().len());
+        let package = Package::open(&output).unwrap();
+        assert_eq!(package.kind(), "test");
+        assert_eq!(package.files().collect::<Vec<_>>(), ["config.json"]);
+        let from_dir = load(&Source::open(&dir).unwrap()).unwrap();
+        let from_pkg = load(&Source::open(&output).unwrap()).unwrap();
+        assert_eq!(from_pkg, from_dir);
+        assert_eq!(from_pkg.1, [1.0, -2.0, 0.5, 3.0, -0.25, 8.0]);
 
-            let package = Package::open(&output).unwrap();
-            assert_eq!(package.kind(), "test");
-            assert_eq!(package.files().collect::<Vec<_>>(), ["config.json"]);
-            let (from_dir, extra) = load(&Source::open(&dir).unwrap(), precision).unwrap();
-            let (from_package, packed_extra) =
-                load(&Source::open(&output).unwrap(), precision).unwrap();
-            assert_eq!(packed_extra, extra);
-            assert_eq!(extra, [1.0, -2.0, 0.5, 3.0, -0.25, 8.0]);
-            assert_eq!(logits(from_package), logits(from_dir), "{precision:?}");
-        }
-        // 精度不同、种类不同时拒绝。
-        let int8 = Source::open(&dir.join("tiny-int8.nncoss")).unwrap();
-        let error = load(&int8, WritePrecision::F32).err().unwrap();
-        assert!(error.contains("不能按 f32 加载"), "{error}");
-        assert!(int8.expect_kind("asr").is_err());
-        assert!(int8.read("unused.txt").is_err());
-        assert_eq!(find(&root, "test").len(), 2);
+        let pkg_src = Source::open(&output).unwrap();
+        assert!(pkg_src.expect_kind("asr").is_err());
+        assert!(pkg_src.read("unused.txt").is_err());
+        assert_eq!(find(&root, "test").len(), 1);
         assert!(find(&root, "asr").is_empty());
-        // 同样的输入生成同样的文件。
+
+        // 同样的输入生成完全一致的包。
         let again = root.join("again.nncoss");
-        pack(&dir, &again, "test", |source| {
-            load(source, WritePrecision::Int8)
-        })
-        .unwrap();
+        pack(&dir, &again, "test", load).unwrap();
         assert_eq!(
             std::fs::read(&again).unwrap(),
-            std::fs::read(dir.join("tiny-int8.nncoss")).unwrap()
+            std::fs::read(&output).unwrap()
         );
-        // 损坏的文件。
+
+        // 损坏的魔数、版本或截断文件均拒绝。
         let bytes = std::fs::read(&again).unwrap();
         let broken = root.join("broken.nncoss");
         for (index, damaged) in [
-            b"NOTAPKG\0".to_vec(),
+            [&b"NOTAPKG\0"[..], &bytes[8..]].concat(),
             [&bytes[..8], &2u32.to_le_bytes()[..], &bytes[12..]].concat(),
             bytes[..bytes.len() - 1].to_vec(),
         ]
         .into_iter()
         .enumerate()
         {
-            std::fs::write(
-                &broken,
-                if index == 0 {
-                    [&damaged[..], &bytes[8..]].concat()
-                } else {
-                    damaged
-                },
-            )
-            .unwrap();
-            assert!(
-                Source::open(&broken)
-                    .and_then(|source| load(&source, WritePrecision::Int8).map(|_| ()))
-                    .is_err(),
-                "{index}"
-            );
+            std::fs::write(&broken, damaged).unwrap();
+            assert!(Source::open(&broken).is_err(), "{index}");
         }
         std::fs::remove_dir_all(&root).unwrap();
     }

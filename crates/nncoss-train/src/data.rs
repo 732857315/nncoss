@@ -1,13 +1,16 @@
-//! 训练数据：纯文本（每个 token 都学，切成定长的片段）与对话（JSONL，按 nncoss-chat 用的
-//! Qwen3 聊天模板拼好，只学助手的回答与结尾的 `<|im_end|>`）。
+//! 训练数据：纯文本（每个 token 都学，切成定长的片段）与对话（JSONL，按分词器自动匹配
+//! Qwen／ChatML、Llama 3、Mistral 或纯文本模板，只学助手的回答与回合结束符）。
 
 use std::path::Path;
 
+use nncoss_nn::ChatFormat;
 use serde_json::Value;
 use tokenizers::Tokenizer;
 
+use crate::params::Random;
+
 /// 不思考时 assistant 回合的开头（与 nncoss-chat 相同）。
-pub const NO_THINKING: &str = "<think>\n\n</think>\n\n";
+pub const NO_THINKING: &str = nncoss_nn::QWEN_NO_THINKING;
 
 /// 一条训练样本：token 与每个 token 作为预测目标时的权重（0 为不学）。
 #[derive(Clone, Debug, PartialEq)]
@@ -107,6 +110,38 @@ fn windows(tokens: &[u32], length: usize) -> Vec<Example> {
     examples
 }
 
+/// 按 `ratio`（如 0.1）可复现地把样本切分为 `(训练集, 验证集)`。
+pub fn split(
+    examples: Vec<Example>,
+    ratio: f64,
+    seed: u64,
+) -> Result<(Vec<Example>, Vec<Example>), String> {
+    if !(ratio > 0.0 && ratio < 1.0) {
+        return Err("--val-split 必须在 (0, 1) 内".into());
+    }
+    if examples.len() < 2 {
+        return Err("样本少于 2 条，无法切分验证集".into());
+    }
+    let val_count = ((examples.len() as f64 * ratio).round() as usize).clamp(1, examples.len() - 1);
+    let mut order: Vec<usize> = (0..examples.len()).collect();
+    let mut random = Random::new(seed ^ 0x5a17);
+    random.shuffle(&mut order);
+    let mut is_val = vec![false; examples.len()];
+    for &index in &order[..val_count] {
+        is_val[index] = true;
+    }
+    let mut train = Vec::with_capacity(examples.len() - val_count);
+    let mut val = Vec::with_capacity(val_count);
+    for (index, example) in examples.into_iter().enumerate() {
+        if is_val[index] {
+            val.push(example);
+        } else {
+            train.push(example);
+        }
+    }
+    Ok((train, val))
+}
+
 /// 对话：每行一个 JSON 对象。
 ///
 /// - `{"messages": [{"role": "system"|"user"|"assistant", "content": "…"}, …]}`：多轮，学每个
@@ -115,12 +150,16 @@ fn windows(tokens: &[u32], length: usize) -> Vec<Example> {
 ///   "system": "…"（可选）}`：一问一答；
 /// - `{"text": "…"}`：一段纯文本，全部都学。
 ///
-/// 助手的回答以 `<think>` 开头时保留原样（带思考过程），否则前面加空的思考块（不思考模式）。
+/// 模板按分词器的特殊 token 自动匹配（Qwen／ChatML、Llama 3、Mistral 或纯文本）。
+/// ChatML 含 `</think>` 时，不以 `<think>` 开头的助手回答前自动补空思考块（不思考模式）。
 pub fn chat_examples(
     text: &str,
     tokenizer: &Tokenizer,
     length: usize,
 ) -> Result<Vec<Example>, String> {
+    let template = ChatFormat::detect(tokenizer);
+    let no_thinking = template == ChatFormat::ChatMl && tokenizer.token_to_id("</think>").is_some();
+    let conv_prefix = template.conversation_prefix();
     let mut examples = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -139,6 +178,9 @@ pub fn chat_examples(
         let mut tokens = Vec::new();
         let mut weights = Vec::new();
         let mut push = |text: &str, trained: bool| -> Result<(), String> {
+            if text.is_empty() {
+                return Ok(());
+            }
             let ids = encode(tokenizer, text)?;
             weights.extend(std::iter::repeat_n(
                 if trained { 1.0 } else { 0.0 },
@@ -147,19 +189,16 @@ pub fn chat_examples(
             tokens.extend(ids);
             Ok(())
         };
+        push(conv_prefix, false)?;
         for (role, content) in &messages {
             match role.as_str() {
                 "assistant" => {
-                    let prefix = if content.trim_start().starts_with("<think>") {
-                        ""
-                    } else {
-                        NO_THINKING
-                    };
-                    push(&format!("<|im_start|>assistant\n{prefix}"), false)?;
-                    push(&format!("{content}<|im_end|>"), true)?;
-                    push("\n", false)?;
+                    let (prefix, target, suffix) = template.assistant_turn(content, no_thinking);
+                    push(&prefix, false)?;
+                    push(&target, true)?;
+                    push(suffix, false)?;
                 }
-                role => push(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"), false)?,
+                role => push(&template.non_assistant_turn(role, content), false)?,
             }
         }
         tokens.truncate(length + 1);

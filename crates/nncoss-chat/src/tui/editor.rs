@@ -1,5 +1,7 @@
 //! 输入框：多行文字、光标移动与输入历史。
 
+use std::path::Path;
+
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Default)]
@@ -171,6 +173,50 @@ impl Editor {
         self.text.clear();
         self.cursor = 0;
         self.recall = None;
+    }
+
+    /// 替换当前输入并将光标移到末尾（Tab 补全用）。
+    pub fn set_text(&mut self, text: String) {
+        self.cursor = text.len();
+        self.text = text;
+        self.recall = None;
+    }
+
+    /// 读取持久化输入历史（与命令行 rustyline 共用 `tmp/nncoss-chat-history.txt`）。
+    pub fn load_history(&mut self, path: &Path) {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return;
+        };
+        for line in content.lines() {
+            if line.starts_with("#V2") || line.trim().is_empty() {
+                continue;
+            }
+            let entry = line.replace("\\n", "\n");
+            if self.history.last() != Some(&entry) {
+                self.history.push(entry);
+            }
+        }
+        if self.history.len() > 500 {
+            let drain = self.history.len() - 500;
+            self.history.drain(..drain);
+        }
+    }
+
+    /// 保存最近 500 条输入历史（保留 `#V2` 头部以兼容 rustyline）。
+    pub fn save_history(&self, path: &Path) {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.is_dir()
+        {
+            return;
+        }
+        let start = self.history.len().saturating_sub(500);
+        let mut out = String::from("#V2\n");
+        for item in &self.history[start..] {
+            out.push_str(&item.replace('\n', "\\n"));
+            out.push('\n');
+        }
+        let _ = std::fs::write(path, out);
     }
 
     /// 取出内容（发送时），记入历史。

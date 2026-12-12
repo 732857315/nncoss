@@ -6,12 +6,13 @@
 //! 输出头。talker 的提示由文本投影与控制码嵌入相加而成（与官方 `generate` 的非流式文本输入
 //! 相同），因此以嵌入向量输入 Session。
 
-use nncoss_llm::{Matrix, Sampler, SamplingConfig, WritePrecision};
+use nncoss_llm::{
+    Decoder, DecoderSession, DecoderSpec, Embedding, Head, Matrix, Sampler, SamplingConfig,
+    WritePrecision, build_decoder,
+};
 use nncoss_nn::layers::{Activation, Linear};
 use nncoss_nn::tensor::add;
-use nncoss_nn::{
-    Decoder, DecoderSession, DecoderSpec, Device, Embedding, Head, Source, Weights, build_decoder,
-};
+use nncoss_nn::{Device, Source, Weights};
 
 use crate::config::{GenerationDefaults, TalkerConfig};
 
@@ -220,10 +221,7 @@ impl Talker {
 
     fn codec_embedding(&self, id: u32) -> Result<Vec<f32>, String> {
         let mut row = vec![0.0; self.config.shape.hidden];
-        self.talker
-            .model()
-            .embedding_into(id, &mut row)
-            .map_err(|error| error.to_string())?;
+        self.talker.embedding_into(id, &mut row)?;
         Ok(row)
     }
 
@@ -326,9 +324,7 @@ impl Talker {
         let mut row = vec![0.0; hidden];
         for (index, code) in frame[1..].iter().enumerate() {
             self.predictor
-                .model()
-                .embedding_into((index * vocab) as u32 + code, &mut row)
-                .map_err(|error| error.to_string())?;
+                .embedding_into((index * vocab) as u32 + code, &mut row)?;
             add(&mut sum, &row);
         }
         add(&mut sum, &self.tts_pad);

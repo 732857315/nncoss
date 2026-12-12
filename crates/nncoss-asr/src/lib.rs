@@ -25,10 +25,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nncoss_audio::MelSpectrogram;
+use nncoss_llm::{Decoder, DecoderSession, build_causal_lm};
 use nncoss_nn::clock::Stopwatch;
 use nncoss_nn::config::{ids_of, usize_of};
 use nncoss_nn::tokenizer::{self, PreTokenizer, Tokenizer};
-use nncoss_nn::{Decoder, DecoderSession, Device, Packed, Source, build_causal_lm};
+use nncoss_nn::{Device, Packed, Source};
 
 pub use config::{AsrConfig, EncoderConfig, encoder_positions, normalize_language};
 pub use encoder::AudioEncoder;
@@ -260,10 +261,7 @@ impl AsrModel {
             if *token == self.config.audio_pad {
                 row.copy_from_slice(rows.next().ok_or("音频编码器的输出少于占位符")?);
             } else {
-                self.decoder
-                    .model()
-                    .embedding_into(*token, row)
-                    .map_err(|error| error.to_string())?;
+                self.decoder.embedding_into(*token, row)?;
             }
         }
         Ok(embeddings)

@@ -1,9 +1,19 @@
-use std::ops::Range;
-
 use crate::RopeMode;
 use crate::cache::{F16, I8, KvValue, KvView, RowScales};
-use crate::math::Bf16;
 use crate::pool::{SharedPtr, parallel_for};
+
+#[cfg(target_arch = "x86_64")]
+use nncoss_core::Scalar;
+#[cfg(test)]
+use nncoss_core::linear::linear;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use nncoss_core::linear::sum_lanes_wasm;
+use nncoss_core::linear::{dot, sum, sum_squares};
+#[cfg(target_arch = "x86_64")]
+use nncoss_core::linear::{horizontal_sum, sum_lanes};
+pub(crate) use nncoss_core::math::{exp, silu};
+
+const LANES: usize = 8;
 
 macro_rules! simd_fn {
     ($(#[$meta:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $body:block) => {
@@ -26,278 +36,11 @@ macro_rules! simd_fn {
     };
 }
 
-pub(crate) unsafe fn linear_rows(
-    weights: &[f32],
-    columns: usize,
-    inputs: &[f32],
-    rows: Range<usize>,
-    bias: Option<&[f32]>,
-    output: *mut f32,
-    stride: usize,
-) {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        unsafe { linear_rows_avx2(weights, columns, inputs, rows, bias, output, stride) };
-        return;
-    }
-    unsafe {
-        linear_rows_with(
-            weights,
-            columns,
-            inputs,
-            rows,
-            bias,
-            output,
-            stride,
-            dot,
-            |_| {},
-        )
-    };
-}
-
-/// 权重为 bf16 的 [`linear_rows`]：每个权重精确扩展成 f32，乘加的顺序与 f32 内核相同，
-/// 所以结果与先把矩阵扩展成 f32 再调用 `linear_rows` 逐位相同，而读取的权重字节减半。
-pub(crate) unsafe fn linear_rows_bf16(
-    weights: &[Bf16],
-    columns: usize,
-    inputs: &[f32],
-    rows: Range<usize>,
-    bias: Option<&[f32]>,
-    output: *mut f32,
-    stride: usize,
-) {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        unsafe { linear_rows_bf16_avx2(weights, columns, inputs, rows, bias, output, stride) };
-        return;
-    }
-    unsafe {
-        linear_rows_with(
-            weights,
-            columns,
-            inputs,
-            rows,
-            bias,
-            output,
-            stride,
-            dot::<Bf16>,
-            |_| {},
-        )
-    };
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn linear_rows_with<W>(
-    weights: &[W],
-    columns: usize,
-    inputs: &[f32],
-    rows: Range<usize>,
-    bias: Option<&[f32]>,
-    output: *mut f32,
-    stride: usize,
-    dot: impl Fn(&[f32], &[W]) -> f32,
-    prefetch: impl Fn(&[W]),
-) {
-    for (offset, row) in rows.clone().enumerate() {
-        if row + 1 < rows.end {
-            prefetch(&weights[(row + 1) * columns..(row + 2) * columns]);
-        }
-        let weights = &weights[row * columns..(row + 1) * columns];
-        for (token, input) in inputs.chunks_exact(columns).enumerate() {
-            let product = dot(input, weights);
-            let value = match bias {
-                Some(bias) => product + bias[row],
-                None => product,
-            };
-            unsafe { output.add(token * stride + offset).write(value) };
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn linear_rows_avx2(
-    weights: &[f32],
-    columns: usize,
-    inputs: &[f32],
-    rows: Range<usize>,
-    bias: Option<&[f32]>,
-    output: *mut f32,
-    stride: usize,
-) {
-    unsafe {
-        linear_rows_with(
-            weights,
-            columns,
-            inputs,
-            rows,
-            bias,
-            output,
-            stride,
-            |left, right| dot_avx2(left, right),
-            |row| {
-                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                for line in (0..row.len()).step_by(16) {
-                    _mm_prefetch::<_MM_HINT_T0>(row[line..].as_ptr().cast());
-                }
-            },
-        )
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn linear_rows_bf16_avx2(
-    weights: &[Bf16],
-    columns: usize,
-    inputs: &[f32],
-    rows: Range<usize>,
-    bias: Option<&[f32]>,
-    output: *mut f32,
-    stride: usize,
-) {
-    unsafe {
-        linear_rows_with(
-            weights,
-            columns,
-            inputs,
-            rows,
-            bias,
-            output,
-            stride,
-            |left, right| dot_bf16_avx2(left, right),
-            |row| {
-                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                // 32 个 bf16 是一条 64 字节的缓存行。
-                for line in (0..row.len()).step_by(32) {
-                    _mm_prefetch::<_MM_HINT_T0>(row[line..].as_ptr().cast());
-                }
-            },
-        )
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn linear(
-    weights: &[f32],
-    rows: usize,
-    columns: usize,
-    input: &[f32],
-    bias: Option<&[f32]>,
-) -> Vec<f32> {
-    debug_assert_eq!(weights.len(), rows * columns);
-    let mut output = vec![0.0; rows];
-    unsafe {
-        linear_rows(
-            weights,
-            columns,
-            input,
-            0..rows,
-            bias,
-            output.as_mut_ptr(),
-            rows,
-        )
-    };
-    output
-}
-
-const LANES: usize = 8;
-
-#[inline(always)]
-fn sum_lanes(lanes: [f32; LANES]) -> f32 {
-    ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6]))
-        + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]))
-}
-
-#[inline(always)]
-fn sum(values: &[f32]) -> f32 {
-    let mut lanes = [0.0_f32; LANES];
-    let chunks = values.chunks_exact(LANES);
-    let rest = chunks.remainder();
-    for chunk in chunks {
-        for (lane, value) in lanes.iter_mut().zip(chunk) {
-            *lane += value;
-        }
-    }
-    let mut total = sum_lanes(lanes);
-    for value in rest {
-        total += value;
-    }
-    total
-}
-
-#[inline(always)]
-fn sum_squares(values: &[f32]) -> f32 {
-    let mut lanes = [0.0_f32; LANES];
-    let chunks = values.chunks_exact(LANES);
-    let rest = chunks.remainder();
-    for chunk in chunks {
-        for (lane, value) in lanes.iter_mut().zip(chunk) {
-            *lane += value * value;
-        }
-    }
-    let mut total = sum_lanes(lanes);
-    for value in rest {
-        total += value * value;
-    }
-    total
-}
-
-#[inline(always)]
-fn dot<K: KvValue>(left: &[f32], right: &[K]) -> f32 {
-    const WIDE: usize = LANES * 2;
-    let mut lanes = [0.0_f32; WIDE];
-    let left_chunks = left.chunks_exact(WIDE);
-    let right_chunks = right.chunks_exact(WIDE);
-    let rest = left_chunks.remainder().iter().zip(right_chunks.remainder());
-    for (left, right) in left_chunks.zip(right_chunks) {
-        for ((lane, left), right) in lanes.iter_mut().zip(left).zip(right) {
-            *lane += left * right.to_f32();
-        }
-    }
-    let mut folded = [0.0_f32; LANES];
-    for (index, lane) in folded.iter_mut().enumerate() {
-        *lane = lanes[index] + lanes[index + LANES];
-    }
-    let mut total = sum_lanes(folded);
-    for (left, right) in rest {
-        total += left * right.to_f32();
-    }
-    total
-}
-
 #[inline(always)]
 fn axpy<K: KvValue>(output: &mut [f32], scale: f32, values: &[K]) {
     for (output, value) in output.iter_mut().zip(values) {
         *output += scale * value.to_f32();
     }
-}
-
-#[inline(always)]
-pub(crate) fn exp(value: f32) -> f32 {
-    use std::f32::consts::LOG2_E;
-    const LN2_HIGH: f32 = 0.693_359_4;
-    const LN2_LOW: f32 = -2.121_944_4e-4;
-    #[allow(clippy::manual_clamp)]
-    let clamped = value.max(-87.0).min(88.0);
-    let exponent = (clamped * LOG2_E).round_ties_even();
-    let reduced = clamped - exponent * LN2_HIGH - exponent * LN2_LOW;
-    let mut series = 1.987_569_1e-4_f32;
-    series = series * reduced + 1.398_199_9e-3;
-    series = series * reduced + 8.333_452e-3;
-    series = series * reduced + 4.166_579_6e-2;
-    series = series * reduced + 1.666_666_5e-1;
-    series = series * reduced + 5.0e-1;
-    let result = series * (reduced * reduced) + reduced + 1.0;
-    let exponent = unsafe { exponent.to_int_unchecked::<i32>() };
-    let power = f32::from_bits(((exponent + 127) as u32) << 23);
-    result * power + value * 0.0
-}
-
-#[inline(always)]
-pub(crate) fn silu(value: f32) -> f32 {
-    value / (1.0 + exp(-value))
 }
 
 simd_fn! {
@@ -337,11 +80,149 @@ pub(crate) fn rms_norm(input: &[f32], weight: &[f32], epsilon: f32) -> Vec<f32> 
     output
 }
 
-simd_fn! {
-    pub(crate) fn swiglu(gate: &mut [f32], up: &[f32]) {
-        for (gate, up) in gate.iter_mut().zip(up) {
-            *gate = silu(*gate) * up;
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn exp_avx2(value: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    use std::f32::consts::LOG2_E;
+
+    // _mm256_max_ps(value, -87) 在 value 为 NaN 时返回 -87（与 f32::max 相同），
+    // 末尾 + value * 0.0 再还原 NaN，对任意 f32 逐位等于标量 exp。
+    let clamped = _mm256_min_ps(
+        _mm256_max_ps(value, _mm256_set1_ps(-87.0)),
+        _mm256_set1_ps(88.0),
+    );
+    let exponent = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+        _mm256_mul_ps(clamped, _mm256_set1_ps(LOG2_E)),
+    );
+    let reduced = _mm256_sub_ps(
+        _mm256_sub_ps(
+            clamped,
+            _mm256_mul_ps(exponent, _mm256_set1_ps(0.693_359_4)),
+        ),
+        _mm256_mul_ps(exponent, _mm256_set1_ps(-2.121_944_4e-4)),
+    );
+    let mut series = _mm256_set1_ps(1.987_569_1e-4);
+    series = _mm256_add_ps(
+        _mm256_mul_ps(series, reduced),
+        _mm256_set1_ps(1.398_199_9e-3),
+    );
+    series = _mm256_add_ps(_mm256_mul_ps(series, reduced), _mm256_set1_ps(8.333_452e-3));
+    series = _mm256_add_ps(
+        _mm256_mul_ps(series, reduced),
+        _mm256_set1_ps(4.166_579_6e-2),
+    );
+    series = _mm256_add_ps(
+        _mm256_mul_ps(series, reduced),
+        _mm256_set1_ps(1.666_666_5e-1),
+    );
+    series = _mm256_add_ps(_mm256_mul_ps(series, reduced), _mm256_set1_ps(5.0e-1));
+    let result = _mm256_add_ps(
+        _mm256_add_ps(
+            _mm256_mul_ps(series, _mm256_mul_ps(reduced, reduced)),
+            reduced,
+        ),
+        _mm256_set1_ps(1.0),
+    );
+    let power = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(
+        _mm256_cvtps_epi32(exponent),
+        _mm256_set1_epi32(127),
+    )));
+    _mm256_add_ps(
+        _mm256_mul_ps(result, power),
+        _mm256_mul_ps(value, _mm256_setzero_ps()),
+    )
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn exp_wasm(value: std::arch::wasm32::v128) -> std::arch::wasm32::v128 {
+    use std::arch::wasm32::*;
+    use std::f32::consts::LOG2_E;
+
+    // f32x4_pmax(-87, value) 在 value 为 NaN 时取 -87，与 f32::max 逐位一致。
+    let clamped = f32x4_pmin(f32x4_splat(88.0), f32x4_pmax(f32x4_splat(-87.0), value));
+    let exponent = f32x4_nearest(f32x4_mul(clamped, f32x4_splat(LOG2_E)));
+    let reduced = f32x4_sub(
+        f32x4_sub(clamped, f32x4_mul(exponent, f32x4_splat(0.693_359_4))),
+        f32x4_mul(exponent, f32x4_splat(-2.121_944_4e-4)),
+    );
+    let mut series = f32x4_splat(1.987_569_1e-4);
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(1.398_199_9e-3));
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(8.333_452e-3));
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(4.166_579_6e-2));
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(1.666_666_5e-1));
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(5.0e-1));
+    let result = f32x4_add(
+        f32x4_add(f32x4_mul(series, f32x4_mul(reduced, reduced)), reduced),
+        f32x4_splat(1.0),
+    );
+    let power = u32x4_shl(
+        i32x4_add(i32x4_trunc_sat_f32x4(exponent), i32x4_splat(127)),
+        23,
+    );
+    f32x4_add(f32x4_mul(result, power), f32x4_mul(value, f32x4_splat(0.0)))
+}
+
+pub(crate) fn swiglu(gate: &mut [f32], up: &[f32]) {
+    let length = gate.len().min(up.len());
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        unsafe { swiglu_avx2(&mut gate[..length], &up[..length]) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { swiglu_wasm(&mut gate[..length], &up[..length]) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for (gate, up) in gate[..length].iter_mut().zip(&up[..length]) {
+        *gate = silu(*gate) * up;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn swiglu_avx2(gate: &mut [f32], up: &[f32]) {
+    use std::arch::x86_64::*;
+
+    let blocks = gate.len() / LANES;
+    let one = _mm256_set1_ps(1.0);
+    let sign = _mm256_set1_ps(-0.0);
+    for block in 0..blocks {
+        unsafe {
+            let g_ptr = gate.as_mut_ptr().add(block * LANES);
+            let u_ptr = up.as_ptr().add(block * LANES);
+            let g = _mm256_loadu_ps(g_ptr);
+            let neg = _mm256_xor_ps(g, sign);
+            let s = _mm256_div_ps(g, _mm256_add_ps(one, exp_avx2(neg)));
+            _mm256_storeu_ps(g_ptr, _mm256_mul_ps(s, _mm256_loadu_ps(u_ptr)));
         }
+    }
+    for index in blocks * LANES..gate.len() {
+        gate[index] = silu(gate[index]) * up[index];
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn swiglu_wasm(gate: &mut [f32], up: &[f32]) {
+    use std::arch::wasm32::*;
+
+    let blocks = gate.len() / 4;
+    let one = f32x4_splat(1.0);
+    for block in 0..blocks {
+        unsafe {
+            let g_ptr = gate.as_mut_ptr().add(block * 4);
+            let u_ptr = up.as_ptr().add(block * 4);
+            let g = v128_load(g_ptr.cast());
+            let s = f32x4_div(g, f32x4_add(one, exp_wasm(f32x4_neg(g))));
+            v128_store(g_ptr.cast(), f32x4_mul(s, v128_load(u_ptr.cast())));
+        }
+    }
+    for index in blocks * 4..gate.len() {
+        gate[index] = silu(gate[index]) * up[index];
     }
 }
 
@@ -375,23 +256,7 @@ pub(crate) fn hadamard_heads(values: &mut [f32], head_dim: usize) {
     }
 }
 
-pub(crate) fn rope_frequencies(head_dim: usize, theta: f32) -> Vec<f32> {
-    (0..head_dim / 2)
-        .map(|index| {
-            let power = (2 * index) as f32 / head_dim as f32;
-            1.0 / crate::math::pow(f64::from(theta), f64::from(power)) as f32
-        })
-        .collect()
-}
-
-pub(crate) fn rope_table(frequencies: &[f32], position: usize, table: &mut Vec<(f32, f32)>) {
-    table.clear();
-    table.extend(frequencies.iter().map(|frequency| {
-        let angle = position as f32 * frequency;
-        let (sine, cosine) = crate::math::sin_cos(f64::from(angle));
-        (sine as f32, cosine as f32)
-    }));
-}
+pub(crate) use nncoss_core::dense::{rope_frequencies, rope_table_into as rope_table};
 
 pub(crate) fn apply_rope_table(
     values: &mut [f32],
@@ -509,6 +374,12 @@ impl AttendValue for f32 {
             }
             return;
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            unsafe { chunk_f32_wasm(queries, rows, scores, partials) };
+            return;
+        }
+        #[allow(unreachable_code)]
         chunk_with(queries, rows, scores, partials, dot, axpy);
     }
 }
@@ -544,6 +415,12 @@ impl AttendValue for F16 {
             }
             return;
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            unsafe { chunk_f16_wasm(queries, rows, scores, partials) };
+            return;
+        }
+        #[allow(unreachable_code)]
         chunk_with(queries, rows, scores, partials, dot, axpy);
     }
 }
@@ -571,6 +448,12 @@ impl AttendValue for I8 {
             unsafe { chunk_blocked_i8(queries, rows, scores, partials) };
             return;
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            unsafe { chunk_i8_wasm(queries, rows, scores, partials) };
+            return;
+        }
+        #[allow(unreachable_code)]
         chunk_with(queries, rows, scores, partials, dot, axpy);
     }
 }
@@ -618,11 +501,82 @@ fn attention_weight(value: f32) -> f32 {
 
 #[inline(always)]
 fn exponentiate(scores: &mut [f32]) -> (f32, f32) {
-    let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    for value in scores.iter_mut() {
-        *value = attention_weight(*value - maximum);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { exponentiate_avx2(scores) };
     }
-    (maximum, sum(scores))
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        return unsafe { exponentiate_wasm(scores) };
+    }
+    #[allow(unreachable_code)]
+    {
+        let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for value in scores.iter_mut() {
+            *value = attention_weight(*value - maximum);
+        }
+        (maximum, sum(scores))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn exponentiate_avx2(scores: &mut [f32]) -> (f32, f32) {
+    use std::arch::x86_64::*;
+
+    let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max_v = _mm256_set1_ps(maximum);
+    let cutoff = _mm256_set1_ps(NEGLIGIBLE_EXPONENT);
+    let blocks = scores.len() / LANES;
+    let mut sum_v = _mm256_setzero_ps();
+    for block in 0..blocks {
+        unsafe {
+            let ptr = scores.as_mut_ptr().add(block * LANES);
+            let diff = _mm256_sub_ps(_mm256_loadu_ps(ptr), max_v);
+            let small = _mm256_cmp_ps::<_CMP_LT_OQ>(diff, cutoff);
+            let weight = _mm256_andnot_ps(small, exp_avx2(diff));
+            _mm256_storeu_ps(ptr, weight);
+            sum_v = _mm256_add_ps(sum_v, weight);
+        }
+    }
+    let mut total = unsafe { horizontal_sum(sum_v) };
+    for value in &mut scores[blocks * LANES..] {
+        *value = attention_weight(*value - maximum);
+        total += *value;
+    }
+    (maximum, total)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn exponentiate_wasm(scores: &mut [f32]) -> (f32, f32) {
+    use std::arch::wasm32::*;
+
+    let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max_v = f32x4_splat(maximum);
+    let cutoff = f32x4_splat(NEGLIGIBLE_EXPONENT);
+    let blocks = scores.len() / LANES;
+    let mut lo = f32x4_splat(0.0);
+    let mut hi = f32x4_splat(0.0);
+    for block in 0..blocks {
+        unsafe {
+            let ptr = scores.as_mut_ptr().add(block * LANES);
+            let d0 = f32x4_sub(v128_load(ptr.cast()), max_v);
+            let w0 = v128_andnot(exp_wasm(d0), f32x4_lt(d0, cutoff));
+            v128_store(ptr.cast(), w0);
+            lo = f32x4_add(lo, w0);
+
+            let d1 = f32x4_sub(v128_load(ptr.add(4).cast()), max_v);
+            let w1 = v128_andnot(exp_wasm(d1), f32x4_lt(d1, cutoff));
+            v128_store(ptr.add(4).cast(), w1);
+            hi = f32x4_add(hi, w1);
+        }
+    }
+    let mut total = sum_lanes_wasm(lo, hi);
+    for value in &mut scores[blocks * LANES..] {
+        *value = attention_weight(*value - maximum);
+        total += *value;
+    }
+    (maximum, total)
 }
 
 fn merge_partial(state: &mut [f32], partial: &[f32]) {
@@ -675,43 +629,6 @@ unsafe fn dot_avx2(left: &[f32], right: &[f32]) -> f32 {
     let mut total = sum_lanes(folded);
     for index in blocks * LANES * 2..length {
         total += left[index] * right[index];
-    }
-    total
-}
-
-/// 与 [`dot_avx2`] 逐条对应：bf16 左移 16 位就是它的 f32 值，之后的乘、加与折叠顺序完全相同。
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn dot_bf16_avx2(left: &[f32], right: &[Bf16]) -> f32 {
-    use std::arch::x86_64::*;
-
-    let length = left.len().min(right.len());
-    let blocks = length / (LANES * 2);
-    let mut low = _mm256_setzero_ps();
-    let mut high = _mm256_setzero_ps();
-    for block in 0..blocks {
-        unsafe {
-            let left = left.as_ptr().add(block * LANES * 2);
-            let bits = _mm256_loadu_si256(right.as_ptr().add(block * LANES * 2).cast());
-            let low_weights = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(
-                _mm256_castsi256_si128(bits),
-            )));
-            let high_weights = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(
-                _mm256_extracti128_si256::<1>(bits),
-            )));
-            low = _mm256_add_ps(low, _mm256_mul_ps(_mm256_loadu_ps(left), low_weights));
-            high = _mm256_add_ps(
-                high,
-                _mm256_mul_ps(_mm256_loadu_ps(left.add(LANES)), high_weights),
-            );
-        }
-    }
-    let mut folded = [0.0_f32; LANES];
-    unsafe { _mm256_storeu_ps(folded.as_mut_ptr(), _mm256_add_ps(low, high)) };
-    let mut total = sum_lanes(folded);
-    for index in blocks * LANES * 2..length {
-        total += left[index] * right[index].to_f32();
     }
     total
 }
@@ -866,19 +783,6 @@ unsafe fn chunk_f16_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn horizontal_sum(value: std::arch::x86_64::__m256) -> f32 {
-    use std::arch::x86_64::*;
-
-    unsafe {
-        let folded = _mm256_add_ps(value, _mm256_permute2f128_ps::<1>(value, value));
-        let low = _mm256_castps256_ps128(folded);
-        let pairs = _mm_add_ps(low, _mm_movehl_ps(low, low));
-        _mm_cvtss_f32(_mm_add_ss(pairs, _mm_shuffle_ps::<1>(pairs, pairs)))
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
 unsafe fn dot_rows<K, const ROWS: usize>(
     query: *const f32,
     keys: [*const K; ROWS],
@@ -934,6 +838,76 @@ unsafe fn accumulate_values<K, const VECTORS: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
+unsafe fn dot_rows_2q<K>(
+    q0: *const f32,
+    q1: *const f32,
+    keys: [*const K; 2],
+    head_dim: usize,
+    load: &impl Fn(*const K) -> std::arch::x86_64::__m256,
+) -> ([f32; 2], [f32; 2]) {
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let mut lo0 = [_mm256_setzero_ps(); 2];
+        let mut hi0 = [_mm256_setzero_ps(); 2];
+        let mut lo1 = [_mm256_setzero_ps(); 2];
+        let mut hi1 = [_mm256_setzero_ps(); 2];
+        for offset in (0..head_dim).step_by(LANES * 2) {
+            let a0 = _mm256_loadu_ps(q0.add(offset));
+            let b0 = _mm256_loadu_ps(q0.add(offset + LANES));
+            let a1 = _mm256_loadu_ps(q1.add(offset));
+            let b1 = _mm256_loadu_ps(q1.add(offset + LANES));
+            for row in 0..2 {
+                let k_lo = load(keys[row].add(offset));
+                let k_hi = load(keys[row].add(offset + LANES));
+                lo0[row] = _mm256_add_ps(lo0[row], _mm256_mul_ps(a0, k_lo));
+                hi0[row] = _mm256_add_ps(hi0[row], _mm256_mul_ps(b0, k_hi));
+                lo1[row] = _mm256_add_ps(lo1[row], _mm256_mul_ps(a1, k_lo));
+                hi1[row] = _mm256_add_ps(hi1[row], _mm256_mul_ps(b1, k_hi));
+            }
+        }
+        (
+            std::array::from_fn(|r| horizontal_sum(_mm256_add_ps(lo0[r], hi0[r]))),
+            std::array::from_fn(|r| horizontal_sum(_mm256_add_ps(lo1[r], hi1[r]))),
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn accumulate_values_2q<K, const VECTORS: usize>(
+    p0: &[f32],
+    p1: &[f32],
+    values: *const K,
+    head_dim: usize,
+    out0: *mut f32,
+    out1: *mut f32,
+    load: &impl Fn(*const K) -> std::arch::x86_64::__m256,
+) {
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let mut s0 = [_mm256_setzero_ps(); VECTORS];
+        let mut s1 = [_mm256_setzero_ps(); VECTORS];
+        for (index, (&w0, &w1)) in p0.iter().zip(p1).enumerate() {
+            let f0 = _mm256_set1_ps(w0);
+            let f1 = _mm256_set1_ps(w1);
+            let row = values.add(index * head_dim);
+            for vector in 0..VECTORS {
+                let v = load(row.add(vector * LANES));
+                s0[vector] = _mm256_add_ps(s0[vector], _mm256_mul_ps(f0, v));
+                s1[vector] = _mm256_add_ps(s1[vector], _mm256_mul_ps(f1, v));
+            }
+        }
+        for vector in 0..VECTORS {
+            _mm256_storeu_ps(out0.add(vector * LANES), s0[vector]);
+            _mm256_storeu_ps(out1.add(vector * LANES), s1[vector]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
 unsafe fn chunk_blocked<K: KvValue>(
     queries: &[f32],
     rows: Rows<'_, K>,
@@ -950,36 +924,110 @@ unsafe fn chunk_blocked<K: KvValue>(
     } = rows;
     const ROWS: usize = 4;
     const WIDE: usize = 8;
+    const PAIR_WIDE: usize = 4;
     let heads = queries.len() / head_dim;
     let width = head_dim + 2;
     assert!(head_dim % (LANES * 2) == 0);
     assert!(keys.len() >= count * head_dim && values.len() >= count * head_dim);
     assert!(scores.len() >= heads * count && partials.len() >= heads * width);
     let scale = (head_dim as f32).sqrt().recip();
-    for head in 0..heads {
+
+    // GQA 复用 K：成对的 Q 头共享同一份 K 读取与 f16/i8 转换，运算顺序与单头逐位相同。
+    let mut head = 0;
+    while head + 2 <= heads {
+        let q0 = queries[head * head_dim..].as_ptr();
+        let q1 = queries[(head + 1) * head_dim..].as_ptr();
+        let (s0, s1) = scores[head * count..(head + 2) * count].split_at_mut(count);
+        let mut index = 0;
+        while index + 2 <= count {
+            let pair = [
+                keys[index * head_dim..].as_ptr(),
+                keys[(index + 1) * head_dim..].as_ptr(),
+            ];
+            let (d0, d1) = unsafe { dot_rows_2q(q0, q1, pair, head_dim, &load) };
+            s0[index] = d0[0] * scale;
+            s0[index + 1] = d0[1] * scale;
+            s1[index] = d1[0] * scale;
+            s1[index + 1] = d1[1] * scale;
+            index += 2;
+        }
+        if index < count {
+            let row = [keys[index * head_dim..].as_ptr()];
+            s0[index] = unsafe { dot_rows::<K, 1>(q0, row, head_dim, &load) }[0] * scale;
+            s1[index] = unsafe { dot_rows::<K, 1>(q1, row, head_dim, &load) }[0] * scale;
+        }
+        for (h, sc) in [(head, s0), (head + 1, s1)] {
+            scale_scores(sc, scales);
+            let (maximum, total) = exponentiate(sc);
+            scale_weights(sc, scales);
+            partials[h * width] = maximum;
+            partials[h * width + 1] = total;
+        }
+        head += 2;
+    }
+    if head < heads {
         let query = queries[head * head_dim..].as_ptr();
-        let scores = &mut scores[head * count..(head + 1) * count];
+        let sc = &mut scores[head * count..(head + 1) * count];
         let mut index = 0;
         while index + ROWS <= count {
             let rows = std::array::from_fn(|row| keys[(index + row) * head_dim..].as_ptr());
             let dots = unsafe { dot_rows::<K, ROWS>(query, rows, head_dim, &load) };
             for (row, dot) in dots.iter().enumerate() {
-                scores[index + row] = dot * scale;
+                sc[index + row] = dot * scale;
             }
             index += ROWS;
         }
         while index < count {
             let rows = [keys[index * head_dim..].as_ptr()];
-            scores[index] = unsafe { dot_rows::<K, 1>(query, rows, head_dim, &load) }[0] * scale;
+            sc[index] = unsafe { dot_rows::<K, 1>(query, rows, head_dim, &load) }[0] * scale;
             index += 1;
         }
-        scale_scores(scores, scales);
-        let (maximum, total) = exponentiate(scores);
-        scale_weights(scores, scales);
+        scale_scores(sc, scales);
+        let (maximum, total) = exponentiate(sc);
+        scale_weights(sc, scales);
         partials[head * width] = maximum;
         partials[head * width + 1] = total;
     }
-    for head in 0..heads {
+
+    // GQA 复用 V：两个 Q 头同时累加同一份 V。
+    let mut head = 0;
+    while head + 2 <= heads {
+        let p0 = &scores[head * count..(head + 1) * count];
+        let p1 = &scores[(head + 1) * count..(head + 2) * count];
+        let out0 = partials[head * width + 2..(head + 1) * width].as_mut_ptr();
+        let out1 = partials[(head + 1) * width + 2..(head + 2) * width].as_mut_ptr();
+        let mut start = 0;
+        while start + PAIR_WIDE * LANES <= head_dim {
+            unsafe {
+                accumulate_values_2q::<K, PAIR_WIDE>(
+                    p0,
+                    p1,
+                    values.as_ptr().add(start),
+                    head_dim,
+                    out0.add(start),
+                    out1.add(start),
+                    &load,
+                );
+            }
+            start += PAIR_WIDE * LANES;
+        }
+        while start < head_dim {
+            unsafe {
+                accumulate_values_2q::<K, 2>(
+                    p0,
+                    p1,
+                    values.as_ptr().add(start),
+                    head_dim,
+                    out0.add(start),
+                    out1.add(start),
+                    &load,
+                );
+            }
+            start += LANES * 2;
+        }
+        head += 2;
+    }
+    if head < heads {
         let probabilities = &scores[head * count..(head + 1) * count];
         let output = partials[head * width + 2..(head + 1) * width].as_mut_ptr();
         let mut start = 0;
@@ -1058,6 +1106,139 @@ unsafe fn chunk_blocked_i8(
         chunk_blocked(queries, rows, scores, partials, |pointer: *const I8| {
             _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(pointer.cast())))
         })
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn f16x4_to_f32x4_wasm(bits: std::arch::wasm32::v128) -> std::arch::wasm32::v128 {
+    use std::arch::wasm32::*;
+
+    let sign = u32x4_shl(v128_and(bits, u32x4_splat(0x8000)), 16);
+    let exp = v128_and(u32x4_shr(bits, 10), u32x4_splat(0x1f));
+    let mant = v128_and(bits, u32x4_splat(0x03ff));
+    let normal = v128_or(
+        u32x4_shl(i32x4_add(exp, u32x4_splat(112)), 23),
+        u32x4_shl(mant, 13),
+    );
+    let subnormal = f32x4_mul(
+        f32x4_convert_u32x4(mant),
+        f32x4_splat(f32::from_bits(0x3380_0000)),
+    );
+    let is_zero = i32x4_eq(exp, u32x4_splat(0));
+    let is_inf_nan = i32x4_eq(exp, u32x4_splat(0x1f));
+    let inf_nan = v128_bitselect(
+        u32x4_splat(0x7f80_0000),
+        v128_or(u32x4_splat(0x7fc0_0000), u32x4_shl(mant, 13)),
+        i32x4_eq(mant, u32x4_splat(0)),
+    );
+    let mag = v128_bitselect(
+        subnormal,
+        v128_bitselect(inf_nan, normal, is_inf_nan),
+        is_zero,
+    );
+    v128_or(sign, mag)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn chunk_wasm_with<K: KvValue>(
+    queries: &[f32],
+    rows: Rows<'_, K>,
+    scores: &mut [f32],
+    partials: &mut [f32],
+    load4: impl Fn(*const K) -> std::arch::wasm32::v128,
+) {
+    use std::arch::wasm32::*;
+
+    chunk_with(
+        queries,
+        rows,
+        scores,
+        partials,
+        |left, right| {
+            let length = left.len().min(right.len());
+            let blocks = length / (LANES * 2);
+            let mut acc = [f32x4_splat(0.0); 4];
+            for block in 0..blocks {
+                unsafe {
+                    let col = block * LANES * 2;
+                    for (k, lane) in acc.iter_mut().enumerate() {
+                        let lv = v128_load(left.as_ptr().add(col + k * 4).cast());
+                        let rv = load4(right.as_ptr().add(col + k * 4));
+                        *lane = f32x4_add(*lane, f32x4_mul(lv, rv));
+                    }
+                }
+            }
+            let mut total = sum_lanes_wasm(f32x4_add(acc[0], acc[2]), f32x4_add(acc[1], acc[3]));
+            for index in blocks * LANES * 2..length {
+                total += left[index] * right[index].to_f32();
+            }
+            total
+        },
+        |output, scale, values| {
+            let length = output.len().min(values.len());
+            let blocks = length / 4;
+            let factor = f32x4_splat(scale);
+            for block in 0..blocks {
+                unsafe {
+                    let ptr = output.as_mut_ptr().add(block * 4);
+                    let cur = v128_load(ptr.cast());
+                    let val = load4(values.as_ptr().add(block * 4));
+                    v128_store(ptr.cast(), f32x4_add(cur, f32x4_mul(factor, val)));
+                }
+            }
+            for index in blocks * 4..length {
+                output[index] += scale * values[index].to_f32();
+            }
+        },
+    );
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn chunk_f32_wasm(
+    queries: &[f32],
+    rows: Rows<'_, f32>,
+    scores: &mut [f32],
+    partials: &mut [f32],
+) {
+    use std::arch::wasm32::v128_load;
+
+    unsafe { chunk_wasm_with(queries, rows, scores, partials, |ptr| v128_load(ptr.cast())) };
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn chunk_f16_wasm(
+    queries: &[f32],
+    rows: Rows<'_, F16>,
+    scores: &mut [f32],
+    partials: &mut [f32],
+) {
+    use std::arch::wasm32::*;
+
+    unsafe {
+        chunk_wasm_with(queries, rows, scores, partials, |ptr| {
+            let packed = v128_load64_zero(ptr.cast());
+            f16x4_to_f32x4_wasm(u32x4_extend_low_u16x8(packed))
+        });
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn chunk_i8_wasm(
+    queries: &[f32],
+    rows: Rows<'_, I8>,
+    scores: &mut [f32],
+    partials: &mut [f32],
+) {
+    use std::arch::wasm32::*;
+
+    unsafe {
+        chunk_wasm_with(queries, rows, scores, partials, |ptr| {
+            let packed = v128_load32_zero(ptr.cast());
+            let i16s = i16x8_extend_low_i8x16(packed);
+            f32x4_convert_i32x4(i32x4_extend_low_i16x8(i16s))
+        });
     }
 }
 
@@ -1245,57 +1426,6 @@ mod tests {
     fn linear_uses_row_major_weights_and_bias() {
         let output = linear(&[1.0, 2.0, 3.0, 4.0], 2, 2, &[2.0, 3.0], Some(&[0.5, -0.5]));
         assert_close(&output, &[8.5, 17.5]);
-    }
-
-    #[test]
-    fn f32_linear_paths_match_bit_for_bit_and_track_f64() {
-        for (rows, columns, tokens) in [(7, 37, 3), (5, 64, 1), (9, 1024, 4)] {
-            let weights = wave(rows * columns, 0.071);
-            let inputs = wave(tokens * columns, 0.13);
-            let bias = wave(rows, 0.5);
-            for bias in [None, Some(&bias[..])] {
-                let mut dispatched = vec![0.0; tokens * rows];
-                let mut generic = vec![0.0; tokens * rows];
-                unsafe {
-                    linear_rows(
-                        &weights,
-                        columns,
-                        &inputs,
-                        0..rows,
-                        bias,
-                        dispatched.as_mut_ptr(),
-                        rows,
-                    );
-                    linear_rows_with(
-                        &weights,
-                        columns,
-                        &inputs,
-                        0..rows,
-                        bias,
-                        generic.as_mut_ptr(),
-                        rows,
-                        dot,
-                        |_| {},
-                    );
-                }
-                assert_eq!(
-                    dispatched.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    generic.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-                );
-                for token in 0..tokens {
-                    for row in 0..rows {
-                        let expected: f64 = weights[row * columns..(row + 1) * columns]
-                            .iter()
-                            .zip(&inputs[token * columns..(token + 1) * columns])
-                            .map(|(w, x)| f64::from(*w) * f64::from(*x))
-                            .sum::<f64>()
-                            + bias.map_or(0.0, |b| f64::from(b[row]));
-                        let actual = f64::from(dispatched[token * rows + row]);
-                        assert!((actual - expected).abs() < 1e-4, "{actual} != {expected}");
-                    }
-                }
-            }
-        }
     }
 
     #[test]
@@ -1620,76 +1750,5 @@ mod tests {
         let output = softmax(&[1.0, 2.0, 3.0]);
         assert!((output.iter().sum::<f32>() - 1.0).abs() < 1e-6);
         assert!(output[2] > output[1] && output[1] > output[0]);
-    }
-
-    #[test]
-    fn bf16_rows_match_f32_rows_bit_for_bit() {
-        let bits = |values: &[f32]| {
-            values
-                .iter()
-                .map(|value| value.to_bits())
-                .collect::<Vec<_>>()
-        };
-        let (rows, tokens) = (5, 3);
-        for columns in [1, 7, 15, 16, 17, 33, 64, 100] {
-            let weights: Vec<Bf16> = (0..rows * columns)
-                .map(|index| Bf16::from_f32(((index * 37 % 101) as f32 - 50.0) * 0.013))
-                .collect();
-            let expanded: Vec<f32> = weights.iter().map(|weight| weight.to_f32()).collect();
-            let inputs: Vec<f32> = (0..tokens * columns)
-                .map(|index| ((index * 53 % 97) as f32 - 48.0) * 0.021)
-                .collect();
-            let bias: Vec<f32> = (0..rows).map(|row| row as f32 * 0.5 - 1.0).collect();
-            for bias in [None, Some(&bias[..])] {
-                let mut expected = vec![0.0; tokens * rows];
-                let mut actual = vec![0.0; tokens * rows];
-                let mut portable = vec![0.0; tokens * rows];
-                let mut portable_f32 = vec![0.0; tokens * rows];
-                unsafe {
-                    linear_rows(
-                        &expanded,
-                        columns,
-                        &inputs,
-                        0..rows,
-                        bias,
-                        expected.as_mut_ptr(),
-                        rows,
-                    );
-                    linear_rows_bf16(
-                        &weights,
-                        columns,
-                        &inputs,
-                        0..rows,
-                        bias,
-                        actual.as_mut_ptr(),
-                        rows,
-                    );
-                    linear_rows_with(
-                        &weights,
-                        columns,
-                        &inputs,
-                        0..rows,
-                        bias,
-                        portable.as_mut_ptr(),
-                        rows,
-                        dot::<Bf16>,
-                        |_| {},
-                    );
-                    linear_rows_with(
-                        &expanded,
-                        columns,
-                        &inputs,
-                        0..rows,
-                        bias,
-                        portable_f32.as_mut_ptr(),
-                        rows,
-                        dot::<f32>,
-                        |_| {},
-                    );
-                }
-                assert_eq!(bits(&actual), bits(&expected), "columns = {columns}");
-                assert_eq!(bits(&portable), bits(&portable_f32), "columns = {columns}");
-            }
-        }
     }
 }

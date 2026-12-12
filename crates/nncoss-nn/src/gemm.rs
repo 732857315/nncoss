@@ -3,18 +3,24 @@
 //!
 //! 做法与 BLIS 相同：把 A 打包成 6 行一组、B 打包成 16 列一组的面板，6×16 的微内核在 k 方向上
 //! 累加（x86_64 上运行时检测 AVX2，用 12 个 256 位寄存器；其他平台用可自动向量化的通用代码）。
-//! C 切成若干块分给 rayon 的线程，每块自己打包用到的 A 与 B（多打包的部分相对计算量很小），
+//! C 切成若干块分给统一线程池，每块自己打包用到的 A 与 B（多打包的部分相对计算量很小），
 //! 各块互不重叠。
 //!
 //! 每个结果的运算顺序与分块、线程数和指令集无关：k 方向每 KC 个一段，段内从 +0 起依次加上
 //! 乘积（先乘后加，不合并成 FMA），段的结果再加到 C 上（不累加时第一段直接写入）。于是 AVX2、
 //! 通用代码、WASM 与 GPU 内核（nncoss-gpu-kernels 的 `nn` 模块）逐位相同。
 
-use rayon::prelude::*;
+use nncoss_core::pool::{SharedPtr, parallel_for, threads};
 
+#[cfg(target_arch = "wasm32")]
+const MR: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
 const MR: usize = 6;
+#[cfg(target_arch = "wasm32")]
+const NR: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
 const NR: usize = 16;
-/// k 方向一次打包的长度。
+/// k 方向一次打包的长度（各架构与 GPU 逐位一致的分段长度）。
 const KC: usize = 256;
 /// 一块 C 最多的行数与列数（行是 MR 的倍数，列是 NR 的倍数）。
 const MC: usize = 96;
@@ -49,6 +55,7 @@ impl<'a> Matrix<'a> {
         }
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn at(&self, row: usize, column: usize) -> f32 {
         if self.transposed {
@@ -66,20 +73,6 @@ struct Tile {
     rows: usize,
     column: usize,
     columns: usize,
-}
-
-/// 多个线程写 C 的不同块。
-#[derive(Clone, Copy)]
-struct Output(*mut f32);
-
-unsafe impl Send for Output {}
-unsafe impl Sync for Output {}
-
-impl Output {
-    /// 用方法取指针，闭包捕获的是整个 `Output`（Send、Sync），不是其中的裸指针。
-    fn pointer(self) -> *mut f32 {
-        self.0
-    }
 }
 
 /// C（行步长 `ldc`）(+)= A·B。`accumulate` 为 false 时覆盖 C。
@@ -136,11 +129,12 @@ fn gemm_with(
         }
         return;
     }
-    let parallel = parallel && m * n * k >= SERIAL_WORK && rayon::current_num_threads() > 1;
+    let thread_count = threads();
+    let parallel = parallel && m * n * k >= SERIAL_WORK && thread_count > 1;
     // 块的大小：线程多、矩阵小时切得细一些，让每个线程都有活。
     let (mut mc, mut nc) = (MC.min(round_up(m, MR)), NC.min(round_up(n, NR)));
     if parallel {
-        let wanted = rayon::current_num_threads() * 2;
+        let wanted = thread_count * 2;
         while m.div_ceil(mc) * n.div_ceil(nc) < wanted && (nc > NR * 4 || mc > MR * 2) {
             if nc > NR * 4 && (nc >= mc * 2 || mc <= MR * 2) {
                 nc = round_up(nc / 2, NR);
@@ -160,15 +154,17 @@ fn gemm_with(
             })
         })
         .collect();
-    let output = Output(c.as_mut_ptr());
-    let run = |tile: &Tile| {
+    let output = SharedPtr(c.as_mut_ptr());
+    let run = |index: usize| {
         // 每块只写自己的行列；各块不重叠。
-        unsafe { compute_tile(*tile, k, a, b, output.pointer(), ldc, accumulate) }
+        unsafe { compute_tile(tiles[index], k, a, b, output.get(), ldc, accumulate) }
     };
     if parallel {
-        tiles.par_iter().for_each(run);
+        parallel_for(tiles.len(), &run);
     } else {
-        tiles.iter().for_each(run);
+        for index in 0..tiles.len() {
+            run(index);
+        }
     }
 }
 
@@ -244,30 +240,38 @@ fn pack(
     width: usize,
     columns: bool,
 ) {
+    // columns ^ transposed 为真时，沿 offset 方向在内存中连续，可直接块复制。
+    let contiguous = columns != source.transposed;
     for (panel, chunk) in packed[..count.div_ceil(width) * width * kc]
         .chunks_exact_mut(width * kc)
         .enumerate()
     {
         let first = start + panel * width;
         let valid = width.min(start + count - first);
-        for p in 0..kc {
-            let slots = &mut chunk[p * width..(p + 1) * width];
-            for (offset, slot) in slots.iter_mut().enumerate() {
-                *slot = if offset < valid {
-                    if columns {
-                        source.at(depth + p, first + offset)
-                    } else {
-                        source.at(first + offset, depth + p)
-                    }
-                } else {
-                    0.0
-                };
+        if contiguous {
+            for p in 0..kc {
+                let slots = &mut chunk[p * width..(p + 1) * width];
+                let base = (depth + p) * source.stride + first;
+                slots[..valid].copy_from_slice(&source.data[base..base + valid]);
+                if valid < width {
+                    slots[valid..].fill(0.0);
+                }
+            }
+        } else {
+            for p in 0..kc {
+                let slots = &mut chunk[p * width..(p + 1) * width];
+                for (offset, slot) in slots[..valid].iter_mut().enumerate() {
+                    *slot = source.data[(first + offset) * source.stride + depth + p];
+                }
+                if valid < width {
+                    slots[valid..].fill(0.0);
+                }
             }
         }
     }
 }
 
-/// 6×16 的块：block[i][j] = Σ_p a[p][i] · b[p][j]。
+/// MR×NR 的块：block[i][j] = Σ_p a[p][i] · b[p][j]（先乘后加，不合并 FMA）。
 fn kernel(kc: usize, a: &[f32], b: &[f32], block: &mut [f32; MR * NR]) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -276,7 +280,40 @@ fn kernel(kc: usize, a: &[f32], b: &[f32], block: &mut [f32; MR * NR]) {
             return;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { kernel_wasm(kc, a, b, block) };
+        return;
+    }
+    #[allow(unreachable_code)]
     kernel_generic(kc, a, b, block);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn kernel_wasm(kc: usize, a: &[f32], b: &[f32], block: &mut [f32; MR * NR]) {
+    use std::arch::wasm32::*;
+
+    debug_assert!(a.len() >= kc * MR && b.len() >= kc * NR);
+    let (a, b) = (a.as_ptr(), b.as_ptr());
+    // MR = 4, NR = 8：8 个累加器 + 2 个 B + 1 个 A = 11 个 v128，在 16 寄存器后端零溢出。
+    let mut acc = [f32x4_splat(0.0); 2 * MR];
+    for p in 0..kc {
+        unsafe {
+            let low = v128_load(b.add(p * NR).cast());
+            let high = v128_load(b.add(p * NR + 4).cast());
+            for i in 0..MR {
+                let value = f32x4_splat(*a.add(p * MR + i));
+                acc[2 * i] = f32x4_add(acc[2 * i], f32x4_mul(value, low));
+                acc[2 * i + 1] = f32x4_add(acc[2 * i + 1], f32x4_mul(value, high));
+            }
+        }
+    }
+    for i in 0..MR {
+        unsafe {
+            v128_store(block.as_mut_ptr().add(i * NR).cast(), acc[2 * i]);
+            v128_store(block.as_mut_ptr().add(i * NR + 4).cast(), acc[2 * i + 1]);
+        }
+    }
 }
 
 fn kernel_generic(kc: usize, a: &[f32], b: &[f32], block: &mut [f32; MR * NR]) {

@@ -1,7 +1,8 @@
-//! 逐行归一化：LayerNorm（权重与偏置可选）与 RMSNorm。
+//! 逐行归一化：LayerNorm（权重与偏置可选）、RMSNorm、分组 RMSNorm 与门控 RMSNorm。
 
-use rayon::prelude::*;
+use nncoss_core::pool::parallel_chunks_mut;
 
+use super::Activation;
 use crate::device::{Array, Param};
 #[cfg(nncoss_gpu)]
 use crate::device::{DeviceArray, gpu_error, optional_on};
@@ -55,7 +56,7 @@ impl LayerNorm {
 
     pub fn forward_in_place(&self, x: &mut [f32]) {
         let width = self.width;
-        x.par_chunks_mut(width).for_each(|row| {
+        parallel_chunks_mut(x, width, width * 2, &|_, row| {
             let mean = row.iter().sum::<f32>() / width as f32;
             let variance = row
                 .iter()
@@ -140,9 +141,23 @@ impl RmsNorm {
         })
     }
 
+    /// 零中心 RMSNorm（`norm(x) * (1 + weight)`，如 Gemma / Qwen4）：在构造时把 `+ 1` 并入权重，
+    /// 直接复用同一套 CPU / WASM / GPU 内核。
+    pub fn new_zero_centered(mut weight: Vec<f32>, eps: f32) -> Result<Self, String> {
+        for value in &mut weight {
+            *value += 1.0;
+        }
+        Self::new(weight, eps)
+    }
+
     /// 读 `{name}.weight`。
     pub fn load(scope: &Scope, name: &str, eps: f32) -> Result<Self, String> {
         Self::new(scope.load(&format!("{name}.weight"))?.data, eps)
+    }
+
+    /// 读零中心权重 `{name}.weight`（按 `1 + weight` 生效）。
+    pub fn load_zero_centered(scope: &Scope, name: &str, eps: f32) -> Result<Self, String> {
+        Self::new_zero_centered(scope.load(&format!("{name}.weight"))?.data, eps)
     }
 
     pub fn width(&self) -> usize {
@@ -155,7 +170,7 @@ impl RmsNorm {
 
     pub fn forward_in_place(&self, x: &mut [f32]) {
         let width = self.weight.len();
-        x.par_chunks_mut(width).for_each(|row| self.row(row));
+        parallel_chunks_mut(x, width, width * 2, &|_, row| self.row(row));
     }
 
     /// 只归一化一行（`width` 个值）。
@@ -203,6 +218,193 @@ impl RmsNorm {
                 true,
             )
             .map_err(gpu_error)
+    }
+}
+
+/// 分组 RMSNorm：把长度为 `total_width` 的每行切成 `groups` 段（每段 `group_size` 个元素），
+/// 每段独立求均方根并乘以各自的缩放权重（支持常规权重或零中心 `1 + weight`）。
+#[derive(Debug, Clone)]
+pub struct GroupedRmsNorm {
+    weight: Param,
+    group_size: usize,
+    eps: f32,
+}
+
+impl GroupedRmsNorm {
+    pub fn new(weight: Vec<f32>, group_size: usize, eps: f32) -> Result<Self, String> {
+        if weight.is_empty() || group_size == 0 || weight.len() % group_size != 0 {
+            return Err(format!(
+                "GroupedRmsNorm 的权重长度 {} 与分组大小 {group_size} 不符",
+                weight.len()
+            ));
+        }
+        Ok(Self {
+            weight: weight.into(),
+            group_size,
+            eps,
+        })
+    }
+
+    /// 零中心分组 RMSNorm（`norm(x_g) * (1 + w_g)`，用于 Hyper-Connections 与 PLE）。
+    pub fn new_zero_centered(
+        mut weight: Vec<f32>,
+        group_size: usize,
+        eps: f32,
+    ) -> Result<Self, String> {
+        for value in &mut weight {
+            *value += 1.0;
+        }
+        Self::new(weight, group_size, eps)
+    }
+
+    pub fn load_zero_centered(
+        scope: &Scope,
+        name: &str,
+        group_size: usize,
+        eps: f32,
+    ) -> Result<Self, String> {
+        Self::new_zero_centered(scope.load(&format!("{name}.weight"))?.data, group_size, eps)
+    }
+
+    pub fn width(&self) -> usize {
+        self.weight.len()
+    }
+
+    pub fn group_size(&self) -> usize {
+        self.group_size
+    }
+
+    pub fn forward_in_place(&self, x: &mut [f32]) {
+        let total = self.weight.len();
+        let group_size = self.group_size;
+        parallel_chunks_mut(x, total, total * 2, &|_, row| {
+            for (chunk, weights) in row
+                .chunks_exact_mut(group_size)
+                .zip(self.weight.chunks_exact(group_size))
+            {
+                let mean = chunk.iter().map(|v| v * v).sum::<f32>() / group_size as f32;
+                let scale = 1.0 / (mean + self.eps).sqrt();
+                for (value, weight) in chunk.iter_mut().zip(weights.iter()) {
+                    *value = (*value * scale) * weight;
+                }
+            }
+        });
+    }
+
+    pub fn forward(&self, x: &[f32]) -> Vec<f32> {
+        let mut out = x.to_vec();
+        self.forward_in_place(&mut out);
+        out
+    }
+
+    /// 在 `x` 所在的设备上计算（分组数 > 1 时暂无独立 GPU 内核，在 CPU 上计算并写回）。
+    pub fn run(&self, x: Array) -> Result<Array, String> {
+        match x {
+            Array::Host(mut data) => {
+                self.forward_in_place(&mut data);
+                Ok(Array::Host(data))
+            }
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => {
+                let context = x.context();
+                if self.group_size == self.weight.len() && self.group_size <= GPU_ROW {
+                    return context
+                        .norm(
+                            &x,
+                            self.group_size,
+                            Some(&self.weight.on(context)?),
+                            None,
+                            self.eps,
+                            true,
+                        )
+                        .map(Array::Gpu)
+                        .map_err(gpu_error);
+                }
+                let data = self.forward(&x.download().map_err(gpu_error)?);
+                context.upload(&data).map(Array::Gpu).map_err(gpu_error)
+            }
+        }
+    }
+}
+
+/// 门控 RMSNorm：`weight * rms_norm(x) * act(gate)`（逐行独立归一化后再乘以激活后的门控）。
+/// 对应 `Qwen4MoeTextRMSNormGated`（注意权重本身以 1 为中心，不加 1）。
+#[derive(Debug, Clone)]
+pub struct RmsNormGated {
+    weight: Param,
+    eps: f32,
+    activation: Activation,
+}
+
+impl RmsNormGated {
+    pub fn new(weight: Vec<f32>, eps: f32, activation: Activation) -> Result<Self, String> {
+        if weight.is_empty() {
+            return Err("RmsNormGated 的权重为空".into());
+        }
+        Ok(Self {
+            weight: weight.into(),
+            eps,
+            activation,
+        })
+    }
+
+    pub fn load(
+        scope: &Scope,
+        name: &str,
+        eps: f32,
+        activation: Activation,
+    ) -> Result<Self, String> {
+        Self::new(scope.load(&format!("{name}.weight"))?.data, eps, activation)
+    }
+
+    pub fn width(&self) -> usize {
+        self.weight.len()
+    }
+
+    pub fn forward(&self, x: &[f32], gate: &[f32]) -> Result<Vec<f32>, String> {
+        let width = self.weight.len();
+        if x.len() != gate.len() || x.len() % width != 0 {
+            return Err(format!(
+                "RmsNormGated 输入长度 {} 与门控长度 {} 不匹配（行宽 {width}）",
+                x.len(),
+                gate.len()
+            ));
+        }
+        let mut out = vec![0.0; x.len()];
+        parallel_chunks_mut(&mut out, width, width * 2, &|row, dst| {
+            let src = &x[row * width..(row + 1) * width];
+            let g = &gate[row * width..(row + 1) * width];
+            let mean = src.iter().map(|v| v * v).sum::<f32>() / width as f32;
+            let scale = 1.0 / (mean + self.eps).sqrt();
+            for (((d, s), w), gv) in dst
+                .iter_mut()
+                .zip(src.iter())
+                .zip(self.weight.iter())
+                .zip(g.iter())
+            {
+                *d = (*s * scale) * *w * self.activation.apply_one(*gv);
+            }
+        });
+        Ok(out)
+    }
+
+    pub fn run(&self, x: &Array, gate: &Array) -> Result<Array, String> {
+        match (x, gate) {
+            (Array::Host(x), Array::Host(g)) => self.forward(x, g).map(Array::Host),
+            #[cfg(nncoss_gpu)]
+            (Array::Gpu(x), gate) => {
+                let context = x.context();
+                let x_host = x.download().map_err(gpu_error)?;
+                let g_host = gate.to_vec()?;
+                let out = self.forward(&x_host, &g_host)?;
+                context.upload(&out).map(Array::Gpu).map_err(gpu_error)
+            }
+            #[cfg(nncoss_gpu)]
+            (Array::Host(x), Array::Gpu(g)) => {
+                let g_host = g.download().map_err(gpu_error)?;
+                self.forward(x, &g_host).map(Array::Host)
+            }
+        }
     }
 }
 
@@ -286,5 +488,22 @@ mod tests {
             &[scale, 2.0 * scale, 3.0 * scale, 4.0 * scale],
             1e-6,
         );
+        // 零中心 RMSNorm（1 + w）与分组 RMSNorm
+        let zc = RmsNorm::new_zero_centered(vec![0.0; 4], 0.0)
+            .unwrap()
+            .forward(&x);
+        assert_close(&zc, &rms, 1e-6);
+        let grouped = GroupedRmsNorm::new_zero_centered(vec![0.0; 8], 4, 0.0)
+            .unwrap()
+            .forward(&x);
+        assert_close(&grouped, &rms, 1e-6);
+        // 门控 RMSNorm
+        let gate = vec![0.0f32; 8];
+        let gated = RmsNormGated::new(vec![1.0; 4], 0.0, Activation::Sigmoid)
+            .unwrap()
+            .forward(&x, &gate)
+            .unwrap();
+        let half_rms: Vec<f32> = rms.iter().map(|v| v * 0.5).collect();
+        assert_close(&gated, &half_rms, 1e-6);
     }
 }

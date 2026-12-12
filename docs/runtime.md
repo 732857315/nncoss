@@ -5,18 +5,18 @@
 | 入口 | 适用 | 模型包从哪里读 |
 |------|------|----------------|
 | 命令 `nncoss run` | 命令行、脚本 | 文件路径 |
-| 原生动态库的 C ABI（`libnncoss_runtime.dylib`／`.so`／`.dll`） | 任意语言的原生程序 | 路径，或宿主提供的读取回调 |
+| 原生动态库与静态库的 C ABI（`libnncoss_runtime.dylib`／`.so`／`.dll` 与 `.a`／`.lib`） | 任意语言的原生程序 | 路径，或宿主提供的读取回调 |
 | WASM 模块 `nncoss_runtime.wasm`（`wasm32-unknown-unknown`） | 任意 WASM 宿主 | 宿主实现的导入函数 `nncoss_host.read`，按位置提供字节 |
 
 新的模型 crate 实现 `Task`，在 `crates/nncoss-runtime/src/lib.rs` 的 `MODELS` 里加一行，就在这三种入口上都可用，不需要另写绑定。
 
-设备也不需要每个模型分别处理：模型的前向用 nncoss-nn 的 `Array` 与各层的 `run` 写一次，解码器用 nncoss-nn 的 `Decoder` 会话，加载选项 `device`（`cpu` 或 `gpu`）决定在哪里计算。原生入口可以选 GPU，WASM 模块只有 CPU。各层与解码器在 GPU 上的实现见 [GPU](gpu.md#各种层与所有模型)。
+设备也不需要每个模型分别处理：模型的前向用 `nncoss-nn` 的 `Array` 与量化感知通用层的 `run` 写一次，因果语言模型统一用 `nncoss-llm` 的 `Decoder` 会话（覆盖标准稠密模型、Qwen4-MoE 等混合／MoE 架构以及纯 Rust 读取的单文件／多分片 `.gguf`），加载选项 `device`（`cpu` 或 `gpu`）决定在哪里计算。原生入口可以选 GPU，WASM 模块只有 CPU。各层与解码器在 GPU 上的实现见 [GPU](gpu.md#各种层与所有模型)。
 
 ## 构建
 
 ```sh
 cargo build --release -p nncoss-cli                                          # nncoss run
-cargo build --release -p nncoss-runtime                                      # 原生动态库
+cargo build --release -p nncoss-runtime                                      # 原生动态库与静态库
 rustup target add wasm32-unknown-unknown
 cargo build --release -p nncoss-runtime --target wasm32-unknown-unknown      # WASM 模块
 ```
@@ -27,23 +27,25 @@ WASM 模块约 3.5 MB，唯一的导入是 `nncoss_host.read`，不依赖 JavaSc
 
 ```sh
 nncoss run --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss '{"prompt": "The capital of France is", "max_tokens": 8}'
+nncoss run --model model/模型-00001-of-00002.gguf '{"prompt": "Once upon a time", "max_tokens": 16}'
 nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --input 录音.wav
 nncoss run --model model/Qwen3-TTS-12Hz-0.6B-CustomVoice-int8.nncoss --out 你好.wav '{"text": "你好"}'
 nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --info      # 请求的字段、输入与输出
 nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --device gpu --input 录音.wav
+nncoss run --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss --stream '{"prompt": "The capital of France is", "max_tokens": 16}'
 ```
 
-结果的 JSON 写到标准输出，结果的字节（例如 WAV）写进 `--out`。Hugging Face 目录没有记录模型的种类，要加 `--kind llm|asr|tts`；`--precision int8|f32` 是由目录加载时解码器的精度；`--device cpu|gpu` 选择设备（默认 cpu，GPU 经 Vulkan，macOS 上需要 MoltenVK 的环境变量，见 [GPU](gpu.md#用法)）。`--info` 中的 `device` 是实际的设备，`gpu_unsupported` 不为空时解码器超出 GPU 内核的支持范围，在 CPU 上运行。
+结果的 JSON 写到标准输出，结果的字节（例如 WAV）写进 `--out`；加上 `--stream` 时按行输出每段增量 JSON，最后输出汇总 JSON。Hugging Face 目录没有记录模型的种类，要加 `--kind llm|asr|tts`；`--precision int8|f32` 是由目录加载时解码器的精度；`--device cpu|gpu`（或简写 `--gpu`）选择设备（默认 cpu，GPU 经 Vulkan，macOS 上需要 MoltenVK 的环境变量，见 [GPU](gpu.md#用法)），并支持 `--approximate`（允许近似 GPU 舍入）与 `--gpu-preference discrete|integrated`。`--info` 中的 `device` 是实际的设备，`gpu_unsupported` 不为空时解码器超出 GPU 内核的支持范围，在 CPU 上运行。
 
 ## 请求与结果
 
 | 种类 | 请求的字段 | 输入字节 | 结果 |
 |------|------------|----------|------|
-| llm | `prompt`（文本，或 `tokens`）、`max_tokens`（默认 64）、`temperature`（默认 0，贪心）、`top_k`、`top_p`、`seed`、`stop`（遇到结束符停止，默认 true） | 不用 | `text`、`tokens`、`prompt_tokens`、`finish`（eos 或 length） |
+| llm | `prompt`（文本）、`tokens`（整数数组）或 `messages`（`[{"role","content"}]`，自动套用聊天模板，可配 `thinking` 开关），`max_tokens`（默认 64）、`temperature`（默认 0，贪心）、`top_k`、`top_p`、`seed`、`stop`（遇到结束符停止，默认 true） | 不用 | `text`、`tokens`、`prompt_tokens`、`finish`（eos、length 或 stopped）；流式回调逐 token 输出增量 `delta` 与 `token` |
 | asr | `language`（默认由模型判断）、`context`、`max_new_tokens`、`chunk_seconds` | WAV（任意采样率与声道） | `language`、`text`、`raw`、`tokens`、`audio_seconds`、`truncated` |
 | tts | `text`（必填）、`speaker`（默认 vivian）、`language`（默认 auto）、`seed`、`temperature`、`top_k`、`top_p`、`greedy`、`max_frames`、`format`（wav 或 f32）、`codes` | 不用 | 字节为 WAV（16 位 PCM）或小端 f32 采样；JSON 有 `sample_rate`、`frames`、`seconds`、`truncated`，`codes` 为 true 时附上每句的码 |
 
-字段写错或多出未知的字段时报错，不会悄悄忽略。`--info`（C ABI 为 `nncoss_runtime_model_info`）返回同样内容的说明。对话模型的 `prompt` 原样续写，对话需要自己套上模型的模板。
+字段写错或多出未知的字段时报错，不会悄悄忽略。`--info`（C ABI 为 `nncoss_runtime_model_info`）返回同样内容的说明。对话模型的 `prompt` 原样续写；传入 `messages` 时由 `nncoss_nn::chat_template::ChatFormat` 按分词器自动套用聊天模板（ChatML、Llama 3、Mistral 或 Raw）。
 
 ## C ABI
 
@@ -59,10 +61,11 @@ nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --device gpu --input 录音.
 | `nncoss_runtime_open_memory` | 整个包放在内存里（复制一份，只适合小模型） |
 | `nncoss_runtime_model_info` / `nncoss_runtime_model_info_length` | 模型的说明（JSON），关闭模型前有效 |
 | `nncoss_runtime_run` | 处理一次请求：请求 JSON 与输入字节（都可以为空），失败返回空指针 |
+| `nncoss_runtime_run_stream` | 流式处理一次请求：额外传入回调 `callback(context, json, json_len, bytes, bytes_len) -> i32`（返回非 0 提前停止），最终返回完整结果 |
 | `nncoss_runtime_result_json` / `_json_length` / `_bytes` / `_bytes_length` / `nncoss_runtime_result_free` | 读取与释放结果 |
 | `nncoss_runtime_close` | 关闭模型 |
 
-打开函数的加载选项是 JSON 对象（可以为空）：`kind`、`precision`、`device`（`cpu` 或 `gpu`，WASM 中只有 `cpu`）。读取函数读满返回 0，否则返回非 0，加载或运行随之失败并给出错误。宿主传入的字节只在调用期间读取。WASM 中模型包不放进模块内存：解码器分块读入，嵌入表等按行读取，读到的字节直接写进模块内存中的目标位置。
+打开函数的加载选项是 JSON 对象（可以为空）：`kind`、`precision`、`device`（`cpu` 或 `gpu`，WASM 中只有 `cpu`）、`gpu_precision`（`exact` 或 `approximate`，也可写布尔值 `approximate`）、`gpu_preference`（`discrete` 或 `integrated`）。读取函数读满返回 0，否则返回非 0，加载或运行随之失败并给出错误。宿主传入的字节只在调用期间读取。WASM 中模型包不放进模块内存：解码器分块读入，嵌入表等按行读取，读到的字节直接写进模块内存中的目标位置。
 
 ## 对拍
 

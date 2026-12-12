@@ -1,12 +1,11 @@
-use crate::math::{Bf16, f16_to_f32, f32_to_f16};
-use crate::{Error, Result};
+use crate::math::{Bf16, Scalar, f16_to_f32, f32_to_f16};
+use crate::{Error, KvPrecision, Result};
 
-pub(crate) trait KvValue: Copy + Default + Send + Sync + 'static {
+pub(crate) trait KvValue: Scalar {
     /// 为 true 时每个位置、每个 KV 头另存一个缩放系数，真实值 = 系数 × to_f32()。
     const SCALED: bool = false;
 
     fn from_f32(value: f32) -> Self;
-    fn to_f32(self) -> f32;
 
     fn store(values: &[f32], output: &mut [Self]) {
         for (slot, value) in output.iter_mut().zip(values) {
@@ -25,10 +24,6 @@ impl KvValue for f32 {
     fn from_f32(value: f32) -> Self {
         value
     }
-
-    fn to_f32(self) -> f32 {
-        self
-    }
 }
 
 /// bf16 权重（嵌入与 LM Head）借用同一套点积：`to_f32` 是精确扩展，结果与 f32 权重逐位相同。
@@ -36,23 +31,22 @@ impl KvValue for Bf16 {
     fn from_f32(value: f32) -> Self {
         Bf16::from_f32(value)
     }
-
-    fn to_f32(self) -> f32 {
-        Bf16::to_f32(self)
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(transparent)]
 pub(crate) struct F16(pub u16);
 
+impl Scalar for F16 {
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        f16_to_f32(self.0)
+    }
+}
+
 impl KvValue for F16 {
     fn from_f32(value: f32) -> Self {
         Self(f32_to_f16(value))
-    }
-
-    fn to_f32(self) -> f32 {
-        f16_to_f32(self.0)
     }
 
     fn store(values: &[f32], output: &mut [Self]) {
@@ -76,6 +70,13 @@ impl KvValue for F16 {
 #[repr(transparent)]
 pub(crate) struct I8(pub i8);
 
+impl Scalar for I8 {
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        f32::from(self.0)
+    }
+}
+
 impl KvValue for I8 {
     const SCALED: bool = true;
 
@@ -83,23 +84,30 @@ impl KvValue for I8 {
         Self(value.round().clamp(-127.0, 127.0) as i8)
     }
 
-    fn to_f32(self) -> f32 {
-        f32::from(self.0)
-    }
-
     fn store_row(values: &[f32], output: &mut [Self]) -> f32 {
-        let peak = values
-            .iter()
-            .fold(0.0_f32, |peak, value| peak.max(value.abs()));
-        if !peak.is_finite() || peak == 0.0 {
-            output[..values.len()].fill(Self(0));
-            return if peak.is_finite() { 0.0 } else { peak };
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { store_row_i8_avx2(values, output) };
         }
-        let inverse = 127.0 / peak;
-        for (slot, value) in output.iter_mut().zip(values) {
-            *slot = Self::from_f32(value * inverse);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            return unsafe { store_row_i8_wasm(values, output) };
         }
-        peak / 127.0
+        #[allow(unreachable_code)]
+        {
+            let peak = values
+                .iter()
+                .fold(0.0_f32, |peak, value| peak.max(value.abs()));
+            if !peak.is_finite() || peak == 0.0 {
+                output[..values.len()].fill(Self(0));
+                return if peak.is_finite() { 0.0 } else { peak };
+            }
+            let inverse = 127.0 / peak;
+            for (slot, value) in output.iter_mut().zip(values) {
+                *slot = Self::from_f32(value * inverse);
+            }
+            peak / 127.0
+        }
     }
 }
 
@@ -120,12 +128,102 @@ unsafe fn store_f16c(values: &[f32], output: &mut [F16]) -> usize {
     blocks * 8
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KvPrecision {
-    F32,
-    F16,
-    /// 每个位置、每个 KV 头一个 f32 系数加 int8 数值，比 f16 少读约一半。
-    I8,
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn store_row_i8_avx2(values: &[f32], output: &mut [I8]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let length = values.len().min(output.len());
+    let peak = values[..length]
+        .iter()
+        .fold(0.0_f32, |peak, value| peak.max(value.abs()));
+    if !peak.is_finite() || peak == 0.0 {
+        output[..length].fill(I8(0));
+        return if peak.is_finite() { 0.0 } else { peak };
+    }
+    let inverse = 127.0 / peak;
+    let scale = _mm256_set1_ps(inverse);
+    let absolute = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let sign = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MIN));
+    let half = _mm256_set1_ps(0.5);
+    let one = _mm256_set1_ps(1.0);
+    let upper = _mm256_set1_ps(127.0);
+    let lower = _mm256_set1_ps(-127.0);
+    let natural = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    let blocks = length / 32;
+    for block in 0..blocks {
+        unsafe {
+            let source = values.as_ptr().add(block * 32);
+            let integers: [__m256i; 4] = std::array::from_fn(|part| {
+                let value = _mm256_mul_ps(_mm256_loadu_ps(source.add(part * 8)), scale);
+                let truncated =
+                    _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(value);
+                let fraction = _mm256_and_ps(_mm256_sub_ps(value, truncated), absolute);
+                let away = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_GE_OQ>(fraction, half),
+                    _mm256_or_ps(one, _mm256_and_ps(value, sign)),
+                );
+                let rounded = _mm256_add_ps(truncated, away);
+                _mm256_cvtps_epi32(_mm256_max_ps(_mm256_min_ps(rounded, upper), lower))
+            });
+            let low = _mm256_packs_epi32(integers[0], integers[1]);
+            let high = _mm256_packs_epi32(integers[2], integers[3]);
+            let bytes = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(low, high), natural);
+            _mm256_storeu_si256(output.as_mut_ptr().add(block * 32).cast(), bytes);
+        }
+    }
+    for index in blocks * 32..length {
+        output[index] = I8::from_f32(values[index] * inverse);
+    }
+    peak / 127.0
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn store_row_i8_wasm(values: &[f32], output: &mut [I8]) -> f32 {
+    use std::arch::wasm32::*;
+
+    let length = values.len().min(output.len());
+    let peak = values[..length]
+        .iter()
+        .fold(0.0_f32, |peak, value| peak.max(value.abs()));
+    if !peak.is_finite() || peak == 0.0 {
+        output[..length].fill(I8(0));
+        return if peak.is_finite() { 0.0 } else { peak };
+    }
+    let inverse = 127.0 / peak;
+    let scale = f32x4_splat(inverse);
+    let sign_mask = u32x4_splat(0x8000_0000);
+    let half = f32x4_splat(0.5);
+    let one = f32x4_splat(1.0);
+    let upper = f32x4_splat(127.0);
+    let lower = f32x4_splat(-127.0);
+    let blocks = length / 16;
+    for block in 0..blocks {
+        unsafe {
+            let source = values.as_ptr().add(block * 16);
+            let integers: [v128; 4] = std::array::from_fn(|part| {
+                let value = f32x4_mul(v128_load(source.add(part * 4).cast()), scale);
+                let truncated = f32x4_trunc(value);
+                let fraction = f32x4_abs(f32x4_sub(value, truncated));
+                let away = v128_and(
+                    f32x4_ge(fraction, half),
+                    v128_or(one, v128_and(value, sign_mask)),
+                );
+                let rounded = f32x4_add(truncated, away);
+                let clamped = f32x4_pmax(f32x4_pmin(rounded, upper), lower);
+                i32x4_trunc_sat_f32x4(clamped)
+            });
+            let bytes = i8x16_narrow_i16x8(
+                i16x8_narrow_i32x4(integers[0], integers[1]),
+                i16x8_narrow_i32x4(integers[2], integers[3]),
+            );
+            v128_store(output.as_mut_ptr().add(block * 16).cast(), bytes);
+        }
+    }
+    for index in blocks * 16..length {
+        output[index] = I8::from_f32(values[index] * inverse);
+    }
+    peak / 127.0
 }
 
 #[derive(Debug)]

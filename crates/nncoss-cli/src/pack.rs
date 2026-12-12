@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use nncoss_llm as llm;
 use nncoss_nn::package::{EXTENSION, find_all, parse_precision, precision_name};
-use nncoss_nn::{Content, Package, Packed, Source, WritePrecision, llm};
+use nncoss_nn::{Content, Package, Packed, Source, WritePrecision};
 
 const USAGE: &str = "\
 用法: nncoss pack [选项] <模型目录或解码器文件>
@@ -19,6 +20,9 @@ const USAGE: &str = "\
 由 Hugging Face 模型目录生成：装进模型加载时实际读过的配置、分词器与张量，解码器预先转换好
 （INT8 或 f32），加载时直接读入，不再转换与量化。按 config.json 的 model_type 支持：
   qwen3       Qwen3 对话模型（nncoss chat、tui、web、train）
+  qwen2       Qwen2 对话模型
+  llama       Llama 对话模型
+  mistral     Mistral 对话模型
   qwen3_asr   Qwen3-ASR（nncoss asr、对话与网页的语音输入）
   qwen3_tts   Qwen3-TTS-12Hz CustomVoice（nncoss tts、对话与网页的朗读）
 
@@ -38,6 +42,11 @@ type Packer = fn(&Path, &Path, WritePrecision) -> Result<Packed, String>;
 /// 可以由目录生成的模型：config.json 的 model_type、名字与生成函数。
 const PACKERS: &[(&str, &str, Packer)] = &[
     ("qwen3", "Qwen3", llm::pack),
+    ("qwen2", "Qwen2", llm::pack),
+    ("qwen4_moe", "Qwen4-MoE", llm::pack),
+    ("qwen4_moe_text", "Qwen4-MoE", llm::pack),
+    ("llama", "Llama", llm::pack),
+    ("mistral", "Mistral", llm::pack),
     ("qwen3_asr", "Qwen3-ASR", nncoss_asr::pack),
     ("qwen3_tts", "Qwen3-TTS", nncoss_tts::pack),
 ];
@@ -108,29 +117,71 @@ fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1e6)
 }
 
-/// `root` 下对话模型以外的模型包（`nncoss models` 用）：路径、种类、解码器格式与大小；没有时
-/// 为空。对话模型在上面的模型表中。
-pub fn table(root: &Path) -> String {
-    let rows: Vec<(String, String)> = find_all(root)
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1e9)
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1e6)
+    }
+}
+
+/// `root` 下对话模型以外的模型包摘要（供 `nncoss models` 与 `--json` 共用）。
+pub struct PackageSummary {
+    pub path: String,
+    pub kind: String,
+    pub format: Option<String>,
+    pub bytes: u64,
+    pub readable: bool,
+}
+
+pub fn other_packages(root: &Path) -> Vec<PackageSummary> {
+    find_all(root)
         .iter()
         .filter(|path| llm::inspect(path).is_err())
         .map(|path| {
-            let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
             let shown = path
                 .strip_prefix(root)
                 .unwrap_or(path)
                 .display()
                 .to_string();
-            let note = match Package::open(path) {
-                Ok(package) => format!(
-                    "{} · {} · {:.2} GB",
-                    package.kind(),
-                    package.format().unwrap_or("-"),
-                    size as f64 / 1e9
-                ),
-                Err(_) => "无法读取".to_string(),
+            match Package::open(path) {
+                Ok(package) => PackageSummary {
+                    path: shown,
+                    kind: package.kind().to_string(),
+                    format: package.format().map(str::to_string),
+                    bytes,
+                    readable: true,
+                },
+                Err(_) => PackageSummary {
+                    path: shown,
+                    kind: String::new(),
+                    format: None,
+                    bytes,
+                    readable: false,
+                },
+            }
+        })
+        .collect()
+}
+
+/// `root` 下对话模型以外的模型包（`nncoss models` 用）：路径、种类、解码器格式与大小；没有时
+/// 为空。对话模型在上面的模型表中。
+pub fn table(root: &Path) -> String {
+    let rows: Vec<(String, String)> = other_packages(root)
+        .into_iter()
+        .map(|item| {
+            let note = if item.readable {
+                format!(
+                    "{} · {} · {}",
+                    item.kind,
+                    item.format.as_deref().unwrap_or("-"),
+                    format_bytes(item.bytes)
+                )
+            } else {
+                "无法读取".to_string()
             };
-            (shown, note)
+            (item.path, note)
         })
         .collect();
     if rows.is_empty() {
@@ -297,7 +348,11 @@ mod tests {
         ))
         .to_path_buf();
         std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("config.json"), r#"{"model_type": "llama"}"#).unwrap();
+        std::fs::write(
+            directory.join("config.json"),
+            r#"{"model_type": "whisper"}"#,
+        )
+        .unwrap();
         let error = run(Args {
             input: directory,
             out: None,
@@ -306,6 +361,6 @@ mod tests {
             force: false,
         })
         .unwrap_err();
-        assert!(error.contains("llama"), "{error}");
+        assert!(error.contains("whisper"), "{error}");
     }
 }

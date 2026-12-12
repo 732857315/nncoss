@@ -11,13 +11,19 @@
 mod builtin;
 pub mod calc;
 
+use std::sync::Arc;
+
+use nncoss_knowledge::KnowledgeBase;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::search::Searcher;
 use crate::workbench::Workbench;
 use crate::{Delta, GenerationOptions};
 
-pub use builtin::{AskModel, Calculate, ListModels, OpenPage, WebSearch};
+pub use builtin::{
+    AskModel, Calculate, CurrentTime, ListModels, OpenPage, SearchKnowledge, WebSearch,
+};
 
 /// 一轮中最多调用工具的次数（模型输出工具调用的次数；一次可以调用多个工具）。超过时告诉模型
 /// 直接回答，再生成一次（这一次不执行调用）。
@@ -31,7 +37,7 @@ pub const LIMIT: &str = "too many tool calls in this turn; answer the user now w
 pub const RESULT_CHARS: usize = 3000;
 
 /// 模型要调用的一个工具。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     /// 工具名；模型输出的不是有效的调用时为空。
     pub name: String,
@@ -94,7 +100,7 @@ impl ToolCall {
 }
 
 /// 一次调用与它的结果。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolUse {
     pub call: ToolCall,
     /// 交回模型的结果；出错时为错误说明（同样交回模型）。
@@ -112,7 +118,7 @@ impl ToolUse {
 }
 
 /// 一轮中调用工具的一步：模型的输出（思考与含 `<tool_call>` 的原文）与各个调用的结果。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Step {
     pub thinking: String,
     pub text: String,
@@ -164,18 +170,57 @@ pub fn parse_calls(text: &str) -> Vec<ToolCall> {
     calls
 }
 
+/// 把 JSON 字符串字面量里未转义的反斜杠（如 LaTeX 的 `\frac`、`\alpha`）补成 `\\`。
+fn repair_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(ch) = chars.next() {
+        if !in_string {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            continue;
+        }
+        if ch == '"' {
+            in_string = false;
+            out.push(ch);
+        } else if ch == '\\' {
+            match chars.peek().copied() {
+                Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') => {
+                    out.push(ch);
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                }
+                _ => out.push_str("\\\\"),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_json_object(raw: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .or_else(|| serde_json::from_str::<Value>(&repair_escapes(raw)).ok())
+}
+
 fn parse_call(raw: &str) -> ToolCall {
     let invalid = || ToolCall {
         name: String::new(),
         arguments: Value::Null,
         raw: raw.to_string(),
     };
-    // 模型有时在 JSON 前后多写几个字：取第一个 { 到最后一个 }。
-    let value = serde_json::from_str::<Value>(raw).ok().or_else(|| {
+    // 模型有时在 JSON 前后多写几个字，或带未转义 LaTeX 反斜杠：取第一个 { 到最后一个 } 并容错。
+    let value = parse_json_object(raw).or_else(|| {
         let start = raw.find('{')?;
         let end = raw.rfind('}')?;
         (start < end)
-            .then(|| serde_json::from_str::<Value>(&raw[start..=end]).ok())
+            .then(|| parse_json_object(&raw[start..=end]))
             .flatten()
     });
     let Some(Value::Object(mut object)) = value else {
@@ -190,7 +235,7 @@ fn parse_call(raw: &str) -> ToolCall {
         .unwrap_or(Value::Object(Map::new()));
     // 参数写成了 JSON 字符串时解开。
     let arguments = match arguments {
-        Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        Value::String(text) => parse_json_object(&text).unwrap_or(Value::String(text)),
         other => other,
     };
     ToolCall {
@@ -311,15 +356,23 @@ impl Toolbox {
         Self::default()
     }
 
-    /// 内置的全部工具：列出与调用本地模型、联网搜索、打开网页、计算。
-    /// 可调用的模型取工作台当前的列表（GPU 上只列 GPU 能运行的）。
+    /// 内置的全部工具：列出与调用本地模型、联网搜索、打开网页、计算与当前时间；
+    /// 给出本地知识库时一并加入 `search_knowledge`。
     pub fn standard(workbench: &Workbench) -> Self {
+        Self::with_knowledge(workbench, None)
+    }
+
+    pub fn with_knowledge(workbench: &Workbench, knowledge: Option<Arc<KnowledgeBase>>) -> Self {
         let mut toolbox = Self::new();
         toolbox.add(ListModels);
         toolbox.add(AskModel::new(workbench));
         toolbox.add(WebSearch);
         toolbox.add(OpenPage);
         toolbox.add(Calculate);
+        toolbox.add(CurrentTime);
+        if let Some(base) = knowledge {
+            toolbox.add(SearchKnowledge::new(base));
+        }
         toolbox
     }
 

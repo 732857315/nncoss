@@ -4,15 +4,14 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 publish = false
-description = "通用的神经网络部件：权重读取（safetensors 与分片）、Hugging Face 配置与分词器、各种层（线性、卷积、归一化、注意力、MLP、Transformer 块），以及把 HF 解码器加载成 nncoss-llm 模型"
+description = "通用的神经网络部件：量化感知层（线性、卷积、归一化、注意力、DeltaNet、QSA、HyperConnection、SparseMoE、PLE）、权重读取、模型包、分词器、聊天模板与统一 Task 接口"
 
 [lib]
 name = "nncoss_nn"
 path = "src/lib.rs"
 
 [dependencies]
-nncoss-llm = { path = "../nncoss-llm" }
-rayon = "1"
+nncoss-core = { path = "../nncoss-core" }
 serde_json = "1"
 tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }
 
@@ -23,7 +22,3 @@ nncoss-gpu = { path = "../nncoss-gpu" }
 # wasm32-unknown-unknown 没有随机数来源，由 src/wasm_random.rs 提供 getrandom 的自定义后端。
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = "0.3"
-
-[dev-dependencies]
-# 会话的测试用合成的解码器。
-nncoss-llm = { path = "../nncoss-llm", features = ["synthetic"] }

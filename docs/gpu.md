@@ -13,9 +13,9 @@ nncoss-nn 的各种层（线性、归一化、激活、注意力、一维与二�
 | [`crates/nncoss-gpu-kernels`](../crates/nncoss-gpu-kernels) | 内核源码（`no_std` Rust）：`gpu` 模块（缓冲区、共享内存、线程编号、屏障、数学与子组函数）、`math`（与 CPU 逐位相同的 exp、silu、erf、tanh、sin、f16 转换等）、`llm`（decode）、`prefill`（INT8 模型的多个 token）、`q4`（Q4 模型的矩阵乘向量、矩阵乘、激活量化与嵌入）、`dense`（f32 权重的矩阵乘向量与矩阵乘）、`nn`（nncoss-nn 各种层） |
 | [`crates/nncoss-gpuc`](../crates/nncoss-gpuc) | 把 rustc 生成的 wasm32 LLVM IR 改写成 SPIR-V 后端能接受的形式，并修正后端生成的 SPIR-V |
 | [`tools/build_gpu_kernels.py`](../tools/build_gpu_kernels.py) | 串起整条编译流程，生成 `crates/nncoss-gpu/kernels/*.spv` 与哈希清单 |
-| [`crates/nncoss-gpu`](../crates/nncoss-gpu) | Vulkan 运行时（[ash](https://crates.io/crates/ash) 0.38）：设备、显存、预先录制的命令缓冲、`GpuModel`／`GpuSession`；`nn::Context`（各种层的运算）；单独的 `Q8Matvec` 测速 |
-| `nncoss_nn::{Device, Array, Param, Decoder}` | 模型代码用的设备抽象：激活在主机或显存中，各层的 `run` 在激活所在的设备上计算；解码器在 GPU 上用 `GpuSession` |
-| `nncoss_llm::export` | 只读访问已加载模型的权重（INT8 按文件中的行主序还原，Q4 给出行系数、组码与半字节）与 RoPE 表，供 GPU 上传 |
+| [`crates/nncoss-gpu`](../crates/nncoss-gpu) | Vulkan 运行时（[ash](https://crates.io/crates/ash) 0.38）：设备、显存、预先录制的命令缓冲、`GpuModel`／`GpuSession`；`nn::Context`（各种层的运算，并直接复用预编译 BF16／INT8／Q4 量化线性核）；单独的 `Q8Matvec` 测速 |
+| `nncoss_nn::{Device, Array, Param, WeightParam}` | 模型代码用的设备抽象：激活在主机或显存中，各层的 `run` 在激活所在的设备上计算，`WeightParam` 统一承载 F32／BF16／Q8／Q4／GGUF 权重并按需懒上传 GPU |
+| `nncoss_llm::{Decoder, DecoderSession, export}` | 统一因果语言模型解码器会话（稠密快路径走 `GpuSession`，混合／MoE 架构经 `nncoss-nn` 通用层执行）及只读权重导出视图 |
 | `nncoss_llm::synthetic`（feature `synthetic`） | 测试用的合成模型（f32、INT8 与 Q4），nncoss-gpu 的测试用它与 CPU 对拍 |
 
 生成的 SPIR-V 入库，`nncoss-gpu` 用 `include_bytes!` 嵌入，构建 nncoss 不需要 LLVM 23。Vulkan 在运行时动态加载，没有 Vulkan 的机器上 `Gpu::new` 返回错误，其余代码照常编译与运行。
@@ -26,7 +26,8 @@ nncoss-nn 的各种层（线性、归一化、激活、注意力、一维与二�
 use std::path::Path;
 use std::sync::Arc;
 use nncoss_gpu::{Gpu, GpuModel, GpuSession, Preference};
-use nncoss_nn::{Source, llm};
+use nncoss_llm as llm;
+use nncoss_nn::Source;
 
 let source = Source::open(Path::new("model/Qwen3-0.6B/qwen3-0.6b-ncnn-int8.nncoss"))?;
 let model = Arc::new(llm::load_decoder(&source, None)?);
@@ -130,7 +131,7 @@ CPU 的运算顺序都是确定的（AVX2 与标量路径逐位相同，批量 p
 
 ### 近似模式
 
-`Gpu::with_precision(preference, Precision::Approximate)`（`llm` 示例的 `--approximate`）直接用设备的除法、开方与乘加，不改写内核，也不因浮点核对不合格而拒绝设备。结果只与 CPU 接近：INT8 激活的取整会放大细小的差别，生成的 token 可能与 CPU 不同，`Gpu::bit_exact()` 为假。`Gpu::new` 等同于默认的 `Precision::Exact`，不会自动退到近似模式。
+`Gpu::with_precision(preference, Precision::Approximate)`（`llm` 示例以及 `nncoss run`／`chat`／`tui`／`web`／`tts`／`asr`／`nncoss-know` 的 `--approximate` 与 `--gpu-preference`）直接用设备的除法、开方与乘加，不改写内核，也不因浮点核对不合格而拒绝设备。结果只与 CPU 接近：INT8 激活的取整会放大细小的差别，生成的 token 可能与 CPU 不同，`Gpu::bit_exact()` 为假。`Gpu::new` 等同于默认的 `Precision::Exact`，不会自动退到近似模式。
 
 在 555X 上打开 MoltenVK 的快速数学（除法与开方变成近似，`Gpu::new` 原来会拒绝，与 #21 的现象相同），MNN-Pocket-0.3B Q8_0 的结果（256 个 token 的 prefill，64 步贪心 decode）：
 
@@ -170,11 +171,11 @@ f32 模型每层 9 次调度：RMSNorm、Q/K/V、RoPE、注意力、各段合并
 
 | 部分 | 作用 |
 |---|---|
-| `nncoss_gpu::nn::Context` | 一块 GPU 上的执行环境。激活放在显存里（`DeviceArray`），每个运算是一次调度，按顺序记进队列，读回结果时才录制成一个命令缓冲提交，中间结果不回到主机。显存按大小分档复用；队列超过 512 次调度或新分配超过 512 MB 时先提交一次，限制峰值占用。 |
-| `nncoss_nn::Device` | `Cpu` 或 `Gpu`。`Device::open(DeviceKind::Gpu)` 打开进程共用的 GPU（优先独显），没有 Vulkan 设备时报错。 |
+| `nncoss_gpu::nn::Context` | 一块 GPU 上的执行环境。激活放在显存里（`DeviceArray`），每个运算是一次调度，按顺序记进队列，读回结果时才录制成一个命令缓冲提交，中间结果不回到主机；上传与调度按缓冲区读写依赖插入屏障，批处理上传并在进程内复用 `vk::PipelineCache` 与持久传输命令缓冲。显存按大小分档复用；队列超过 512 次调度或新分配超过 512 MB 时先提交一次，限制峰值占用。 |
+| `nncoss_nn::Device` | `Cpu` 或 `Gpu`。`Device::open_with(DeviceOptions)` 打开进程共用的 GPU（按 `(偏好, 精度)` 缓存，默认独显、精确舍入；对话、语音合成、语音识别、网页与知识问答共用同一设备实例），没有 Vulkan 设备时报错。 |
 | `nncoss_nn::Array` | 激活：主机上的 `Vec<f32>` 或显存中的 `DeviceArray`。各层的 `run` 在输入所在的设备上计算，`into_vec` 读回。 |
-| `nncoss_nn::Param` | 权重：主机上的数据，加上第一次在某块 GPU 上用到时上传的副本，之后复用。 |
-| `nncoss_nn::Decoder`／`DecoderSession` | 解码器：设备是 GPU 且 `GpuModel` 支持时用 `GpuSession`，否则用 nncoss-llm 的 `Session`；两者的接口相同（prefill、decode、以嵌入为输入、logits 与隐藏状态）。`prepare` 在加载模型时上传权重。 |
+| `nncoss_nn::Param`／`WeightParam` | 权重：主机上的 f32 或量化权重（`F32`／`BF16`／`Q8`／`Q4`／`Gguf`），第一次在某块 GPU 上用到时上传并缓存（BF16／Q8／Q4 直接复用预编译量化核）。 |
+| `nncoss_llm::Decoder`／`DecoderSession` | 统一因果语言模型解码器：稠密模型在 GPU 支持范围内用 `GpuSession`，混合／MoE 架构（如 Qwen4-MoE）由 `ModularModel` 经 `nncoss-nn` 通用层在 CPU／GPU／WASM 上运行，对外共享同一套会话接口。 |
 
 各层的内核在 `nncoss-gpu-kernels` 的 `nn` 模块（22 个）：
 
@@ -195,7 +196,7 @@ f32 模型每层 9 次调度：RMSNorm、Q/K/V、RoPE、注意力、各段合并
 
 - **矩阵乘**：每个输出在 k 方向每 256 个（CPU 矩阵乘的 KC）一段，段内从 +0 起依次加上乘积（先乘后加），第一段直接写出（有偏置时加在偏置上），之后的段加到结果上。这个顺序与 CPU 的分块和线程数无关。为此 CPU 的 AVX2 微内核不再用 FMA，与通用代码、WASM 相同。
 - **求和的起点**：`Iterator::sum` 从 −0 起，`fill(0.0)` 之后的累加从 +0 起；归一化的均值与方差、注意力的最大值与权重之和，都由一个线程依次求出。
-- **数学函数**：exp、erf、tanh、sin 等用 `nncoss_nn::math` 中只含加减乘除与开方的实现，CPU、WASM 与 GPU 是同一个算法，不用平台的数学库。WASM 上标准库的 exp 与原生不同，最后一位的差别曾让语音合成在原生与 WASM 上生成不同的码（108 帧与 104 帧）。
+- **数学函数**：exp、erf、tanh、sin 等统一放在零依赖底座 `nncoss_core::math`（由 `nncoss_nn::math` 重新导出），只含加减乘除与开方，CPU、WASM 与 GPU 是同一个算法，不用平台的数学库。WASM 上标准库的 exp 与原生不同，最后一位的差别曾让语音合成在原生与 WASM 上生成不同的码（108 帧与 104 帧）。
 
 `cargo test -p nncoss-nn --release --lib gpu` 在 GPU 上逐一检查这些层与回到 CPU 的情况，以及会话的复用（需要 `NNCOSS_GPU_REQUIRED=1`，否则跳过）。`Gpu::bit_exact()` 为真时逐位比较，555X 上全部逐位相同；CI 在 lavapipe 上运行。
 

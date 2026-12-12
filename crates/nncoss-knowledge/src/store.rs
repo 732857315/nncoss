@@ -4,13 +4,19 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::index::{Index, terms};
 
 const PASSAGES: &str = "passages.jsonl";
 const NOTES: &str = "notes.jsonl";
 const NOTE_BOOST: f32 = 1.5;
+const SOURCE_FIELD_WEIGHT: f32 = 2.0;
+const QUESTION_FIELD_WEIGHT: f32 = 1.5;
+/// 课后练习／习题段落在检索概念时适度降权，避免纯题目挤占正文知识点。
+const EXERCISE_PENALTY: f32 = 0.72;
+const NEAR_DUP_JACCARD: f32 = 0.75;
+const RRF_K: f32 = 60.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Passage {
@@ -47,6 +53,8 @@ pub struct Hit {
 pub struct KnowledgeBase {
     directory: PathBuf,
     passages: Vec<Passage>,
+    /// `passage.id` → `passages` 下标，用于 O(1) 去重导入与 O(1) 来源查证。
+    id_to_index: HashMap<String, usize>,
     notes: Vec<Note>,
     entries: Vec<(Kind, usize)>,
     index: Index,
@@ -95,6 +103,7 @@ impl KnowledgeBase {
         let mut base = Self {
             directory: directory.to_path_buf(),
             passages: Vec::new(),
+            id_to_index: HashMap::new(),
             notes: Vec::new(),
             entries: Vec::new(),
             index: Index::new(),
@@ -117,13 +126,18 @@ impl KnowledgeBase {
     }
 
     fn insert_passage(&mut self, passage: Passage) {
-        self.index.add(&passage.text);
-        self.entries.push((Kind::Passage, self.passages.len()));
+        let position = self.passages.len();
+        self.index
+            .add_fields(&[(&passage.source, SOURCE_FIELD_WEIGHT), (&passage.text, 1.0)]);
+        self.entries.push((Kind::Passage, position));
+        self.id_to_index.insert(passage.id.clone(), position);
         self.passages.push(passage);
     }
 
     fn insert_note(&mut self, note: Note) {
-        self.index.add(&note.text);
+        let question = note.question.as_deref().unwrap_or("");
+        self.index
+            .add_fields(&[(question, QUESTION_FIELD_WEIGHT), (&note.text, 1.0)]);
         self.entries.push((Kind::Note, self.notes.len()));
         self.notes.push(note);
     }
@@ -136,45 +150,137 @@ impl KnowledgeBase {
         {
             return Err(format!("段落缺少 id 或正文：{}", bad.id));
         }
-        append_lines(&self.directory.join(PASSAGES), &passages)?;
-        let count = passages.len();
+        // 按 id 去重，避免重复导入同一份语料导致倒排表膨胀。
+        let mut fresh = Vec::with_capacity(passages.len());
+        let mut batch_ids = HashSet::new();
         for passage in passages {
+            if !self.id_to_index.contains_key(&passage.id) && batch_ids.insert(passage.id.clone()) {
+                fresh.push(passage);
+            }
+        }
+        if fresh.is_empty() {
+            return Ok(0);
+        }
+        append_lines(&self.directory.join(PASSAGES), &fresh)?;
+        let count = fresh.len();
+        for passage in fresh {
             self.insert_passage(passage);
         }
         Ok(count)
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Vec<Hit> {
+        self.search_filtered(query, limit, None)
+    }
+
+    /// 按来源前缀可选过滤，并对习题段落适度降权、对近重复结果做去重。
+    pub fn search_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        source_prefix: Option<&str>,
+    ) -> Vec<Hit> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let asks_exercise =
+            query.contains("习题") || query.contains("练习") || query.contains("例题");
+        let pool = limit.saturating_mul(8).max(24);
         let mut hits: Vec<Hit> = self
             .index
-            .search(query, limit.saturating_mul(4))
+            .search(query, pool)
             .into_iter()
-            .map(|(document, score)| match self.entries[document as usize] {
-                (Kind::Passage, position) => {
-                    let passage = &self.passages[position];
-                    Hit {
-                        kind: Kind::Passage,
-                        id: passage.id.clone(),
-                        source: passage.source.clone(),
-                        text: passage.text.clone(),
-                        score,
+            .filter_map(|(document, score)| {
+                let mut hit = match self.entries[document as usize] {
+                    (Kind::Passage, position) => {
+                        let passage = &self.passages[position];
+                        if let Some(prefix) = source_prefix
+                            && !passage.source.contains(prefix)
+                        {
+                            return None;
+                        }
+                        let penalty = if !asks_exercise && is_exercise_passage(passage) {
+                            EXERCISE_PENALTY
+                        } else {
+                            1.0
+                        };
+                        Hit {
+                            kind: Kind::Passage,
+                            id: passage.id.clone(),
+                            source: passage.source.clone(),
+                            text: passage.text.clone(),
+                            score: score * penalty,
+                        }
                     }
-                }
-                (Kind::Note, position) => {
-                    let note = &self.notes[position];
-                    Hit {
-                        kind: Kind::Note,
-                        id: format!("note-{}", note.id),
-                        source: "笔记".to_string(),
-                        text: note.text.clone(),
-                        score: score * NOTE_BOOST,
+                    (Kind::Note, position) => {
+                        if let Some(prefix) = source_prefix
+                            && !"笔记".contains(prefix)
+                        {
+                            return None;
+                        }
+                        let note = &self.notes[position];
+                        Hit {
+                            kind: Kind::Note,
+                            id: format!("note-{}", note.id),
+                            source: "笔记".to_string(),
+                            text: note.text.clone(),
+                            score: score * NOTE_BOOST,
+                        }
                     }
+                };
+                if hit.score <= 0.0 {
+                    return None;
                 }
+                hit.score = hit.score.max(0.0);
+                Some(hit)
             })
             .collect();
         hits.sort_by(|left, right| right.score.total_cmp(&left.score));
-        hits.truncate(limit);
-        hits
+        dedup_hits(hits, limit)
+    }
+
+    /// 多子查询 Reciprocal Rank Fusion（RRF）：融合题干与各选项的检索排名，再做近重复去重。
+    pub fn search_rrf(&self, queries: &[String], limit: usize) -> Vec<Hit> {
+        if limit == 0 || queries.is_empty() {
+            return Vec::new();
+        }
+        if queries.len() == 1 {
+            return self.search(&queries[0], limit);
+        }
+        let per_query = limit.saturating_mul(5).max(16);
+        let mut fused: HashMap<String, (Hit, f32)> = HashMap::new();
+        for (q_idx, query) in queries.iter().enumerate() {
+            if query.trim().is_empty() {
+                continue;
+            }
+            // 主查询（完整题干）权重 1.4×，选项／补充查询权重 1.0×。
+            let q_weight = if q_idx == 0 { 1.4 } else { 1.0 };
+            for (rank, hit) in self
+                .search_filtered(query, per_query, None)
+                .into_iter()
+                .enumerate()
+            {
+                let contrib = q_weight / (RRF_K + (rank + 1) as f32);
+                fused
+                    .entry(hit.id.clone())
+                    .and_modify(|(_, total)| *total += contrib)
+                    .or_insert((hit, contrib));
+            }
+        }
+        let mut hits: Vec<Hit> = fused
+            .into_values()
+            .map(|(mut hit, score)| {
+                hit.score = score;
+                hit
+            })
+            .collect();
+        hits.sort_by(|left, right| {
+            right
+                .score
+                .total_cmp(&left.score)
+                .then(left.id.cmp(&right.id))
+        });
+        dedup_hits(hits, limit)
     }
 
     pub fn support(&self, text: &str, sources: &[String]) -> f32 {
@@ -183,18 +289,30 @@ impl KnowledgeBase {
             return 0.0;
         }
         let mut available = HashSet::new();
-        for passage in self
-            .passages
-            .iter()
-            .filter(|passage| sources.contains(&passage.id))
-        {
-            available.extend(terms(&passage.text));
+        for id in sources {
+            if let Some(&position) = self.id_to_index.get(id) {
+                available.extend(terms(&self.passages[position].text));
+            }
         }
-        wanted
-            .iter()
-            .filter(|term| available.contains(*term))
-            .count() as f32
-            / wanted.len() as f32
+        // 大语料下按 IDF 加权，让实词（专业术语）比虚词占比更重；小语料退化为等权计数。
+        let use_idf = self.index.len() >= 10;
+        let (mut matched_weight, mut total_weight) = (0.0f32, 0.0f32);
+        for term in &wanted {
+            let weight = if use_idf {
+                self.index.idf(term).max(0.1)
+            } else {
+                1.0
+            };
+            total_weight += weight;
+            if available.contains(term) {
+                matched_weight += weight;
+            }
+        }
+        if total_weight > 0.0 {
+            matched_weight / total_weight
+        } else {
+            0.0
+        }
     }
 
     pub fn add_note(
@@ -222,6 +340,35 @@ impl KnowledgeBase {
         self.insert_note(note);
         Ok(Some(id))
     }
+}
+
+fn is_exercise_passage(passage: &Passage) -> bool {
+    let head: String = passage.text.chars().take(48).collect();
+    ["习题", "练习", "课后作业", "复习参考题", "随堂练习"]
+        .iter()
+        .any(|tag| passage.source.contains(tag) || head.contains(tag))
+}
+
+fn dedup_hits(candidates: Vec<Hit>, limit: usize) -> Vec<Hit> {
+    let mut kept: Vec<(Hit, HashSet<String>)> = Vec::with_capacity(limit);
+    for hit in candidates {
+        if kept.len() >= limit {
+            break;
+        }
+        let set: HashSet<String> = terms(&hit.text).into_iter().collect();
+        let duplicate = kept.iter().any(|(_, existing)| {
+            if set.is_empty() || existing.is_empty() {
+                return false;
+            }
+            let inter = set.intersection(existing).count();
+            let union = set.len() + existing.len() - inter;
+            union > 0 && (inter as f32 / union as f32) >= NEAR_DUP_JACCARD
+        });
+        if !duplicate {
+            kept.push((hit, set));
+        }
+    }
+    kept.into_iter().map(|(hit, _)| hit).collect()
 }
 
 #[cfg(test)]

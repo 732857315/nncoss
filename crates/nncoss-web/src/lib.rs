@@ -4,11 +4,13 @@
 //!   一次生成一个回复（见 [`worker`]）。
 //! - `/chat` 边生成边把页面发给浏览器（响应没有长度，以关闭连接结束），浏览器逐段显示；
 //!   浏览器断开（停止加载、离开页面）时停止生成。
-//! - 页面带一个序号，刷新页面重新提交表单时不会再发一次（见 [`page`]）。
-//! - 勾选“工具”时模型可以调用其他模型、联网搜索、打开网页与计算，调用显示在回答之前。
-//! - model/ 下有 Qwen3-TTS 模型时，每个回答可以朗读（`/speech`，见 [`speech`]）。
+//! - 页面带一个序号，刷新页面重新提交表单时不会再发一次（见 [`page`]），支持无 JS 的重试
+//!   （`/retry`）与导出 Markdown（`/export`）。
+//! - 勾选“工具”时模型可以调用其他模型、联网搜索、打开网页、计算、查询时间与本地知识库（`--knowledge`），
+//!   调用显示在回答之前。
+//! - model/ 下有 Qwen3-TTS 模型时，每个回答可以朗读（`/speech`，见 [`speech`]），与对话共用设备。
 //! - model/ 下有 Qwen3-ASR 模型时，输入框旁可以选择或录一段语音，随表单上传，识别成文字后
-//!   作为消息（见 [`listen`]）。
+//!   作为消息（见 [`listen`]），与对话共用设备。
 
 mod form;
 mod listen;
@@ -20,6 +22,7 @@ mod worker;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -47,6 +50,8 @@ const MAX_PROMPT_BYTES: usize = 4096;
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 /// 等上一轮停下来的最长时间（新消息、停止与清空都会等）。
 const WAIT_IDLE: Duration = Duration::from_secs(30);
+/// 内存中保留的浏览器会话数上限，超出时淘汰最久未活跃且空闲的会话。
+const MAX_CLIENTS: usize = 256;
 
 #[derive(Default)]
 struct ClientState {
@@ -74,6 +79,7 @@ struct ClientState {
 struct Client {
     state: Mutex<ClientState>,
     idle: Condvar,
+    last_seen: AtomicU64,
 }
 
 impl Client {
@@ -134,7 +140,17 @@ impl App {
         system: Option<String>,
         options: GenerationOptions,
     ) -> Result<Self, String> {
-        let (jobs, info) = worker::spawn(backend, system)?;
+        Self::new_with_knowledge(backend, system, None, options)
+    }
+
+    /// 同 [`Self::new`]，可选挂接本地知识库。
+    pub fn new_with_knowledge(
+        backend: Backend,
+        system: Option<String>,
+        knowledge: Option<PathBuf>,
+        options: GenerationOptions,
+    ) -> Result<Self, String> {
+        let (jobs, info) = worker::spawn(backend, system, knowledge)?;
         Ok(Self {
             jobs: Mutex::new(jobs),
             description: info.description,
@@ -159,21 +175,33 @@ impl App {
     }
 
     fn client(&self, cookie: Option<&str>) -> (String, bool, Arc<Client>) {
+        let tick = self.counter.fetch_add(1, Ordering::Relaxed);
         let mut clients = self
             .clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(id) = cookie.and_then(valid_session_id) {
             let client = clients.entry(id.clone()).or_default().clone();
+            client.last_seen.store(tick, Ordering::Relaxed);
             return (id, false, client);
+        }
+        if clients.len() >= MAX_CLIENTS {
+            let victim = clients
+                .iter()
+                .filter(|(_, client)| client.state.try_lock().is_ok_and(|state| !state.busy))
+                .min_by_key(|(_, client)| client.last_seen.load(Ordering::Relaxed))
+                .map(|(key, _)| key.clone());
+            if let Some(key) = victim {
+                clients.remove(&key);
+            }
         }
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos() as u64)
             .unwrap_or(0);
-        let count = self.counter.fetch_add(1, Ordering::Relaxed);
-        let id = format!("{nanos:016x}{count:016x}");
+        let id = format!("{nanos:016x}{tick:016x}");
         let client = Arc::new(Client::default());
+        client.last_seen.store(tick, Ordering::Relaxed);
         clients.insert(id.clone(), Arc::clone(&client));
         (id, true, client)
     }
@@ -207,6 +235,7 @@ impl App {
             state.tools.unwrap_or(self.tools),
             false,
             self.hearing.is_some(),
+            !state.turns.is_empty(),
         ));
         html.push_str(page::CONVERSATION_START);
         if let Some(notice) = state.notice.take() {
@@ -235,6 +264,8 @@ impl App {
                 Response::html(200, html, set_cookie.then(|| set_cookie_header(&id))).write(out)
             }
             ("POST", "/chat") => self.chat(request, cookie.as_deref(), out),
+            ("POST", "/retry") => self.retry(cookie.as_deref(), out),
+            ("GET", "/export") => self.export(cookie.as_deref(), out),
             ("GET", "/speech") => self.speech(request, cookie.as_deref(), out),
             ("POST", "/model") => {
                 let (id, set_cookie, client) = self.client(cookie.as_deref());
@@ -242,26 +273,34 @@ impl App {
                 let Ok(Some(model)) = form_value(&request.body, "model") else {
                     return Response::text(400, "invalid form").write(out);
                 };
-                let mut state = client.stop_and_wait();
+                // 标记 busy 后立即释放状态锁，避免阻塞加载模型期间饿死同一会话的其他请求。
+                let history = {
+                    let mut state = client.stop_and_wait();
+                    state.busy = true;
+                    state.turns.clone()
+                };
                 let (replies, reply) = channel();
                 let sent = self.send_job(Job::Switch {
                     client: id,
                     model: model.clone(),
-                    history: state.turns.clone(),
+                    history,
                     replies,
                 });
-                // 加载模型可能要几秒：等着，换好后回到对话。
-                state.notice = Some(match reply.recv() {
-                    Ok(Ok((path, description))) if sent => {
-                        let notice = format!("已换成 {description}，对话接着用。");
-                        state.model = Some((path, description));
-                        state.context = None;
+                let result = if sent { reply.recv().ok() } else { None };
+                let mut state = client.lock();
+                state.notice = Some(match result {
+                    Some(Ok(switched)) => {
+                        let notice = format!("已换成 {}，对话接着用。", switched.description);
+                        state.model = Some((switched.path, switched.description));
+                        state.context = switched.context;
                         notice
                     }
-                    Ok(Err(error)) => format!("没有换模型：{error}"),
-                    _ => "推理线程已退出".to_string(),
+                    Some(Err(error)) => format!("没有换模型：{error}"),
+                    None => "推理线程已退出".to_string(),
                 });
+                state.busy = false;
                 drop(state);
+                client.idle.notify_all();
                 Response::redirect("/", cookie).write(out)
             }
             ("POST", "/stop") => {
@@ -279,16 +318,181 @@ impl App {
                 self.send_job(Job::Reset { client: id.clone() });
                 Response::redirect("/", set_cookie.then(|| set_cookie_header(&id))).write(out)
             }
-            (_, "/chat" | "/stop" | "/reset" | "/model") => {
+            (_, "/chat" | "/retry" | "/stop" | "/reset" | "/model") => {
                 Response::text(405, "method not allowed")
                     .with_allow("POST")
                     .write(out)
             }
-            (_, "/" | "/healthz" | "/speech") => Response::text(405, "method not allowed")
-                .with_allow("GET")
-                .write(out),
+            (_, "/" | "/healthz" | "/speech" | "/export") => {
+                Response::text(405, "method not allowed")
+                    .with_allow("GET")
+                    .write(out)
+            }
             _ => Response::text(404, "not found").write(out),
         }
+    }
+
+    /// `GET /export`：把当前会话导出为 Markdown 附件。
+    fn export(&self, cookie: Option<&str>, out: &mut dyn Write) -> io::Result<()> {
+        let (id, set_cookie, client) = self.client(cookie);
+        let state = client.lock();
+        let description = state
+            .model
+            .as_ref()
+            .map(|(_, desc)| desc.as_str())
+            .unwrap_or(&self.description);
+        let mut md = format!("# nncoss 对话\n\n模型：{description}\n");
+        for turn in &state.turns {
+            md.push_str(&format!("\n## 你\n\n{}\n\n## 助手\n\n", turn.user));
+            if !turn.thinking.is_empty() {
+                for line in turn.thinking.lines() {
+                    md.push_str(&format!("> {line}\n"));
+                }
+                md.push('\n');
+            }
+            md.push_str(&turn.reply);
+            md.push('\n');
+        }
+        drop(state);
+        let mut response = Response::new(200, "text/markdown; charset=utf-8", md.into_bytes());
+        response.headers.push((
+            "Content-Disposition".to_string(),
+            "attachment; filename=\"nncoss-chat.md\"".to_string(),
+        ));
+        response
+            .headers
+            .push(("Cache-Control".to_string(), "no-store".to_string()));
+        if set_cookie {
+            response
+                .headers
+                .push(("Set-Cookie".to_string(), set_cookie_header(&id)));
+        }
+        response.write(out)
+    }
+
+    /// `POST /retry`：重新生成上一轮回复（流式输出，保持零 JS）。
+    fn retry(&self, cookie: Option<&str>, out: &mut dyn Write) -> io::Result<()> {
+        let (id, set_cookie, client) = self.client(cookie);
+        let cookie_header = set_cookie.then(|| set_cookie_header(&id));
+        let mut state = client.stop_and_wait();
+        let Some(last) = state.turns.last().cloned() else {
+            drop(state);
+            return Response::redirect("/", cookie_header).write(out);
+        };
+        let history = state.turns.clone();
+        state.turns.pop();
+        let thinking = state.thinking.unwrap_or(self.options.thinking);
+        let search = state.search.unwrap_or(self.search);
+        let tools = state.tools.unwrap_or(self.tools);
+        state.busy = true;
+        state.serial += 1;
+        state.stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&state.stop);
+        let model = state.model.clone();
+        let mut html = self.head(&state, true);
+        html.push_str(&page::composer(
+            state.serial,
+            thinking,
+            search,
+            tools,
+            true,
+            self.hearing.is_some(),
+            !state.turns.is_empty(),
+        ));
+        html.push_str(page::CONVERSATION_START);
+        for (index, turn) in state.turns.iter().enumerate() {
+            html.push_str(&page::turn(turn, &self.audio(index, turn, false)));
+        }
+        let index = state.turns.len();
+        drop(state);
+        html.push_str(&page::user(&last.user));
+        let (streaming, start) = Streaming::start();
+        html.push_str(&start);
+
+        let (replies, pieces) = channel();
+        let options = GenerationOptions {
+            thinking,
+            ..self.options
+        };
+        if !self.send_job(Job::Retry {
+            client: id,
+            model: model.map(|(path, _)| path),
+            options,
+            tools,
+            history,
+            stop: Arc::clone(&stop),
+            replies,
+        }) {
+            let mut state = client.lock();
+            state.turns.push(last);
+            state.busy = false;
+            drop(state);
+            client.idle.notify_all();
+            return Response::text(500, "推理线程已退出").write(out);
+        }
+        let mut alive = Response::stream_head(cookie_header)
+            .write_head(out)
+            .and_then(|()| out.write_all(html.as_bytes()))
+            .and_then(|()| out.flush())
+            .is_ok();
+        let mut write = |text: &str| {
+            if alive
+                && out
+                    .write_all(text.as_bytes())
+                    .and_then(|()| out.flush())
+                    .is_err()
+            {
+                alive = false;
+                stop.store(true, Ordering::SeqCst);
+            }
+        };
+        let mut streaming = streaming;
+        loop {
+            match pieces.recv() {
+                Ok(Piece::Searched(result)) => write(&page::searched(&result)),
+                Ok(Piece::Delta { thinking, text }) => write(&streaming.delta(thinking, &text)),
+                Ok(Piece::Call(call)) => write(&streaming.tool_call(&call)),
+                Ok(Piece::Output(text)) => write(&streaming.tool_output(&text)),
+                Ok(Piece::Result(result)) => write(&streaming.tool_result(&result)),
+                Ok(Piece::Done {
+                    turn,
+                    used,
+                    capacity,
+                }) => {
+                    let autoplay = self.speech.as_ref().is_some_and(Speech::autoplay);
+                    let end = streaming.finish(
+                        &turn,
+                        &self.audio(index, &turn, autoplay),
+                        Some((used, capacity)),
+                    );
+                    client.finish(Some((*turn, used, capacity)));
+                    write(&end);
+                    write(page::PAGE_END);
+                    break;
+                }
+                Ok(Piece::Failed(error)) => {
+                    write(&streaming.fail(&error));
+                    write(page::PAGE_END);
+                    let mut state = client.lock();
+                    state.turns.push(last);
+                    state.busy = false;
+                    drop(state);
+                    client.idle.notify_all();
+                    break;
+                }
+                Err(_) => {
+                    write(&streaming.fail("推理线程已退出"));
+                    write(page::PAGE_END);
+                    let mut state = client.lock();
+                    state.turns.push(last);
+                    state.busy = false;
+                    drop(state);
+                    client.idle.notify_all();
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `/speech?turn=序号&key=摘要`：这个会话第几轮回答的语音（WAV，支持 Range）。
@@ -439,6 +643,7 @@ impl App {
             tools,
             true,
             self.hearing.is_some(),
+            !state.turns.is_empty(),
         ));
         html.push_str(page::CONVERSATION_START);
         for (index, turn) in state.turns.iter().enumerate() {
@@ -503,7 +708,11 @@ impl App {
                     capacity,
                 }) => {
                     let autoplay = self.speech.as_ref().is_some_and(Speech::autoplay);
-                    let end = streaming.finish(&turn, &self.audio(index, &turn, autoplay));
+                    let end = streaming.finish(
+                        &turn,
+                        &self.audio(index, &turn, autoplay),
+                        Some((used, capacity)),
+                    );
                     // 先记进历史：页面上的语音（可能自动播放）随后就会来取这一轮。
                     client.finish(Some((*turn, used, capacity)));
                     write(&end);
@@ -564,56 +773,8 @@ fn request_cookie(headers: &[(String, String)]) -> Option<String> {
         })
 }
 
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn percent_decode(input: &[u8]) -> Result<Vec<u8>, ()> {
-    let mut output = Vec::with_capacity(input.len());
-    let mut index = 0;
-    while index < input.len() {
-        match input[index] {
-            b'+' => {
-                output.push(b' ');
-                index += 1;
-            }
-            b'%' => {
-                if index + 2 >= input.len() {
-                    return Err(());
-                }
-                let high = hex_value(input[index + 1]).ok_or(())?;
-                let low = hex_value(input[index + 2]).ok_or(())?;
-                output.push((high << 4) | low);
-                index += 3;
-            }
-            byte => {
-                output.push(byte);
-                index += 1;
-            }
-        }
-    }
-    Ok(output)
-}
-
 fn form_value(body: &[u8], key: &str) -> Result<Option<String>, ()> {
-    for pair in body.split(|byte| *byte == b'&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let mut parts = pair.splitn(2, |byte| *byte == b'=');
-        let raw_key = parts.next().unwrap_or(&[]);
-        let raw_value = parts.next().unwrap_or(&[]);
-        if percent_decode(raw_key)? == key.as_bytes() {
-            let value = percent_decode(raw_value)?;
-            return String::from_utf8(value).map(Some).map_err(|_| ());
-        }
-    }
-    Ok(None)
+    Form::parse(None, body)?.text(key)
 }
 
 pub struct Request {
@@ -879,7 +1040,7 @@ pub struct Options {
 
 pub fn usage() -> String {
     format!(
-        "用法: nncoss-web [选项]\n\n\
+        "用法: nncoss web [选项]（或 nncoss-web）\n\n\
          本地浏览器对话界面，打开 http://127.0.0.1:8765/ 使用。\n\n选项:\n\
          \x20 --host <地址>          监听地址，默认 127.0.0.1\n\
          \x20 --port <端口>          监听端口，默认 8765\n\
@@ -934,13 +1095,16 @@ pub fn serve(options: Options) -> Result<(), String> {
         );
         Backend::Engine(options.chat.engine.clone())
     };
-    let mut app = App::new(
+    let device_options = options.chat.engine.device_options();
+    let has_knowledge = options.chat.knowledge.is_some();
+    let mut app = App::new_with_knowledge(
         backend,
         options.chat.system.clone(),
+        options.chat.knowledge.clone(),
         options.chat.generation,
     )?;
     app.search = options.chat.search;
-    app.tools = options.chat.tools;
+    app.tools = options.chat.tools || has_knowledge;
     if !options.mock {
         match nncoss_tts::find_model(std::path::Path::new(nncoss_tts::cli::MODEL_ROOT)) {
             Some(path) => {
@@ -948,7 +1112,7 @@ pub fn serve(options: Options) -> Result<(), String> {
                     "nncoss-web 可以朗读回答（{}，第一次播放时加载）",
                     path.display()
                 );
-                app.speech = Some(Speech::new(&path, options.chat.speak));
+                app.speech = Some(Speech::new_on(&path, options.chat.speak, device_options));
             }
             None if options.chat.speak => {
                 return Err("--speak 需要 model/ 下的 Qwen3-TTS 模型（见 docs/models.md）".into());
@@ -962,7 +1126,7 @@ pub fn serve(options: Options) -> Result<(), String> {
                 "nncoss-web 可以识别语音输入（{}，第一次上传时加载）",
                 path.display()
             );
-            app.hearing = Some(Hearing::new(&path));
+            app.hearing = Some(Hearing::new_on(&path, device_options));
         }
     }
     let app = Arc::new(app);

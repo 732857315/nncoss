@@ -4,14 +4,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nncoss_llm::Config;
-use nncoss_nn::{llm, match_name, package};
+use nncoss_llm::{self as llm, Config};
+use nncoss_nn::{match_name, package};
 
 use crate::{Device, Engine, EngineOptions};
 
 pub use nncoss_nn::MODEL_ROOT;
-/// CPU 上同时缓存的引擎个数（正被对话使用的不计）。GPU 上的模型加载后一直留在显存中。
-const CACHED: usize = 2;
+/// CPU 上同时缓存的空闲引擎个数（正被对话使用的不计）。
+const CACHED_CPU: usize = 2;
+/// GPU 上同时缓存的空闲引擎个数，避免切换多个模型时显存耗尽。
+const CACHED_GPU: usize = 1;
 
 /// 一个本地的模型文件。
 #[derive(Clone, Debug)]
@@ -24,18 +26,17 @@ pub struct ModelInfo {
 }
 
 impl ModelInfo {
-    /// 权重格式，例如“Q4”“INT8（块 64）”“f32”。
+    /// 权重格式，例如“Q4”“INT8（块 64）”“f32”或“GGUF”。
     pub fn format(&self) -> &'static str {
-        let config = &self.config;
-        if config.quantized {
-            "Q4"
-        } else if config.int8 && config.int8_block == 32 {
-            "INT8（块 32）"
-        } else if config.int8 {
-            "INT8（块 64）"
-        } else {
-            "f32"
+        if self
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        {
+            return "gguf";
         }
+        package::decoder_format(&self.config)
     }
 
     /// 参数量（个）：各层的投影矩阵与嵌入（共享时只算一份）。
@@ -51,7 +52,7 @@ impl ModelInfo {
 
     /// 配置在 GPU 的支持范围内（INT8、Q4 与 f32 模型，尺寸上限见 docs/gpu.md）。
     pub fn runs_on_gpu(&self) -> bool {
-        nncoss_gpu::supports(&self.config).is_ok()
+        nncoss_nn::supports_gpu(&self.config).is_ok()
     }
 
     /// 一行说明，例如“Q4 · 0.6B 参数 · 304 MB · CPU”。
@@ -74,10 +75,22 @@ impl ModelInfo {
     }
 }
 
-/// 读一个对话模型包的清单与解码器头部；不是对话模型的模型包时返回 None。
+/// 读一个对话模型包或 GGUF 文件的头部；不是对话模型时返回 None。
 pub fn inspect(path: &Path) -> Option<ModelInfo> {
     let config = llm::inspect(path).ok()?;
-    let bytes = std::fs::metadata(path).ok()?.len();
+    let bytes = if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        llm::gguf::discover_gguf_shards(path)
+            .ok()?
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum()
+    } else {
+        std::fs::metadata(path).ok()?.len()
+    };
     let name = path.file_stem()?.to_string_lossy().into_owned();
     Some(ModelInfo {
         name,
@@ -87,12 +100,11 @@ pub fn inspect(path: &Path) -> Option<ModelInfo> {
     })
 }
 
-/// 列出 `root` 与其下一层子目录中的对话模型包（`.nncoss`，种类为 llm），按名字排序。
+/// 列出 `root` 与其下一层子目录中的对话模型（`.nncoss` 与 `.gguf`），按名字排序。
 pub fn scan(root: &Path) -> Vec<ModelInfo> {
-    let mut models: Vec<ModelInfo> = package::find_all(root)
-        .iter()
-        .filter_map(|path| inspect(path))
-        .collect();
+    let mut candidates = package::find_all(root);
+    candidates.extend(find_gguf_entries(root));
+    let mut models: Vec<ModelInfo> = candidates.iter().filter_map(|path| inspect(path)).collect();
     // 重名的加上目录名区分。
     let names: Vec<String> = models.iter().map(|model| model.name.clone()).collect();
     for model in &mut models {
@@ -104,6 +116,46 @@ pub fn scan(root: &Path) -> Vec<ModelInfo> {
     }
     models.sort_by(|left, right| left.name.cmp(&right.name));
     models
+}
+
+/// 在 `root` 及下一层子目录中查找 `.gguf` 入口（多分片只保留第一片，避免重复列出）。
+fn find_gguf_entries(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![root.to_path_buf()];
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut ggufs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+            })
+            .collect();
+        ggufs.sort();
+        for path in ggufs {
+            // 多分片序列只登记第一片
+            if let Ok(shards) = llm::gguf::discover_gguf_shards(&path)
+                && shards.first().is_some_and(|first| first != &path)
+            {
+                continue;
+            }
+            found.push(path);
+        }
+    }
+    found
 }
 
 /// 模型列表与已加载的引擎。
@@ -161,6 +213,14 @@ impl Workbench {
         }
     }
 
+    /// 命令行或配置给的 `--model`：存在的路径直接用，否则按名字在工作台中查找。
+    pub fn resolve(&self, model: &Path) -> Result<PathBuf, String> {
+        if model.exists() {
+            return Ok(model.to_path_buf());
+        }
+        self.find(&model.to_string_lossy())
+    }
+
     /// 模型文件对应的列表项（不在列表中时读它的头部）。
     pub fn info(&self, path: &Path) -> Option<ModelInfo> {
         self.models
@@ -188,12 +248,16 @@ impl Workbench {
         let engine = Arc::new(Engine::load(&options)?);
         self.engines
             .push((path.to_path_buf(), device, Arc::clone(&engine)));
-        // CPU 上只留最近用的几个没人用的引擎。
-        while device == Device::Cpu && self.idle_engines() > CACHED {
+        // 按设备上限淘汰最久未用且当前无人持有的空闲引擎，避免 CPU 内存或 GPU 显存无限增长。
+        let budget = match device {
+            Device::Cpu => CACHED_CPU,
+            Device::Gpu => CACHED_GPU,
+        };
+        while self.idle_engines(device) > budget {
             if let Some(index) = self
                 .engines
                 .iter()
-                .position(|(_, _, engine)| Arc::strong_count(engine) == 1)
+                .position(|(_, used, engine)| *used == device && Arc::strong_count(engine) == 1)
             {
                 self.engines.remove(index);
             } else {
@@ -203,10 +267,10 @@ impl Workbench {
         Ok(engine)
     }
 
-    fn idle_engines(&self) -> usize {
+    fn idle_engines(&self, device: Device) -> usize {
         self.engines
             .iter()
-            .filter(|(_, _, engine)| Arc::strong_count(engine) == 1)
+            .filter(|(_, used, engine)| *used == device && Arc::strong_count(engine) == 1)
             .count()
     }
 }

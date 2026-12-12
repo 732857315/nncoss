@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::GenerationOptions;
+use crate::{Conversation, GenerationOptions};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -30,8 +30,10 @@ pub enum Command {
     Models,
     /// 换模型（名字、路径或部分名字），对话接着用。
     Model(String),
-    /// 保存对话为 Markdown（不给文件名时自动取名）。
+    /// 保存对话为 Markdown 或 `.json` 快照（不给文件名时自动取名）。
     Save(Option<String>),
+    /// 从 `.json` 快照恢复对话。
+    Load(String),
     /// None 为显示当前设置。
     Set(Option<(String, String)>),
     /// 朗读回答。
@@ -45,6 +47,8 @@ pub enum Command {
 pub enum Speak {
     Toggle,
     Set(bool),
+    /// 列出可用说话人。
+    List,
     /// 换说话人（同时打开朗读）。
     Speaker(String),
 }
@@ -55,14 +59,14 @@ pub const HELP: &str = "\
   /retry                重新生成上一轮的回复    /reset             清空对话
   /think [on|off]       切换思考模式            /system [文本]     换系统提示并清空对话
   /search [on|off]      联网搜索：提问前先用搜索引擎找资料，回答后列出来源
-  /tools [on|off]       工具：模型可以调用其他模型、联网搜索、打开网页与计算
+  /tools [on|off]       工具：模型可以调用其他模型、联网搜索、打开网页、计算与查询时间
   /ask <模型> <问题>    直接问另一个模型（回答不进入当前对话）
   /set [项 值]          查看或修改采样设置（temperature、top-k、top-p、decode、seed）
-  /speak [on|off|说话人] 朗读回答（Qwen3-TTS，说话人见 nncoss tts --list）
+  /speak [on|off|list|说话人] 朗读回答（Qwen3-TTS，list 列出说话人）
   /listen <音频文件>    语音输入：识别文件里的话（Qwen3-ASR），作为消息发出
-  /save [文件]          保存对话为 Markdown     /info              当前的模型、上下文与设置
-  /stats [on|off]       每轮后的统计            /help              显示命令
-  /exit                 退出";
+  /save [文件(.md|.json)] 保存对话或 JSON 快照  /load <文件.json>  从快照继续对话
+  /info                 当前的模型、上下文与设置 /stats [on|off]    每轮后的统计
+  /help                 显示命令                /exit              退出";
 
 /// 解析一行输入；不以 `/` 开头时返回 None。
 pub fn parse(line: &str) -> Option<Result<Command, String>> {
@@ -99,10 +103,15 @@ pub fn parse(line: &str) -> Option<Result<Command, String>> {
         "model" if argument.is_empty() => Ok(Command::Models),
         "model" => Ok(Command::Model(argument.to_string())),
         "save" => Ok(Command::Save(optional(argument))),
+        "load" | "resume" if argument.is_empty() => {
+            Err("用法：/load <快照.json>，例如 /load tmp/conversations/chat.json".into())
+        }
+        "load" | "resume" => Ok(Command::Load(argument.to_string())),
         "speak" | "voice" => Ok(Command::Speak(match argument {
             "" => Speak::Toggle,
             "on" | "开" => Speak::Set(true),
             "off" | "关" => Speak::Set(false),
+            "list" | "ls" | "列表" => Speak::List,
             speaker => Speak::Speaker(speaker.to_string()),
         })),
         "listen" | "hear" if argument.is_empty() => {
@@ -201,6 +210,25 @@ pub fn save(text: &str, file: Option<&str>) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// 按扩展名保存对话：`.json` 写出可 `/load` 恢复的快照，其余写出 Markdown 记录。
+pub fn save_conversation(
+    conversation: &Conversation,
+    file: Option<&str>,
+) -> Result<PathBuf, String> {
+    let is_json = file.is_some_and(|name| {
+        std::path::Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    });
+    if is_json {
+        let json = serde_json::to_string_pretty(&conversation.snapshot())
+            .map_err(|error| format!("序列化对话快照失败：{error}"))?;
+        save(&json, file)
+    } else {
+        save(&conversation.transcript(), file)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +271,12 @@ mod tests {
             parse("/speak Ryan"),
             Some(Ok(Command::Speak(Speak::Speaker("Ryan".into()))))
         );
+        assert_eq!(parse("/speak list"), Some(Ok(Command::Speak(Speak::List))));
+        assert_eq!(
+            parse("/load chat.json"),
+            Some(Ok(Command::Load("chat.json".into())))
+        );
+        assert!(matches!(parse("/load"), Some(Err(_))));
         assert_eq!(
             parse("/listen 'My Voice.m4a'"),
             Some(Ok(Command::Listen("'My Voice.m4a'".into())))

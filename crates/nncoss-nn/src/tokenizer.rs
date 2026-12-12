@@ -2,7 +2,8 @@
 //! `tokenizer_config.json`）按 Hugging Face 的 GPT-2／Qwen2 快速分词器的转换方式组装：
 //! NFC 规范化 + 正则预分词 + 字节级 BPE，特殊 token 取自 `added_tokens_decoder`。
 
-use serde_json::{Value, json};
+use nncoss_core::Gguf;
+use serde_json::{Map, Value, json};
 
 use crate::source::Source;
 
@@ -39,6 +40,9 @@ impl PreTokenizer {
 /// 加载模型（目录或模型包）中的分词器。`pre` 为 None 时优先用 `tokenizer.json`（没有时按
 /// Qwen2 的正则组装）；给了 `pre` 时总是由 `vocab.json` + `merges.txt` 组装并使用这个正则。
 pub fn load_tokenizer(source: &Source, pre: Option<&PreTokenizer>) -> Result<Tokenizer, String> {
+    if let Some(gguf) = source.gguf() {
+        return from_gguf(gguf);
+    }
     match pre {
         None if source.contains("tokenizer.json") => {
             Tokenizer::from_bytes(source.read("tokenizer.json")?).map_err(|error| {
@@ -48,6 +52,15 @@ pub fn load_tokenizer(source: &Source, pre: Option<&PreTokenizer>) -> Result<Tok
                 )
             })
         }
+        None if source.contains("tokenizer-compat/tokenizer.json") => Tokenizer::from_bytes(
+            source.read("tokenizer-compat/tokenizer.json")?,
+        )
+        .map_err(|error| {
+            format!(
+                "读取 {} 的 tokenizer-compat/tokenizer.json 失败：{error}",
+                source.path().display()
+            )
+        }),
         None => byte_level_bpe(source, &PreTokenizer::Qwen2),
         Some(pre) => byte_level_bpe(source, pre),
     }
@@ -110,6 +123,128 @@ pub fn byte_level_bpe(source: &Source, pre: &PreTokenizer) -> Result<Tokenizer, 
         .to_string()
         .parse()
         .map_err(|error| format!("建立分词器失败：{error}"))
+}
+
+/// 直接从 GGUF 内嵌元数据（`tokenizer.ggml.{model,tokens,merges,token_type}`）构造分词器，
+/// 无需外部 `tokenizer.json`。
+pub fn from_gguf(gguf: &Gguf) -> Result<Tokenizer, String> {
+    let model_kind = gguf
+        .meta("tokenizer.ggml.model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("gpt2");
+    let ignore_merges = gguf.meta("tokenizer.ggml.pre").and_then(|v| v.as_str()) == Some("qwen4");
+    let tokens = gguf
+        .meta("tokenizer.ggml.tokens")
+        .and_then(|v| v.as_str_vec())
+        .ok_or_else(|| format!("GGUF {} 缺少 tokenizer.ggml.tokens", gguf.path().display()))?;
+    let token_types: Vec<i64> = gguf
+        .meta("tokenizer.ggml.token_type")
+        .and_then(|v| v.as_i64_vec())
+        .unwrap_or_default();
+    let merges: Vec<&str> = gguf
+        .meta("tokenizer.ggml.merges")
+        .and_then(|v| v.as_str_vec())
+        .unwrap_or_default();
+
+    let mut vocab = Map::with_capacity(tokens.len());
+    let mut added: Vec<Value> = Vec::new();
+    for (id, &token) in tokens.iter().enumerate() {
+        vocab.entry(token.to_string()).or_insert_with(|| json!(id));
+        let ttype = token_types.get(id).copied().unwrap_or(1);
+        // GGML token_type: 3 = CONTROL（特殊控制符）, 4 = USER_DEFINED（用户自定义特殊词元）
+        if ttype == 3 || ttype == 4 {
+            added.push(json!({
+                "id": id,
+                "content": token,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": ttype == 3,
+            }));
+        }
+    }
+
+    let definition = match model_kind {
+        "gpt2" => {
+            let byte_level = json!({
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": false,
+                "use_regex": false,
+            });
+            json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": added,
+                "normalizer": {"type": "NFC"},
+                "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                    {"type": "Split", "pattern": {"Regex": QWEN2_REGEX},
+                     "behavior": "Isolated", "invert": false},
+                    byte_level,
+                ]},
+                "post_processor": byte_level,
+                "decoder": byte_level,
+                "model": {
+                    "type": "BPE",
+                    "dropout": null,
+                    "unk_token": null,
+                    "continuing_subword_prefix": "",
+                    "end_of_word_suffix": "",
+                    "fuse_unk": false,
+                    "byte_fallback": false,
+                    "ignore_merges": ignore_merges,
+                    "vocab": vocab,
+                    "merges": merges,
+                },
+            })
+        }
+        _ => {
+            let metaspace = json!({
+                "type": "Metaspace",
+                "replacement": "\u{2581}",
+                "prepend_scheme": "first",
+                "split": true,
+            });
+            let unk_id = gguf
+                .meta("tokenizer.ggml.unknown_token_id")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(0);
+            let unk_token = tokens.get(unk_id).copied();
+            json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": added,
+                "normalizer": null,
+                "pre_tokenizer": metaspace,
+                "post_processor": null,
+                "decoder": {"type": "Sequence", "decoders": [
+                    {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"},
+                    {"type": "Strip", "content": " ", "start": 1, "stop": 0},
+                ]},
+                "model": {
+                    "type": "BPE",
+                    "dropout": null,
+                    "unk_token": unk_token,
+                    "continuing_subword_prefix": "",
+                    "end_of_word_suffix": "",
+                    "fuse_unk": true,
+                    "byte_fallback": true,
+                    "ignore_merges": false,
+                    "vocab": vocab,
+                    "merges": merges,
+                },
+            })
+        }
+    };
+    definition
+        .to_string()
+        .parse()
+        .map_err(|error| format!("从 GGUF {} 组装分词器失败：{error}", gguf.path().display()))
 }
 
 /// 一个特殊 token 的 id（必须是单个 token）。

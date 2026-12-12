@@ -1,11 +1,15 @@
+use std::collections::HashSet;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::process::Command;
 use std::sync::Arc;
 
-use nncoss_llm::{InputSparsity, KvPrecision, Model, SamplingConfig, Session};
+use nncoss_llm::{Decoder, DecoderSession, InputSparsity, KvPrecision, Model, SamplingConfig};
+use nncoss_nn::{ChatFormat, Device};
 use serde::Serialize;
 use serde_json::Value;
 use tokenizers::Tokenizer;
 
+use crate::index::terms;
 use crate::store::{Kind, KnowledgeBase};
 
 pub const EOS_TOKENS: [u32; 2] = [151643, 151645];
@@ -229,6 +233,159 @@ pub fn prefetch_turn(query: &str, output: &str, thinking: bool) -> String {
     )
 }
 
+/// 清理题目里的 LaTeX 控制词与套话，并拆出题干与选项／分条子查询，避免截断丢失后半部分关键实体。
+pub fn extract_queries(question: &str) -> Vec<String> {
+    let cleaned = strip_exam_noise(question);
+    let mut queries = Vec::new();
+    let mut current = String::new();
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_option = trimmed.starts_with("A.")
+            || trimmed.starts_with("B.")
+            || trimmed.starts_with("C.")
+            || trimmed.starts_with("D.")
+            || trimmed.starts_with("A、")
+            || trimmed.starts_with("B、")
+            || trimmed.starts_with("C、")
+            || trimmed.starts_with("D、")
+            || trimmed.starts_with('①')
+            || trimmed.starts_with('②')
+            || trimmed.starts_with('③')
+            || trimmed.starts_with('④');
+        if is_option {
+            if !current.trim().is_empty() {
+                queries.push(std::mem::take(&mut current));
+            }
+            queries.push(trimmed.to_string());
+        } else {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(trimmed);
+        }
+    }
+    if !current.trim().is_empty() {
+        queries.insert(0, current);
+    }
+    if queries.is_empty() {
+        let fallback = question.trim();
+        if !fallback.is_empty() {
+            queries.push(fallback.chars().take(PREFETCH_CHARS).collect());
+        }
+    }
+    queries.truncate(6);
+    queries
+}
+
+fn strip_exam_noise(text: &str) -> String {
+    let mut cleaned = text.to_string();
+    for noise in [
+        "\\quad",
+        "\\qquad",
+        "\\left",
+        "\\right",
+        "\\mathrm",
+        "\\text",
+        "\\displaystyle",
+        "下列说法正确的是",
+        "下列说法不正确的是",
+        "下列说法错误的是",
+        "下列叙述正确的是",
+        "下列有关说法正确的是",
+        "下列关于",
+        "不正确的是",
+        "正确的是",
+        "如图所示",
+        "故选",
+    ] {
+        cleaned = cleaned.replace(noise, " ");
+    }
+    cleaned
+        .chars()
+        .map(|ch| match ch {
+            '$' | '{' | '}' | '\\' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// 围绕最命中的查询词簇截取不超过 `limit` 个字符的句子对齐窗口；短段落原样返回。
+fn snippet(text: &str, query: &str, limit: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= limit {
+        return text.to_string();
+    }
+    let query_terms: HashSet<String> = terms(query).into_iter().collect();
+    if query_terms.is_empty() {
+        return truncate(text, limit);
+    }
+    // 找每个句子与查询词的命中数，围绕最密集区间展开窗口。
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    for (idx, &ch) in chars.iter().enumerate() {
+        let end = idx + 1;
+        if matches!(ch, '。' | '！' | '？' | '\n') || end == chars.len() {
+            let piece: String = chars[start..end].iter().collect();
+            let hits = terms(&piece)
+                .into_iter()
+                .filter(|term| query_terms.contains(term))
+                .count();
+            spans.push((start, end, hits));
+            start = end;
+        }
+    }
+    let Some(best_idx) = spans
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, hits))| *hits > 0)
+        .max_by_key(|(_, (_, _, hits))| *hits)
+        .map(|(idx, _)| idx)
+    else {
+        return truncate(text, limit);
+    };
+    let (mut win_start, mut win_end, _) = spans[best_idx];
+    if win_end - win_start > limit {
+        let end = (win_start + limit).min(chars.len());
+        let mut out: String = chars[win_start..end].iter().collect();
+        if win_start > 0 {
+            out.insert(0, '…');
+        }
+        if end < chars.len() {
+            out.push('…');
+        }
+        return out;
+    }
+    let (mut left, mut right) = (best_idx, best_idx);
+    loop {
+        let mut expanded = false;
+        if right + 1 < spans.len() && spans[right + 1].1 - win_start <= limit {
+            right += 1;
+            win_end = spans[right].1;
+            expanded = true;
+        }
+        if left > 0 && win_end - spans[left - 1].0 <= limit {
+            left -= 1;
+            win_start = spans[left].0;
+            expanded = true;
+        }
+        if !expanded {
+            break;
+        }
+    }
+    let mut out = String::new();
+    if win_start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[win_start..win_end]);
+    if win_end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
 /// 检索知识库并格式化成工具回复；引用到的课本段落记入 `sources`，供笔记依据检查使用。
 fn search_output(
     base: &KnowledgeBase,
@@ -236,7 +393,20 @@ fn search_output(
     limit: usize,
     sources: &mut Vec<String>,
 ) -> String {
-    let hits = base.search(query, limit);
+    format_hits(&base.search(query, limit), query, sources)
+}
+
+fn search_output_rrf(
+    base: &KnowledgeBase,
+    raw_query: &str,
+    limit: usize,
+    sources: &mut Vec<String>,
+) -> String {
+    let queries = extract_queries(raw_query);
+    format_hits(&base.search_rrf(&queries, limit), raw_query, sources)
+}
+
+fn format_hits(hits: &[crate::store::Hit], query: &str, sources: &mut Vec<String>) -> String {
     if hits.is_empty() {
         return "知识库中没有找到相关内容".to_string();
     }
@@ -247,15 +417,19 @@ fn search_output(
                 if !sources.contains(&hit.id) {
                     sources.push(hit.id.clone());
                 }
-                format!("[{}] {}", hit.source, truncate(&hit.text, PASSAGE_CHARS))
+                format!(
+                    "[{}] {}",
+                    hit.source,
+                    snippet(&hit.text, query, PASSAGE_CHARS)
+                )
             }
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// 预取检索条件下模型开口前看到的完整提示：先用题目检索一次，把这次调用和结果写进对话。
-/// 返回提示和所用的检索词。
+/// 预取检索条件下模型开口前看到的完整提示：先用题目（含题干与选项结构化拆解 + RRF）检索一次，
+/// 把这次调用和结果写进对话。返回提示和所用的检索词。
 pub fn prefetch_prompt(
     base: &KnowledgeBase,
     config: &AgentConfig,
@@ -263,7 +437,7 @@ pub fn prefetch_prompt(
     sources: &mut Vec<String>,
 ) -> (String, String) {
     let query: String = question.chars().take(PREFETCH_CHARS).collect();
-    let output = search_output(base, &query, config.search_limit, sources);
+    let output = search_output_rrf(base, question, config.search_limit, sources);
     let prompt = format!(
         "{}<|im_start|>user\n{question}<|im_end|>\n{}",
         system_prompt(config),
@@ -282,7 +456,7 @@ pub fn reference_prompt(
 ) -> (String, String) {
     let source = config.reference_query.as_deref().unwrap_or(question);
     let query: String = source.chars().take(PREFETCH_CHARS).collect();
-    let output = search_output(base, &query, config.search_limit, sources);
+    let output = search_output_rrf(base, source, config.search_limit, sources);
     let prompt = format!(
         "{}<|im_start|>user\n{REFERENCE_INTRO}\n\n{output}\n\n题目：\n{question}<|im_end|>\n{}",
         system_prompt(config),
@@ -305,14 +479,15 @@ pub fn choice_probabilities(logits: &[f32]) -> Vec<f32> {
 }
 
 /// 在会话末尾（刚结束的回答之后）追问最终选项，返回 A–D 四个字母的 logits。
-fn probe_choice_logits(tokenizer: &Tokenizer, session: &mut Session) -> Result<Vec<f32>, String> {
+fn probe_choice_logits(
+    tokenizer: &Tokenizer,
+    session: &mut DecoderSession,
+) -> Result<Vec<f32>, String> {
     let tokens = tokenizer
         .encode(format!("<|im_end|>\n{CONFIDENCE_PROBE}"), false)
         .map_err(|error| error.to_string())?;
-    session
-        .prefill(tokens.get_ids())
-        .map_err(|error| error.to_string())?;
-    let logits = session.last_logits().map_err(|error| error.to_string())?;
+    session.prefill(tokens.get_ids())?;
+    let logits = session.last_logits()?;
     CHOICES
         .iter()
         .map(|letter| {
@@ -332,19 +507,30 @@ pub fn probe_transcript(
     kv: Option<KvPrecision>,
     transcript: &str,
 ) -> Result<Vec<f32>, String> {
+    let decoder = Decoder::new(model);
+    probe_transcript_on(&decoder, &Device::Cpu, tokenizer, kv, transcript)
+}
+
+/// 同 [`probe_transcript`]，支持在 CPU 或 GPU 的统一 [`Decoder`] 上运行。
+pub fn probe_transcript_on(
+    decoder: &Decoder,
+    device: &Device,
+    tokenizer: &Tokenizer,
+    kv: Option<KvPrecision>,
+    transcript: &str,
+) -> Result<Vec<f32>, String> {
     let context = transcript
         .strip_suffix("<|im_end|>\n")
         .unwrap_or(transcript);
     let tokens = tokenizer
         .encode(context, false)
         .map_err(|error| error.to_string())?;
-    let mut session = Session::new(model, 0).map_err(|error| error.to_string())?;
-    if let Some(precision) = kv {
-        session.set_kv_precision(precision);
+    let needed = tokens.get_ids().len().saturating_add(64);
+    let mut session = decoder.session(device, needed)?;
+    if let (Some(cpu), Some(precision)) = (session.as_cpu_mut(), kv) {
+        cpu.set_kv_precision(precision);
     }
-    session
-        .prefill(tokens.get_ids())
-        .map_err(|error| error.to_string())?;
+    session.prefill(tokens.get_ids())?;
     Ok(choice_probabilities(&probe_choice_logits(
         tokenizer,
         &mut session,
@@ -477,19 +663,99 @@ pub fn html_to_text(html: &str) -> String {
         .join("\n")
 }
 
-pub fn fetch_page(url: &str) -> Result<String, String> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("只支持 http:// 或 https:// 网址".to_string());
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || (a == 100 && (64..=127).contains(&b)))
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| !is_public_ip(IpAddr::V4(v4))))
+        }
     }
+}
+
+/// 校验网址指向公网 HTTP(S) 主机，拦截回环、内网、链路本地与云元数据地址（防 SSRF）。
+fn check_public_url(url: &str) -> Result<(), String> {
+    let (default_port, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (443u16, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (80u16, rest)
+    } else {
+        return Err("只支持 http:// 或 https:// 网址".to_string());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if host_port.is_empty() || host_port.starts_with('-') {
+        return Err("网址缺少有效的主机名".to_string());
+    }
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (h, after) = rest.split_once(']').ok_or("无效的 IPv6 地址")?;
+        let p = after
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (h, p)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        let port = p.parse::<u16>().map_err(|_| "网址端口无效")?;
+        (h, port)
+    } else {
+        (host_port, default_port)
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+    {
+        return Err("只允许访问公网网址（拒绝本机或内网地址）".to_string());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err("只允许访问公网网址（拒绝本机或内网地址）".to_string());
+        }
+        return Ok(());
+    }
+    if let Ok(addrs) = (host, port).to_socket_addrs() {
+        for addr in addrs {
+            if !is_public_ip(addr.ip()) {
+                return Err("只允许访问公网网址（主机解析到非公网地址）".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn fetch_page(url: &str) -> Result<String, String> {
+    check_public_url(url)?;
     let output = Command::new("curl")
         .args([
             "-sSL",
+            "--proto",
+            "=http,https",
+            "--max-redirs",
+            "3",
             "--max-time",
             "30",
             "--max-filesize",
             "8000000",
             "-A",
             "Mozilla/5.0 (nncoss-knowledge)",
+            "--",
             url,
         ])
         .output()
@@ -504,8 +770,10 @@ pub fn fetch_page(url: &str) -> Result<String, String> {
 }
 
 pub struct Agent<'a> {
-    model: Arc<Model>,
+    decoder: Arc<Decoder>,
+    device: Device,
     tokenizer: &'a Tokenizer,
+    eos: Vec<u32>,
     base: &'a mut KnowledgeBase,
     config: AgentConfig,
 }
@@ -517,9 +785,32 @@ impl<'a> Agent<'a> {
         base: &'a mut KnowledgeBase,
         config: AgentConfig,
     ) -> Self {
-        Self {
-            model,
+        Self::on_device(
+            Arc::new(Decoder::new(model)),
+            Device::Cpu,
             tokenizer,
+            base,
+            config,
+        )
+    }
+
+    /// 在指定设备（CPU 或 GPU）的统一 [`Decoder`] 上创建知识代理。
+    pub fn on_device(
+        decoder: Arc<Decoder>,
+        device: Device,
+        tokenizer: &'a Tokenizer,
+        base: &'a mut KnowledgeBase,
+        config: AgentConfig,
+    ) -> Self {
+        let mut eos = ChatFormat::detect(tokenizer).eos_ids(tokenizer);
+        if eos.is_empty() {
+            eos.extend(EOS_TOKENS);
+        }
+        Self {
+            decoder,
+            device,
+            tokenizer,
+            eos,
             base,
             config,
         }
@@ -534,15 +825,21 @@ impl<'a> Agent<'a> {
 
     fn turn(
         &self,
-        session: &mut Session,
+        session: &mut DecoderSession,
         prompt: &str,
         limit: usize,
+        seed: u64,
         answer: &mut Answer,
     ) -> Result<String, String> {
         let tokens = self.encode(prompt)?;
-        let generated = session
-            .generate(&tokens, limit, &EOS_TOKENS)
-            .map_err(|error| error.to_string())?;
+        let generated = session.generate_with(
+            self.config.sampling,
+            seed,
+            &tokens,
+            limit,
+            &self.eos,
+            |_| true,
+        )?;
         answer.generated += generated.len();
         self.tokenizer
             .decode(&generated, false)
@@ -654,7 +951,7 @@ impl<'a> Agent<'a> {
     }
 
     /// 在会话末尾（刚结束的回答之后）追问最终选项，返回 A–D 中最高的概率。
-    fn choice_confidence(&self, session: &mut Session) -> Result<f32, String> {
+    fn choice_confidence(&self, session: &mut DecoderSession) -> Result<f32, String> {
         Ok(top_choice_probability(&probe_choice_logits(
             self.tokenizer,
             session,
@@ -662,19 +959,18 @@ impl<'a> Agent<'a> {
     }
 
     /// 按当前设置完整作答一次，返回结果和作答后的会话（会话停在最后一次回答末尾）。
-    fn attempt(&mut self, question: &str) -> Result<(Answer, Session), String> {
-        let mut session = Session::new(self.model.clone(), 0).map_err(|error| error.to_string())?;
-        if let Some(precision) = self.config.kv {
-            session.set_kv_precision(precision);
+    fn attempt(&mut self, question: &str) -> Result<(Answer, DecoderSession), String> {
+        let mut session = self.decoder.session(&self.device, 0)?;
+        if let Some(cpu) = session.as_cpu_mut() {
+            if let Some(precision) = self.config.kv {
+                cpu.set_kv_precision(precision);
+            }
+            cpu.set_input_sparsity(self.config.sparsity)
+                .map_err(|error| error.to_string())?;
         }
-        session
-            .set_input_sparsity(self.config.sparsity)
-            .map_err(|error| error.to_string())?;
-        session
-            .set_sampler(self.config.sampling, self.config.seed)
-            .map_err(|error| error.to_string())?;
         let mut answer = Answer::default();
         let mut sources = Vec::new();
+        let mut seen_calls: Vec<(String, Value)> = Vec::new();
         let mut prompt = if self.config.reference {
             let (prompt, query) = reference_prompt(self.base, &self.config, question, &mut sources);
             answer.searches.push(query);
@@ -690,18 +986,29 @@ impl<'a> Agent<'a> {
         prompt.push_str(&self.config.reply_prefix);
         let mut prefix = self.config.reply_prefix.clone();
         let (mut rounds, mut last_turn) = (0, false);
+        let mut step_index = 0u64;
         loop {
-            let generated =
-                self.turn(&mut session, &prompt, self.config.turn_tokens, &mut answer)?;
+            let seed = self.config.seed.wrapping_add(step_index);
+            step_index += 1;
+            let generated = self.turn(
+                &mut session,
+                &prompt,
+                self.config.turn_tokens,
+                seed,
+                &mut answer,
+            )?;
             let mut text = std::mem::take(&mut prefix) + &generated;
             if self.config.thinking
                 && self.config.think_answer_tokens > 0
                 && thinking_unfinished(&text)
             {
+                let tail_seed = self.config.seed.wrapping_add(step_index);
+                step_index += 1;
                 let tail = self.turn(
                     &mut session,
                     THINK_CLOSE,
                     self.config.think_answer_tokens,
+                    tail_seed,
                     &mut answer,
                 )?;
                 text.push_str(THINK_CLOSE);
@@ -726,7 +1033,15 @@ impl<'a> Agent<'a> {
                 calls
                     .iter()
                     .map(|call| match call {
-                        Ok(call) => self.run_tool(call, question, &mut sources, &mut answer),
+                        Ok(call) => {
+                            let key = (call.name.clone(), call.arguments.clone());
+                            if seen_calls.contains(&key) {
+                                "此前已执行过完全相同的工具调用，请结合上面的结果直接作答或换用不同的关键词。".to_string()
+                            } else {
+                                seen_calls.push(key);
+                                self.run_tool(call, question, &mut sources, &mut answer)
+                            }
+                        }
                         Err(error) => error.clone(),
                     })
                     .collect()
@@ -747,10 +1062,12 @@ impl<'a> Agent<'a> {
             let body = format!(
                 "<|im_start|>user\n{LEARN_PROMPT}<|im_end|>\n<|im_start|>assistant\n{NO_THINK}"
             );
+            let learn_seed = self.config.seed.wrapping_add(step_index);
             let text = self.turn(
                 &mut session,
                 &format!("<|im_end|>\n{body}"),
                 320,
+                learn_seed,
                 &mut answer,
             )?;
             answer.transcript.push_str(&body);
@@ -903,5 +1220,31 @@ mod tests {
             "A + B & C\nInput: two integers a, b.\nOutput a+b < 10^9 中\nx\ny"
         );
         assert!(fetch_page("file:///etc/passwd").is_err());
+        assert!(fetch_page("http://127.0.0.1:8080/secret").is_err());
+        assert!(fetch_page("http://localhost/admin").is_err());
+        assert!(fetch_page("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(fetch_page("http://192.168.1.1/").is_err());
+        assert!(fetch_page("http://[::1]/").is_err());
+    }
+
+    #[test]
+    fn snippet_centers_around_query_match_on_long_passages() {
+        let prefix = "这是一段无关的引言，重复用来撑开长度。".repeat(30);
+        let body = "牛顿第二定律指出物体加速度与合外力成正比，与质量成反比。";
+        let suffix = "后面的拓展阅读内容与当前检索词无关。".repeat(15);
+        let long = format!("{prefix}{body}{suffix}");
+        let window = snippet(&long, "牛顿第二定律 加速度", 120);
+        assert!(window.contains("牛顿第二定律"), "{window}");
+        assert!(window.starts_with('…') && window.ends_with('…'), "{window}");
+    }
+
+    #[test]
+    fn extract_queries_splits_stem_and_options() {
+        let q =
+            "下列关于光合作用的说法正确的是：\nA. 光反应产生ATP\nB. 暗反应在叶绿体类囊体膜上进行";
+        let queries = extract_queries(q);
+        assert!(queries.len() >= 3, "{queries:?}");
+        assert!(queries.iter().any(|s| s.contains("光反应")));
+        assert!(queries.iter().any(|s| s.contains("暗反应")));
     }
 }

@@ -19,33 +19,86 @@ nncoss：基于 WASM 与 LLVM 的跨平台神经网络框架（早期原型）
   tui       全屏的终端对话界面
   web       本地浏览器对话界面（默认 http://127.0.0.1:8765/）
   train     训练模型：从头训练、全参数微调或 LoRA，写出的模型可以直接对话
-  tts       文本转语音：写成 WAV 文件或直接播放（Qwen3-TTS，CPU）
-  asr       语音识别：把音频文件识别成文字（Qwen3-ASR，CPU）
+  tts       文本转语音：写成 WAV 文件或直接播放（Qwen3-TTS，CPU／GPU）
+  asr       语音识别：把音频文件识别成文字（Qwen3-ASR，CPU／GPU）
   pack      把 Hugging Face 模型目录转换成 nncoss 模型包（.nncoss），加载更快
   run       用统一的接口运行任意模型（对话、语音识别、语音合成），请求与结果是 JSON
-  models    列出本地的模型（默认 model/ 目录）
+  models    列出本地的模型（默认 model/ 目录；支持 --json）
   help      显示本帮助；nncoss <命令> --help 查看各命令的选项
 
 三种对话界面都可以用 --model <名字或路径> 选模型、--gpu 在显卡上运行，对话中可以换模型
 （命令行与终端界面用 /model，终端界面也可以按 F2，网页在标题栏选）。";
 
 fn models(arguments: &[String]) -> ExitCode {
-    if arguments
-        .iter()
-        .any(|argument| argument == "-h" || argument == "--help")
-    {
+    let mut json_output = false;
+    let mut root: Option<PathBuf> = None;
+    for argument in arguments {
+        match argument.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "用法: nncoss models [--json] [目录]\n\n列出目录（默认 {MODEL_ROOT}/）与其下一层子目录中的对话模型（.nncoss）：\n\
+                     名字、格式、参数量、大小与可以运行的设备。对话中用 /model <名字> 换模型。\n\
+                     之后列出其他模型（语音识别、语音合成）的模型包：种类、格式与大小。\n\
+                     加上 --json 时以结构化 JSON 输出全部模型信息。"
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--json" => json_output = true,
+            other if other.starts_with('-') => {
+                eprintln!("nncoss models：未知选项 {other}");
+                return ExitCode::from(2);
+            }
+            other => {
+                if root.is_some() {
+                    eprintln!("nncoss models：只能指定一个目录");
+                    return ExitCode::from(2);
+                }
+                root = Some(PathBuf::from(other));
+            }
+        }
+    }
+    let root = root.unwrap_or_else(|| PathBuf::from(MODEL_ROOT));
+    let models = scan(&root);
+    if json_output {
+        let chat: Vec<serde_json::Value> = models
+            .iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "name": entry.name,
+                    "path": entry.path.display().to_string(),
+                    "format": entry.format(),
+                    "layers": entry.config.layer_count,
+                    "hidden": entry.config.hidden_size,
+                    "max_context": entry.config.max_context,
+                    "bytes": entry.bytes,
+                    "parameters": entry.parameters(),
+                    "gpu": entry.runs_on_gpu(),
+                })
+            })
+            .collect();
+        let others: Vec<serde_json::Value> = pack::other_packages(&root)
+            .into_iter()
+            .map(|item| {
+                serde_json::json!({
+                    "path": item.path,
+                    "kind": item.kind,
+                    "format": item.format,
+                    "bytes": item.bytes,
+                    "readable": item.readable,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "root": root.display().to_string(),
+            "chat": chat,
+            "packages": others,
+        });
         println!(
-            "用法: nncoss models [目录]\n\n列出目录（默认 {MODEL_ROOT}/）与其下一层子目录中的对话模型（.nncoss）：\n\
-             名字、格式、参数量、大小与可以运行的设备。对话中用 /model <名字> 换模型。\n\
-             之后列出其他模型（语音识别、语音合成）的模型包：种类、格式与大小。"
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
         );
         return ExitCode::SUCCESS;
     }
-    let root = arguments
-        .first()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(MODEL_ROOT));
-    let models = scan(&root);
     println!("{}", model_table(&models, None));
     let packages = pack::table(&root);
     if !packages.is_empty() {

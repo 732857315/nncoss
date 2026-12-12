@@ -2,7 +2,7 @@
 //! Q/K/V/O 投影（偏置可选）、分组查询（K/V 头数可以少于 Q）、可选的 QK-norm 与 RoPE，以及
 //! 全量、因果、滑动窗口与分块对角四种掩码。
 
-use rayon::prelude::*;
+use nncoss_core::pool::parallel_chunks_mut;
 
 use super::linear::Linear;
 use super::norm::RmsNorm;
@@ -355,35 +355,32 @@ fn attend(
     let frames = ranges.len();
     let scale = 1.0 / (head_dim as f32).sqrt();
     let mut attended = vec![0.0; frames * width];
-    attended
-        .par_chunks_mut(head_dim)
-        .enumerate()
-        .for_each(|(index, out)| {
-            let (frame, head) = (index / heads, index % heads);
-            let kv_head = head / group;
-            let (first, end) = ranges[frame];
-            let query = &query[frame * width + head * head_dim..][..head_dim];
-            let scores: Vec<f32> = (first..end)
-                .map(|source| {
-                    let key = &key[source * kv_width + kv_head * head_dim..][..head_dim];
-                    query.iter().zip(key).map(|(q, k)| q * k).sum::<f32>() * scale
-                })
-                .collect();
-            let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let weights: Vec<f32> = scores
-                .iter()
-                .map(|score| math::exp(score - maximum))
-                .collect();
-            let total: f32 = weights.iter().sum();
-            out.fill(0.0);
-            for (source, weight) in (first..end).zip(&weights) {
-                let value = &value[source * kv_width + kv_head * head_dim..][..head_dim];
-                let weight = weight / total;
-                for (out, value) in out.iter_mut().zip(value) {
-                    *out += weight * value;
-                }
+    parallel_chunks_mut(&mut attended, head_dim, head_dim * 16, &|index, out| {
+        let (frame, head) = (index / heads, index % heads);
+        let kv_head = head / group;
+        let (first, end) = ranges[frame];
+        let query = &query[frame * width + head * head_dim..][..head_dim];
+        let scores: Vec<f32> = (first..end)
+            .map(|source| {
+                let key = &key[source * kv_width + kv_head * head_dim..][..head_dim];
+                query.iter().zip(key).map(|(q, k)| q * k).sum::<f32>() * scale
+            })
+            .collect();
+        let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f32> = scores
+            .iter()
+            .map(|score| math::exp(score - maximum))
+            .collect();
+        let total: f32 = weights.iter().sum();
+        out.fill(0.0);
+        for (source, weight) in (first..end).zip(&weights) {
+            let value = &value[source * kv_width + kv_head * head_dim..][..head_dim];
+            let weight = weight / total;
+            for (out, value) in out.iter_mut().zip(value) {
+                *out += weight * value;
             }
-        });
+        }
+    });
     attended
 }
 

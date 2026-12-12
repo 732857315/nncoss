@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 
+use nncoss_llm::DecoderShape;
+use nncoss_nn::Source;
 use nncoss_nn::config::{f32_of as float, u32_of as id, usize_of as number, usizes_of as usizes};
-use nncoss_nn::{DecoderShape, Source};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TalkerConfig {

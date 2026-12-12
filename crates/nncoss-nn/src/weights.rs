@@ -8,11 +8,19 @@ use std::sync::Arc;
 
 use crate::package::{DecoderEntry, Package, PhaseGuard, Recorder};
 use crate::safetensors::{SafeTensors, TensorInfo};
+use nncoss_core::math::Bf16;
 
 /// 读出的张量：f32 数据与形状（PyTorch 的维度顺序）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tensor {
     pub data: Vec<f32>,
+    pub shape: Vec<usize>,
+}
+
+/// 紧凑 BF16 张量（原生 2 字节存储，避免加载阶段膨胀到 f32）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bf16Tensor {
+    pub data: Vec<Bf16>,
     pub shape: Vec<usize>,
 }
 
@@ -138,16 +146,16 @@ impl Weights {
         &self.key
     }
 
-    /// 生成模型包时的记录。
-    pub(crate) fn recorder(&self) -> Option<&Recorder> {
+    /// 生成模型包时的记录（供 `nncoss-llm` 等上层解码器加载器写入预编译解码器）。
+    pub fn recorder(&self) -> Option<&Recorder> {
         match &self.link {
             Link::Recording(recorder) => Some(recorder),
             _ => None,
         }
     }
 
-    /// 模型包中以 `prefix` 为前缀的预先转换好的解码器。
-    pub(crate) fn prebuilt(&self, prefix: &str) -> Option<(&Arc<Package>, &DecoderEntry)> {
+    /// 模型包中以 `prefix` 为前缀的预先转换好的解码器位置。
+    pub fn prebuilt(&self, prefix: &str) -> Option<(&Arc<Package>, &DecoderEntry)> {
         match &self.link {
             Link::Package(package) => package
                 .decoder(&self.key, prefix)
@@ -157,7 +165,7 @@ impl Weights {
     }
 
     /// 建立解码器期间：这时读的张量只给解码器用（生成模型包时不另存）。
-    pub(crate) fn decoder_phase(&self) -> Option<PhaseGuard<'_>> {
+    pub fn decoder_phase(&self) -> Option<PhaseGuard<'_>> {
         self.recorder().map(Recorder::enter)
     }
 
@@ -216,6 +224,13 @@ impl Weights {
         let (data, shape) = self.file(name)?.read_tensor(name)?;
         self.record(name);
         Ok(Tensor { data, shape })
+    }
+
+    /// 读出紧凑 BF16 张量（BF16 文件零放大直读，节省 50% 内存）。
+    pub fn load_bf16(&self, name: &str) -> Result<Bf16Tensor, String> {
+        let (data, shape) = self.file(name)?.read_bf16(name)?;
+        self.record(name);
+        Ok(Bf16Tensor { data, shape })
     }
 
     /// 只读二维张量的第 `row` 行（例如大词表嵌入中的一个 token）。
@@ -281,6 +296,10 @@ impl<'a> Scope<'a> {
 
     pub fn load(&self, local: &str) -> Result<Tensor, String> {
         self.weights.load(&self.name(local))
+    }
+
+    pub fn load_bf16(&self, local: &str) -> Result<Bf16Tensor, String> {
+        self.weights.load_bf16(&self.name(local))
     }
 
     /// 有这个张量时读出（检查形状），没有时为 None。

@@ -1,6 +1,12 @@
+//! 统一的零依赖工作窃取线程池（原生多线程、WASM 自动退化为单线程）。
+//!
+//! 整个进程的所有矩阵乘与算子共享这唯一一个线程池，避免 `nncoss-llm` 与 `nncoss-nn` 各自起池
+//! 争抢物理核心；支持环境变量 `NNCOSS_THREADS` 覆盖线程数。
+
 use std::ops::Range;
 
-pub(crate) fn parallel_for(tasks: usize, body: &(dyn Fn(usize) + Sync)) {
+/// 将 `0..tasks` 分发到统一线程池并行执行（允许嵌套调用：内层自动退化为当前线程串行）。
+pub fn parallel_for(tasks: usize, body: &(dyn Fn(usize) + Sync)) {
     #[cfg(not(target_arch = "wasm32"))]
     if tasks > 1 {
         native::pool().run(tasks, body);
@@ -11,25 +17,23 @@ pub(crate) fn parallel_for(tasks: usize, body: &(dyn Fn(usize) + Sync)) {
     }
 }
 
-#[cfg(test)]
 thread_local! {
-    /// 测试用：让当前线程上的 `parallel_units` 按顺序执行，以比较并行与顺序的结果。
-    pub(crate) static FORCE_SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 测试用：让当前线程上的 `parallel_units` 按顺序执行，以验证并行与串行逐位一致。
+    static FORCE_SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// 并行处理 `count` 个互不相干的单元（token 或元素段）：分成若干段交给线程池，每段调用一次
-/// `body(范围)`。`work` 是每个单元大约要处理的元素数；总量太小（例如 decode 的一个 token）时
-/// 直接在当前线程按顺序处理，避免唤醒线程的开销。各单元独立，结果与顺序处理逐位相同。
-pub(crate) fn parallel_units(count: usize, work: usize, body: &(dyn Fn(Range<usize>) + Sync)) {
+/// 临时强制当前线程的 `parallel_units` 串行运行（供对拍测试使用）。
+pub fn set_force_serial(enabled: bool) {
+    FORCE_SERIAL.with(|flag| flag.set(enabled));
+}
+
+/// 并行处理 `count` 个互不相干的单元：`work` 是每单元近似工作量，过小时直接串行避免唤醒开销。
+pub fn parallel_units(count: usize, work: usize, body: &(dyn Fn(Range<usize>) + Sync)) {
     #[cfg(not(test))]
     const MIN_PARALLEL_WORK: usize = 1 << 15;
-    // 测试用的模型很小，门槛降到 1，让并行路径也被测试覆盖。
     #[cfg(test)]
     const MIN_PARALLEL_WORK: usize = 1;
-    #[cfg(test)]
     let serial = FORCE_SERIAL.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    let serial = false;
     let tasks = count.min(threads() * 4);
     if serial || tasks <= 1 || count.saturating_mul(work) < MIN_PARALLEL_WORK {
         body(0..count);
@@ -41,7 +45,55 @@ pub(crate) fn parallel_units(count: usize, work: usize, body: &(dyn Fn(Range<usi
     });
 }
 
-pub(crate) fn threads() -> usize {
+/// 安全地将可变切片按定长块并行就地处理（末块可短于 `chunk_len`），各块互不重叠。
+pub fn parallel_chunks_mut<T: Send>(
+    slice: &mut [T],
+    chunk_len: usize,
+    work_per_chunk: usize,
+    body: &(dyn Fn(usize, &mut [T]) + Sync),
+) {
+    if chunk_len == 0 || slice.is_empty() {
+        return;
+    }
+    let total = slice.len();
+    let count = total.div_ceil(chunk_len);
+    let ptr = SharedPtr(slice.as_mut_ptr());
+    parallel_units(count, work_per_chunk, &|range| {
+        for idx in range {
+            let start = idx * chunk_len;
+            let len = (total - start).min(chunk_len);
+            // SAFETY: 每个 idx 映射到互不相交的 [start, start + len)。
+            let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.get().add(start), len) };
+            body(idx, chunk);
+        }
+    });
+}
+
+/// 并行将 `0..count` 映射为等长结果 `Vec<T>`，各元素独立写入且保持原有顺序。
+pub fn parallel_map<T: Send>(
+    count: usize,
+    work_per_item: usize,
+    body: &(dyn Fn(usize) -> T + Sync),
+) -> Vec<T> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut slots: Vec<Option<T>> = (0..count).map(|_| None).collect();
+    let ptr = SharedPtr(slots.as_mut_ptr());
+    parallel_units(count, work_per_item, &|range| {
+        for idx in range {
+            // SAFETY: 每个 idx 仅由唯一任务写入，范围在 0..count 内。
+            unsafe { *ptr.get().add(idx) = Some(body(idx)) };
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("parallel_map 槽位已初始化"))
+        .collect()
+}
+
+/// 当前线程池总线程数（含调用线程；WASM 恒为 1）。
+pub fn threads() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     {
         native::pool().threads()
@@ -52,12 +104,14 @@ pub(crate) fn threads() -> usize {
     }
 }
 
-pub(crate) struct SharedPtr<T>(pub *mut T);
+/// 用于向并行任务传递互不重叠区域的可变裸指针。
+pub struct SharedPtr<T>(pub *mut T);
 
 unsafe impl<T> Send for SharedPtr<T> {}
 unsafe impl<T> Sync for SharedPtr<T> {}
 
 impl<T> SharedPtr<T> {
+    #[inline(always)]
     pub fn get(&self) -> *mut T {
         self.0
     }
@@ -353,16 +407,13 @@ mod tests {
     }
 
     #[test]
-    fn disjoint_writes_through_shared_pointer() {
-        let mut values = vec![0_usize; 4096];
-        let pointer = SharedPtr(values.as_mut_ptr());
-        parallel_for(64, &|task| {
-            for offset in 0..64 {
-                unsafe { pointer.get().add(task * 64 + offset).write(task) };
-            }
+    fn parallel_chunks_mut_writes_every_chunk() {
+        let mut values = vec![0usize; 64 * 16];
+        parallel_chunks_mut(&mut values, 16, 16, &|idx, chunk| {
+            chunk.fill(idx + 1);
         });
-        for (index, value) in values.iter().enumerate() {
-            assert_eq!(*value, index / 64);
+        for (i, &v) in values.iter().enumerate() {
+            assert_eq!(v, i / 16 + 1);
         }
     }
 }

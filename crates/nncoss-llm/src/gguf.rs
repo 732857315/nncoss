@@ -20,9 +20,9 @@ use nncoss_core::gguf::{GgmlType, Gguf, GgufMatrix};
 use nncoss_core::{RopeMode, Weight};
 use nncoss_nn::layers::{
     Activation, CausalDepthwiseConv1d, DeltaNetConfig, GatedDeltaNet, GgufNgramTable,
-    GroupedRmsNorm, HyperConnection, Linear, LinearPrecision, Mlp, NgramPle, PagedExpertCache,
-    PagedQuantExperts, PartialRope, PleConfig, QsaAttention, QsaConfig, QsaIndexer, RmsNorm,
-    RmsNormGated, SparseMoe,
+    GroupedRmsNorm, HeadGrouping, HyperConnection, Linear, LinearPrecision, Mlp, NgramPle,
+    PagedExpertCache, PagedQuantExperts, PartialRope, PleConfig, QsaAttention, QsaConfig,
+    QsaIndexer, RmsNorm, RmsNormGated, SparseMoe,
 };
 
 use crate::decoder::Decoder;
@@ -322,6 +322,8 @@ fn parse_qwen4_config(gguf: &Gguf, arch: &str) -> Result<ParsedQwen4, String> {
             rms_norm_eps,
             // Qwen4 GDN 输出门控固定为 Sigmoid（与上游 qwen4exp.cpp 逐位一致）
             output_gate: Activation::Sigmoid,
+            // 上游 llama.cpp 转换器（_LinearAttentionVReorderBase）将 V 头重排为平铺顺序
+            head_grouping: HeadGrouping::Tiled,
         })
     } else {
         None
@@ -1669,11 +1671,59 @@ mod tests {
                     &out_w,
                 );
 
-                let mut qkvz = qkv;
-                qkvz.extend_from_slice(&z);
-                let mut ba = b;
-                ba.extend_from_slice(&a);
-                let ssm_a: Vec<f32> = a_log.iter().map(|&v| -exp(v)).collect();
+                // 按上游 llama.cpp `_LinearAttentionVReorderBase` 约定将 V 头从分组顺序重排为平铺顺序。
+                let group = nv / nk;
+                let reorder_v_rows = |src: &[f32], head_dim: usize, row_width: usize| -> Vec<f32> {
+                    let mut out = vec![0.0_f32; src.len()];
+                    let block = head_dim * row_width;
+                    for r in 0..group {
+                        for k in 0..nk {
+                            let old_h = k * group + r;
+                            let new_h = r * nk + k;
+                            out[new_h * block..(new_h + 1) * block]
+                                .copy_from_slice(&src[old_h * block..(old_h + 1) * block]);
+                        }
+                    }
+                    out
+                };
+                let reorder_v_cols = |src: &[f32], rows: usize, head_dim: usize| -> Vec<f32> {
+                    let cols = nv * head_dim;
+                    let mut out = vec![0.0_f32; src.len()];
+                    for row in 0..rows {
+                        let s_row = &src[row * cols..(row + 1) * cols];
+                        let d_row = &mut out[row * cols..(row + 1) * cols];
+                        for r in 0..group {
+                            for k in 0..nk {
+                                let old_h = k * group + r;
+                                let new_h = r * nk + k;
+                                d_row[new_h * head_dim..(new_h + 1) * head_dim].copy_from_slice(
+                                    &s_row[old_h * head_dim..(old_h + 1) * head_dim],
+                                );
+                            }
+                        }
+                    }
+                    out
+                };
+
+                let mut qkv_gguf = qkv[..2 * key_dim * hidden].to_vec();
+                qkv_gguf.extend_from_slice(&reorder_v_rows(
+                    &qkv[2 * key_dim * hidden..],
+                    dv,
+                    hidden,
+                ));
+                let z_gguf = reorder_v_rows(&z, dv, hidden);
+                let mut qkvz = qkv_gguf;
+                qkvz.extend_from_slice(&z_gguf);
+                let mut ba = reorder_v_rows(&b, 1, hidden);
+                ba.extend_from_slice(&reorder_v_rows(&a, 1, hidden));
+                let mut conv_gguf = conv[..2 * key_dim * 4].to_vec();
+                conv_gguf.extend_from_slice(&reorder_v_rows(&conv[2 * key_dim * 4..], dv, 4));
+                let ssm_a: Vec<f32> = reorder_v_rows(&a_log, 1, 1)
+                    .into_iter()
+                    .map(|v| -exp(v))
+                    .collect();
+                let dt_bias_gguf = reorder_v_rows(&dt_bias, 1, 1);
+                let out_w_gguf = reorder_v_cols(&out_w, hidden, dv);
                 s1 = s1
                     .tensor(
                         format!("{blk}.attn_qkv_gate.weight"),
@@ -1691,7 +1741,7 @@ mod tests {
                         format!("{blk}.ssm_conv1d.weight"),
                         vec![4, conv_dim],
                         GgmlType::F32,
-                        f32_bytes(&conv),
+                        f32_bytes(&conv_gguf),
                     )
                     .tensor(
                         format!("{blk}.ssm_a"),
@@ -1703,7 +1753,7 @@ mod tests {
                         format!("{blk}.ssm_dt.bias"),
                         vec![nv],
                         GgmlType::F32,
-                        f32_bytes(&dt_bias),
+                        f32_bytes(&dt_bias_gguf),
                     )
                     .tensor(
                         format!("{blk}.ssm_norm.weight"),
@@ -1715,7 +1765,7 @@ mod tests {
                         format!("{blk}.ssm_out.weight"),
                         vec![val_dim, hidden],
                         GgmlType::F32,
-                        f32_bytes(&out_w),
+                        f32_bytes(&out_w_gguf),
                     );
             } else {
                 let q_dim = num_heads * head_dim;

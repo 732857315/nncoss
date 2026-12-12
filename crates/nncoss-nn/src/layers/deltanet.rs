@@ -17,6 +17,16 @@ use crate::weights::Scope;
 
 const L2_NORM_EPS: f32 = 1e-6;
 
+/// Value 头与 Key 头的分组配对方式：
+/// - `Grouped`：HuggingFace safetensors 原始顺序（相邻 `num_v_heads / num_k_heads` 个 V 头共享同一个 K 头，`k_head = v_head / group`）；
+/// - `Tiled`：上游 GGUF（`llama.cpp` `_LinearAttentionVReorderBase`）重排后的平铺顺序（`k_head = v_head % num_k_heads`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HeadGrouping {
+    #[default]
+    Grouped,
+    Tiled,
+}
+
 /// Gated DeltaNet 的配置。
 #[derive(Debug, Clone, Copy)]
 pub struct DeltaNetConfig {
@@ -28,6 +38,7 @@ pub struct DeltaNetConfig {
     pub conv_kernel_size: usize,
     pub rms_norm_eps: f32,
     pub output_gate: Activation,
+    pub head_grouping: HeadGrouping,
 }
 
 /// 单层 Gated DeltaNet 的增量推理状态。
@@ -267,7 +278,10 @@ impl GatedDeltaNet {
             dk * dv,
             seq_len * dk * dv,
             &|v_head, s_mat| {
-                let k_head = v_head / group;
+                let k_head = match cfg.head_grouping {
+                    HeadGrouping::Grouped => v_head / group,
+                    HeadGrouping::Tiled => v_head % cfg.num_k_heads,
+                };
                 let a_neg_exp = self.neg_exp_a[v_head];
                 let dt_b = self.dt_bias[v_head];
                 let mut q_buf = vec![0.0f32; dk];
@@ -302,26 +316,26 @@ impl GatedDeltaNet {
                     kv_mem.fill(0.0);
                     for (i, &ki) in k_buf.iter().enumerate() {
                         let s_row = &s_mat[i * dv..(i + 1) * dv];
-                        for j in 0..dv {
-                            kv_mem[j] += s_row[j] * ki;
+                        for (acc, &sv) in kv_mem.iter_mut().zip(s_row) {
+                            *acc += sv * ki;
                         }
                     }
                     // 3) 写入增量：S += k_t ⊗ ((v_t - kv_mem) * beta_t)
-                    for j in 0..dv {
-                        kv_mem[j] = (v_t[j] - kv_mem[j]) * beta_t;
+                    for (delta, &vt) in kv_mem.iter_mut().zip(v_t) {
+                        *delta = (vt - *delta) * beta_t;
                     }
                     for (i, &ki) in k_buf.iter().enumerate() {
                         let s_row = &mut s_mat[i * dv..(i + 1) * dv];
-                        for j in 0..dv {
-                            s_row[j] += ki * kv_mem[j];
+                        for (sv, &delta) in s_row.iter_mut().zip(&kv_mem) {
+                            *sv += ki * delta;
                         }
                     }
                     // 4) 查询输出：out_t = q_t^T S
                     let dst = &mut head_out[t * dv..(t + 1) * dv];
                     for (i, &qi) in q_buf.iter().enumerate() {
                         let s_row = &s_mat[i * dv..(i + 1) * dv];
-                        for j in 0..dv {
-                            dst[j] += s_row[j] * qi;
+                        for (out_v, &sv) in dst.iter_mut().zip(s_row) {
+                            *out_v += sv * qi;
                         }
                     }
                 }
@@ -371,6 +385,7 @@ mod tests {
             conv_kernel_size: 4,
             rms_norm_eps: 1e-6,
             output_gate: Activation::Sigmoid,
+            head_grouping: HeadGrouping::Grouped,
         };
         let key_dim = cfg.num_k_heads * cfg.head_k_dim;
         let value_dim = cfg.num_v_heads * cfg.head_v_dim;
@@ -454,6 +469,125 @@ mod tests {
             assert!(
                 (a - b).abs() <= 1e-6 * (1.0 + a.abs()),
                 "第 {i} 个元素不一致：{a} vs {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiled_v_heads_matches_grouped_v_heads() {
+        let nk = 2;
+        let nv = 4;
+        let group = nv / nk;
+        let dk = 4;
+        let dv = 4;
+        let hidden = 8;
+        let key_dim = nk * dk;
+        let val_dim = nv * dv;
+        let conv_dim = key_dim * 2 + val_dim;
+
+        let qkv = test_values(conv_dim * hidden, 11);
+        let z = test_values(val_dim * hidden, 12);
+        let b = test_values(nv * hidden, 13);
+        let a = test_values(nv * hidden, 14);
+        let conv = test_values(conv_dim * 4, 15);
+        let a_log = vec![-0.4, -0.1, 0.2, 0.5];
+        let dt_bias = vec![0.3, -0.2, 0.6, -0.5];
+        let norm_w = vec![1.1, 0.9, 1.05, 0.95];
+        let out_w = test_values(hidden * val_dim, 16);
+
+        let reorder_rows = |src: &[f32], head_dim: usize, width: usize| -> Vec<f32> {
+            let mut dst = vec![0.0_f32; src.len()];
+            let stride = head_dim * width;
+            for r in 0..group {
+                for k in 0..nk {
+                    let old_h = k * group + r;
+                    let new_h = r * nk + k;
+                    dst[new_h * stride..(new_h + 1) * stride]
+                        .copy_from_slice(&src[old_h * stride..(old_h + 1) * stride]);
+                }
+            }
+            dst
+        };
+        let reorder_cols = |src: &[f32], rows: usize, head_dim: usize| -> Vec<f32> {
+            let cols = nv * head_dim;
+            let mut dst = vec![0.0_f32; src.len()];
+            for row in 0..rows {
+                let s = &src[row * cols..(row + 1) * cols];
+                let d = &mut dst[row * cols..(row + 1) * cols];
+                for r in 0..group {
+                    for k in 0..nk {
+                        let old_h = k * group + r;
+                        let new_h = r * nk + k;
+                        d[new_h * head_dim..(new_h + 1) * head_dim]
+                            .copy_from_slice(&s[old_h * head_dim..(old_h + 1) * head_dim]);
+                    }
+                }
+            }
+            dst
+        };
+
+        let make_cfg = |head_grouping| DeltaNetConfig {
+            hidden_size: hidden,
+            num_k_heads: nk,
+            num_v_heads: nv,
+            head_k_dim: dk,
+            head_v_dim: dv,
+            conv_kernel_size: 4,
+            rms_norm_eps: 1e-6,
+            output_gate: Activation::Sigmoid,
+            head_grouping,
+        };
+
+        let grouped = GatedDeltaNet::new(
+            make_cfg(HeadGrouping::Grouped),
+            Linear::new(qkv.clone(), None, conv_dim, hidden).unwrap(),
+            Linear::new(z.clone(), None, val_dim, hidden).unwrap(),
+            Linear::new(b.clone(), None, nv, hidden).unwrap(),
+            Linear::new(a.clone(), None, nv, hidden).unwrap(),
+            CausalDepthwiseConv1d::new(conv.clone(), None, conv_dim, 4, 1, Activation::Silu)
+                .unwrap(),
+            a_log.clone(),
+            dt_bias.clone(),
+            RmsNormGated::new(norm_w.clone(), 1e-6, Activation::Sigmoid).unwrap(),
+            Linear::new(out_w.clone(), None, hidden, val_dim).unwrap(),
+        )
+        .unwrap();
+
+        let mut qkv_tiled = qkv[..2 * key_dim * hidden].to_vec();
+        qkv_tiled.extend_from_slice(&reorder_rows(&qkv[2 * key_dim * hidden..], dv, hidden));
+        let mut conv_tiled = conv[..2 * key_dim * 4].to_vec();
+        conv_tiled.extend_from_slice(&reorder_rows(&conv[2 * key_dim * 4..], dv, 4));
+        let tiled = GatedDeltaNet::new(
+            make_cfg(HeadGrouping::Tiled),
+            Linear::new(qkv_tiled, None, conv_dim, hidden).unwrap(),
+            Linear::new(reorder_rows(&z, dv, hidden), None, val_dim, hidden).unwrap(),
+            Linear::new(reorder_rows(&b, 1, hidden), None, nv, hidden).unwrap(),
+            Linear::new(reorder_rows(&a, 1, hidden), None, nv, hidden).unwrap(),
+            CausalDepthwiseConv1d::new(conv_tiled, None, conv_dim, 4, 1, Activation::Silu).unwrap(),
+            reorder_rows(&a_log, 1, 1),
+            reorder_rows(&dt_bias, 1, 1),
+            RmsNormGated::new(norm_w, 1e-6, Activation::Sigmoid).unwrap(),
+            Linear::new(reorder_cols(&out_w, hidden, dv), None, hidden, val_dim).unwrap(),
+        )
+        .unwrap();
+
+        let input = test_values(5 * hidden, 77);
+        let mut s_grouped = grouped.new_state();
+        let mut s_tiled = tiled.new_state();
+        let y_grouped = grouped
+            .run(&Array::Host(input.clone()), &mut s_grouped)
+            .unwrap()
+            .into_vec()
+            .unwrap();
+        let y_tiled = tiled
+            .run(&Array::Host(input), &mut s_tiled)
+            .unwrap()
+            .into_vec()
+            .unwrap();
+        for (i, (&g, &t)) in y_grouped.iter().zip(&y_tiled).enumerate() {
+            assert!(
+                (g - t).abs() <= 1e-5 * (1.0 + g.abs()),
+                "第 {i} 个元素 Grouped={g} vs Tiled={t}"
             );
         }
     }

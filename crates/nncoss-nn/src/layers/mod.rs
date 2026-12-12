@@ -24,7 +24,7 @@ pub use attention::{Attention, AttentionNames, Mask, Rope, RopeTable};
 pub use block::{Block, BlockConfig, BlockNames};
 pub use causal_conv::{CausalConvState, CausalDepthwiseConv1d};
 pub use conv::{Conv1d, Conv2d, ConvTranspose1d, Padding};
-pub use deltanet::{DeltaNetConfig, DeltaNetState, GatedDeltaNet};
+pub use deltanet::{DeltaNetConfig, DeltaNetState, GatedDeltaNet, HeadGrouping};
 pub use embedding::Embedding;
 pub use hyper::HyperConnection;
 pub use linear::{Linear, LinearPrecision};

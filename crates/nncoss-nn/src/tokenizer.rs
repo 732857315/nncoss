@@ -132,6 +132,7 @@ pub fn from_gguf(gguf: &Gguf) -> Result<Tokenizer, String> {
         .meta("tokenizer.ggml.model")
         .and_then(|v| v.as_str())
         .unwrap_or("gpt2");
+    let ignore_merges = gguf.meta("tokenizer.ggml.pre").and_then(|v| v.as_str()) == Some("qwen4");
     let tokens = gguf
         .meta("tokenizer.ggml.tokens")
         .and_then(|v| v.as_str_vec())
@@ -193,7 +194,7 @@ pub fn from_gguf(gguf: &Gguf) -> Result<Tokenizer, String> {
                     "end_of_word_suffix": "",
                     "fuse_unk": false,
                     "byte_fallback": false,
-                    "ignore_merges": false,
+                    "ignore_merges": ignore_merges,
                     "vocab": vocab,
                     "merges": merges,
                 },

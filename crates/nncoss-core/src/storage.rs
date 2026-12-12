@@ -1,8 +1,12 @@
 //! 模型包与权重文件的统一随机读抽象（原生文件、内存切片、WASM 宿主回调共用）。
 
 use std::fs::File;
+#[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+#[cfg(not(unix))]
 use std::sync::Mutex;
 
 /// 可以按位置读的字节序列。
@@ -43,9 +47,12 @@ pub fn check_range(name: &Path, total: u64, offset: u64, length: usize) -> Resul
     }
 }
 
-/// 本地文件随机读存储。
+/// 本地文件随机读存储（Unix/macOS 上使用无锁 `pread` 支持多线程零争用并发分页读取）。
 pub struct FileStorage {
     path: PathBuf,
+    #[cfg(unix)]
+    file: File,
+    #[cfg(not(unix))]
     file: Mutex<File>,
     length: u64,
 }
@@ -59,6 +66,9 @@ impl FileStorage {
             .len();
         Ok(Self {
             path: path.to_path_buf(),
+            #[cfg(unix)]
+            file,
+            #[cfg(not(unix))]
             file: Mutex::new(file),
             length,
         })
@@ -72,10 +82,19 @@ impl Storage for FileStorage {
 
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), String> {
         check_range(&self.path, self.length, offset, buffer.len())?;
-        let mut file = self.file.lock().unwrap_or_else(|error| error.into_inner());
-        file.seek(SeekFrom::Start(offset))
-            .and_then(|_| file.read_exact(buffer))
-            .map_err(|error| format!("读取 {} 失败：{error}", self.path.display()))
+        #[cfg(unix)]
+        {
+            self.file
+                .read_exact_at(buffer, offset)
+                .map_err(|error| format!("读取 {} 失败：{error}", self.path.display()))
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = self.file.lock().unwrap_or_else(|error| error.into_inner());
+            file.seek(SeekFrom::Start(offset))
+                .and_then(|_| file.read_exact(buffer))
+                .map_err(|error| format!("读取 {} 失败：{error}", self.path.display()))
+        }
     }
 
     fn name(&self) -> &Path {

@@ -16,9 +16,9 @@ use nncoss_core::Gguf;
 use nncoss_nn::config::{Value, f32_of, usize_of};
 use nncoss_nn::device::{Array, Device};
 use nncoss_nn::layers::{
-    Activation, DeltaNetConfig, DeltaNetState, ExpertCacheStats, GatedDeltaNet, HyperConnection,
-    Linear, LinearPrecision, Mlp, NgramPle, PagedExpertCache, PartialRope, PleConfig, PleState,
-    QsaAttention, QsaCache, QsaConfig, RmsNorm, SparseMoe,
+    Activation, DeltaNetConfig, DeltaNetState, ExpertCacheStats, GatedDeltaNet, HeadGrouping,
+    HyperConnection, Linear, LinearPrecision, Mlp, NgramPle, PagedExpertCache, PartialRope,
+    PleConfig, PleState, QsaAttention, QsaCache, QsaConfig, RmsNorm, SparseMoe,
 };
 use nncoss_nn::source::Source;
 
@@ -206,6 +206,7 @@ impl ModularConfig {
                 conv_kernel_size: usize_of(text, "linear_conv_kernel_dim").unwrap_or(4),
                 rms_norm_eps,
                 output_gate,
+                head_grouping: HeadGrouping::Grouped,
             })
         } else {
             None

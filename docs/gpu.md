@@ -130,7 +130,7 @@ CPU 的运算顺序都是确定的（AVX2 与标量路径逐位相同，批量 p
 
 ### 近似模式
 
-`Gpu::with_precision(preference, Precision::Approximate)`（`llm` 示例的 `--approximate`）直接用设备的除法、开方与乘加，不改写内核，也不因浮点核对不合格而拒绝设备。结果只与 CPU 接近：INT8 激活的取整会放大细小的差别，生成的 token 可能与 CPU 不同，`Gpu::bit_exact()` 为假。`Gpu::new` 等同于默认的 `Precision::Exact`，不会自动退到近似模式。
+`Gpu::with_precision(preference, Precision::Approximate)`（`llm` 示例以及 `nncoss run`／`chat`／`tui`／`web`／`tts`／`asr`／`nncoss-know` 的 `--approximate` 与 `--gpu-preference`）直接用设备的除法、开方与乘加，不改写内核，也不因浮点核对不合格而拒绝设备。结果只与 CPU 接近：INT8 激活的取整会放大细小的差别，生成的 token 可能与 CPU 不同，`Gpu::bit_exact()` 为假。`Gpu::new` 等同于默认的 `Precision::Exact`，不会自动退到近似模式。
 
 在 555X 上打开 MoltenVK 的快速数学（除法与开方变成近似，`Gpu::new` 原来会拒绝，与 #21 的现象相同），MNN-Pocket-0.3B Q8_0 的结果（256 个 token 的 prefill，64 步贪心 decode）：
 
@@ -170,8 +170,8 @@ f32 模型每层 9 次调度：RMSNorm、Q/K/V、RoPE、注意力、各段合并
 
 | 部分 | 作用 |
 |---|---|
-| `nncoss_gpu::nn::Context` | 一块 GPU 上的执行环境。激活放在显存里（`DeviceArray`），每个运算是一次调度，按顺序记进队列，读回结果时才录制成一个命令缓冲提交，中间结果不回到主机。显存按大小分档复用；队列超过 512 次调度或新分配超过 512 MB 时先提交一次，限制峰值占用。 |
-| `nncoss_nn::Device` | `Cpu` 或 `Gpu`。`Device::open(DeviceKind::Gpu)` 打开进程共用的 GPU（优先独显），没有 Vulkan 设备时报错。 |
+| `nncoss_gpu::nn::Context` | 一块 GPU 上的执行环境。激活放在显存里（`DeviceArray`），每个运算是一次调度，按顺序记进队列，读回结果时才录制成一个命令缓冲提交，中间结果不回到主机；上传与调度按缓冲区读写依赖插入屏障，批处理上传并在进程内复用 `vk::PipelineCache` 与持久传输命令缓冲。显存按大小分档复用；队列超过 512 次调度或新分配超过 512 MB 时先提交一次，限制峰值占用。 |
+| `nncoss_nn::Device` | `Cpu` 或 `Gpu`。`Device::open_with(DeviceOptions)` 打开进程共用的 GPU（按 `(偏好, 精度)` 缓存，默认独显、精确舍入；对话、语音合成、语音识别、网页与知识问答共用同一设备实例），没有 Vulkan 设备时报错。 |
 | `nncoss_nn::Array` | 激活：主机上的 `Vec<f32>` 或显存中的 `DeviceArray`。各层的 `run` 在输入所在的设备上计算，`into_vec` 读回。 |
 | `nncoss_nn::Param` | 权重：主机上的数据，加上第一次在某块 GPU 上用到时上传的副本，之后复用。 |
 | `nncoss_nn::Decoder`／`DecoderSession` | 解码器：设备是 GPU 且 `GpuModel` 支持时用 `GpuSession`，否则用 nncoss-llm 的 `Session`；两者的接口相同（prefill、decode、以嵌入为输入、logits 与隐藏状态）。`prepare` 在加载模型时上传权重。 |

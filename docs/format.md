@@ -18,7 +18,7 @@ target/release/nncoss models                                          # 列出�
 target/release/nncoss asr --model model/Qwen3-ASR-0.6B-int8.nncoss 录音.wav
 ```
 
-- 由 Hugging Face 目录生成时，`nncoss pack` 按 `config.json` 的 `model_type` 选择模型：`qwen3`、`qwen3_asr` 或 `qwen3_tts`。默认输出与目录同级的 `<目录名>-<精度>.nncoss`；`--precision f32` 写出 f32 的解码器，只用于对拍。
+- 由 Hugging Face 目录生成时，`nncoss pack` 按 `config.json` 的 `model_type` 选择模型：`qwen3`、`qwen2`、`llama`、`mistral`、`qwen3_asr` 或 `qwen3_tts`。默认输出与目录同级的 `<目录名>-<精度>.nncoss`；`--precision f32` 写出 f32 的解码器，只用于对拍。
 - 由单独的解码器文件（以前的 `.nncossllm`，f32、INT8 或 Q4）生成时，解码器原样复制，与 `--tokenizer`（默认同目录的 `tokenizer.json`）一起装成对话模型的包，默认输出同名的 `.nncoss`。Q4 与 Python 导出的模型（`tools/export_llm.py` 等）直接写出模型包，不需要这一步；它只用来转换以前的文件。
 - 输出已存在时需要 `--force`。
 - `--model` 可以给模型包，也可以给目录。`model/` 下的模型包会被自动找到，优先于同一模型的目录；同一模型有多个包时优先 INT8。
@@ -115,7 +115,7 @@ llm::assemble(
 ```
 
 - `files`：模型中的文件，键是相对路径，用 `/` 分隔，不允许出现 `.`、`..`、空的部分、`\` 或以 `/` 开头，例如 `speech_tokenizer/config.json`。
-- `kind`：模型的种类，由生成它的代码给出：`llm`、`asr`、`tts`。加载时用它核对，把 ASR 的包交给 TTS 会报错。对话模型（`llm`）的分词器是 `tokenizer.json`，解码器在 `model.safetensors` 组的 `model` 处，与由 Hugging Face 目录生成时的位置相同；训练出的包另有 `train.json`。
+- `kind`：模型的种类，由生成它的代码给出：`llm`、`asr`、`tts`。加载时用它核对，把 ASR 的包交给 TTS 会报错。对话模型（`llm`）的分词器是 `tokenizer.json`，解码器在 `model.safetensors` 组的 `model` 处，与由 Hugging Face 目录生成时的位置相同；训练出的包另有 `train.json`，经 `nncoss-edit` 改写或融合出的包附带 `edits.json` 或 `merge.json`。
 - `weights`：按原来的 safetensors 文件名分组，例如 `model.safetensors`、`speech_tokenizer/model.safetensors`。分片的模型以未分片的名字作为组名。
   - `tensors`：张量名、`dtype`（`F32`、`F16`、`BF16`）、`shape` 与数据位置，数据与 safetensors 中的原始字节相同。
   - `decoders`：键是解码器在权重中的前缀，例如 `thinker.model`；`precision` 是解码器的格式 `f32`、`int8` 或 `q4`（取自解码器的头部），数据是 nncoss-llm 编码的完整解码器。

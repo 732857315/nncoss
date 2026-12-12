@@ -281,7 +281,7 @@ python3 tools/ncnn_int8_to_nncoss.py model/qwen3_0.6b_int8 model/Qwen3-0.6B/qwen
 
 ## 直接改写权重得到的模型
 
-`nncoss-edit` 按改动计划改写 Q4 模型包中解码器的行 scale 或删除整层，分词器原样保留，几秒内完成，结果是确定的。用法见 [README](../README.md#知识库与权重改写实验)。目前保留的改写模型：
+`nncoss-edit` 按改动计划改写对话模型包中解码器的权重（支持 f32、Q4、INT8 块长 32／64 与 bf16 嵌入）或删除整层／置零子层，并支持 `diff` 与 `merge`，分词器原样保留，几秒内完成，结果是确定的。用法见 [README](../README.md#知识库与权重改写实验)。目前保留的 Q4 改写实验模型：
 
 ```bash
 cargo build -p nncoss-edit --release

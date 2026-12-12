@@ -1,5 +1,6 @@
 //! `nncoss run`：用统一的接口（nncoss-runtime）运行任意模型。
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -17,20 +18,23 @@ const USAGE: &str = "\
   --model <路径>          nncoss 模型包（.nncoss），或 Hugging Face 目录（要给 --kind）
   --kind <种类>           模型的种类：llm、asr、tts
   --precision <int8|f32>  由 Hugging Face 目录加载时解码器的精度
-  --device <cpu|gpu>      在哪里计算，默认 cpu；gpu 用 Vulkan（macOS 上经 MoltenVK，见 docs/gpu.md）
+  --device <cpu|gpu>      在哪里计算，默认 cpu；--gpu 等同 --device gpu
+  --approximate           GPU 允许近似浮点舍入（硬件不支持逐位精确时使用）
+  --gpu-preference <d|i>  GPU 偏好：discrete（独立显卡，默认）或 integrated（集成显卡）
   --info                  显示模型的说明（请求的字段、输入与输出）后退出
   --request <JSON>        请求（也可以作为最后一个参数），默认 {}
   --input <路径>          输入的字节，例如语音识别的 WAV
   --out <路径>            把结果的字节写进文件，例如语音合成的 WAV
+  --stream                流式输出：每段增量以一行 JSON 写到标准输出，最后输出汇总 JSON
   --timing                在标准错误上显示加载与运行的用时
   --repeat <n>            同一个请求运行 n 次（测速用，配合 --timing），输出最后一次的结果
   -h, --help              显示帮助
 
 例子:
   nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --input 录音.wav
-  nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --device gpu --input 录音.wav
+  nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --gpu --input 录音.wav
   nncoss run --model model/Qwen3-TTS-12Hz-0.6B-CustomVoice-int8.nncoss --out 你好.wav '{\"text\": \"你好\"}'
-  nncoss run --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss '{\"prompt\": \"天空是\", \"max_tokens\": 16}'";
+  nncoss run --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss --stream '{\"prompt\": \"天空是\", \"max_tokens\": 16}'";
 
 #[derive(Default)]
 struct Args {
@@ -40,6 +44,7 @@ struct Args {
     request: Option<String>,
     input: Option<PathBuf>,
     out: Option<PathBuf>,
+    stream: bool,
     timing: bool,
     repeat: Option<usize>,
 }
@@ -64,10 +69,24 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
                 args.options
                     .insert("device".into(), Value::String(value("--device")?));
             }
+            "--gpu" => {
+                args.options
+                    .insert("device".into(), Value::String("gpu".into()));
+            }
+            "--approximate" => {
+                args.options.insert("approximate".into(), Value::Bool(true));
+            }
+            "--gpu-preference" => {
+                args.options.insert(
+                    "gpu_preference".into(),
+                    Value::String(value("--gpu-preference")?),
+                );
+            }
             "--info" => args.info = true,
             "--request" => args.request = Some(value("--request")?),
             "--input" => args.input = Some(PathBuf::from(value("--input")?)),
             "--out" => args.out = Some(PathBuf::from(value("--out")?)),
+            "--stream" => args.stream = true,
             "--timing" => args.timing = true,
             "--repeat" => {
                 let count = value("--repeat")?;
@@ -130,7 +149,19 @@ fn run(args: Args) -> Result<(), String> {
     let mut output = None;
     for round in 1..=repeat {
         let started = Instant::now();
-        output = Some(task.run(&request, &input)?);
+        let stream_this = args.stream && round == repeat;
+        output = Some(if stream_this {
+            let mut stdout = std::io::stdout().lock();
+            task.run_stream(&request, &input, &mut |chunk| {
+                if !chunk.json.is_null() {
+                    let _ = writeln!(stdout, "{}", chunk.json);
+                    let _ = stdout.flush();
+                }
+                true
+            })?
+        } else {
+            task.run(&request, &input)?
+        });
         if args.timing {
             let seconds = started.elapsed().as_secs_f64();
             if repeat == 1 {

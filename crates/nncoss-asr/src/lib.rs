@@ -260,10 +260,7 @@ impl AsrModel {
             if *token == self.config.audio_pad {
                 row.copy_from_slice(rows.next().ok_or("音频编码器的输出少于占位符")?);
             } else {
-                self.decoder
-                    .model()
-                    .embedding_into(*token, row)
-                    .map_err(|error| error.to_string())?;
+                self.decoder.embedding_into(*token, row)?;
             }
         }
         Ok(embeddings)

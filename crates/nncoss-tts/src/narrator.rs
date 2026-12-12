@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nncoss_nn::Source;
+use nncoss_nn::{Device, DeviceOptions, Source};
 
 use crate::{KIND, Player, TalkerConfig, TtsModel, Voice, text};
 
@@ -39,8 +39,13 @@ pub struct Narrator {
 }
 
 impl Narrator {
-    /// 检查模型（目录或模型包）与播放器并启动后台线程（模型此时还不加载）。
+    /// 检查模型（目录或模型包）与播放器并启动后台线程（模型此时还不加载，默认在 CPU 上运行）。
     pub fn new(path: &Path) -> Result<Self, String> {
+        Self::new_on(path, DeviceOptions::default())
+    }
+
+    /// 同 [`Self::new`]，按 `device` 选择运行设备（GPU 与对话模型共用同一 Vulkan 设备）。
+    pub fn new_on(path: &Path, device: DeviceOptions) -> Result<Self, String> {
         let source = Source::open(path)?;
         source.expect_kind(KIND)?;
         let config = TalkerConfig::load(&source)?;
@@ -49,6 +54,7 @@ impl Narrator {
         let (jobs, receiver) = channel();
         let worker = Worker {
             source,
+            device,
             player: Arc::clone(&player),
             shared: Arc::clone(&shared),
             model: None,
@@ -163,6 +169,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 struct Worker {
     source: Source,
+    device: DeviceOptions,
     player: Arc<Player>,
     shared: Arc<Shared>,
     model: Option<TtsModel>,
@@ -182,7 +189,8 @@ impl Worker {
 
     fn speak(&mut self, job: &Job) -> Result<(), String> {
         if self.model.is_none() {
-            self.model = Some(TtsModel::from_source(&self.source, None)?);
+            let device = Device::open_with(&self.device)?;
+            self.model = Some(TtsModel::from_source(&self.source, None)?.on_device(device));
             self.shared.loaded.store(true, Ordering::SeqCst);
         }
         let model = self.model.as_ref().expect("刚刚加载");

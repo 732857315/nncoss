@@ -68,6 +68,8 @@ struct Transformer {
     blocks: Vec<Block>,
     norm: RmsNorm,
     output: Linear,
+    /// 按默认分块上限预计算并复用 RoPE 表，避免每块在 CPU 上重算并在 GPU 上重复上传。
+    rope: RopeTable,
     head_dim: usize,
     theta: f32,
     window: usize,
@@ -86,11 +88,18 @@ impl Transformer {
         let blocks = (0..config.layers)
             .map(|index| Block::load(&scope.scope(&format!("layers.{index}")), &names, &block))
             .collect::<Result<_, _>>()?;
+        let rope = RopeTable::new(
+            CHUNK_FRAMES + CONTEXT_FRAMES,
+            config.head_dim,
+            config.rope_theta,
+            Rope::HalfSplit,
+        );
         Ok(Self {
             input: Linear::load(scope, "input_proj")?,
             blocks,
             norm: RmsNorm::load(scope, "norm", config.norm_eps)?,
             output: Linear::load(scope, "output_proj")?,
+            rope,
             head_dim: config.head_dim,
             theta: config.rope_theta,
             window: config.sliding_window,
@@ -100,10 +109,16 @@ impl Transformer {
     fn run(&self, x: &Array) -> Result<Array, String> {
         let mut state = self.input.run(x)?;
         let frames = state.len() / self.norm.width();
-        let rope = RopeTable::new(frames, self.head_dim, self.theta, Rope::HalfSplit);
+        let extended;
+        let rope = if frames <= self.rope.positions() {
+            &self.rope
+        } else {
+            extended = RopeTable::new(frames, self.head_dim, self.theta, Rope::HalfSplit);
+            &extended
+        };
         let mask = Mask::SlidingWindow(self.window);
         for block in &self.blocks {
-            state = block.run(state, &mask, Some(&rope))?;
+            state = block.run(state, &mask, Some(rope))?;
         }
         self.output.run(&self.norm.run(state)?)
     }

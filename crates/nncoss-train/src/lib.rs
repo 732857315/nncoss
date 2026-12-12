@@ -5,11 +5,13 @@
 //!   训练全部参数；
 //! - **LoRA 微调**：冻结原模型，只训练加在各个投影上的低秩适配器，保存时并入权重。
 //!
-//! 数据可以是纯文本（每个 token 都学）或对话（只学助手的回答，见 [`data`]）。训练后写出对话模型
-//! 的模型包（`.nncoss`），工作台（`nncoss models`、对话中的 `/model`）可以直接加载。
+//! 数据可以是纯文本（每个 token 都学）或对话（按模板只学助手的回答，支持确定性验证集切分，见
+//! [`data`]）。支持原子断点保存与精确恢复（[`checkpoint`]）；训练后写出对话模型的模型包
+//! （`.nncoss`），工作台（`nncoss models`、对话中的 `/model`）可以直接加载。
 //!
 //! 前向与 nncoss-llm 的推理是同一套计算（[`network`]），反向逐个算子手写；矩阵乘见 [`gemm`]。
 
+pub mod checkpoint;
 pub mod cli;
 pub mod data;
 pub use nncoss_nn::gemm;
@@ -17,7 +19,10 @@ pub mod network;
 pub mod optim;
 pub mod params;
 
+use std::path::Path;
 use std::time::Instant;
+
+use serde_json::Value;
 
 pub use data::{Example, Format};
 pub use network::{Batch, Gradients, Loss, Rope};
@@ -158,6 +163,71 @@ impl Trainer {
         self.step
     }
 
+    pub fn options(&self) -> TrainOptions {
+        self.options
+    }
+
+    pub fn optimizer(&self) -> &AdamW {
+        &self.optimizer
+    }
+
+    /// 当前可训练的张量视图（全参数为模型全部权重，LoRA 为适配器张量）。
+    pub fn trainable_tensors(&self) -> Vec<&[f32]> {
+        match &self.lora {
+            Some(lora) => lora.tensors(),
+            None => self.params.tensors(),
+        }
+    }
+
+    /// 原子地从断点恢复参数、优化器状态与步数。
+    pub(crate) fn restore_state(
+        &mut self,
+        weights: Vec<Vec<f32>>,
+        first: Vec<Vec<f32>>,
+        second: Vec<Vec<f32>>,
+        step: usize,
+        adam_steps: u32,
+    ) -> Result<(), String> {
+        self.optimizer.restore(first, second, adam_steps)?;
+        match &mut self.lora {
+            Some(lora) => {
+                let slots = lora.tensors_mut();
+                if slots.len() != weights.len() {
+                    return Err("断点中的 LoRA 参数数量不符".into());
+                }
+                for (slot, values) in slots.into_iter().zip(weights) {
+                    slot.copy_from_slice(&values);
+                }
+            }
+            None => {
+                let slots = self.params.tensors_mut();
+                if slots.len() != weights.len() {
+                    return Err("断点中的模型参数数量不符".into());
+                }
+                for (slot, values) in slots.into_iter().zip(weights) {
+                    slot.copy_from_slice(&values);
+                }
+            }
+        }
+        self.step = step;
+        Ok(())
+    }
+
+    /// 保存可恢复断点（权重或 LoRA、AdamW 一阶／二阶矩、步数、采样器与附加记录）。
+    pub fn save_checkpoint(
+        &self,
+        dir: &Path,
+        sampler: &Sampler,
+        extra: &Value,
+    ) -> Result<(), String> {
+        checkpoint::save(dir, self, sampler, extra)
+    }
+
+    /// 从断点目录恢复训练状态，返回还原后的采样器与附加记录。
+    pub fn load_checkpoint(&mut self, dir: &Path) -> Result<(Sampler, Value), String> {
+        checkpoint::load(dir, self)
+    }
+
     /// 用这些样本训练一步。
     pub fn train_step(&mut self, examples: &[&Example]) -> StepReport {
         let started = Instant::now();
@@ -289,6 +359,15 @@ pub fn micro_batches(examples: &[&Example], rows: usize, positions: usize) -> Ve
     batches
 }
 
+/// 采样器快照（断点保存与恢复用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SamplerSnapshot {
+    pub order: Vec<usize>,
+    pub next: usize,
+    pub rng_state: u64,
+    pub epoch: usize,
+}
+
 /// 按轮次打乱的样本顺序：每轮把全部样本打乱一次，依次取 `batch` 个。
 pub struct Sampler {
     order: Vec<usize>,
@@ -308,6 +387,38 @@ impl Sampler {
             random,
             epoch: 0,
         }
+    }
+
+    pub fn snapshot(&self) -> SamplerSnapshot {
+        SamplerSnapshot {
+            order: self.order.clone(),
+            next: self.next,
+            rng_state: self.random.state(),
+            epoch: self.epoch,
+        }
+    }
+
+    pub fn from_snapshot(snapshot: SamplerSnapshot) -> Result<Self, String> {
+        if snapshot.order.is_empty() {
+            return Err("断点中的采样器样本列表为空".into());
+        }
+        if snapshot.next > snapshot.order.len() {
+            return Err("断点中的采样器位置越界".into());
+        }
+        Ok(Self {
+            order: snapshot.order,
+            next: snapshot.next,
+            random: Random::from_state(snapshot.rng_state),
+            epoch: snapshot.epoch,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
     }
 
     /// 下一批的样本序号。

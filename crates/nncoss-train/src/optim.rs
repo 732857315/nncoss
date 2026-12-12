@@ -47,7 +47,41 @@ impl AdamW {
         self.steps
     }
 
-    /// 更新一步。
+    pub fn first(&self) -> &[Vec<f32>] {
+        &self.first
+    }
+
+    pub fn second(&self) -> &[Vec<f32>] {
+        &self.second
+    }
+
+    /// 从断点恢复一阶／二阶矩与步数（先校验形状完全一致）。
+    pub fn restore(
+        &mut self,
+        first: Vec<Vec<f32>>,
+        second: Vec<Vec<f32>>,
+        steps: u32,
+    ) -> Result<(), String> {
+        if first.len() != self.first.len() || second.len() != self.second.len() {
+            return Err("优化器状态张量数与当前模型不符".into());
+        }
+        for (index, ((f, s), (ef, es))) in first
+            .iter()
+            .zip(&second)
+            .zip(self.first.iter().zip(&self.second))
+            .enumerate()
+        {
+            if f.len() != ef.len() || s.len() != es.len() {
+                return Err(format!("优化器第 {index} 个张量长度与当前模型不符"));
+            }
+        }
+        self.first = first;
+        self.second = second;
+        self.steps = steps;
+        Ok(())
+    }
+
+    /// 更新一步（跨张量与大张量分块两级并行，使 LoRA 众多小矩阵与全参数大矩阵都能吃满核心）。
     pub fn step(
         &mut self,
         params: Vec<&mut [f32]>,
@@ -62,47 +96,63 @@ impl AdamW {
         let step = self.steps as i32;
         let correction1 = 1.0 - config.beta1.powi(step);
         let correction2 = 1.0 - config.beta2.powi(step);
-        for ((((param, grad), first), second), kind) in params
-            .into_iter()
-            .zip(grads)
-            .zip(&mut self.first)
-            .zip(&mut self.second)
-            .zip(kinds)
-        {
-            let decay = if *kind == Kind::Matrix {
-                config.weight_decay
-            } else {
-                0.0
-            };
-            param
-                .par_chunks_mut(4096)
-                .zip(grad.par_chunks(4096))
-                .zip(first.par_chunks_mut(4096).zip(second.par_chunks_mut(4096)))
-                .for_each(|((param, grad), (first, second))| {
-                    for (((value, grad), m), v) in param.iter_mut().zip(grad).zip(first).zip(second)
-                    {
+        params
+            .into_par_iter()
+            .zip(grads.into_par_iter())
+            .zip(self.first.par_iter_mut().zip(self.second.par_iter_mut()))
+            .zip(kinds.par_iter())
+            .for_each(|(((param, grad), (first, second)), kind)| {
+                let decay = if *kind == Kind::Matrix {
+                    config.weight_decay
+                } else {
+                    0.0
+                };
+                let update_slice = |p: &mut [f32], g: &[f32], f: &mut [f32], s: &mut [f32]| {
+                    for (((value, grad), m), v) in p.iter_mut().zip(g).zip(f).zip(s) {
                         *m = config.beta1 * *m + (1.0 - config.beta1) * grad;
                         *v = config.beta2 * *v + (1.0 - config.beta2) * grad * grad;
                         let update =
                             (*m / correction1) / ((*v / correction2).sqrt() + config.epsilon);
                         *value -= learning_rate * (update + decay * *value);
                     }
-                });
-        }
+                };
+                if param.len() >= 16384 {
+                    param
+                        .par_chunks_mut(4096)
+                        .zip(grad.par_chunks(4096))
+                        .zip(first.par_chunks_mut(4096).zip(second.par_chunks_mut(4096)))
+                        .for_each(|((p, g), (f, s))| update_slice(p, g, f, s));
+                } else {
+                    update_slice(param, grad, first, second);
+                }
+            });
     }
 }
 
-/// 梯度的全局 L2 范数。
+/// 梯度的全局 L2 范数（按张量顺序归约，保证跨线程结果确定）。
 pub fn norm(grads: &[&[f32]]) -> f64 {
-    grads
-        .iter()
+    let partials: Vec<f64> = grads
+        .par_iter()
         .map(|grad| {
-            grad.par_iter()
-                .map(|value| f64::from(*value) * f64::from(*value))
-                .sum::<f64>()
+            if grad.len() >= 16384 {
+                grad.par_chunks(4096)
+                    .map(|chunk| {
+                        chunk
+                            .iter()
+                            .map(|value| f64::from(*value) * f64::from(*value))
+                            .sum::<f64>()
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .sum()
+            } else {
+                grad.iter()
+                    .map(|value| f64::from(*value) * f64::from(*value))
+                    .sum()
+            }
         })
-        .sum::<f64>()
-        .sqrt()
+        .collect();
+    partials.into_iter().sum::<f64>().sqrt()
 }
 
 /// 范数超过 `limit` 时按比例缩小；返回裁剪前的范数。
@@ -110,9 +160,19 @@ pub fn clip(grads: Vec<&mut [f32]>, limit: f64) -> f64 {
     let total = norm(&grads.iter().map(|grad| &**grad).collect::<Vec<_>>());
     if limit > 0.0 && total > limit {
         let factor = (limit / total) as f32;
-        for grad in grads {
-            grad.par_iter_mut().for_each(|value| *value *= factor);
-        }
+        grads.into_par_iter().for_each(|grad| {
+            if grad.len() >= 16384 {
+                grad.par_chunks_mut(4096).for_each(|chunk| {
+                    for value in chunk {
+                        *value *= factor;
+                    }
+                });
+            } else {
+                for value in grad {
+                    *value *= factor;
+                }
+            }
+        });
     }
     total
 }

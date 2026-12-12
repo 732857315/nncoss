@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use nncoss_nn::Source;
 use nncoss_nn::package::{parse_precision, precision_name};
+use nncoss_nn::{Device, DeviceKind, DeviceOptions, GpuPrecision, GpuPreference, Source};
 
 use crate::{
     KIND, Player, Sampling, TalkerConfig, TtsModel, Voice, WritePrecision, find_model, text,
@@ -19,7 +19,7 @@ pub use nncoss_nn::MODEL_ROOT;
 pub const USAGE: &str = "\
 用法: nncoss tts [选项] [文本]
 
-在 CPU 上把文本合成为语音（Qwen3-TTS-12Hz CustomVoice，24 kHz 单声道）。文本取自 --text、
+在 CPU 或 GPU 上把文本合成为语音（Qwen3-TTS-12Hz CustomVoice，24 kHz 单声道）。文本取自 --text、
 --file、命令行其余的参数，或者标准输入（管道）。较长的文本按句合成，合成完一句就可以先播放。
 
 模型:
@@ -27,6 +27,9 @@ pub const USAGE: &str = "\
                           下的 TTS 模型包，其次是名字含 TTS 的目录（优先 CustomVoice）
   --precision <int8|f32>  talker 与多码本预测器的存储方式，默认 int8，模型包按包中的
                           （f32 只用于对拍）
+  --device <cpu|gpu>      在哪里计算，默认 cpu；--gpu 等同 --device gpu
+  --approximate           GPU 允许近似浮点舍入（硬件不支持逐位精确时使用）
+  --gpu-preference <d|i>  GPU 偏好：discrete（独立显卡，默认）或 integrated（集成显卡）
   --speaker <名字>        预置说话人，默认 vivian（不区分大小写）
   --language <语言>       auto（默认）、chinese、english、japanese、korean……
   --list                  列出说话人与语言后退出
@@ -64,6 +67,7 @@ const SPEAKERS: &[(&str, &str)] = &[
 struct Args {
     model: Option<PathBuf>,
     precision: Option<WritePrecision>,
+    device: DeviceOptions,
     voice: Voice,
     list: bool,
     text: Option<String>,
@@ -88,6 +92,7 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
     let mut args = Args {
         model: None,
         precision: None,
+        device: DeviceOptions::default(),
         voice: Voice::default(),
         list: false,
         text: None,
@@ -114,6 +119,10 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
             "-h" | "--help" => return Ok(None),
             "--model" => args.model = Some(PathBuf::from(value()?)),
             "--precision" => args.precision = Some(parse_precision(&value()?)?),
+            "--device" => args.device.kind = DeviceKind::parse(&value()?)?,
+            "--gpu" => args.device.kind = DeviceKind::Gpu,
+            "--approximate" => args.device.precision = GpuPrecision::Approximate,
+            "--gpu-preference" => args.device.preference = GpuPreference::parse(&value()?)?,
             "--speaker" => args.voice.speaker = value()?,
             "--language" => args.voice.language = value()?,
             "--list" => args.list = true,
@@ -263,14 +272,19 @@ fn run(args: Args) -> Result<(), String> {
     };
 
     let started = Instant::now();
-    let model = TtsModel::from_source(&source, args.precision)?;
+    let device = Device::open_with(&args.device)?;
+    let model = TtsModel::from_source(&source, args.precision)?.on_device(device);
     drop(source);
     eprintln!(
-        "已加载 {}（{}），用时 {:.1} s",
+        "已加载 {}（{}，{}），用时 {:.1} s",
         path.display(),
         precision_name(model.precision()),
+        model.device().name(),
         started.elapsed().as_secs_f64()
     );
+    if let Some(reason) = model.gpu_unsupported() {
+        eprintln!("解码器在 CPU 上运行：{reason}");
+    }
     let sampling = sampling(&args, &model);
     let mut failure = None;
     let speech = model.synthesize_sentences(
@@ -380,5 +394,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(read_text(&args).unwrap(), "粗体 --不是参数。");
+        let gpu_args = parse(arguments(&[
+            "--gpu",
+            "--approximate",
+            "--gpu-preference",
+            "integrated",
+            "--play",
+            "你好",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(gpu_args.device.kind, DeviceKind::Gpu);
+        assert_eq!(gpu_args.device.precision, GpuPrecision::Approximate);
+        assert_eq!(gpu_args.device.preference, GpuPreference::Integrated);
     }
 }

@@ -8,6 +8,7 @@
 use rayon::prelude::*;
 
 use nncoss_llm::{Config, RopeMode};
+use nncoss_nn::math::{exp, silu};
 
 use crate::gemm::{self, Matrix, gemm_serial};
 use crate::params::{Adapter, LayerParams, Lora, Params, projection_shapes};
@@ -193,8 +194,9 @@ pub fn run(
     let mut caches = Vec::with_capacity(if train { config.layer_count } else { 0 });
     for (index, layer) in params.layers.iter().enumerate() {
         let adapters = lora.map(|lora| (&lora.layers[index], lora.rank, lora.scale));
-        let (next, cache) = layer_forward(config, layer, adapters, &x, batch, &positions, rope);
-        if train {
+        let (next, cache) =
+            layer_forward(config, layer, adapters, &x, batch, &positions, rope, train);
+        if let Some(cache) = cache {
             caches.push(cache);
         }
         x = next;
@@ -282,7 +284,7 @@ pub fn logits(params: &Params, lora: Option<&Lora>, batch: &Batch, rope: &Rope) 
     let mut x = embed(params, &batch.tokens);
     for (index, layer) in params.layers.iter().enumerate() {
         let adapters = lora.map(|lora| (&lora.layers[index], lora.rank, lora.scale));
-        x = layer_forward(config, layer, adapters, &x, batch, &positions, rope).0;
+        x = layer_forward(config, layer, adapters, &x, batch, &positions, rope, false).0;
     }
     let (rows, hidden, vocab) = (batch.rows(), config.hidden_size, config.vocab_size);
     let mut h = vec![0.0; rows * hidden];
@@ -296,10 +298,12 @@ pub fn logits(params: &Params, lora: Option<&Lora>, batch: &Batch, rope: &Rope) 
 fn embed(params: &Params, tokens: &[u32]) -> Vec<f32> {
     let hidden = params.config.hidden_size;
     let mut x = vec![0.0; tokens.len() * hidden];
-    for (row, token) in x.chunks_exact_mut(hidden).zip(tokens) {
-        let token = *token as usize;
-        row.copy_from_slice(&params.embedding[token * hidden..(token + 1) * hidden]);
-    }
+    x.par_chunks_exact_mut(hidden)
+        .zip(tokens.par_iter())
+        .for_each(|(row, &token)| {
+            let token = token as usize;
+            row.copy_from_slice(&params.embedding[token * hidden..(token + 1) * hidden]);
+        });
     x
 }
 
@@ -358,9 +362,29 @@ fn linear_backward(
         gemm::backward_weight(dy, x, rows, outputs, inputs, dweight, true);
     }
     if let Some(dbias) = dbias {
-        for row in dy.chunks_exact(outputs) {
-            for (slot, value) in dbias.iter_mut().zip(row) {
-                *slot += value;
+        if rows >= 256 {
+            let partials: Vec<Vec<f32>> = dy
+                .par_chunks(256 * outputs)
+                .map(|chunk| {
+                    let mut partial = vec![0.0f32; outputs];
+                    for row in chunk.chunks_exact(outputs) {
+                        for (slot, value) in partial.iter_mut().zip(row) {
+                            *slot += value;
+                        }
+                    }
+                    partial
+                })
+                .collect();
+            for partial in partials {
+                for (slot, value) in dbias.iter_mut().zip(partial) {
+                    *slot += value;
+                }
+            }
+        } else {
+            for row in dy.chunks_exact(outputs) {
+                for (slot, value) in dbias.iter_mut().zip(row) {
+                    *slot += value;
+                }
             }
         }
     }
@@ -368,11 +392,9 @@ fn linear_backward(
         // y += scale · (x·Aᵀ)·Bᵀ。
         let mut dxa = vec![0.0; rows * rank];
         gemm::backward_input(dy, &adapter.b, rows, outputs, rank, &mut dxa, false);
-        for value in &mut dxa {
-            *value *= scale;
-        }
+        dxa.par_iter_mut().for_each(|value| *value *= scale);
         if let Some(dadapter) = dadapter {
-            let scaled: Vec<f32> = xa.iter().map(|value| value * scale).collect();
+            let scaled: Vec<f32> = xa.par_iter().map(|value| value * scale).collect();
             gemm::backward_weight(dy, &scaled, rows, outputs, rank, &mut dadapter.b, true);
             gemm::backward_weight(&dxa, x, rows, rank, inputs, &mut dadapter.a, true);
         }
@@ -380,6 +402,7 @@ fn linear_backward(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layer_forward(
     config: &Config,
     layer: &LayerParams,
@@ -388,33 +411,28 @@ fn layer_forward(
     batch: &Batch,
     positions: &[usize],
     rope: &Rope,
-) -> (Vec<f32>, Cache) {
+    train: bool,
+) -> (Vec<f32>, Option<Cache>) {
     let rows = batch.rows();
     let (hidden, inner) = (config.hidden_size, config.intermediate_size);
     let (q_dim, kv_dim) = (config.q_dim(), config.kv_dim());
     let shapes = projection_shapes(config);
     let adapter = |index: usize| adapters.and_then(|(adapters, _, _)| adapters[index].as_ref());
     let (rank, scale) = adapters.map_or((0, 0.0), |(_, rank, scale)| (rank, scale));
-    let mut cache = Cache {
+    let mut cache = train.then(|| Cache {
         x: x.to_vec(),
         ..Cache::default()
-    };
-    cache.h1 = vec![0.0; rows * hidden];
-    cache.inv1 = vec![0.0; rows];
-    rms_forward(
-        x,
-        &layer.attn_norm,
-        config.norm_eps,
-        &mut cache.h1,
-        &mut cache.inv1,
-    );
+    });
+    let mut h1 = vec![0.0; rows * hidden];
+    let mut inv1 = vec![0.0; rows];
+    rms_forward(x, &layer.attn_norm, config.norm_eps, &mut h1, &mut inv1);
     let weights = [&layer.q, &layer.k, &layer.v];
     let biases = [&layer.q_bias, &layer.k_bias, &layer.v_bias];
     let mut projected: Vec<Vec<f32>> = Vec::with_capacity(3);
     for index in 0..3 {
         let (outputs, inputs) = shapes[index];
         let (y, xa) = linear(
-            &cache.h1,
+            &h1,
             rows,
             weights[index],
             outputs,
@@ -424,38 +442,38 @@ fn layer_forward(
             rank,
             scale,
         );
-        cache.lora_inputs[index] = xa;
+        if let Some(cache) = &mut cache {
+            cache.lora_inputs[index] = xa;
+        }
         projected.push(y);
+    }
+    if let Some(cache) = &mut cache {
+        cache.h1 = h1;
+        cache.inv1 = inv1;
     }
     let mut v = projected.pop().expect("v");
     let mut k = projected.pop().expect("k");
     let mut q = projected.pop().expect("q");
     if let (Some(q_norm), Some(k_norm)) = (&layer.q_norm, &layer.k_norm) {
-        cache.q_inv = vec![0.0; rows * config.head_count];
-        cache.k_inv = vec![0.0; rows * config.kv_head_count];
+        let mut q_inv = vec![0.0; rows * config.head_count];
+        let mut k_inv = vec![0.0; rows * config.kv_head_count];
         let mut normalized = vec![0.0; q.len()];
-        rms_forward(
-            &q,
-            q_norm,
-            config.norm_eps,
-            &mut normalized,
-            &mut cache.q_inv,
-        );
-        cache.q_pre = std::mem::replace(&mut q, normalized);
+        rms_forward(&q, q_norm, config.norm_eps, &mut normalized, &mut q_inv);
+        let q_pre = std::mem::replace(&mut q, normalized);
         let mut normalized = vec![0.0; k.len()];
-        rms_forward(
-            &k,
-            k_norm,
-            config.norm_eps,
-            &mut normalized,
-            &mut cache.k_inv,
-        );
-        cache.k_pre = std::mem::replace(&mut k, normalized);
+        rms_forward(&k, k_norm, config.norm_eps, &mut normalized, &mut k_inv);
+        let k_pre = std::mem::replace(&mut k, normalized);
+        if let Some(cache) = &mut cache {
+            cache.q_inv = q_inv;
+            cache.k_inv = k_inv;
+            cache.q_pre = q_pre;
+            cache.k_pre = k_pre;
+        }
     }
     rope.apply(&mut q, q_dim, positions, false);
     rope.apply(&mut k, kv_dim, positions, false);
     let attended = attention_forward(config, &q, &k, &v, &batch.segments, rows);
-    let (o, xa) = linear(
+    let (mut x2, xa) = linear(
         &attended,
         rows,
         &layer.o,
@@ -466,20 +484,13 @@ fn layer_forward(
         rank,
         scale,
     );
-    cache.lora_inputs[3] = xa;
-    let mut x2 = x.to_vec();
-    add_into(&mut x2, &o);
-    cache.h2 = vec![0.0; rows * hidden];
-    cache.inv2 = vec![0.0; rows];
-    rms_forward(
-        &x2,
-        &layer.ffn_norm,
-        config.norm_eps,
-        &mut cache.h2,
-        &mut cache.inv2,
-    );
-    let (gate, xa) = linear(
-        &cache.h2,
+    // 复用投影输出缓冲区原地加残差，省去整份 rows × hidden 拷贝。
+    add_into(&mut x2, x);
+    let mut h2 = vec![0.0; rows * hidden];
+    let mut inv2 = vec![0.0; rows];
+    rms_forward(&x2, &layer.ffn_norm, config.norm_eps, &mut h2, &mut inv2);
+    let (gate, gate_xa) = linear(
+        &h2,
         rows,
         &layer.gate,
         inner,
@@ -489,9 +500,8 @@ fn layer_forward(
         rank,
         scale,
     );
-    cache.lora_inputs[4] = xa;
-    let (up, xa) = linear(
-        &cache.h2,
+    let (up, up_xa) = linear(
+        &h2,
         rows,
         &layer.up,
         inner,
@@ -501,13 +511,12 @@ fn layer_forward(
         rank,
         scale,
     );
-    cache.lora_inputs[5] = xa;
     let mut mixed = vec![0.0; rows * inner];
     mixed
         .par_iter_mut()
         .zip(gate.par_iter().zip(&up))
         .for_each(|(out, (g, u))| *out = silu(*g) * u);
-    let (down, xa) = linear(
+    let (mut output, down_xa) = linear(
         &mixed,
         rows,
         &layer.down,
@@ -518,16 +527,22 @@ fn layer_forward(
         rank,
         scale,
     );
-    cache.lora_inputs[6] = xa;
-    let mut output = x2.clone();
-    add_into(&mut output, &down);
-    cache.q = q;
-    cache.k = k;
-    cache.v = std::mem::take(&mut v);
-    cache.attended = attended;
-    cache.x2 = x2;
-    cache.gate = gate;
-    cache.up = up;
+    add_into(&mut output, &x2);
+    if let Some(cache) = &mut cache {
+        cache.lora_inputs[3] = xa;
+        cache.lora_inputs[4] = gate_xa;
+        cache.lora_inputs[5] = up_xa;
+        cache.lora_inputs[6] = down_xa;
+        cache.h2 = h2;
+        cache.inv2 = inv2;
+        cache.q = q;
+        cache.k = k;
+        cache.v = std::mem::take(&mut v);
+        cache.attended = attended;
+        cache.x2 = x2;
+        cache.gate = gate;
+        cache.up = up;
+    }
     (output, cache)
 }
 
@@ -586,7 +601,7 @@ fn layer_backward(
         .zip(dup.par_iter_mut())
         .zip(dmixed.par_iter().zip(cache.gate.par_iter().zip(&cache.up)))
         .for_each(|((dg, du), (dm, (g, u)))| {
-            let sigmoid = 1.0 / (1.0 + (-g).exp());
+            let sigmoid = 1.0 / (1.0 + exp(-*g));
             let activated = g * sigmoid;
             *du = dm * activated;
             *dg = dm * u * sigmoid * (1.0 + g * (1.0 - sigmoid));
@@ -824,7 +839,7 @@ fn attention_probabilities(
         });
         let mut total = 0.0;
         for value in past.iter_mut() {
-            *value = (*value * scale - maximum).exp();
+            *value = exp(*value * scale - maximum);
             total += *value;
         }
         for value in past.iter_mut() {
@@ -835,10 +850,11 @@ fn attention_probabilities(
     scores
 }
 
-/// 一个 (序列, KV 头) 的梯度：组内各个 Q 头的 dq，以及共用的 dk、dv。
-type GroupGradients = (Vec<Vec<f32>>, Vec<f32>, Vec<f32>);
+/// 一个 (序列, Q 头) 的梯度：该头的 dq 及对共享 KV 头的 dk、dv 贡献。
+type HeadGradients = (Vec<f32>, Vec<f32>, Vec<f32>);
 
 /// 注意力的反向：返回 (dq, dk, dv)，都在 RoPE 之后（与前向的 q、k 对应）。
+/// 按全部 (序列, Q 头) 并行计算，再按确定性的头序号把 dk、dv 累加到对应的 KV 头。
 fn attention_backward(
     config: &Config,
     q: &[f32],
@@ -853,95 +869,89 @@ fn attention_backward(
     let group = heads / kv_heads;
     let scale = (head_dim as f32).sqrt().recip();
     let jobs: Vec<(usize, usize)> = (0..segments.len())
-        .flat_map(|segment| (0..kv_heads).map(move |kv_head| (segment, kv_head)))
+        .flat_map(|segment| (0..heads).map(move |head| (segment, head)))
         .collect();
-    // 每个 (序列, KV 头)：组内各个 Q 头的 dq，以及共用的 dk、dv。
-    let results: Vec<GroupGradients> = jobs
+    let results: Vec<HeadGradients> = jobs
         .par_iter()
-        .map(|&(segment, kv_head)| {
+        .map(|&(segment, head)| {
             let (start, length) = segments[segment];
+            let kv_head = head / group;
             let key = &k[start * kv_dim + kv_head * head_dim..];
             let value = &v[start * kv_dim + kv_head * head_dim..];
-            let mut dk = vec![0.0; length * head_dim];
+            let probabilities = attention_probabilities(
+                q, k, start, length, head, kv_head, head_dim, q_dim, kv_dim,
+            );
+            let dout = Matrix::rows(&dattended[start * q_dim + head * head_dim..], q_dim);
+            // dP = dO·Vᵀ；dV += Pᵀ·dO。
+            let mut dprobabilities = vec![0.0; length * length];
+            gemm_serial(
+                length,
+                length,
+                head_dim,
+                dout,
+                Matrix::transposed(value, kv_dim),
+                &mut dprobabilities,
+                length,
+                false,
+            );
             let mut dv = vec![0.0; length * head_dim];
-            let mut dqs = Vec::with_capacity(group);
-            for head in kv_head * group..(kv_head + 1) * group {
-                let probabilities = attention_probabilities(
-                    q, k, start, length, head, kv_head, head_dim, q_dim, kv_dim,
-                );
-                let dout = Matrix::rows(&dattended[start * q_dim + head * head_dim..], q_dim);
-                // dP = dO·Vᵀ；dV += Pᵀ·dO。
-                let mut dprobabilities = vec![0.0; length * length];
-                gemm_serial(
-                    length,
-                    length,
-                    head_dim,
-                    dout,
-                    Matrix::transposed(value, kv_dim),
-                    &mut dprobabilities,
-                    length,
-                    false,
-                );
-                gemm_serial(
-                    length,
-                    head_dim,
-                    length,
-                    Matrix::transposed(&probabilities, length),
-                    dout,
-                    &mut dv,
-                    head_dim,
-                    true,
-                );
-                // dS = P ⊙ (dP − Σ P·dP)，再乘缩放。
-                for (row, (dp, p)) in dprobabilities
-                    .chunks_exact_mut(length)
-                    .zip(probabilities.chunks_exact(length))
-                    .enumerate()
-                {
-                    let dot: f32 = dp[..=row].iter().zip(&p[..=row]).map(|(a, b)| a * b).sum();
-                    for (dp, p) in dp[..=row].iter_mut().zip(&p[..=row]) {
-                        *dp = p * (*dp - dot) * scale;
-                    }
-                    dp[row + 1..].fill(0.0);
+            gemm_serial(
+                length,
+                head_dim,
+                length,
+                Matrix::transposed(&probabilities, length),
+                dout,
+                &mut dv,
+                head_dim,
+                false,
+            );
+            // dS = P ⊙ (dP − Σ P·dP)，再乘缩放。
+            for (row, (dp, p)) in dprobabilities
+                .chunks_exact_mut(length)
+                .zip(probabilities.chunks_exact(length))
+                .enumerate()
+            {
+                let dot: f32 = dp[..=row].iter().zip(&p[..=row]).map(|(a, b)| a * b).sum();
+                for (dp, p) in dp[..=row].iter_mut().zip(&p[..=row]) {
+                    *dp = p * (*dp - dot) * scale;
                 }
-                // dQ = dS·K；dK += dSᵀ·Q。
-                let mut dq = vec![0.0; length * head_dim];
-                gemm_serial(
-                    length,
-                    head_dim,
-                    length,
-                    Matrix::rows(&dprobabilities, length),
-                    Matrix::rows(key, kv_dim),
-                    &mut dq,
-                    head_dim,
-                    false,
-                );
-                gemm_serial(
-                    length,
-                    head_dim,
-                    length,
-                    Matrix::transposed(&dprobabilities, length),
-                    Matrix::rows(&q[start * q_dim + head * head_dim..], q_dim),
-                    &mut dk,
-                    head_dim,
-                    true,
-                );
-                dqs.push(dq);
+                dp[row + 1..].fill(0.0);
             }
-            (dqs, dk, dv)
+            // dQ = dS·K；dK += dSᵀ·Q。
+            let mut dq = vec![0.0; length * head_dim];
+            gemm_serial(
+                length,
+                head_dim,
+                length,
+                Matrix::rows(&dprobabilities, length),
+                Matrix::rows(key, kv_dim),
+                &mut dq,
+                head_dim,
+                false,
+            );
+            let mut dk = vec![0.0; length * head_dim];
+            gemm_serial(
+                length,
+                head_dim,
+                length,
+                Matrix::transposed(&dprobabilities, length),
+                Matrix::rows(&q[start * q_dim + head * head_dim..], q_dim),
+                &mut dk,
+                head_dim,
+                false,
+            );
+            (dq, dk, dv)
         })
         .collect();
     let mut dq = vec![0.0; rows * q_dim];
     let mut dk = vec![0.0; rows * kv_dim];
     let mut dv = vec![0.0; rows * kv_dim];
-    for ((segment, kv_head), (dqs, dkh, dvh)) in jobs.iter().zip(results) {
+    for ((segment, head), (dqh, dkh, dvh)) in jobs.iter().zip(results) {
         let start = segments[*segment].0;
-        for (index, values) in dqs.iter().enumerate() {
-            let head = kv_head * group + index;
-            for (offset, row) in values.chunks_exact(head_dim).enumerate() {
-                let base = (start + offset) * q_dim + head * head_dim;
-                dq[base..base + head_dim].copy_from_slice(row);
-            }
+        let kv_head = head / group;
+        for (offset, row) in dqh.chunks_exact(head_dim).enumerate() {
+            let base = (start + offset) * q_dim + head * head_dim;
+            dq[base..base + head_dim].copy_from_slice(row);
         }
         for (offset, (dk_row, dv_row)) in dkh
             .chunks_exact(head_dim)
@@ -949,8 +959,12 @@ fn attention_backward(
             .enumerate()
         {
             let base = (start + offset) * kv_dim + kv_head * head_dim;
-            dk[base..base + head_dim].copy_from_slice(dk_row);
-            dv[base..base + head_dim].copy_from_slice(dv_row);
+            for (slot, value) in dk[base..base + head_dim].iter_mut().zip(dk_row) {
+                *slot += value;
+            }
+            for (slot, value) in dv[base..base + head_dim].iter_mut().zip(dv_row) {
+                *slot += value;
+            }
         }
     }
     (dq, dk, dv)
@@ -1035,10 +1049,6 @@ fn head_loss(
         }
     }
     loss
-}
-
-fn silu(value: f32) -> f32 {
-    value / (1.0 + (-value).exp())
 }
 
 fn add_into(target: &mut [f32], values: &[f32]) {

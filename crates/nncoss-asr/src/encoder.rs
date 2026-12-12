@@ -15,7 +15,7 @@ use nncoss_nn::layers::{
     sinusoids,
 };
 
-use nncoss_nn::{Array, Device, Scope};
+use nncoss_nn::{Array, Device, Param, Scope};
 
 use crate::config::{EncoderConfig, chunk_positions};
 
@@ -29,7 +29,8 @@ pub struct AudioEncoder {
     convs: [Conv2d; 3],
     /// 输入按 [频率][通道] 排列（加载时重排了 PyTorch 的 [通道][频率]）。
     conv_out: Linear,
-    positions: Vec<f32>,
+    /// 块内正弦位置编码（以 Param 缓存在 GPU 上，避免每块重新上传）。
+    positions: Param,
     blocks: Vec<Block>,
     ln_post: LayerNorm,
     proj1: Linear,
@@ -68,7 +69,11 @@ impl AudioEncoder {
             .map(|index| Block::load(&scope.scope(&format!("layers.{index}")), &names, &block))
             .collect::<Result<_, _>>()?;
         let encoder = Self {
-            positions: sinusoids(config.max_positions, config.hidden, MAX_TIMESCALE),
+            positions: Param::from(sinusoids(
+                config.max_positions,
+                config.hidden,
+                MAX_TIMESCALE,
+            )),
             convs,
             conv_out,
             blocks,
@@ -107,7 +112,7 @@ impl AudioEncoder {
             (height, width) = (h, w);
         }
         let valid = chunk_positions(frames) * hidden;
-        let positions = Array::Host(self.positions[..valid].to_vec());
+        let positions = self.positions.prefix_on(device, valid)?;
         self.conv_out.run(&x)?.truncate(valid)?.add(&positions)
     }
 
@@ -125,14 +130,17 @@ impl AudioEncoder {
         if chunk_positions(padded) > self.config.max_positions {
             return Err("梅尔块超出位置编码的长度".into());
         }
-        let pieces: Vec<Array> = starts
-            .par_iter()
-            .map(|start| {
-                let length = chunk.min(frames - start);
-                let mel = &mel[start * mels..(start + length) * mels];
-                self.embed_chunk(mel, length, padded, device)
-            })
-            .collect::<Result<_, _>>()?;
+        // CPU 上跨块并行加速；GPU 上复用单一计算队列，顺序提交避免队列锁竞争。
+        let embed = |&start: &usize| {
+            let length = chunk.min(frames - start);
+            let mel = &mel[start * mels..(start + length) * mels];
+            self.embed_chunk(mel, length, padded, device)
+        };
+        let pieces: Vec<Array> = if device.is_gpu() {
+            starts.iter().map(embed).collect::<Result<_, _>>()?
+        } else {
+            starts.par_iter().map(embed).collect::<Result<_, _>>()?
+        };
         let mut state = Array::concat(&pieces)?;
         drop(pieces);
         let positions = state.len() / self.config.hidden;

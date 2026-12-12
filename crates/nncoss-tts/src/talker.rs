@@ -220,10 +220,7 @@ impl Talker {
 
     fn codec_embedding(&self, id: u32) -> Result<Vec<f32>, String> {
         let mut row = vec![0.0; self.config.shape.hidden];
-        self.talker
-            .model()
-            .embedding_into(id, &mut row)
-            .map_err(|error| error.to_string())?;
+        self.talker.embedding_into(id, &mut row)?;
         Ok(row)
     }
 
@@ -326,9 +323,7 @@ impl Talker {
         let mut row = vec![0.0; hidden];
         for (index, code) in frame[1..].iter().enumerate() {
             self.predictor
-                .model()
-                .embedding_into((index * vocab) as u32 + code, &mut row)
-                .map_err(|error| error.to_string())?;
+                .embedding_into((index * vocab) as u32 + code, &mut row)?;
             add(&mut sum, &row);
         }
         add(&mut sum, &self.tts_pad);

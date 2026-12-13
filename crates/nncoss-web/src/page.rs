@@ -1,13 +1,9 @@
 //! 对话工作台页面（纯 Rust + HTML5 + CSS3，零 JavaScript）：
 //!
-//! - 挂载在 [`crate::shell`] 统一工作台外壳下，与视觉质检、语音工作台、模型中心共享导航与设计系统；
-//! - 回复边生成边发给浏览器（[`crate::App`] 的 `/chat`），浏览器逐段显示；
-//! - 对话区是 `flex-direction: column-reverse` 的滚动容器，新内容出现时停在底部；
-//! - 输入框在文档中排在对话之前（生成时就能看到），用 `order` 显示在底部；
-//! - 生成时先显示原文，结束后输出排好版的 Markdown，再由 `:has()` 隐藏原文；
-//! - 停止按钮只在生成中的页面上显示（结束时页面末尾出现 `#done`）；
-//! - 工具调用是可以展开的一块（生成中展开，历史中收起），在它之前模型说的话照样排版；
-//! - 有语音模型时每个回答下面有一个 `<audio>`，按下播放才合成（见 [`crate::speech`]）。
+//! - 挂载在 [`crate::shell`] 统一工作台外壳下，空对话自动垂直居中，非空与流式自动锚定底部；
+//! - 输入框在文档中排在对话之前（生成时立即显示），通过 `order` 定位在底部；
+//! - 生成完毕出现 `#done` 时，零 JS 自动隐藏「停止生成」并立刻展示「重试」「导出 MD」「清空」；
+//! - 快捷示例只挑选小参数本地模型擅长且不依赖未训练专有名词的任务，避免首击幻觉。
 
 use nncoss_chat::{ToolUse, Turn};
 
@@ -68,7 +64,7 @@ pub fn head_with_status(
             "<div class=\"bar-actions\">\
              <form method=\"post\" action=\"/model\">\
              <select name=\"model\" aria-label=\"模型\">{options}</select>\
-             <button class=\"btn-sm\" type=\"submit\">换模型</button></form></div>"
+             <button class=\"btn-sm\" type=\"submit\">切换</button></form></div>"
         )
     } else {
         String::new()
@@ -89,10 +85,7 @@ pub fn head_with_status(
     html
 }
 
-/// 悬浮输入坞：输入框、能力开关（思考／联网／工具）、可选语音输入、停止／重试／导出／清空。
-///
-/// `serial` 防止刷新页面时重复发送；`voice` 为 true 时表单以 `multipart/form-data` 提交，
-/// 带一个选择（或录制）语音的文件输入，文字可以不填。
+/// 悬浮输入坞：输入框、能力开关（思考／联网／工具）、可选语音输入，以及流式停止与完成后操作。
 pub fn composer(
     serial: u64,
     thinking: bool,
@@ -110,11 +103,18 @@ pub fn composer(
     } else {
         ""
     };
-    let history_actions = if has_turns && !streaming {
-        "<form method=\"post\" action=\"/retry\"><button class=\"btn-sm btn-ghost\" type=\"submit\" title=\"重新生成上一轮回复\">重试</button></form>\
-         <a class=\"action-link btn-sm btn-ghost\" href=\"/export\" download=\"nncoss-chat.md\" title=\"导出为 Markdown\">导出 MD</a>"
+    // 流式结束后（出现 #done）通过 CSS 立即显露重试／导出／清空，无需刷新页面。
+    let actions = if streaming || has_turns {
+        format!(
+            "<div class=\"composer-actions\">{stop}\
+             <span class=\"after-done\">\
+               <form method=\"post\" action=\"/retry\"><button class=\"btn-sm btn-ghost\" type=\"submit\" title=\"重新生成上一轮回复\">重试</button></form>\
+               <a class=\"action-link btn-sm btn-ghost\" href=\"/export\" download=\"nncoss-chat.md\" title=\"导出为 Markdown\">导出 MD</a>\
+               <form class=\"reset\" method=\"post\" action=\"/reset\"><button class=\"btn-sm btn-ghost\" type=\"submit\">清空</button></form>\
+             </span></div>"
+        )
     } else {
-        ""
+        String::new()
     };
     let (enctype, required, placeholder, upload) = if voice {
         (
@@ -136,7 +136,7 @@ pub fn composer(
            maxlength=\"4096\" placeholder=\"{placeholder}\" aria-label=\"输入消息\">\
            <button type=\"submit\">发送</button>\
          </div>\
-         <div class=\"toggles\">\
+         <div class=\"send-toggles\">\
            {upload}\
            <label class=\"think\"><input type=\"checkbox\" name=\"think\"{checked}>思考</label>\
            <label class=\"think\"><input type=\"checkbox\" name=\"search\"{searching}>联网</label>\
@@ -144,9 +144,7 @@ pub fn composer(
            <input type=\"checkbox\" name=\"tools\"{tooling}>工具</label>\
          </div>\
          </form>\
-         <div class=\"dock-actions\">{stop}{history_actions}\
-         <form class=\"reset\" method=\"post\" action=\"/reset\"><button class=\"btn-sm btn-ghost\" type=\"submit\">清空</button></form>\
-         </div>\
+         {actions}\
          </div></footer>\n"
     )
 }
@@ -154,20 +152,22 @@ pub fn composer(
 pub const CONVERSATION_START: &str =
     "<main class=\"scroller\"><div class=\"chat\" role=\"log\" aria-live=\"polite\">\n";
 
+pub const CONVERSATION_START_EMPTY: &str = "<main class=\"scroller scroller-empty\"><div class=\"chat\" role=\"log\" aria-live=\"polite\">\n";
+
 pub const PAGE_END: &str = "</div></main>\n</div></div>\n</body>\n</html>\n";
 
 pub const EMPTY: &str = concat!(
     "<section class=\"empty-hero\">\n",
     "  <div class=\"empty-emblem\" aria-hidden=\"true\">",
-    "<svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M5 19V5h3.2L15.8 14.4V5H19v14h-3.2L8.2 9.6V19H5z\" fill=\"currentColor\"/></svg>",
+    "<svg width=\"22\" height=\"22\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M5 19V5h3.2L15.8 14.4V5H19v14h-3.2L8.2 9.6V19H5z\" fill=\"currentColor\"/></svg>",
     "</div>\n",
-    "  <h2>吻灵枢 · 统一智能工作台</h2>\n",
-    "  <p class=\"empty\">还没有消息。直接提问，或点击下方快捷指令开始本地推理；也可在左侧随时切换视觉质检、语音工作台与模型中心。</p>\n",
+    "  <h2>吻灵枢 · 本地多模态工作台</h2>\n",
+    "  <p class=\"empty\">还没有消息。直接输入问题开始本地对话，或尝试下面几个示例；也可在左侧切换视觉质检与模型中心。</p>\n",
     "  <div class=\"starter-grid\">\n",
-    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"用三句话介绍 nncoss 统一神经网络框架的设计理念。\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">了解框架定位</span><span class=\"starter-sub\">CPU / Vulkan GPU / WASM 同构设计</span></button></form>\n",
-    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"写一段惯用的 Rust 代码：用迭代器计算数组均值与方差。\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">生成 Rust 示例</span><span class=\"starter-sub\">测试代码排版与本地推理速度</span></button></form>\n",
-    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"解释一下板栗质检里不可逆坏果锁存状态机为什么重要。\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">板栗质检原理</span><span class=\"starter-sub\">结合视觉工作台的锁存与 Re-ID 机制</span></button></form>\n",
-    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"帮我列一份 3 条清单：如何在单机 16GB 内存高效运行 Q4 量化大模型。\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">本地量化调优</span><span class=\"starter-sub\">内存占用、KV Cache 与 GPU 卸载建议</span></button></form>\n",
+    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"用 Rust 写一个泛型函数，计算切片的平均值与最大值，并附带简短说明。\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">Rust 代码示例</span><span class=\"starter-sub\">测试代码排版与本地生成速度</span></button></form>\n",
+    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"用简洁的三点对比说明 CPU、GPU 和 WebAssembly 各自最适合的场景。\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">架构概念对比</span><span class=\"starter-sub\">CPU / GPU / WASM 分工速览</span></button></form>\n",
+    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"甲乙两人相距 18 公里同时相向而行，甲每小时走 4 公里，乙每小时走 5 公里，几小时后相遇？请给出简明步骤。\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">逻辑与数学推理</span><span class=\"starter-sub\">检验基础推理与思考过程展示</span></button></form>\n",
+    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"把下面这句话润色成自然、简洁的技术文档英文：“这个本地模型推理很快，而且不需要联网。”\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">技术英文润色</span><span class=\"starter-sub\">简洁双语翻译与改写</span></button></form>\n",
     "  </div>\n",
     "</section>\n",
 );

@@ -696,7 +696,13 @@ fn unified_studio_routes_share_shell_security_and_zero_js() {
         assert!(resp.body.contains("href=\"/models\""));
     }
 
-    // /vision/panel 允许同源 iframe 嵌入（无闪烁实时遥测），禁止外部脚本。
+    // /vision 主页原生渲染遥测，彻底消除闪烁 iframe 与 meta refresh。
+    let vision = call(&app, "GET", "/vision", None, "");
+    assert!(!vision.body.contains("<iframe"));
+    assert!(!vision.body.contains("http-equiv=\"refresh\""));
+    assert!(vision.body.contains("action=\"/vision/demo-step\""));
+
+    // /vision/panel 允许同源 iframe 嵌入（兼容外部嵌入，不含自动闪烁刷新）。
     let panel = call(&app, "GET", "/vision/panel", None, "");
     assert_eq!(panel.status, 200);
     assert_eq!(panel.header("X-Frame-Options"), Some("SAMEORIGIN"));
@@ -707,6 +713,20 @@ fn unified_studio_routes_share_shell_security_and_zero_js() {
             .contains("frame-ancestors 'self'")
     );
     assert!(!panel.body.contains("<script"));
+    assert!(!panel.body.contains("http-equiv=\"refresh\""));
+
+    // /audio 未安装模型时展示干净的安装引导，而非全灰禁用死表单。
+    let audio = call(&app, "GET", "/audio", None, "");
+    assert!(audio.body.contains("nncoss pack"));
+    assert!(!audio.body.contains("<button"));
+
+    // 空对话页使用垂直居中容器；流式回复页包含完成后自动显露的重试与导出。
+    let home = call(&app, "GET", "/", None, "");
+    assert!(home.body.contains("scroller-empty"));
+    let streamed = call(&app, "POST", "/chat", None, "serial=0&prompt=hello");
+    assert!(streamed.body.contains("class=\"after-done\""));
+    assert!(streamed.body.contains("action=\"/retry\""));
+    assert!(streamed.body.contains("href=\"/export\""));
 
     // /vision/config 与 /vision/status.json 协同工作。
     let cfg = call(
@@ -732,6 +752,7 @@ fn unified_studio_routes_share_shell_security_and_zero_js() {
     assert!(!traversal.body.contains("<script"));
 
     // 方法约束检查。
+    assert_eq!(call(&app, "GET", "/vision/demo-step", None, "").status, 405);
     assert_eq!(call(&app, "GET", "/vision/config", None, "").status, 405);
     assert_eq!(call(&app, "POST", "/models", None, "").status, 405);
     assert_eq!(call(&app, "GET", "/audio/tts", None, "").status, 405);

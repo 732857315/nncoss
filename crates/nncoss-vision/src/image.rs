@@ -402,12 +402,42 @@ impl RgbImage {
         out
     }
 
+    /// 2 倍最近邻清晰放大（避免 256×256 小图上 HUD 文字与检测框拥挤重叠）。
+    fn upscale_integer(&self, factor: usize) -> RgbImage {
+        if factor <= 1 {
+            return self.clone();
+        }
+        let nw = self.width * factor;
+        let nh = self.height * factor;
+        let mut data = vec![0u8; nw * nh * 3];
+        for y in 0..nh {
+            let sy = y / factor;
+            for x in 0..nw {
+                let sx = x / factor;
+                let src = (sy * self.width + sx) * 3;
+                let dst = (y * nw + x) * 3;
+                data[dst..dst + 3].copy_from_slice(&self.data[src..src + 3]);
+            }
+        }
+        RgbImage {
+            width: nw,
+            height: nh,
+            data,
+        }
+    }
+
     /// 在图像副本上绘制实时检测框、拟合椭圆、锁定 ID、不可逆坏果锁存徽章与体积重量 HUD。
     pub fn render_overlay(&self, frame: &FrameInspection) -> RgbImage {
-        let mut canvas = self.clone();
+        let scale = if self.width < 420 && self.height < 420 {
+            2usize
+        } else {
+            1usize
+        };
+        let sf = scale as f32;
+        let mut canvas = self.upscale_integer(scale);
 
         // 顶部状态栏（半透明深底）
-        let bar_h = 22.min(canvas.height);
+        let bar_h = 24.min(canvas.height);
         for y in 0..bar_h {
             for x in 0..canvas.width {
                 let p = canvas.pixel(x, y);
@@ -420,30 +450,42 @@ impl RgbImage {
             0.0
         };
         let header = format!(
-            "F#{} {:.1}FPS VIS:{} G:{} B:{} P:{} ARC:{}(B:{})",
+            "F#{} {:.1}FPS  VIS:{}  GOOD:{}  BAD:{}  ARC:{}",
             frame.frame_index,
             fps,
             frame.summary.visible_total,
             frame.summary.visible_good,
             frame.summary.visible_bad,
-            frame.summary.visible_pending,
             frame.summary.archive_total,
-            frame.summary.archive_bad_locked,
         );
-        canvas.draw_text(6, 7, &header, [235, 245, 255]);
+        canvas.draw_text(8, 8, &header, [235, 245, 255]);
 
         for obj in &frame.objects {
             let color = match &obj.quality {
-                QualityVerdict::Good { .. } => [40, 215, 110],
-                QualityVerdict::Bad { .. } => [245, 55, 65],
-                QualityVerdict::Pending { .. } => [245, 185, 40],
+                QualityVerdict::Good { .. } => [34, 197, 94],
+                QualityVerdict::Bad { .. } => [239, 68, 68],
+                QualityVerdict::Pending { .. } => [245, 158, 11],
             };
-            canvas.draw_rect(obj.bbox, color, 2);
-            canvas.draw_ellipse(obj.ellipse, color);
+            let sbox = BBox {
+                x1: obj.bbox.x1 * sf,
+                y1: obj.bbox.y1 * sf,
+                x2: obj.bbox.x2 * sf,
+                y2: obj.bbox.y2 * sf,
+            };
+            let sellipse = ContourEllipse {
+                cx: obj.ellipse.cx * sf,
+                cy: obj.ellipse.cy * sf,
+                major_px: obj.ellipse.major_px * sf,
+                minor_px: obj.ellipse.minor_px * sf,
+                area_px2: obj.ellipse.area_px2 * sf * sf,
+                ..obj.ellipse
+            };
+            canvas.draw_rect(sbox, color, 2);
+            canvas.draw_ellipse(sellipse, color);
 
             // 若是跨图／跨中断 Re-ID 匹配回来的旧板栗，四角绘青色重识别角标
             if matches!(obj.match_source, MatchSource::ReIdentified { .. }) {
-                canvas.draw_corners(obj.bbox, [40, 230, 255], 8);
+                canvas.draw_corners(sbox, [34, 211, 238], 10);
             }
 
             let status_tag = match &obj.quality {
@@ -462,33 +504,30 @@ impl RgbImage {
                 MatchSource::ContinuousTrack { .. } => " TRK".into(),
                 MatchSource::NewInstance => " NEW".into(),
             };
-            let metric_tag = match (
-                obj.physical.length_mm,
-                obj.physical.volume_cm3,
-                obj.physical.theoretical_weight_g,
-            ) {
-                (Some(l), Some(v), Some(w)) => format!(" {:.1}mm {:.1}cm3 {:.1}g", l, v, w),
-                _ => format!(
-                    " #{}/{} {:+.0}%",
-                    obj.physical.size_rank,
-                    obj.physical.batch_count,
-                    obj.physical.relative_size_pct
-                ),
+            let metric_tag = match (obj.physical.length_mm, obj.physical.theoretical_weight_g) {
+                (Some(l), Some(w)) => format!(" {:.0}mm {:.1}g", l, w),
+                _ => String::new(),
             };
             let label = format!("#{} {}{}{}", obj.id, status_tag, prev_tag, metric_tag);
-            let bg_w = (label.len() as isize * 6 + 4).min(canvas.width as isize - 4);
-            let max_tx = (canvas.width as isize - bg_w - 2).max(2);
-            let tx = (obj.bbox.x1.max(2.0) as isize).min(max_tx);
-            let ty = (obj.bbox.y1 as isize - 13).max(bar_h as isize + 2);
-            for yy in (ty - 2)..(ty + 9) {
-                for xx in (tx - 2)..(tx + bg_w) {
+            let bg_w = (label.len() as isize * 6 + 6).min(canvas.width as isize - 8);
+            let max_tx = (canvas.width as isize - bg_w - 4).max(4);
+            let tx = (sbox.x1.max(4.0) as isize).min(max_tx);
+            // 检测框紧贴顶部 HUD 时，把标签放到框下沿，彻底避免与顶部状态栏重叠
+            let above_y = sbox.y1 as isize - 15;
+            let ty = if above_y >= bar_h as isize + 4 {
+                above_y
+            } else {
+                (sbox.y2 as isize + 5).min(canvas.height as isize - 13)
+            };
+            for yy in (ty - 2)..(ty + 10) {
+                for xx in (tx - 3)..(tx + bg_w - 2) {
                     canvas.set_pixel(xx, yy, color);
                 }
             }
             let text_color = if matches!(obj.quality, QualityVerdict::Bad { .. }) {
                 [255, 255, 255]
             } else {
-                [15, 20, 25]
+                [15, 23, 42]
             };
             canvas.draw_text(tx, ty, &label, text_color);
         }

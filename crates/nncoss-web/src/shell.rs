@@ -1,7 +1,4 @@
 //! 统一工作台外壳（App Shell）：左侧导航轨、品牌标识与跨模态状态摘要。
-//!
-//! 对话（`/`）、视觉质检（`/vision`）、语音工作台（`/audio`）与模型中心（`/models`）
-//! 共用同一外壳，确保所有功能在同一端口、同一设计语言下无缝切换。
 
 use crate::markdown::escape_html;
 use crate::style::STYLE;
@@ -15,7 +12,7 @@ pub enum Section {
     Models,
 }
 
-/// 侧边栏展示的实时能力摘要。
+/// 侧边栏展示的实时能力摘要（与模型中心共享同一计数口径）。
 #[derive(Clone, Debug, Default)]
 pub struct ShellStatus {
     pub vision_ready: bool,
@@ -24,6 +21,7 @@ pub struct ShellStatus {
     pub asr_ready: bool,
     pub model_count: usize,
     pub gpu_available: bool,
+    pub device_label: String,
 }
 
 const FAVICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%230f766e'/%3E%3Cstop offset='100%25' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M9 22V10h3l6.5 8V10H22v12h-3l-6.5-8v8H9z' fill='white'/%3E%3C/svg%3E";
@@ -76,13 +74,13 @@ pub fn start(
     } else if status.vision_ready {
         Some(("就绪", false))
     } else {
-        None
+        Some(("未配置", false))
     };
     let audio_badge = match (status.tts_ready, status.asr_ready) {
         (true, true) => Some(("TTS·ASR", false)),
         (true, false) => Some(("TTS", false)),
         (false, true) => Some(("ASR", false)),
-        (false, false) => None,
+        (false, false) => Some(("未配置", false)),
     };
     let model_count_text = (status.model_count > 0).then(|| status.model_count.to_string());
     let model_badge = model_count_text.as_deref().map(|t| (t, false));
@@ -97,10 +95,12 @@ pub fn start(
     } else {
         "dot warn"
     };
-    let runtime_desc = if status.gpu_available {
-        "Vulkan GPU + CPU · WASM 同构"
+    let runtime_desc = if !status.device_label.is_empty() {
+        escape_html(&status.device_label)
+    } else if status.gpu_available {
+        "Vulkan GPU + CPU · WASM 同构".to_string()
     } else {
-        "CPU 多线程 · WASM 同构"
+        "CPU 多线程 · WASM 同构".to_string()
     };
 
     format!(
@@ -127,7 +127,7 @@ pub fn start(
            </nav>\n\
            <div class=\"rail-footer\">\n\
              <div class=\"rail-footer-title\"><span class=\"{runtime_dot}\"></span>统一运行时</div>\n\
-             <div class=\"rail-footer-sub\">{runtime_desc}<br>100% 纯 Rust · 零 JavaScript</div>\n\
+             <div class=\"rail-footer-sub\">{runtime_desc}<br>纯 Rust · 零 JavaScript</div>\n\
            </div>\n\
          </aside>\n\
          <div class=\"stage {stage_class}\">\n",
@@ -144,7 +144,7 @@ pub fn start(
             "/vision",
             ICON_VISION,
             "视觉质检",
-            "实时追踪 · 坏果锁存 · Re-ID",
+            "追踪 · 坏果锁存 · Re-ID",
             vision_badge,
             active == Section::Vision,
         ),
@@ -152,7 +152,7 @@ pub fn start(
             "/audio",
             ICON_AUDIO,
             "语音工作台",
-            "Qwen3-TTS 合成 · ASR 识别",
+            "TTS 合成 · ASR 识别",
             audio_badge,
             active == Section::Audio,
         ),
@@ -160,7 +160,7 @@ pub fn start(
             "/models",
             ICON_MODELS,
             "模型中心",
-            "本地 .nncoss · 校验与切换",
+            "本地模型 · 校验与切换",
             model_badge,
             active == Section::Models,
         ),

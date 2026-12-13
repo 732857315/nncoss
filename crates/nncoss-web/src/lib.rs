@@ -33,12 +33,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nncoss_chat::options::{Args, COMMON_OPTIONS};
 use nncoss_chat::{GenerationOptions, Turn};
-use nncoss_nn::DeviceOptions;
+use nncoss_nn::{DeviceKind, DeviceOptions};
 
 use audio_hub::AudioStudio;
 use form::Form;
 pub use listen::Hearing;
 pub use markdown::escape_html;
+use models_view::ModelVerifier;
 use page::Streaming;
 use shell::ShellStatus;
 pub use speech::Speech;
@@ -55,7 +56,7 @@ const MAX_REQUEST_LINE: usize = 8 * 1024;
 const MAX_HEADER_LINE: usize = 8 * 1024;
 const MAX_PROMPT_BYTES: usize = 4096;
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
-const VISION_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const VISION_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const VISION_PANEL_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'self'";
 /// 等上一轮停下来的最长时间（新消息、停止与清空都会等）。
 const WAIT_IDLE: Duration = Duration::from_secs(30);
@@ -144,8 +145,14 @@ pub struct App {
     pub vision: Arc<VisionStudio>,
     /// 独立语音工作台（TTS 试听与 ASR 转写）。
     audio_studio: AudioStudio,
+    /// 模型 SHA-256 校验调度器（大文件异步计算，防阻塞 HTTP）。
+    verifier: Arc<ModelVerifier>,
+    /// 当前对话引擎的设备模式（CPU / GPU / Hybrid）。
+    active_device: DeviceKind,
     /// 启动时检测到的本机 Vulkan GPU 可用状态。
     gpu_available: bool,
+    /// 与模型中心完全同口径的本地模型总数（侧边栏徽章用）。
+    discovered_models: usize,
 }
 
 impl App {
@@ -180,7 +187,10 @@ impl App {
             hearing: None,
             vision: VisionStudio::new(None, DeviceOptions::default()),
             audio_studio: AudioStudio::new(),
+            verifier: ModelVerifier::new(),
+            active_device: DeviceKind::Cpu,
             gpu_available: false,
+            discovered_models: 0,
         })
     }
 
@@ -188,16 +198,28 @@ impl App {
         let vision_ready = self.vision.is_ready();
         let tts_ready = self.speech.is_some();
         let asr_ready = self.hearing.is_some();
+        let model_count = if self.discovered_models > 0 {
+            self.discovered_models
+        } else {
+            self.models.len()
+                + usize::from(vision_ready)
+                + usize::from(tts_ready)
+                + usize::from(asr_ready)
+        };
+        let device_label = match self.active_device {
+            DeviceKind::Gpu => "当前运行：Vulkan GPU · WASM 同构".into(),
+            DeviceKind::Hybrid => "当前运行：CPU+GPU 协同 · WASM 同构".into(),
+            DeviceKind::Cpu if self.gpu_available => "当前运行：CPU（Vulkan GPU 可用）".into(),
+            DeviceKind::Cpu => "当前运行：CPU 多线程 · WASM 同构".into(),
+        };
         ShellStatus {
             vision_ready,
             vision_streaming: self.vision.is_streaming(),
             tts_ready,
             asr_ready,
-            model_count: self.models.len()
-                + usize::from(vision_ready)
-                + usize::from(tts_ready)
-                + usize::from(asr_ready),
+            model_count,
             gpu_available: self.gpu_available,
+            device_label,
         }
     }
 
@@ -279,7 +301,11 @@ impl App {
             self.hearing.is_some(),
             !state.turns.is_empty(),
         ));
-        html.push_str(page::CONVERSATION_START);
+        if state.turns.is_empty() {
+            html.push_str(page::CONVERSATION_START_EMPTY);
+        } else {
+            html.push_str(page::CONVERSATION_START);
+        }
         if let Some(notice) = state.notice.take() {
             html.push_str(&page::notice(&notice));
         }
@@ -388,6 +414,14 @@ impl App {
                 resp.write(out)
             }
             ("POST", "/vision/inspect") => self.vision_inspect(request, out),
+            ("POST", "/vision/demo-step") => {
+                if let Err(err) = self.vision.step_demo() {
+                    let html = self.vision_error_page(&err);
+                    return Response::html_with_policy(200, html, None, VISION_CSP, "DENY")
+                        .write(out);
+                }
+                Response::redirect("/vision", None).write(out)
+            }
             ("POST", "/vision/demo-recheck") => {
                 if let Err(err) = self.vision.run_recheck_demo() {
                     let html = self.vision_error_page(&err);
@@ -433,6 +467,7 @@ impl App {
                 | "/reset"
                 | "/model"
                 | "/vision/inspect"
+                | "/vision/demo-step"
                 | "/vision/demo-recheck"
                 | "/vision/stream/start"
                 | "/vision/stream/stop"
@@ -622,7 +657,7 @@ impl App {
     fn models_page(
         &self,
         cookie: Option<&str>,
-        verified: Option<&Result<(String, String), String>>,
+        verify_error: Option<&str>,
         out: &mut dyn Write,
     ) -> io::Result<()> {
         let (path, desc) = cookie
@@ -636,7 +671,14 @@ impl App {
             })
             .and_then(|client| client.lock().model.clone())
             .unwrap_or_else(|| (self.default_model.clone(), self.description.clone()));
-        let html = models_view::render_page(&path, &desc, verified, &self.shell_status());
+        let html = models_view::render_page(
+            &path,
+            &desc,
+            self.active_device,
+            &self.verifier,
+            verify_error,
+            &self.shell_status(),
+        );
         Response::html(200, html, None).write(out)
     }
 
@@ -649,8 +691,10 @@ impl App {
         let Ok(Some(path)) = form_value(&request.body, "path") else {
             return Response::text(400, "invalid form").write(out);
         };
-        let result = models_view::verify_model_sha256(&path);
-        self.models_page(cookie, Some(&result), out)
+        match self.verifier.request(&path) {
+            Ok(_) => Response::redirect("/models", None).write(out),
+            Err(err) => self.models_page(cookie, Some(&err), out),
+        }
     }
 
     /// `GET /export`：把当前会话导出为 Markdown 附件。
@@ -1444,8 +1488,11 @@ pub fn serve(options: Options) -> Result<(), String> {
     )?;
     app.search = options.chat.search;
     app.tools = options.chat.tools || has_knowledge;
+    app.active_device = device_options.kind;
     if !options.mock {
         app.gpu_available = nncoss_nn::Device::gpu().is_ok();
+        app.discovered_models =
+            models_view::scan_all_models(Path::new(nncoss_nn::MODEL_ROOT)).len();
         let vision_path = nncoss_vision::find_model(Path::new(nncoss_nn::MODEL_ROOT));
         if let Some(ref path) = vision_path {
             eprintln!(

@@ -1,7 +1,7 @@
-//! 语音工作台（`/audio`）：把独立 TTS 文本合成与 ASR 语音识别统一到同一工作台界面。
+//! 语音工作台（`/audio`）：独立 Qwen3-TTS 语音合成与 Qwen3-ASR 语音转写。
 //!
-//! 复用了与对话共享的 [`crate::Speech`] 与 [`crate::Hearing`] 实例（同一设备与缓存，
-//! 绝不重复加载第二份模型）。
+//! 复用了与对话共享的 [`crate::Speech`] 与 [`crate::Hearing`] 懒加载实例；
+//! 当本机尚未安装对应语音模型时，展示清晰的安装引导卡，而不展示灰掉失效的空壳表单。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -193,7 +193,7 @@ impl AudioStudio {
                         .unwrap_or_else(|| s.path().display().to_string())
                 )
             ),
-            None => "<span class=\"pill pill-warn\">TTS 未安装</span>".into(),
+            None => "<span class=\"pill\">TTS 未安装</span>".into(),
         };
         let asr_pill = match hearing {
             Some(h) => format!(
@@ -205,7 +205,7 @@ impl AudioStudio {
                         .unwrap_or_else(|| h.path().display().to_string())
                 )
             ),
-            None => "<span class=\"pill pill-warn\">ASR 未安装</span>".into(),
+            None => "<span class=\"pill\">ASR 未安装</span>".into(),
         };
 
         let mut html = shell::start(
@@ -222,143 +222,151 @@ impl AudioStudio {
                  {tts_pill}{asr_pill}\
                </div>\
                <div class=\"bar-actions\">\
-                 <a class=\"action-link btn-sm btn-ghost\" href=\"/models\">查看语音模型</a>\
+                 <a class=\"action-link btn-sm btn-ghost\" href=\"/models\">查看本地模型</a>\
                </div>\
              </header>\n\
              <main class=\"workspace\">\n\
              <div class=\"grid-2\">\n"
         ));
 
-        // 左侧：TTS 文本转语音卡片
-        let current_speaker = last_clip
-            .as_ref()
-            .map(|c| c.speaker.as_str())
-            .unwrap_or(DEFAULT_SPEAKER);
-        let current_lang = last_clip
-            .as_ref()
-            .map(|c| c.language.as_str())
-            .unwrap_or("auto");
-        let default_text = last_clip
-            .as_ref()
-            .map(|c| c.text.as_str())
-            .unwrap_or("欢迎使用吻灵枢统一多模态工作台，这是一段本地合成的中文语音测试。");
-
-        let speaker_options: String = SPEAKERS
-            .iter()
-            .map(|(val, label)| {
-                let sel = if *val == current_speaker {
-                    " selected"
-                } else {
-                    ""
-                };
-                format!("<option value=\"{val}\"{sel}>{label}</option>")
-            })
-            .collect();
-        let lang_options: String = LANGUAGES
-            .iter()
-            .map(|(val, label)| {
-                let sel = if *val == current_lang {
-                    " selected"
-                } else {
-                    ""
-                };
-                format!("<option value=\"{val}\"{sel}>{label}</option>")
-            })
-            .collect();
-
-        let tts_disabled = if speech.is_some() { "" } else { " disabled" };
+        // 左侧：TTS 卡片（有模型显示交互表单；无模型显示清晰的安装引导，不渲染灰掉的死表单）
         html.push_str("<section class=\"card\">\n");
         html.push_str("<div class=\"card-head\"><h2 class=\"card-title\">文本转语音（Qwen3-TTS）</h2><span class=\"pill\">24 kHz WAV</span></div>\n");
-        html.push_str("<p class=\"card-sub\">纯 Rust 多码本声码器合成，与对话朗读共享同一懒加载模型与缓存。</p>\n");
-        if let Some(err) = tts_err {
+        if speech.is_some() {
+            let current_speaker = last_clip
+                .as_ref()
+                .map(|c| c.speaker.as_str())
+                .unwrap_or(DEFAULT_SPEAKER);
+            let current_lang = last_clip
+                .as_ref()
+                .map(|c| c.language.as_str())
+                .unwrap_or("auto");
+            let default_text = last_clip
+                .as_ref()
+                .map(|c| c.text.as_str())
+                .unwrap_or("欢迎使用吻灵枢统一多模态工作台，这是一段本地合成的中文语音测试。");
+
+            let speaker_options: String = SPEAKERS
+                .iter()
+                .map(|(val, label)| {
+                    let sel = if *val == current_speaker {
+                        " selected"
+                    } else {
+                        ""
+                    };
+                    format!("<option value=\"{val}\"{sel}>{label}</option>")
+                })
+                .collect();
+            let lang_options: String = LANGUAGES
+                .iter()
+                .map(|(val, label)| {
+                    let sel = if *val == current_lang {
+                        " selected"
+                    } else {
+                        ""
+                    };
+                    format!("<option value=\"{val}\"{sel}>{label}</option>")
+                })
+                .collect();
+
+            html.push_str("<p class=\"card-sub\">纯 Rust 多码本声码器合成，与对话朗读共享同一懒加载模型与缓存。</p>\n");
+            if let Some(err) = tts_err {
+                html.push_str(&format!(
+                    "<div class=\"banner banner-error\">{}</div>\n",
+                    escape_html(&err)
+                ));
+            }
             html.push_str(&format!(
-                "<div class=\"banner banner-error\">{}</div>\n",
-                escape_html(&err)
+                "<form class=\"field-grid\" method=\"post\" action=\"/audio/tts\">\n\
+                   <label class=\"field-label\">朗读文本\n\
+                     <textarea name=\"text\" rows=\"4\" maxlength=\"2000\" placeholder=\"输入要合成的文字…\">{}</textarea>\n\
+                   </label>\n\
+                   <div class=\"field-row\">\n\
+                     <label class=\"field-label\">说话人<select name=\"speaker\">{speaker_options}</select></label>\n\
+                     <label class=\"field-label\">语言<select name=\"language\">{lang_options}</select></label>\n\
+                   </div>\n\
+                   <div class=\"field-row\"><button class=\"btn-primary\" type=\"submit\">合成语音</button></div>\n\
+                 </form>\n",
+                escape_html(default_text),
             ));
-        }
-        if speech.is_none() {
+            if let Some(clip) = last_clip {
+                let stats = if clip.duration_secs > 0.0 {
+                    format!(
+                        "音频 {:.2} s · RTF {:.2}x · {} / {}",
+                        clip.duration_secs,
+                        clip.rtf,
+                        escape_html(&clip.speaker),
+                        escape_html(&clip.language)
+                    )
+                } else {
+                    format!(
+                        "命中缓存 · {} / {}",
+                        escape_html(&clip.speaker),
+                        escape_html(&clip.language)
+                    )
+                };
+                html.push_str(&format!(
+                    "<div class=\"card card-inset\">\
+                       <div class=\"card-head\"><span class=\"card-title\">合成结果</span><span class=\"muted\">{stats}</span></div>\
+                       <audio class=\"audio-player\" controls autoplay src=\"/audio/tts/clip?id={id}\"></audio>\
+                       <div class=\"field-row\">\
+                         <a class=\"action-link btn-sm\" href=\"/audio/tts/clip?id={id}\" download=\"nncoss-tts-{id}.wav\">下载 WAV</a>\
+                       </div>\
+                     </div>\n",
+                    id = clip.id
+                ));
+            }
+        } else {
             html.push_str(
-                "<div class=\"banner\">当前 <code>model/</code> 下未放置 Qwen3-TTS 模型包。请参考 <code>docs/models.md</code> 放置 <code>kind=tts</code> 的 <code>.nncoss</code> 或模型目录后重启 <code>nncoss web</code>。</div>\n",
+                "<p class=\"card-sub\">放入 Qwen3-TTS-12Hz 模型包后，这里将自动启用多说话人语音合成与试听下载，同时为「智能对话」的每条回复开启朗读播放器。</p>\n\
+                 <pre class=\"setup-cmd\"># 放入 model/ 后用统一打包命令生成 .nncoss（详见 docs/models.md）\n\
+nncoss pack model/Qwen3-TTS-12Hz-0.6B-CustomVoice\n\
+# 然后重启 nncoss web 即可自动启用</pre>\n",
             );
-        }
-        html.push_str(&format!(
-            "<form class=\"field-grid\" method=\"post\" action=\"/audio/tts\">\n\
-               <label class=\"field-label\">朗读文本\n\
-                 <textarea name=\"text\" rows=\"4\" maxlength=\"2000\" placeholder=\"输入要合成的文字…\"{tts_disabled}>{}</textarea>\n\
-               </label>\n\
-               <div class=\"field-row\">\n\
-                 <label class=\"field-label\">说话人<select name=\"speaker\"{tts_disabled}>{speaker_options}</select></label>\n\
-                 <label class=\"field-label\">语言<select name=\"language\"{tts_disabled}>{lang_options}</select></label>\n\
-               </div>\n\
-               <div class=\"field-row\"><button class=\"btn-primary\" type=\"submit\"{tts_disabled}>合成语音</button></div>\n\
-             </form>\n",
-            escape_html(default_text),
-        ));
-        if let Some(clip) = last_clip {
-            let stats = if clip.duration_secs > 0.0 {
-                format!(
-                    "音频 {:.2} s · RTF {:.2}x · {} / {}",
-                    clip.duration_secs,
-                    clip.rtf,
-                    escape_html(&clip.speaker),
-                    escape_html(&clip.language)
-                )
-            } else {
-                format!(
-                    "命中缓存 · {} / {}",
-                    escape_html(&clip.speaker),
-                    escape_html(&clip.language)
-                )
-            };
-            html.push_str(&format!(
-                "<div class=\"card card-inset\">\
-                   <div class=\"card-head\"><span class=\"card-title\">合成结果</span><span class=\"muted\">{stats}</span></div>\
-                   <audio class=\"audio-player\" controls autoplay src=\"/audio/tts/clip?id={id}\"></audio>\
-                   <div class=\"field-row\">\
-                     <a class=\"action-link btn-sm\" href=\"/audio/tts/clip?id={id}\" download=\"nncoss-tts-{id}.wav\">下载 WAV</a>\
-                   </div>\
-                 </div>\n",
-                id = clip.id
-            ));
         }
         html.push_str("</section>\n");
 
-        // 右侧：ASR 语音识别卡片
-        let asr_disabled = if hearing.is_some() { "" } else { " disabled" };
+        // 右侧：ASR 卡片
         html.push_str("<section class=\"card\">\n");
         html.push_str("<div class=\"card-head\"><h2 class=\"card-title\">语音转文字（Qwen3-ASR）</h2><span class=\"pill\">16 kHz Mono</span></div>\n");
-        html.push_str("<p class=\"card-sub\">上传 WAV / M4A / MP3 / OGG 录音文件，识别结果可一键转入「智能对话」继续提问。</p>\n");
-        if let Some(err) = asr_err {
-            html.push_str(&format!(
-                "<div class=\"banner banner-error\">{}</div>\n",
-                escape_html(&err)
-            ));
-        }
-        if hearing.is_none() {
+        if hearing.is_some() {
+            html.push_str("<p class=\"card-sub\">上传 WAV / M4A / MP3 / OGG 录音，转写文本可一键发往「智能对话」继续提问。</p>\n");
+            if let Some(err) = asr_err {
+                html.push_str(&format!(
+                    "<div class=\"banner banner-error\">{}</div>\n",
+                    escape_html(&err)
+                ));
+            }
             html.push_str(
-                "<div class=\"banner\">当前 <code>model/</code> 下未放置 Qwen3-ASR 模型包。请参考 <code>docs/models.md</code> 放置 <code>kind=asr</code> 的 <code>.nncoss</code> 或模型目录后重启 <code>nncoss web</code>。</div>\n",
+                "<form class=\"field-grid\" method=\"post\" action=\"/audio/asr\" enctype=\"multipart/form-data\">\n\
+                   <div class=\"file-drop\">\n\
+                     <input type=\"file\" name=\"audio\" accept=\"audio/*\" required>\n\
+                     <button class=\"btn-primary\" type=\"submit\">上传并识别</button>\n\
+                   </div>\n\
+                 </form>\n",
             );
-        }
-        html.push_str(&format!(
-            "<form class=\"field-grid\" method=\"post\" action=\"/audio/asr\" enctype=\"multipart/form-data\">\n\
-               <div class=\"file-drop\"><input type=\"file\" name=\"audio\" accept=\"audio/*\" required{asr_disabled}></div>\n\
-               <div class=\"field-row\"><button class=\"btn-primary\" type=\"submit\"{asr_disabled}>上传并识别</button></div>\n\
-             </form>\n"
-        ));
-        if let Some((text, notice)) = last_asr {
-            html.push_str(&format!(
-                "<div class=\"card card-inset\">\
-                   <div class=\"card-head\"><span class=\"card-title\">识别结果</span><span class=\"muted\">{}</span></div>\
-                   <div class=\"transcript-box\">{}</div>\
-                   <form method=\"post\" action=\"/chat\">\
-                     <input type=\"hidden\" name=\"prompt\" value=\"{}\">\
-                     <button class=\"btn-sm btn-primary\" type=\"submit\">发往智能对话 →</button>\
-                   </form>\
-                 </div>\n",
-                escape_html(&notice),
-                escape_html(&text),
-                escape_html(&text),
-            ));
+            if let Some((text, notice)) = last_asr {
+                html.push_str(&format!(
+                    "<div class=\"card card-inset\">\
+                       <div class=\"card-head\"><span class=\"card-title\">识别结果</span><span class=\"muted\">{}</span></div>\
+                       <div class=\"transcript-box\">{}</div>\
+                       <form method=\"post\" action=\"/chat\">\
+                         <input type=\"hidden\" name=\"prompt\" value=\"{}\">\
+                         <button class=\"btn-sm btn-primary\" type=\"submit\">发往智能对话 →</button>\
+                       </form>\
+                     </div>\n",
+                    escape_html(&notice),
+                    escape_html(&text),
+                    escape_html(&text),
+                ));
+            }
+        } else {
+            html.push_str(
+                "<p class=\"card-sub\">放入 Qwen3-ASR-0.6B 模型包后，这里将自动启用音频文件转写与一键对话，同时在「智能对话」输入栏开启语音输入。</p>\n\
+                 <pre class=\"setup-cmd\"># 放入 model/ 后用统一打包命令生成 .nncoss（详见 docs/models.md）\n\
+nncoss pack model/Qwen3-ASR-0.6B\n\
+# 然后重启 nncoss web 即可自动启用</pre>\n",
+            );
         }
         html.push_str("</section>\n");
 

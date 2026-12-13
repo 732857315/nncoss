@@ -1,20 +1,22 @@
-//! `nncoss vision`：板栗／通用实时视觉质检与持久锁定命令行工具。
+//! `nncoss vision`：纯 Rust 实时视觉质检、持久锁定、本地训练与端到端验收命令行工具（零 Python）。
 //!
-//! 支持两种运行模式：
-//! 1. **图像／序列模式**（`--image a.jpg b.jpg ...`）：逐张检测、锁定并跨图 Re-ID 复检，
-//!    可选保存／加载持久档案（`--archive state.json`）与输出标注图片（`--save-vis out/`）；
-//! 2. **实时视频／摄像头流模式**（`--stream-rgb WxH` 或 `--stream-mjpeg`）：从标准输入实时读取
-//!    连续帧（可配合 `tools/vision_camera.py` 读取本机摄像头或视频文件），每帧输出 JSONL，
-//!    并可选启动零 JS 纯 Rust HTTP MJPEG 实时监控服务（`--serve 127.0.0.1:8766`，浏览器或 VLC
-//!    直接打开 `http://127.0.0.1:8766/stream.mjpg` 即可实时观看带框／锁存／体积重量的画面）。
+//! 子命令与模式：
+//! 1. **实时质检与追踪**（默认）：支持 `--image`、`--dir`（按帧率播放图片目录）、
+//!    `--mjpeg-url`（纯 Rust 读取任意 IP 摄像头／手机 MJPEG 流）、`--camera` / `--video`
+//!    （直接调用系统 ffmpeg 抓取本机摄像头或视频文件）、`--stream-rgb` / `--stream-mjpeg`，
+//!    可选启动纯 Rust 零 JS 实时 HTTP MJPEG 监控（`--serve 127.0.0.1:8766`）；
+//! 2. **`nncoss vision train`**：100% 纯 Rust 训练或微调多任务视觉模型并直接写出原生 `.nncoss`；
+//! 3. **`nncoss vision verify`**：100% 纯 Rust 闭环验收（6 帧追踪、由好变坏永久锁存、翻回好面
+//!    不回退、跨图 Re-ID、空间体积／理论重量与可选 Vulkan GPU 0-ULP 逐位对拍）。
 
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use nncoss_nn::{Device, DeviceKind, DeviceOptions, GpuPrecision, GpuPreference};
 
@@ -24,37 +26,88 @@ use crate::model::VisionModel;
 use crate::tracker::{
     FrameInspection, InspectionArchive, InspectionTracker, MatchSource, QualityVerdict,
 };
+use crate::train::{TrainOptions, build_verify_frames, train_vision};
 
 const USAGE: &str = "\
-用法: nncoss vision --model <模型包或目录> [选项]
+用法:
+  nncoss vision [选项]                         实时质检、持久锁定、跨图 Re-ID 与体积重量估算
+  nncoss vision train [训练选项]               纯 Rust 训练／微调并直接写出原生 .nncoss 模型包
+  nncoss vision verify --model <路径> [--gpu]  纯 Rust 端到端闭环验收（追踪/不可逆锁存/Re-ID/GPU）
 
-实时视觉质检、多目标持久锁定、跨图 Re-ID 复检与不可逆坏果锁存。
-
-输入模式（二选一）:
+质检输入模式（任选其一）:
   --image <路径>...             检测一张或多张图像（支持 PNG/JPEG/BMP/PNM）
-  --stream-rgb <W>x<H>          从 stdin 连续读取原始 RGB24 帧（实时摄像头／视频流）
-  --stream-mjpeg                从 stdin 连续读取长度前缀 JPEG 帧（u32 小端字节数 + JPEG）
+  --dir <目录>                  按文件名顺序流式播放图片目录（可配 --fps 与 --loop）
+  --mjpeg-url <http://...>      纯 Rust 直连 HTTP MJPEG 摄像头流（如手机 IP 摄像头 / ESP32-CAM）
+  --camera <设备>               通过系统 ffmpeg 抓取本机摄像头（macOS 如 0，Linux 如 /dev/video0）
+  --video <文件>                通过系统 ffmpeg 解码本地视频文件（mp4/mov/mkv 等）
+  --stream-rgb <W>x<H>          从 stdin 连续读取原始 RGB24 帧
+  --stream-mjpeg                从 stdin 连续读取长度前缀 JPEG 帧（u32 小端长度 + JPEG）
 
-选项:
+质检选项:
   --model <路径>                视觉模型包（.nncoss）或目录（默认查找 model/ 下 vision 包）
-  --device <cpu|gpu>            运行设备（默认 cpu）
-  --gpu                         等价于 --device gpu
+  --device <cpu|gpu>            运行设备（默认 cpu）；--gpu 为快捷方式
   --score <阈值>                覆盖检测置信度阈值（如 0.45）
+  --size <W>x<H>                --camera / --video 抓取分辨率（默认 640x480）
+  --fps <帧率>                  --dir / --camera 的目标帧率（默认 20）
+  --loop                        --dir 模式下循环播放
   --mm-per-px <值>              标定每像素对应的毫米数（启用真实尺寸、空间体积与理论重量）
   --ref-mm <毫米> --ref-px <像素> 通过画面已知参照物标定真实尺度
   --archive <文件>              读取并更新持久板栗档案 JSON（跨图片／跨会话记住 ID 与坏果锁存）
   --reid-each-image             每张图片之间归档活跃轨迹，强制测试跨图 Re-ID（是不是之前的板栗）
-  --save-vis <目录>             把带标注框、拟合椭圆、ID 与好坏锁存状态的 PNG 保存到目录
-  --serve <host:port>           流模式下启动纯 Rust 实时 MJPEG 监控（/stream.mjpg 与 /status.json）
+  --save-vis <目录>             保存带标注框、拟合椭圆、ID 与好坏锁存状态的 PNG
+  --serve <host:port>           启动纯 Rust 零 JS 实时 MJPEG 监控（/stream.mjpg 与 /status.json）
   --json                        以 JSON / JSONL 输出每帧完整结构化结果
   -h, --help                    显示帮助";
 
+const TRAIN_USAGE: &str = "\
+用法: nncoss vision train [选项]
+
+100% 纯 Rust 训练或微调多任务视觉质检模型，训练结束自动折叠 Conv+BN 并直接写出原生 .nncoss。
+
+选项:
+  --out <文件>                  输出 .nncoss 路径（默认 model/chestnut-vision/chestnut-vision-v1.nncoss）
+  --input-size <像素>           输入正方形边长，需为 16 的倍数（默认 256）
+  --steps <步数>                训练步数（默认 240）
+  --batch <大小>                每步批大小（偶数，成对视角对比，默认 8）
+  --lr <学习率>                 初始学习率（默认 0.003，余弦退火）
+  --seed <种子>                 随机种子（默认 42）
+  --dataset <目录>              用户实拍分类目录（支持 good/<细类>/*.jpg 与 bad/<缺陷>/*.jpg）
+  --crops <目录>                实拍板栗壳面裁剪目录（用于融合真实壳面纹理）
+  --resume <模型.nncoss>        从已有 .nncoss 模型包加载权重继续微调
+  -h, --help                    显示帮助";
+
+const VERIFY_USAGE: &str = "\
+用法: nncoss vision verify [--model <路径>] [--gpu] [--save-vis <目录>]
+
+纯 Rust 执行板栗质检全链路验收：6 帧连续锁定、好果翻面变坏永久锁存、翻回好面不回退、
+跨独立图片 Re-ID 复检继承坏果锁存、三维空间体积与理论重量估算，以及可选 Vulkan GPU 0-ULP 对拍。";
+
 #[derive(Debug)]
-struct Args {
+enum InputMode {
+    Images(Vec<PathBuf>),
+    Dir {
+        path: PathBuf,
+        fps: f32,
+        loop_forever: bool,
+    },
+    MjpegUrl(String),
+    Camera {
+        device: String,
+        size: (usize, usize),
+        fps: f32,
+    },
+    Video {
+        path: PathBuf,
+        size: (usize, usize),
+    },
+    StreamRgb(usize, usize),
+    StreamMjpeg,
+}
+
+#[derive(Debug)]
+struct InspectArgs {
     model: Option<PathBuf>,
-    images: Vec<PathBuf>,
-    stream_rgb: Option<(usize, usize)>,
-    stream_mjpeg: bool,
+    input: InputMode,
     device: DeviceOptions,
     score: Option<f32>,
     calibration: ScaleCalibration,
@@ -78,11 +131,18 @@ fn parse_dims(s: &str) -> Result<(usize, usize), String> {
     Ok((w, h))
 }
 
-fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
+fn parse_inspect(arguments: Vec<String>) -> Result<Option<InspectArgs>, String> {
     let mut model = None;
     let mut images = Vec::new();
+    let mut dir_path = None;
+    let mut mjpeg_url = None;
+    let mut camera = None;
+    let mut video = None;
     let mut stream_rgb = None;
     let mut stream_mjpeg = false;
+    let mut size = (640usize, 480usize);
+    let mut fps = 20.0f32;
+    let mut loop_forever = false;
     let mut device = DeviceOptions::default();
     let mut score = None;
     let mut mm_per_px = None;
@@ -106,8 +166,19 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
                     images.push(PathBuf::from(iter.next().unwrap()));
                 }
             }
+            "--dir" => dir_path = Some(PathBuf::from(next_val("--dir")?)),
+            "--mjpeg-url" => mjpeg_url = Some(next_val("--mjpeg-url")?),
+            "--camera" => camera = Some(next_val("--camera")?),
+            "--video" => video = Some(PathBuf::from(next_val("--video")?)),
             "--stream-rgb" => stream_rgb = Some(parse_dims(&next_val("--stream-rgb")?)?),
             "--stream-mjpeg" => stream_mjpeg = true,
+            "--size" => size = parse_dims(&next_val("--size")?)?,
+            "--fps" => {
+                fps = next_val("--fps")?
+                    .parse()
+                    .map_err(|_| "--fps 必须是正浮点数")?;
+            }
+            "--loop" => loop_forever = true,
             "--gpu" => device.kind = DeviceKind::Gpu,
             "--device" => {
                 let d = next_val("--device")?;
@@ -178,15 +249,38 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
         ScaleCalibration::PixelsOnly
     };
 
-    if images.is_empty() && stream_rgb.is_none() && !stream_mjpeg {
-        return Err("请给出 --image <图片>、--stream-rgb <宽>x<高> 或 --stream-mjpeg".into());
-    }
+    let input = if !images.is_empty() {
+        InputMode::Images(images)
+    } else if let Some(path) = dir_path {
+        InputMode::Dir {
+            path,
+            fps: fps.max(0.2),
+            loop_forever,
+        }
+    } else if let Some(url) = mjpeg_url {
+        InputMode::MjpegUrl(url)
+    } else if let Some(dev) = camera {
+        InputMode::Camera {
+            device: dev,
+            size,
+            fps: fps.max(1.0),
+        }
+    } else if let Some(path) = video {
+        InputMode::Video { path, size }
+    } else if let Some((w, h)) = stream_rgb {
+        InputMode::StreamRgb(w, h)
+    } else if stream_mjpeg {
+        InputMode::StreamMjpeg
+    } else {
+        return Err(
+            "请给出输入源：--image、--dir、--mjpeg-url、--camera、--video、--stream-rgb 或 --stream-mjpeg"
+                .into(),
+        );
+    };
 
-    Ok(Some(Args {
+    Ok(Some(InspectArgs {
         model,
-        images,
-        stream_rgb,
-        stream_mjpeg,
+        input,
         device,
         score,
         calibration,
@@ -196,6 +290,433 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
         serve,
         json,
     }))
+}
+
+fn run_train_cli(arguments: Vec<String>) -> Result<(), String> {
+    let mut opts = TrainOptions::default();
+    let mut iter = arguments.into_iter();
+    while let Some(arg) = iter.next() {
+        let mut val = |flag: &str| iter.next().ok_or_else(|| format!("{flag} 缺少参数值"));
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{TRAIN_USAGE}");
+                return Ok(());
+            }
+            "--out" => opts.output = PathBuf::from(val("--out")?),
+            "--input-size" => {
+                opts.input_size = val("--input-size")?
+                    .parse()
+                    .map_err(|_| "--input-size 必须是整数")?;
+            }
+            "--steps" => {
+                opts.steps = val("--steps")?
+                    .parse()
+                    .map_err(|_| "--steps 必须是正整数")?;
+            }
+            "--batch" => {
+                opts.batch_size = val("--batch")?
+                    .parse()
+                    .map_err(|_| "--batch 必须是正整数")?;
+            }
+            "--lr" => {
+                opts.lr = val("--lr")?.parse().map_err(|_| "--lr 必须是浮点数")?;
+            }
+            "--seed" => {
+                opts.seed = val("--seed")?.parse().map_err(|_| "--seed 必须是整数")?;
+            }
+            "--dataset" => opts.dataset_dir = Some(PathBuf::from(val("--dataset")?)),
+            "--crops" => opts.crops_dir = Some(PathBuf::from(val("--crops")?)),
+            "--resume" => opts.resume = Some(PathBuf::from(val("--resume")?)),
+            other => return Err(format!("vision train 未知选项：{other}")),
+        }
+    }
+    let report = train_vision(&opts)?;
+    println!(
+        "纯 Rust 训练完成（{:.1} s）：{}（{} 字节）| 好/坏 {:.1}% | 好果细类 {:.1}% | 坏果细类 F1 {:.1}% | Re-ID {:.3} vs {:.3}",
+        report.elapsed_secs,
+        report.packed.path.display(),
+        report.packed.bytes,
+        report.good_bad_acc * 100.0,
+        report.good_subtype_acc * 100.0,
+        report.bad_defect_f1 * 100.0,
+        report.reid_pos_sim,
+        report.reid_neg_sim,
+    );
+    Ok(())
+}
+
+fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
+    let mut model_path = None;
+    let mut check_gpu = false;
+    let mut save_vis: Option<PathBuf> = None;
+    let mut iter = arguments.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{VERIFY_USAGE}");
+                return Ok(());
+            }
+            "--model" => {
+                model_path = Some(PathBuf::from(iter.next().ok_or("--model 缺少路径")?));
+            }
+            "--gpu" => check_gpu = true,
+            "--save-vis" => {
+                save_vis = Some(PathBuf::from(iter.next().ok_or("--save-vis 缺少目录")?));
+            }
+            other => return Err(format!("vision verify 未知选项：{other}")),
+        }
+    }
+    let model_path = match model_path {
+        Some(p) => p,
+        None => crate::find_model(Path::new("model"))
+            .ok_or("未指定 --model，且 model/ 下未找到视觉模型包（kind=vision）")?,
+    };
+    let cpu_model = VisionModel::from_path(&model_path)?;
+    let cfg = cpu_model.config().clone();
+    let (seq, recheck_img) = build_verify_frames();
+    let cal = ScaleCalibration::MmPerPixel { mm_per_px: 0.5 };
+    let mut tracker = InspectionTracker::new(cfg.latch.clone(), cfg.physical.clone(), cal.clone());
+
+    if let Some(dir) = &save_vis {
+        fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+
+    let mut frames = Vec::with_capacity(seq.len());
+    for (i, img) in seq.iter().enumerate() {
+        let det = cpu_model.detect(img, None)?;
+        let fr = tracker.step(&det.observations, det.inference_ms);
+        if let Some(dir) = &save_vis {
+            let png = img.render_overlay(&fr).encode_png()?;
+            fs::write(dir.join(format!("verify_f{}.png", i + 1)), png)
+                .map_err(|e| format!("写出标注图失败：{e}"))?;
+        }
+        frames.push(fr);
+    }
+
+    let avg_ms = frames.iter().map(|f| f.inference_ms).sum::<f64>() / frames.len() as f64;
+    let f3 = &frames[2];
+    let f5 = &frames[4];
+    let f6 = &frames[5];
+    if f3.objects.len() < 2 {
+        return Err(format!("第 3 帧检测数量不足：实际 {} 颗", f3.objects.len()));
+    }
+    let a_f3 = f3
+        .objects
+        .iter()
+        .max_by(|x, y| {
+            x.physical
+                .equivalent_diameter_px
+                .total_cmp(&y.physical.equivalent_diameter_px)
+        })
+        .unwrap();
+    let b_f3 = f3
+        .objects
+        .iter()
+        .min_by(|x, y| {
+            x.physical
+                .equivalent_diameter_px
+                .total_cmp(&y.physical.equivalent_diameter_px)
+        })
+        .unwrap();
+    let a_f5 = f5
+        .objects
+        .iter()
+        .find(|o| o.id == a_f3.id)
+        .ok_or("第 5 帧丢失大果 A 追踪 ID")?;
+    let a_f6 = f6
+        .objects
+        .iter()
+        .find(|o| o.id == a_f3.id)
+        .ok_or("第 6 帧丢失大果 A 追踪 ID")?;
+    let b_f6 = f6
+        .objects
+        .iter()
+        .find(|o| o.id == b_f3.id)
+        .ok_or("第 6 帧丢失小果 B 追踪 ID")?;
+
+    if !a_f3.quality.is_good() {
+        return Err(format!("大果 A 第 3 帧应为好果，实际：{:?}", a_f3.quality));
+    }
+    if !b_f3.quality.is_good() || !b_f6.quality.is_good() {
+        return Err(format!("健康小果 B 不应误报为坏果：{:?}", b_f6.quality));
+    }
+    let detected_defects: Vec<String> = match &a_f5.quality {
+        QualityVerdict::Bad {
+            degraded_from_good: true,
+            defects,
+            ..
+        } => defects.keys().cloned().collect(),
+        other => {
+            return Err(format!(
+                "大果 A 露出虫眼/霉变后应触发由好变坏永久锁存，实际：{other:?}"
+            ));
+        }
+    };
+    if detected_defects.is_empty() {
+        return Err("大果 A 触发坏果锁存后应至少识别出一种具体缺陷类型".into());
+    }
+    if !a_f6.quality.is_bad_locked() {
+        return Err(format!(
+            "大果 A 翻回完好面后不应回退为好果：{:?}",
+            a_f6.quality
+        ));
+    }
+    let vol = a_f6.physical.volume_cm3.unwrap_or(0.0);
+    let wt = a_f6.physical.theoretical_weight_g.unwrap_or(0.0);
+    if vol <= 0.0 || wt <= 0.0 {
+        return Err("物理体积或理论重量计算无效".into());
+    }
+
+    // 跨会话档案持久化 + 跨独立图片 Re-ID 复检
+    let archive_json = serde_json::to_string(&tracker.export_archive())
+        .map_err(|e| format!("序列化档案失败：{e}"))?;
+    let restored: InspectionArchive =
+        serde_json::from_str(&archive_json).map_err(|e| format!("反序列化档案失败：{e}"))?;
+    let mut tracker2 = InspectionTracker::new(cfg.latch, cfg.physical, cal);
+    tracker2.import_archive(restored);
+    let det_re = cpu_model.detect(&recheck_img, None)?;
+    let fr_re = tracker2.step(&det_re.observations, det_re.inference_ms);
+    if let Some(dir) = &save_vis {
+        let png = recheck_img.render_overlay(&fr_re).encode_png()?;
+        fs::write(dir.join("verify_recheck.png"), png)
+            .map_err(|e| format!("写出复检标注图失败：{e}"))?;
+    }
+    let matched_a = fr_re
+        .objects
+        .iter()
+        .find(|o| o.id == a_f3.id)
+        .ok_or("跨图复检未能识别出先前的大果 A")?;
+    if !matched_a.is_previous_instance
+        || !matches!(matched_a.match_source, MatchSource::ReIdentified { .. })
+        || !matched_a.quality.is_bad_locked()
+    {
+        return Err(format!(
+            "跨图复检未正确继承历史身份或坏果锁存：{matched_a:?}"
+        ));
+    }
+
+    println!(
+        "[verify] 6 帧平均 {:.2} ms ({:.1} FPS) | 大果 #{} F3=好 -> F5=由好变坏锁存(缺陷={:?}) -> F6=仍锁存 | 小果 #{} 全程好果",
+        avg_ms,
+        1000.0 / avg_ms.max(0.01),
+        a_f3.id,
+        detected_defects,
+        b_f3.id
+    );
+    println!(
+        "[verify] 物理测量 #{}：{:.1}×{:.1}×{:.1} mm | 体积 {:.2} cm³ | 理论重 {:.2} g ({})",
+        a_f6.id,
+        a_f6.physical.length_mm.unwrap_or(0.0),
+        a_f6.physical.width_mm.unwrap_or(0.0),
+        a_f6.physical.thickness_mm.unwrap_or(0.0),
+        vol,
+        wt,
+        a_f6.physical.size_grade.as_deref().unwrap_or("-")
+    );
+    println!(
+        "[verify] 跨图 Re-ID 通过：命中历史 #{}（{:?}），永久保留坏果锁存",
+        matched_a.id, matched_a.match_source
+    );
+
+    if check_gpu {
+        let gpu = Device::gpu()?;
+        let gpu_model = VisionModel::from_path(&model_path)?.on_device(gpu);
+        let lb = seq[0].letterbox(cpu_model.config().input_size);
+        let c_out = cpu_model.forward_pyramid(&lb.tensor)?;
+        let g_out = gpu_model.forward_pyramid(&lb.tensor)?;
+        if c_out.p3.into_vec()? != g_out.p3.into_vec()?
+            || c_out.pred_p3 != g_out.pred_p3
+            || c_out.pred_p4 != g_out.pred_p4
+        {
+            return Err("Vulkan GPU 与 CPU 金字塔输出存在逐位差异".into());
+        }
+        println!("[verify] Vulkan GPU === CPU（0-ULP 逐位完全一致）");
+    }
+
+    println!("ALL PURE-RUST VISION CHECKS PASSED!");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 纯 Rust 实时 HTTP MJPEG 客户端与服务端（零第三方 HTTP 依赖，零 JS）
+// ---------------------------------------------------------------------------
+
+/// 极简纯 Rust HTTP MJPEG 流客户端（直接解析 `multipart/x-mixed-replace` 中的 SOI `FFD8`..EOI `FFD9` 帧）。
+fn read_mjpeg_http_stream(
+    url: &str,
+    mut on_frame: impl FnMut(RgbImage) -> Result<(), String>,
+) -> Result<(), String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or("目前 --mjpeg-url 仅支持 http:// 明文局域网流")?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let connect_addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    };
+    let mut stream =
+        TcpStream::connect(&connect_addr).map_err(|e| format!("连接 {connect_addr} 失败：{e}"))?;
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: nncoss-vision\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("发送 MJPEG 请求失败：{e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut chunk = [0u8; 8192];
+    let mut buf: Vec<u8> = Vec::with_capacity(65536);
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| format!("读取 MJPEG 流失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        // 在缓冲中定位完整 JPEG 帧（0xFF 0xD8 ... 0xFF 0xD9）
+        while let Some(soi) = find_marker(&buf, [0xFF, 0xD8]) {
+            if let Some(rel_eoi) = find_marker(&buf[soi + 2..], [0xFF, 0xD9]) {
+                let end = soi + 2 + rel_eoi + 2;
+                let jpg = buf[soi..end].to_vec();
+                buf.drain(..end);
+                if let Ok(img) = RgbImage::decode(&jpg) {
+                    on_frame(img)?;
+                }
+            } else {
+                if soi > 0 {
+                    buf.drain(..soi);
+                }
+                break;
+            }
+        }
+        if buf.len() > 8 * 1024 * 1024 {
+            buf.clear();
+        }
+    }
+    Ok(())
+}
+
+fn find_marker(data: &[u8], marker: [u8; 2]) -> Option<usize> {
+    data.windows(2).position(|w| w == marker)
+}
+
+/// 纯 Rust 通过系统 `ffmpeg` 抓取本机摄像头或视频文件的 RGB24 帧流（无 Python 依赖）。
+fn read_ffmpeg_rgb_stream(
+    ffmpeg_args: &[String],
+    width: usize,
+    height: usize,
+    mut on_frame: impl FnMut(RgbImage) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut child = Command::new("ffmpeg")
+        .args(ffmpeg_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "启动系统 ffmpeg 失败：{e}（使用 --camera / --video 需安装 ffmpeg；或改用零外部依赖的 --mjpeg-url / --dir / --image）"
+            )
+        })?;
+    let stdout = child.stdout.take().ok_or("无法接管 ffmpeg 输出流")?;
+    let mut reader = BufReader::new(stdout);
+    let mut buf = vec![0u8; width * height * 3];
+    let mut res = Ok(());
+    loop {
+        match reader.read_exact(&mut buf) {
+            Ok(()) => {
+                let img = RgbImage::new(width, height, buf.clone())?;
+                if let Err(err) = on_frame(img) {
+                    res = Err(err);
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => {
+                res = Err(format!("读取 ffmpeg RGB24 帧失败：{e}"));
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    res
+}
+
+fn camera_ffmpeg_args(device: &str, (w, h): (usize, usize), fps: f32) -> Vec<String> {
+    let size = format!("{w}x{h}");
+    let fps_str = format!("{fps:.1}");
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            "-loglevel".into(),
+            "error".into(),
+            "-f".into(),
+            "avfoundation".into(),
+            "-framerate".into(),
+            fps_str,
+            "-video_size".into(),
+            size.clone(),
+            "-i".into(),
+            device.into(),
+            "-vf".into(),
+            format!("scale={w}:{h}"),
+            "-f".into(),
+            "rawvideo".into(),
+            "-pix_fmt".into(),
+            "rgb24".into(),
+            "-".into(),
+        ]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        vec![
+            "-loglevel".into(),
+            "error".into(),
+            "-f".into(),
+            "v4l2".into(),
+            "-framerate".into(),
+            fps_str,
+            "-video_size".into(),
+            size.clone(),
+            "-i".into(),
+            device.into(),
+            "-vf".into(),
+            format!("scale={w}:{h}"),
+            "-f".into(),
+            "rawvideo".into(),
+            "-pix_fmt".into(),
+            "rgb24".into(),
+            "-".into(),
+        ]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        vec![
+            "-loglevel".into(),
+            "error".into(),
+            "-f".into(),
+            "dshow".into(),
+            "-framerate".into(),
+            fps_str,
+            "-video_size".into(),
+            size,
+            "-i".into(),
+            format!("video={device}"),
+            "-vf".into(),
+            format!("scale={w}:{h}"),
+            "-f".into(),
+            "rawvideo".into(),
+            "-pix_fmt".into(),
+            "rgb24".into(),
+            "-".into(),
+        ]
+    }
 }
 
 /// 纯 Rust 零 JS 实时 MJPEG + `/status.json` 共享帧广播器。
@@ -270,7 +791,6 @@ fn handle_http_client(mut stream: TcpStream, hub: &LiveBroadcaster) {
         return;
     }
 
-    // 默认路径 `/` 与 `/stream.mjpg` 均直接输出标准 MJPEG 视频流（浏览器与 VLC 原生播放，零 JS）
     let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=nncossframe\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
     if stream.write_all(header.as_bytes()).is_err() {
         return;
@@ -415,7 +935,7 @@ fn save_archive(path: &Path, archive: &InspectionArchive) -> Result<(), String> 
     fs::write(path, text).map_err(|e| format!("写入档案失败：{e}"))
 }
 
-fn run(args: Args) -> Result<(), String> {
+fn run_inspect(args: InspectArgs) -> Result<(), String> {
     let model_path = match args.model {
         Some(p) => p,
         None => crate::find_model(Path::new("model"))
@@ -476,50 +996,125 @@ fn run(args: Args) -> Result<(), String> {
         Ok(())
     };
 
-    if !args.images.is_empty() {
-        for (idx, path) in args.images.iter().enumerate() {
-            if args.reid_each_image && idx > 0 {
-                tracker.archive_active_tracks();
-            }
-            let bytes =
-                fs::read(path).map_err(|e| format!("读取图像 {} 失败：{e}", path.display()))?;
-            let img = RgbImage::decode(&bytes)?;
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-            process_frame(&mut tracker, &path.display().to_string(), img, Some(stem))?;
-        }
-    } else if let Some((w, h)) = args.stream_rgb {
-        let frame_bytes = w * h * 3;
-        let mut reader = BufReader::new(io::stdin().lock());
-        let mut buf = vec![0u8; frame_bytes];
-        loop {
-            match reader.read_exact(&mut buf) {
-                Ok(()) => {
-                    let img = RgbImage::new(w, h, buf.clone())?;
-                    process_frame(&mut tracker, "stream-rgb", img, None)?;
+    match args.input {
+        InputMode::Images(paths) => {
+            for (idx, path) in paths.iter().enumerate() {
+                if args.reid_each_image && idx > 0 {
+                    tracker.archive_active_tracks();
                 }
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(format!("读取 RGB 流失败：{e}")),
+                let bytes =
+                    fs::read(path).map_err(|e| format!("读取图像 {} 失败：{e}", path.display()))?;
+                let img = RgbImage::decode(&bytes)?;
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+                process_frame(&mut tracker, &path.display().to_string(), img, Some(stem))?;
             }
         }
-    } else if args.stream_mjpeg {
-        let mut reader = BufReader::new(io::stdin().lock());
-        let mut len_buf = [0u8; 4];
-        loop {
-            match reader.read_exact(&mut len_buf) {
-                Ok(()) => {
-                    let len = u32::from_le_bytes(len_buf) as usize;
-                    if len == 0 || len > 32 * 1024 * 1024 {
-                        return Err(format!("无效 MJPEG 帧长度：{len}"));
+        InputMode::Dir {
+            path,
+            fps,
+            loop_forever,
+        } => {
+            let mut files: Vec<PathBuf> = fs::read_dir(&path)
+                .map_err(|e| format!("读取目录 {} 失败：{e}", path.display()))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && matches!(
+                            p.extension()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "png" | "jpg" | "jpeg" | "bmp" | "ppm"
+                        )
+                })
+                .collect();
+            files.sort();
+            if files.is_empty() {
+                return Err(format!("目录 {} 中未找到支持的图片文件", path.display()));
+            }
+            let interval = Duration::from_secs_f32(1.0 / fps);
+            loop {
+                for p in &files {
+                    let t0 = Instant::now();
+                    let bytes =
+                        fs::read(p).map_err(|e| format!("读取 {} 失败：{e}", p.display()))?;
+                    let img = RgbImage::decode(&bytes)?;
+                    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
+                    process_frame(&mut tracker, &p.display().to_string(), img, Some(stem))?;
+                    if let Some(left) = interval.checked_sub(t0.elapsed()) {
+                        thread::sleep(left);
                     }
-                    let mut jpg = vec![0u8; len];
-                    reader
-                        .read_exact(&mut jpg)
-                        .map_err(|e| format!("读取 MJPEG 帧体失败：{e}"))?;
-                    let img = RgbImage::decode(&jpg)?;
-                    process_frame(&mut tracker, "stream-mjpeg", img, None)?;
                 }
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(format!("读取 MJPEG 流头失败：{e}")),
+                if !loop_forever {
+                    break;
+                }
+            }
+        }
+        InputMode::MjpegUrl(url) => {
+            read_mjpeg_http_stream(&url, |img| {
+                process_frame(&mut tracker, "mjpeg-url", img, None)
+            })?;
+        }
+        InputMode::Camera { device, size, fps } => {
+            let ff_args = camera_ffmpeg_args(&device, size, fps);
+            read_ffmpeg_rgb_stream(&ff_args, size.0, size.1, |img| {
+                process_frame(&mut tracker, "camera", img, None)
+            })?;
+        }
+        InputMode::Video { path, size } => {
+            let ff_args = vec![
+                "-loglevel".into(),
+                "error".into(),
+                "-i".into(),
+                path.display().to_string(),
+                "-vf".into(),
+                format!("scale={}:{}", size.0, size.1),
+                "-f".into(),
+                "rawvideo".into(),
+                "-pix_fmt".into(),
+                "rgb24".into(),
+                "-".into(),
+            ];
+            read_ffmpeg_rgb_stream(&ff_args, size.0, size.1, |img| {
+                process_frame(&mut tracker, "video", img, None)
+            })?;
+        }
+        InputMode::StreamRgb(w, h) => {
+            let mut reader = BufReader::new(io::stdin().lock());
+            let mut buf = vec![0u8; w * h * 3];
+            loop {
+                match reader.read_exact(&mut buf) {
+                    Ok(()) => {
+                        let img = RgbImage::new(w, h, buf.clone())?;
+                        process_frame(&mut tracker, "stream-rgb", img, None)?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(format!("读取 RGB 流失败：{e}")),
+                }
+            }
+        }
+        InputMode::StreamMjpeg => {
+            let mut reader = BufReader::new(io::stdin().lock());
+            let mut len_buf = [0u8; 4];
+            loop {
+                match reader.read_exact(&mut len_buf) {
+                    Ok(()) => {
+                        let len = u32::from_le_bytes(len_buf) as usize;
+                        if len == 0 || len > 32 * 1024 * 1024 {
+                            return Err(format!("无效 MJPEG 帧长度：{len}"));
+                        }
+                        let mut jpg = vec![0u8; len];
+                        reader
+                            .read_exact(&mut jpg)
+                            .map_err(|e| format!("读取 MJPEG 帧体失败：{e}"))?;
+                        let img = RgbImage::decode(&jpg)?;
+                        process_frame(&mut tracker, "stream-mjpeg", img, None)?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(format!("读取 MJPEG 流头失败：{e}")),
+                }
             }
         }
     }
@@ -531,12 +1126,32 @@ fn run(args: Args) -> Result<(), String> {
 }
 
 pub fn main(arguments: Vec<String>) -> ExitCode {
-    match parse(arguments) {
+    if let Some(first) = arguments.first().map(String::as_str) {
+        if first == "train" {
+            return match run_train_cli(arguments.into_iter().skip(1).collect()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("nncoss vision train：{err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        if first == "verify" {
+            return match run_verify_cli(arguments.into_iter().skip(1).collect()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("nncoss vision verify：{err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+    }
+    match parse_inspect(arguments) {
         Ok(None) => {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Ok(Some(args)) => match run(args) {
+        Ok(Some(args)) => match run_inspect(args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("nncoss vision：{err}");

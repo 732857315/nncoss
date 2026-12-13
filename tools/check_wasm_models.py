@@ -37,6 +37,7 @@ DEFAULT_REQUESTS = {
     "llm": {"prompt": "The capital of France is", "max_tokens": 24},
     "tts": {"text": "吻灵枢是跨平台的神经网络框架。", "greedy": True, "codes": True, "format": "f32"},
     "asr": {},
+    "vision": {"raw_width": 256, "raw_height": 256, "mm_per_px": 0.5, "score_threshold": 0.35},
 }
 FOUND = [
     "model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss",
@@ -208,6 +209,19 @@ def compare(kind, native_output, wasm_output, native_bytes, wasm_bytes, other="W
         ok = same_codes and difference <= WAVE_TOLERANCE
         return ok, (f"{native_output['frames']} 帧，码{'相同' if same_codes else '不同'}，波形最大差 {difference:.2e}，"
                     f"信噪比 {snr:.1f} dB")
+    if kind == "vision":
+        a, b = native_output.get("objects", []), wasm_output.get("objects", [])
+        same = (
+            len(a) == len(b)
+            and all(
+                x["id"] == y["id"]
+                and abs(x["det_score"] - y["det_score"]) < 1e-5
+                and abs(x["bad_prob"] - y["bad_prob"]) < 1e-5
+                and x["quality"] == y["quality"]
+                for x, y in zip(a, b)
+            )
+        )
+        return same, f"检测 {len(a)} 颗，锁存与概率{'一致' if same else '不一致'}"
     same = native_output == wasm_output and native_bytes == wasm_bytes
     return same, "结果相同" if same else "结果不同"
 
@@ -326,6 +340,15 @@ def main():
             if not data.is_file():
                 print(f"跳过 {model.name}：没有输入的语音（先对拍语音合成模型，用它的输出）")
                 continue
+        elif package_kind(model) == "vision" and data is None:
+            data = WORK / "vision_256x256.rgb"
+            buf = bytearray([232, 228, 220] * (256 * 256))
+            for y in range(256):
+                for x in range(256):
+                    if ((x - 128) / 28.0) ** 2 + ((y - 128) / 24.0) ** 2 <= 1.0:
+                        off = (y * 256 + x) * 3
+                        buf[off : off + 3] = b"\x70\x38\x1e"
+            data.write_bytes(buf)
         checked += 1
         failed += check(runtime, args.nncoss, model, request, data, args.gpu)
     targets = "WASM 与 GPU" if args.gpu else "WASM"

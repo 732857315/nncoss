@@ -15,6 +15,7 @@
 | [w732857315/nncoss-Qwen3-ASR-0.6B](https://huggingface.co/w732857315/nncoss-Qwen3-ASR-0.6B) | Qwen3-ASR-0.6B 的模型包，文本解码器为 INT8（见[语音识别模型](#语音识别模型)） |
 | [w732857315/nncoss-Qwen3-TTS-12Hz-0.6B-CustomVoice](https://huggingface.co/w732857315/nncoss-Qwen3-TTS-12Hz-0.6B-CustomVoice) | Qwen3-TTS-12Hz-0.6B-CustomVoice 的模型包，talker 与预测器为 INT8（见[语音合成模型](#语音合成模型)） |
 | [w732857315/nncoss-Qwen4-35B-A3B-Uncen](https://huggingface.co/w732857315/nncoss-Qwen4-35B-A3B-Uncen) | Qwen4-35B-A3B-Uncen 原生 `.nncoss` 模型包（`Q4_K_S`，40 层 4 KiB 页对齐连续专家页，34.21 GB，见[Qwen4-MoE](#qwen4-moe-原生-nncoss-与-gguf本地大参数量实测)） |
+| [w732857315/nncoss-chestnut-vision](https://huggingface.co/w732857315/nncoss-chestnut-vision) | 板栗实时质检多任务原生 `.nncoss` 模型包（纯 Rust `nncoss vision train` 训练并直接写出，3.40 MB f32，见[实时视觉质检模型](#实时视觉质检模型板栗多任务原型)） |
 | [w732857315/nncoss-qwen3-0.6b-school-r1-data](https://huggingface.co/datasets/w732857315/nncoss-qwen3-0.6b-school-r1-data) | 891 条实际训练样本、575 条原始保留轨迹，以及 1,161／427 条训练／留出题库 |
 | [w732857315/nncoss](https://huggingface.co/datasets/w732857315/nncoss)（数据集） | [速度对比](benchmarks.md)的 44 次运行结果（`results.csv`）、各框架基准程序的原始输出与所用提示 |
 | [w732857315/nncoss](https://huggingface.co/w732857315/nncoss)（模型仓库） | 不含权重，只汇总以上模型与数据集的链接 |
@@ -397,26 +398,31 @@ i7-9750H（6 核 12 线程、16 GiB RAM）+ AMD Radeon Pro 555X（4 GiB VRAM）�
 
 ## 实时视觉质检模型（板栗多任务原型）
 
-`nncoss-vision` 基于 `nncoss-nn` 通用二维视觉层（`Conv2d`、`MaxPool2d`、`AvgPool2d`、`GlobalAvgPool2d`、`Upsample2d`、`roi_align2d_array`、`Linear`）实现无锚框 FPN 检测 + RoIAlign 多任务质检网络（好／坏必选主头 + 好果细类 + 坏果多标签缺陷 + Re-ID 外观嵌入），网络配置与分类体系完全由包内 `config.json` 驱动，支持原生 CPU、Vulkan GPU 与 `wasm32-unknown-unknown` 统一接口（`kind = "vision"`）。
+`nncoss-vision` 基于 `nncoss-nn` 通用二维视觉层（`Conv2d`、`MaxPool2d`、`AvgPool2d`、`GlobalAvgPool2d`、`Upsample2d`、`roi_align2d_array`、`Linear`）实现无锚框 FPN 检测 + RoIAlign 多任务质检网络（好／坏必选主头 + 好果细类 + 坏果多标签缺陷 + Re-ID 外观嵌入），网络配置与分类体系完全由包内 `config.json` 驱动，支持原生 CPU、Vulkan GPU 与 `wasm32-unknown-unknown` 统一接口（`kind = "vision"`）。训练、微调、直接写出 `.nncoss`、实时输入流（图片／目录／HTTP MJPEG／摄像头／视频）、零 JS 实时监控服务端与端到端闭环验收全部使用 **100% 纯 Rust** 实现，不依赖 Python、PyTorch、OpenCV 或 Pillow。
 
 | 本地路径 | 生成方式 | 字节数 | SHA-256 | 说明 |
 |---|---|---:|---|---|
-| `model/chestnut-vision/chestnut-vision-v1.nncoss` | `tools/train_chestnut_vision.py --hf-chestnut --input-size 256 --steps 360` 训练（基于 Hugging Face CC-BY-4.0 `InriaXagriscienceFM/castanea_spp_chestnutdetdataset_detection` 真实板栗裁剪底座 + 桌面场景缺陷／形态／多视角 Re-ID 合成微调）并经 `nncoss pack` 打包 | 3,400,128 | `dbe5bd99a0ff11a1d741adbbf5189f543d52cd7d41c41c09a803205957ba148f` | 849,741 参数 f32 原生 `.nncoss`（50 个折叠后张量）；支持 4 种好果形态（特大圆果／标准中果／小果／扁果）与 6 种坏果多标签缺陷（虫眼／霉变／裂口破损／干瘪空壳／发芽／黑斑畸形）；该权重为冷启动基线原型，面向特定产线或实拍摄像头时建议补充真实标注图片微调 |
+| `model/chestnut-vision/chestnut-vision-v1.nncoss` | [w732857315/nncoss-chestnut-vision](https://huggingface.co/w732857315/nncoss-chestnut-vision) 直接下载，或纯 Rust `nncoss vision train --input-size 256 --steps 320 --batch 8 --lr 0.003` 训练并直接写出（基于 `nncoss-nn` AVX2 GEMM 与 `PackageBuilder::tensor_f32`，6 核 CPU 用时 377.1 s） | 3,400,064 | `5a526620c61a2d90473e7940f7f562dca401753167b138d6bceb6f0fce71e593` | 849,741 参数 f32 原生 `.nncoss`（50 个折叠后张量）；独立验证好／坏准确率 **99.4%**、好果细类 **93.0%**、坏果多标签缺陷 F1 **61.2%**（召回 **93.8%**）、Re-ID 同体 **0.959** vs 异体 **-0.010**；支持 4 种好果形态（特大圆果／标准中果／小果／扁果）与 6 种坏果多标签缺陷（虫眼／霉变／裂口破损／干瘪空壳／发芽／黑斑畸形）；面向特定产线或实拍摄像头时可用 `--dataset <实拍目录> --resume <模型>` 纯 Rust 微调 |
 
-复现训练、图片／摄像头实时质检与跨目标对拍：
+纯 Rust 训练、微调、实时流质检与跨目标对拍：
 
 ```bash
-# 1. 训练并打包原生 .nncoss（需 PyTorch + Pillow + safetensors）
-python3 tools/train_chestnut_vision.py --hf-chestnut --input-size 256 --steps 360 --batch-size 8
+# 1. 纯 Rust 训练并直接写出原生 .nncoss（零 Python / PyTorch；支持 --dataset <dir> / --crops <dir> / --resume 微调）
+NNCOSS_THREADS=6 target/release/nncoss vision train \
+  --out model/chestnut-vision/chestnut-vision-v1.nncoss --input-size 256 --steps 320 --batch 8 --lr 0.003
 
 # 2. 单张或多张图片质检 + 跨图 Re-ID 存档 + 标注图输出
 NNCOSS_THREADS=6 target/release/nncoss vision --model model/chestnut-vision/chestnut-vision-v1.nncoss \
   --mm-per-px 0.15 --archive tmp/chestnut_archive.json --save-vis tmp/vis_out --image a.jpg b.jpg
 
-# 3. 实时摄像头流 + 零 JS 浏览器实时 MJPEG 监控（打开 http://127.0.0.1:8766/stream.mjpg）
-python3 tools/vision_camera.py --camera 0 --model model/chestnut-vision/chestnut-vision-v1.nncoss \
-  --mm-per-px 0.15 --archive tmp/chestnut_archive.json --serve 127.0.0.1:8766
+# 3. 实时摄像头 / 视频 / 局域网 MJPEG / 图片目录流 + 零 JS 浏览器实时监控（打开 http://127.0.0.1:8766/stream.mjpg）
+NNCOSS_THREADS=6 target/release/nncoss vision --model model/chestnut-vision/chestnut-vision-v1.nncoss \
+  --camera 0 --mm-per-px 0.15 --archive tmp/chestnut_archive.json --serve 127.0.0.1:8766
+# 也可直接接零外部依赖的 --mjpeg-url http://192.168.1.10:8080/video 或 --dir frames/ --fps 15 --loop
 
-# 4. CPU / Vulkan GPU / WASM 全链路对拍与不可逆坏果锁存验收
-python3 tools/check_vision.py --gpu
+# 4. 纯 Rust 端到端闭环验收（6 帧锁定、由好变坏永久锁存、翻回好面不回退、跨图 Re-ID、体积重量与 Vulkan GPU 0-ULP 对拍）
+NNCOSS_THREADS=6 target/release/nncoss vision verify --model model/chestnut-vision/chestnut-vision-v1.nncoss --gpu
+
+# 5. 统一 WASM / 原生 CPU / Vulkan GPU 对拍（复用通用 check_wasm_models.py）
+python3 tools/check_wasm_models.py --model model/chestnut-vision/chestnut-vision-v1.nncoss --gpu
 ```

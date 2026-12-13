@@ -371,8 +371,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         )?;
         let raw_bytes = fs::read(&raw_spv).map_err(|e| e.to_string())?;
         let words: Vec<u32> = raw_bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect();
         let fixed: Vec<u8> = nncoss_gpuc::fix_merges(&words)?
             .iter()

@@ -227,8 +227,7 @@ pub fn distill_q4_bytes(
 
     let mut layer_scales = Vec::with_capacity(q4_cfg.layer_count);
     let mut layer_vec_adams = Vec::with_capacity(q4_cfg.layer_count);
-    for li in 0..q4_cfg.layer_count {
-        let lp = &student.layers[li];
+    for (li, lp) in student.layers.iter().enumerate() {
         let scales = [
             Q4ScaleTarget::new(q_dim, h, q4_bytes, find_offset("q_proj", Some(li))?, &lp.q),
             Q4ScaleTarget::new(kv_dim, h, q4_bytes, find_offset("k_proj", Some(li))?, &lp.k),

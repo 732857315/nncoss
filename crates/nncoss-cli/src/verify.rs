@@ -125,9 +125,9 @@ fn run_q4(arguments: Vec<String>) -> Result<(), String> {
         let mut sample_kl_sum = 0.0_f64;
         let mut sample_kl_max = 0.0_f64;
         let positions = tokens.len() - 1;
-        for pos in 0..positions {
-            let tok = tokens[pos];
-            let target = tokens[pos + 1] as usize;
+        for pair in tokens.windows(2) {
+            let tok = pair[0];
+            let target = pair[1] as usize;
             s_ref.decode(tok).map_err(|e| e.to_string())?;
             s_q4.decode(tok).map_err(|e| e.to_string())?;
             let (exp_lp, exp_top1) =

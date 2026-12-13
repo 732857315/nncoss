@@ -131,11 +131,11 @@ fn causal_gqa(q: &[f32], k: &[f32], v: &[f32], rows: usize, cfg: &Config) -> Vec
             let kvh = h / group;
             let q_vec = &q[(t * heads + h) * hd..(t * heads + h + 1) * hd];
             let mut max_s = f32::NEG_INFINITY;
-            for s in 0..=t {
+            for (s, score_slot) in scores.iter_mut().enumerate().take(t + 1) {
                 let k_vec = &k[(s * kv_heads + kvh) * hd..(s * kv_heads + kvh + 1) * hd];
                 let dot: f32 = q_vec.iter().zip(k_vec).map(|(a, b)| a * b).sum();
                 let sc = dot * scale;
-                scores[s] = sc;
+                *score_slot = sc;
                 max_s = max_s.max(sc);
             }
             let mut sum = 0.0_f32;

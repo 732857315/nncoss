@@ -696,11 +696,18 @@ fn unified_studio_routes_share_shell_security_and_zero_js() {
         assert!(resp.body.contains("href=\"/models\""));
     }
 
-    // /vision 主页原生渲染遥测，彻底消除闪烁 iframe 与 meta refresh。
+    // /vision 主页原生渲染遥测，彻底消除闪烁 iframe 与 meta refresh，含 7 步时间轴与批量多图上传。
     let vision = call(&app, "GET", "/vision", None, "");
     assert!(!vision.body.contains("<iframe"));
     assert!(!vision.body.contains("http-equiv=\"refresh\""));
     assert!(vision.body.contains("action=\"/vision/demo-step\""));
+    assert!(vision.body.contains("name=\"step\" value=\"7\""));
+    assert!(vision.body.contains("multiple"));
+    assert!(vision.body.contains("action=\"/vision/archive/import\""));
+    assert_eq!(
+        call(&app, "GET", "/vision/archive.json", None, "").status,
+        404
+    );
 
     // /vision/panel 允许同源 iframe 嵌入（兼容外部嵌入，不含自动闪烁刷新）。
     let panel = call(&app, "GET", "/vision/panel", None, "");
@@ -761,7 +768,7 @@ fn unified_studio_routes_share_shell_security_and_zero_js() {
 #[test]
 fn multipart_upload_limit_allows_vision_and_asr_routes() {
     let big = MAX_BODY + 1;
-    for target in ["/vision/inspect", "/audio/asr"] {
+    for target in ["/vision/inspect", "/vision/archive/import", "/audio/asr"] {
         let mut raw = format!(
             "POST {target} HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: {big}\r\n\r\n"
         )

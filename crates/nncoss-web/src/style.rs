@@ -453,8 +453,46 @@ select:focus, input:focus, textarea:focus {
 .starter-title { font-size: 0.85rem; font-weight: 650; color: var(--text); }
 .starter-sub { font-size: 0.77rem; color: var(--text-subtle); font-weight: 400; }
 
-.message { display: grid; gap: 0.32rem; }
-.message .who { font-size: 0.75rem; font-weight: 650; color: var(--text-subtle); }
+.message { display: grid; gap: 0.36rem; }
+.message .who {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.76rem;
+  font-weight: 650;
+  color: var(--text-subtle);
+}
+.assistant .who::before {
+  content: "n";
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, var(--accent), #0284c7);
+  color: #fff;
+  font-size: 0.72rem;
+  font-weight: 800;
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 20px;
+}
+.ctx-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.18rem 0.6rem;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  font-family: var(--font-mono);
+}
+.ctx-meter {
+  width: 3.8rem;
+  height: 0.42rem;
+  border-radius: 999px;
+  overflow: hidden;
+  accent-color: var(--accent);
+}
 .user .who { justify-self: end; padding-right: 0.35rem; }
 .user .body {
   justify-self: end;
@@ -534,12 +572,31 @@ select:focus, input:focus, textarea:focus {
 .error { color: var(--bad); font-weight: 550; }
 
 pre {
+  position: relative;
   background: var(--bg-subtle);
   border: 1px solid var(--border);
-  padding: 0.8rem 0.95rem;
+  padding: 0.85rem 1rem;
   border-radius: var(--radius-md);
   overflow-x: auto;
   font-size: 0.84rem;
+  line-height: 1.55;
+}
+pre[data-lang] { padding-top: 2.05rem; }
+pre[data-lang]::before {
+  content: attr(data-lang);
+  position: absolute;
+  top: 0.42rem;
+  right: 0.65rem;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 0.1rem 0.45rem;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  color: var(--text-subtle);
 }
 code { font-family: var(--font-mono); font-size: 0.87em; }
 :not(pre) > code { background: var(--bg-subtle); padding: 0.14em 0.36em; border-radius: 5px; }
@@ -596,10 +653,17 @@ blockquote {
 .send-toggles {
   display: flex;
   align-items: center;
-  gap: 0.4rem;
+  justify-content: space-between;
+  gap: 0.5rem;
   flex-wrap: wrap;
   padding-top: 0.45rem;
   border-top: 1px solid var(--border);
+}
+.toggle-group {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
 }
 .composer-actions {
   display: flex;
@@ -608,6 +672,7 @@ blockquote {
   gap: 0.4rem;
   flex-wrap: wrap;
 }
+.hidden-form { display: none; }
 .think {
   font-size: 0.8rem;
   font-weight: 550;
@@ -860,12 +925,111 @@ body.streaming:not(:has(#done)) .after-done { display: none; }
 .obj-top { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; }
 .obj-id { font-weight: 750; font-size: 0.9rem; }
 .obj-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.45rem;
+}
+.metric-cell {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.42rem 0.55rem;
+  display: grid;
+  gap: 0.1rem;
+}
+.metric-k { font-size: 0.68rem; color: var(--text-subtle); font-weight: 600; }
+.metric-v { font-size: 0.8rem; font-weight: 700; font-family: var(--font-mono); color: var(--text); }
+.rank-bar {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem 0.9rem;
-  font-size: 0.78rem;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.76rem;
   color: var(--text-muted);
-  font-family: var(--font-mono);
+}
+.size-meter {
+  flex: 1;
+  height: 0.45rem;
+  min-width: 4rem;
+  accent-color: var(--accent);
+}
+.defect-meter-list { display: grid; gap: 0.35rem; }
+.defect-meter-row {
+  display: grid;
+  grid-template-columns: minmax(4.5rem, auto) 1fr auto;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.76rem;
+}
+.defect-meter-row meter { width: 100%; height: 0.45rem; accent-color: var(--bad); }
+
+/* 7 步可视化质检时间轴 */
+.stepper {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 0.35rem;
+  padding: 0.65rem 0.8rem;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+}
+.step-btn {
+  width: 100%;
+  padding: 0.42rem 0.25rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface-2);
+  color: var(--text-subtle);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.12rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.step-btn:hover { border-color: var(--accent-border); color: var(--text); }
+.step-num { font-family: var(--font-mono); font-size: 0.72rem; }
+.step-btn.is-done {
+  background: var(--good-soft);
+  border-color: rgba(5, 150, 105, 0.28);
+  color: var(--good);
+}
+.step-btn.is-latch {
+  background: var(--bad-soft);
+  border-color: rgba(220, 38, 38, 0.3);
+  color: var(--bad);
+}
+.step-btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  box-shadow: var(--shadow-sm);
+}
+.section-group { display: grid; gap: 0.75rem; }
+.section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.section-title {
+  margin: 0;
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  letter-spacing: 0.01em;
+}
+.cmd-snippet {
+  margin: 0;
+  padding: 0.45rem 0.65rem;
+  font-size: 0.74rem;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow-x: auto;
 }
 .defect-row { display: flex; flex-wrap: wrap; gap: 0.35rem; }
 .archive-block {
@@ -947,6 +1111,8 @@ body.streaming:not(:has(#done)) .after-done { display: none; }
   .nav-group { flex-direction: row; gap: 0.35rem; }
   .nav-item { padding: 0.44rem 0.68rem; }
   .grid-2, .starter-grid { grid-template-columns: 1fr; }
+  .stepper { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .obj-metrics { grid-template-columns: 1fr; }
   .workspace { padding: 1rem; }
   .bar { padding: 0.55rem 1rem; }
   .composer { padding: 0.65rem 0.85rem 0.85rem; }

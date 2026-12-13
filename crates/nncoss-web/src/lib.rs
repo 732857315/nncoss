@@ -149,8 +149,8 @@ pub struct App {
     verifier: Arc<ModelVerifier>,
     /// 当前对话引擎的设备模式（CPU / GPU / Hybrid）。
     active_device: DeviceKind,
-    /// 启动时检测到的本机 Vulkan GPU 可用状态。
-    gpu_available: bool,
+    /// 启动时检测到的本机 Vulkan GPU 名称（不可用时为 None）。
+    gpu_name: Option<String>,
     /// 与模型中心完全同口径的本地模型总数（侧边栏徽章用）。
     discovered_models: usize,
 }
@@ -189,7 +189,7 @@ impl App {
             audio_studio: AudioStudio::new(),
             verifier: ModelVerifier::new(),
             active_device: DeviceKind::Cpu,
-            gpu_available: false,
+            gpu_name: None,
             discovered_models: 0,
         })
     }
@@ -198,6 +198,7 @@ impl App {
         let vision_ready = self.vision.is_ready();
         let tts_ready = self.speech.is_some();
         let asr_ready = self.hearing.is_some();
+        let gpu_available = self.gpu_name.is_some();
         let model_count = if self.discovered_models > 0 {
             self.discovered_models
         } else {
@@ -206,11 +207,13 @@ impl App {
                 + usize::from(tts_ready)
                 + usize::from(asr_ready)
         };
-        let device_label = match self.active_device {
-            DeviceKind::Gpu => "当前运行：Vulkan GPU · WASM 同构".into(),
-            DeviceKind::Hybrid => "当前运行：CPU+GPU 协同 · WASM 同构".into(),
-            DeviceKind::Cpu if self.gpu_available => "当前运行：CPU（Vulkan GPU 可用）".into(),
-            DeviceKind::Cpu => "当前运行：CPU 多线程 · WASM 同构".into(),
+        let device_label = match (self.active_device, self.gpu_name.as_deref()) {
+            (DeviceKind::Gpu, Some(name)) => format!("GPU：{name}"),
+            (DeviceKind::Gpu, None) => "Vulkan GPU · WASM 同构".into(),
+            (DeviceKind::Hybrid, Some(name)) => format!("协同：{name} + CPU"),
+            (DeviceKind::Hybrid, None) => "CPU+GPU 协同 · WASM 同构".into(),
+            (DeviceKind::Cpu, Some(name)) => format!("CPU（可用 GPU：{name}）"),
+            (DeviceKind::Cpu, None) => "CPU 多线程 · WASM 同构".into(),
         };
         ShellStatus {
             vision_ready,
@@ -218,7 +221,7 @@ impl App {
             tts_ready,
             asr_ready,
             model_count,
-            gpu_available: self.gpu_available,
+            gpu_available,
             device_label,
         }
     }
@@ -413,9 +416,27 @@ impl App {
                     .push(("Cache-Control".to_string(), "no-store".to_string()));
                 resp.write(out)
             }
+            ("GET", "/vision/archive.json") => match self.vision.export_archive_json() {
+                Ok(json) => {
+                    let mut resp =
+                        Response::new(200, "application/json; charset=utf-8", json.into_bytes());
+                    resp.headers.push((
+                        "Content-Disposition".to_string(),
+                        "attachment; filename=\"chestnut-archive.json\"".to_string(),
+                    ));
+                    resp.headers
+                        .push(("Cache-Control".to_string(), "no-store".to_string()));
+                    resp.write(out)
+                }
+                Err(err) => Response::text(404, &err).write(out),
+            },
             ("POST", "/vision/inspect") => self.vision_inspect(request, out),
             ("POST", "/vision/demo-step") => {
-                if let Err(err) = self.vision.step_demo() {
+                let target_step = form_value(&request.body, "step")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.parse::<usize>().ok());
+                if let Err(err) = self.vision.step_demo_to(target_step) {
                     let html = self.vision_error_page(&err);
                     return Response::html_with_policy(200, html, None, VISION_CSP, "DENY")
                         .write(out);
@@ -430,6 +451,7 @@ impl App {
                 }
                 Response::redirect("/vision", None).write(out)
             }
+            ("POST", "/vision/archive/import") => self.vision_archive_import(request, out),
             ("POST", "/vision/stream/start") => self.vision_stream_start(request, out),
             ("POST", "/vision/stream/stop") => {
                 self.vision.stop_stream();
@@ -472,6 +494,7 @@ impl App {
                 | "/vision/stream/start"
                 | "/vision/stream/stop"
                 | "/vision/archive"
+                | "/vision/archive/import"
                 | "/vision/reset"
                 | "/vision/config"
                 | "/audio/tts"
@@ -491,6 +514,7 @@ impl App {
                 | "/vision/stream.mjpg"
                 | "/vision/result.png"
                 | "/vision/status.json"
+                | "/vision/archive.json"
                 | "/audio"
                 | "/audio/tts/clip"
                 | "/models",
@@ -506,15 +530,29 @@ impl App {
             return Response::text(400, "invalid form").write(out);
         };
         let archive_before = form.text("archive_before").ok().flatten().is_some();
-        if let Some(image) = form.file("image") {
-            let name = image.filename.as_deref().unwrap_or("image");
-            if let Err(err) = self
-                .vision
-                .inspect_upload(name, &image.value, archive_before)
-            {
-                let html = self.vision_error_page(&err);
-                return Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out);
-            }
+        let uploaded = form.files("image");
+        let batch: Vec<(&str, &[u8])> = uploaded
+            .iter()
+            .map(|f| (f.filename.as_deref().unwrap_or("image"), f.value.as_slice()))
+            .collect();
+        if let Err(err) = self.vision.inspect_batch(&batch, archive_before) {
+            let html = self.vision_error_page(&err);
+            return Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out);
+        }
+        Response::redirect("/vision", None).write(out)
+    }
+
+    fn vision_archive_import(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let Some(file) = form.file("archive") else {
+            let html = self.vision_error_page("请选择要导入的 JSON 档案文件。");
+            return Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out);
+        };
+        if let Err(err) = self.vision.import_archive_json(&file.value) {
+            let html = self.vision_error_page(&err);
+            return Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out);
         }
         Response::redirect("/vision", None).write(out)
     }
@@ -675,6 +713,7 @@ impl App {
             &path,
             &desc,
             self.active_device,
+            self.gpu_name.as_deref(),
             &self.verifier,
             verify_error,
             &self.shell_status(),
@@ -1374,7 +1413,10 @@ fn read_request(stream: impl Read) -> Result<Request, (u16, &'static str)> {
     // 只允许带文件上传的 multipart 表单（语音输入、视觉质检图像、ASR 音频）超出 64 KiB。
     let route = target.split('?').next();
     let upload = method == "POST"
-        && matches!(route, Some("/chat" | "/vision/inspect" | "/audio/asr"))
+        && matches!(
+            route,
+            Some("/chat" | "/vision/inspect" | "/vision/archive/import" | "/audio/asr")
+        )
         && header(&headers, "content-type").is_some_and(|value| {
             value
                 .to_ascii_lowercase()
@@ -1490,7 +1532,7 @@ pub fn serve(options: Options) -> Result<(), String> {
     app.tools = options.chat.tools || has_knowledge;
     app.active_device = device_options.kind;
     if !options.mock {
-        app.gpu_available = nncoss_nn::Device::gpu().is_ok();
+        app.gpu_name = nncoss_nn::Device::gpu().ok().map(|dev| dev.name());
         app.discovered_models =
             models_view::scan_all_models(Path::new(nncoss_nn::MODEL_ROOT)).len();
         let vision_path = nncoss_vision::find_model(Path::new(nncoss_nn::MODEL_ROOT));

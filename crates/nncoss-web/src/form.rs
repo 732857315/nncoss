@@ -189,6 +189,16 @@ impl Form {
         self.field(name)
             .filter(|field| field.filename.is_some() && !field.value.is_empty())
     }
+
+    /// 同一字段名下上传的全部非空文件（支持 `<input type="file" multiple>` 批量上传）。
+    pub fn files(&self, name: &str) -> Vec<&Field> {
+        self.fields
+            .iter()
+            .filter(|field| {
+                field.name == name && field.filename.is_some() && !field.value.is_empty()
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

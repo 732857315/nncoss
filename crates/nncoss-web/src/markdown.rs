@@ -131,7 +131,22 @@ pub fn render(text: &str) -> String {
                 index += 1;
             }
             index += 1;
-            html.push_str("<pre><code>");
+            let lang_tag: String = language
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '_' | '#' | '.'))
+                .take(24)
+                .collect();
+            if lang_tag.is_empty() {
+                html.push_str("<pre><code>");
+            } else {
+                html.push_str(&format!(
+                    "<pre data-lang=\"{}\"><code>",
+                    escape_html(&lang_tag)
+                ));
+            }
             html.push_str(&escape_html(&code.join("\n")));
             html.push_str("</code></pre>");
             continue;
@@ -260,7 +275,7 @@ mod tests {
     fn code_blocks_are_escaped_and_markdown_fences_are_transparent() {
         assert_eq!(
             render("```rust\nlet a = \"<b>\";\n**不是粗体**\n```"),
-            "<pre><code>let a = &quot;&lt;b&gt;&quot;;\n**不是粗体**</code></pre>"
+            "<pre data-lang=\"rust\"><code>let a = &quot;&lt;b&gt;&quot;;\n**不是粗体**</code></pre>"
         );
         assert_eq!(
             render("```markdown\n- **甲**\n```\n结尾"),

@@ -276,11 +276,12 @@ fn resolve_safe_model_file(requested_path: &str) -> Result<(String, PathBuf, u64
     Ok((display, canon_file, bytes))
 }
 
-/// 渲染 `/models` 模型与运行时中心页面。
+/// 渲染 `/models` 模型与运行时中心页面（按模态清晰分组，展示真实 GPU 名称与磁盘占用）。
 pub fn render_page(
     current_llm_path: &str,
     current_llm_desc: &str,
     active_device: DeviceKind,
+    gpu_name: Option<&str>,
     verifier: &ModelVerifier,
     verify_error: Option<&str>,
     shell_status: &ShellStatus,
@@ -289,12 +290,13 @@ pub fn render_page(
     let mut synced_status = shell_status.clone();
     synced_status.model_count = models.len();
 
-    let llm_count = models.iter().filter(|m| m.kind == "llm").count();
-    let vision_count = models.iter().filter(|m| m.kind == "vision").count();
-    let audio_count = models
+    let llms: Vec<&RegisteredModel> = models.iter().filter(|m| m.kind == "llm").collect();
+    let visions: Vec<&RegisteredModel> = models.iter().filter(|m| m.kind == "vision").collect();
+    let audios: Vec<&RegisteredModel> = models
         .iter()
         .filter(|m| m.kind == "tts" || m.kind == "asr")
-        .count();
+        .collect();
+    let total_bytes: u64 = models.iter().map(|m| m.bytes).sum();
     let cpu_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -364,27 +366,36 @@ pub fn render_page(
         }
     }
 
-    let gpu_val = if synced_status.gpu_available {
-        "Vulkan 就绪"
-    } else {
-        "仅 CPU"
+    let gpu_val = match gpu_name {
+        Some(name) if !name.is_empty() => escape_html(name),
+        _ if synced_status.gpu_available => "Vulkan GPU 就绪".into(),
+        _ => "仅 CPU".into(),
     };
     let gpu_cls = if synced_status.gpu_available {
         "kpi-card kpi-good"
     } else {
         "kpi-card"
     };
+    let disk_sub = if total_bytes > 0 {
+        format!(
+            "共占用 {} · <code>{MODEL_ROOT}/</code>",
+            format_bytes(total_bytes)
+        )
+    } else {
+        format!("目录：<code>{MODEL_ROOT}/</code>")
+    };
 
     html.push_str(&format!(
         "<section class=\"kpi-grid\">\
-           <div class=\"kpi-card kpi-accent\"><div class=\"kpi-label\">本地模型总数</div><div class=\"kpi-value\">{}</div><div class=\"kpi-sub\">目录：<code>{MODEL_ROOT}/</code></div></div>\
-           <div class=\"kpi-card\"><div class=\"kpi-label\">对话大模型 (LLM)</div><div class=\"kpi-value\">{llm_count}</div><div class=\"kpi-sub\">.nncoss / .gguf</div></div>\
+           <div class=\"kpi-card kpi-accent\"><div class=\"kpi-label\">本地模型总数</div><div class=\"kpi-value\">{}</div><div class=\"kpi-sub\">{disk_sub}</div></div>\
+           <div class=\"kpi-card\"><div class=\"kpi-label\">对话大模型 (LLM)</div><div class=\"kpi-value\">{}</div><div class=\"kpi-sub\">.nncoss / .gguf</div></div>\
            <div class=\"kpi-card\"><div class=\"kpi-label\">视觉 &amp; 语音</div><div class=\"kpi-value\">{} / {}</div><div class=\"kpi-sub\">Vision / ASR·TTS</div></div>\
-           <div class=\"{gpu_cls}\"><div class=\"kpi-label\">本机计算环境</div><div class=\"kpi-value kpi-value-sm\">{gpu_val}</div><div class=\"kpi-sub\">CPU {cpu_threads} 线程 · WASM 同构</div></div>\
+           <div class=\"{gpu_cls}\"><div class=\"kpi-label\">本机 GPU / 运行时</div><div class=\"kpi-value kpi-value-sm\">{gpu_val}</div><div class=\"kpi-sub\">CPU {cpu_threads} 线程 · WASM 同构</div></div>\
          </section>\n",
         models.len(),
-        vision_count,
-        audio_count,
+        llms.len(),
+        visions.len(),
+        audios.len(),
     ));
 
     if models.is_empty() {
@@ -395,114 +406,166 @@ pub fn render_page(
              </section>\n",
         );
     } else {
-        html.push_str("<section class=\"model-grid\">\n");
-        for m in &models {
-            let path_str = m.path.display().to_string();
-            let is_current = m.kind == "llm" && path_str == current_llm_path;
-            let card_cls = if m.secondary_source {
-                "model-card is-secondary"
-            } else {
-                "model-card"
-            };
-            let kind_pill = match m.kind {
-                "llm" => "pill pill-accent",
-                "vision" => "pill pill-good",
-                "tts" | "asr" => "pill pill-info",
-                _ => "pill",
-            };
-            let current_badge = if is_current {
-                "<span class=\"pill pill-good\">当前对话中</span>"
-            } else if m.secondary_source {
-                "<span class=\"pill\">源权重（推荐用 .nncoss）</span>"
-            } else {
-                ""
-            };
-            let device_tag = if m.gpu_supported {
-                "<span class=\"pill\">CPU / GPU</span>"
-            } else {
-                "<span class=\"pill pill-warn\">仅 CPU / Hybrid</span>"
-            };
-            let size_tag = if m.bytes > 0 {
-                format!("<span class=\"pill\">{}</span>", format_bytes(m.bytes))
-            } else {
-                String::new()
-            };
-
-            let incompatible_with_gpu =
-                m.kind == "llm" && active_device == DeviceKind::Gpu && !m.gpu_supported;
-            let primary_action = match m.kind {
-                "llm" if is_current => {
-                    "<a class=\"action-link btn-sm btn-primary\" href=\"/\">继续对话</a>".into()
-                }
-                "llm" if incompatible_with_gpu => format!(
-                    "<span class=\"muted\" title=\"当前以 --gpu 启动，此大模型需使用 nncoss web --model {}（CPU 或 --hybrid）启动\">需 CPU / Hybrid 模式启动</span>",
-                    escape_html(&path_str),
-                ),
-                "llm" => format!(
-                    "<form method=\"post\" action=\"/model\">\
-                       <input type=\"hidden\" name=\"model\" value=\"{}\">\
-                       <button class=\"btn-sm btn-primary\" type=\"submit\">切换为对话模型</button>\
-                     </form>",
-                    escape_html(&path_str),
-                ),
-                "vision" => {
-                    "<a class=\"action-link btn-sm btn-primary\" href=\"/vision\">打开视觉质检</a>"
-                        .into()
-                }
-                "tts" | "asr" => {
-                    "<a class=\"action-link btn-sm btn-primary\" href=\"/audio\">打开语音工作台</a>"
-                        .into()
-                }
-                _ => String::new(),
-            };
-
-            let verify_btn = if m.path.is_file() {
-                let label = match verifier.status_of(&path_str) {
-                    Some(VerifyEntry::Running { .. }) => "后台校验中…",
-                    Some(VerifyEntry::Done(_)) => "已校验 SHA-256",
-                    _ if m.bytes > SYNC_HASH_LIMIT_BYTES => "后台校验 SHA-256",
-                    _ => "校验 SHA-256",
-                };
-                format!(
-                    "<form method=\"post\" action=\"/models/verify\">\
-                       <input type=\"hidden\" name=\"path\" value=\"{}\">\
-                       <button class=\"btn-sm btn-ghost\" type=\"submit\">{label}</button>\
-                     </form>",
-                    escape_html(&path_str),
-                )
-            } else {
-                String::new()
-            };
-
-            html.push_str(&format!(
-                "<article class=\"{card_cls}\">\
-                   <div class=\"model-card-head\">\
-                     <div>\
-                       <div class=\"model-name\">{}</div>\
-                       <div class=\"model-path\">{}</div>\
-                     </div>\
-                     <span class=\"{kind_pill}\">{}</span>\
-                   </div>\
-                   <div class=\"model-tags\">\
-                     {current_badge}\
-                     <span class=\"pill mono\">{}</span>\
-                     <span class=\"pill\">{}</span>\
-                     {size_tag}\
-                     {device_tag}\
-                   </div>\
-                   <div class=\"model-actions\">{primary_action}{verify_btn}</div>\
-                 </article>\n",
-                escape_html(&m.name),
-                escape_html(&path_str),
-                m.kind_label,
-                escape_html(&m.format),
-                escape_html(&m.detail),
+        let render_group = |out: &mut String,
+                            title: &str,
+                            subtitle: &str,
+                            group: &[&RegisteredModel]| {
+            if group.is_empty() {
+                return;
+            }
+            out.push_str(&format!(
+                "<section class=\"section-group\">\
+                   <div class=\"section-head\"><h2 class=\"section-title\">{title}（{}）</h2><span class=\"muted\">{subtitle}</span></div>\
+                   <div class=\"model-grid\">\n",
+                group.len(),
             ));
-        }
-        html.push_str("</section>\n");
+            for m in group {
+                out.push_str(&render_model_card(
+                    m,
+                    current_llm_path,
+                    active_device,
+                    verifier,
+                ));
+            }
+            out.push_str("</div></section>\n");
+        };
+        render_group(
+            &mut html,
+            "对话大模型（LLM）",
+            "原生 .nncoss 优先展示，同目录源 .gguf 弱化标出",
+            &llms,
+        );
+        render_group(
+            &mut html,
+            "视觉质检模型（Vision）",
+            "实时检测、追踪锁定、不可逆坏果锁存与跨图 Re-ID",
+            &visions,
+        );
+        render_group(
+            &mut html,
+            "语音模型（ASR & TTS）",
+            "本地语音转写与 24 kHz 多说话人合成",
+            &audios,
+        );
     }
 
     html.push_str("</main>\n");
     html.push_str(shell::END);
     html
+}
+
+fn render_model_card(
+    m: &RegisteredModel,
+    current_llm_path: &str,
+    active_device: DeviceKind,
+    verifier: &ModelVerifier,
+) -> String {
+    let path_str = m.path.display().to_string();
+    let is_current = m.kind == "llm" && path_str == current_llm_path;
+    let card_cls = if m.secondary_source {
+        "model-card is-secondary"
+    } else {
+        "model-card"
+    };
+    let kind_pill = match m.kind {
+        "llm" => "pill pill-accent",
+        "vision" => "pill pill-good",
+        "tts" | "asr" => "pill pill-info",
+        _ => "pill",
+    };
+    let current_badge = if is_current {
+        "<span class=\"pill pill-good\">当前对话中</span>"
+    } else if m.secondary_source {
+        "<span class=\"pill\">源权重（推荐用 .nncoss）</span>"
+    } else {
+        ""
+    };
+    let device_tag = if m.gpu_supported {
+        "<span class=\"pill\">CPU / GPU</span>"
+    } else {
+        "<span class=\"pill pill-warn\">仅 CPU / Hybrid</span>"
+    };
+    let size_tag = if m.bytes > 0 {
+        format!("<span class=\"pill\">{}</span>", format_bytes(m.bytes))
+    } else {
+        String::new()
+    };
+
+    let incompatible_with_gpu =
+        m.kind == "llm" && active_device == DeviceKind::Gpu && !m.gpu_supported;
+    let launch_hint = if incompatible_with_gpu {
+        format!(
+            "<pre class=\"cmd-snippet\">nncoss web --hybrid --model {}</pre>",
+            escape_html(&path_str),
+        )
+    } else {
+        String::new()
+    };
+    let primary_action = match m.kind {
+        "llm" if is_current => {
+            "<a class=\"action-link btn-sm btn-primary\" href=\"/\">继续对话</a>".into()
+        }
+        "llm" if incompatible_with_gpu => {
+            "<span class=\"muted\">当前为 --gpu 模式，请用上方命令切换 CPU / Hybrid 启动</span>"
+                .into()
+        }
+        "llm" => format!(
+            "<form method=\"post\" action=\"/model\">\
+               <input type=\"hidden\" name=\"model\" value=\"{}\">\
+               <button class=\"btn-sm btn-primary\" type=\"submit\">切换为对话模型</button>\
+             </form>",
+            escape_html(&path_str),
+        ),
+        "vision" => {
+            "<a class=\"action-link btn-sm btn-primary\" href=\"/vision\">打开视觉质检</a>".into()
+        }
+        "tts" | "asr" => {
+            "<a class=\"action-link btn-sm btn-primary\" href=\"/audio\">打开语音工作台</a>".into()
+        }
+        _ => String::new(),
+    };
+
+    let verify_btn = if m.path.is_file() {
+        let label = match verifier.status_of(&path_str) {
+            Some(VerifyEntry::Running { .. }) => "后台校验中…",
+            Some(VerifyEntry::Done(_)) => "已校验 SHA-256",
+            _ if m.bytes > SYNC_HASH_LIMIT_BYTES => "后台校验 SHA-256",
+            _ => "校验 SHA-256",
+        };
+        format!(
+            "<form method=\"post\" action=\"/models/verify\">\
+               <input type=\"hidden\" name=\"path\" value=\"{}\">\
+               <button class=\"btn-sm btn-ghost\" type=\"submit\">{label}</button>\
+             </form>",
+            escape_html(&path_str),
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        "<article class=\"{card_cls}\">\
+           <div class=\"model-card-head\">\
+             <div>\
+               <div class=\"model-name\">{}</div>\
+               <div class=\"model-path\">{}</div>\
+             </div>\
+             <span class=\"{kind_pill}\">{}</span>\
+           </div>\
+           <div class=\"model-tags\">\
+             {current_badge}\
+             <span class=\"pill mono\">{}</span>\
+             <span class=\"pill\">{}</span>\
+             {size_tag}\
+             {device_tag}\
+           </div>\
+           {launch_hint}\
+           <div class=\"model-actions\">{primary_action}{verify_btn}</div>\
+         </article>\n",
+        escape_html(&m.name),
+        escape_html(&path_str),
+        m.kind_label,
+        escape_html(&m.format),
+        escape_html(&m.detail),
+    )
 }

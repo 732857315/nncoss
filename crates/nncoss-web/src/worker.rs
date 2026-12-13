@@ -32,19 +32,22 @@ pub struct ModelChoice {
     pub name: String,
     pub path: String,
     pub summary: String,
+    pub gpu_supported: bool,
 }
 
 pub struct Info {
     /// 默认模型的说明与文件。
     pub description: String,
     pub path: String,
+    pub device: Device,
     pub models: Vec<ModelChoice>,
 }
 
-/// 换模型成功后回报给页面的信息。
+/// 换模型／换设备成功后回报给页面的信息。
 pub struct SwitchedModel {
     pub path: String,
     pub description: String,
+    pub device: Device,
     pub context: Option<(usize, usize)>,
 }
 
@@ -53,6 +56,10 @@ pub enum Job {
         client: String,
         /// 这个会话选的模型（None 为默认模型）。
         model: Option<String>,
+        /// 这个会话选的运行设备（None 为默认设备）。
+        device: Option<Device>,
+        /// 会话级系统提示词覆盖（None 为默认提示词）。
+        system: Option<String>,
         prompt: String,
         options: GenerationOptions,
         /// 先联网搜索。
@@ -68,16 +75,20 @@ pub enum Job {
     Retry {
         client: String,
         model: Option<String>,
+        device: Option<Device>,
+        system: Option<String>,
         options: GenerationOptions,
         tools: bool,
         history: Vec<Turn>,
         stop: Arc<AtomicBool>,
         replies: Sender<Piece>,
     },
-    /// 换模型：回复切换后的模型信息或错误。
+    /// 换模型或切换运行设备：回复切换后的模型信息、实际设备或错误。
     Switch {
         client: String,
         model: String,
+        device: Option<Device>,
+        system: Option<String>,
         history: Vec<Turn>,
         replies: Sender<Result<SwitchedModel, String>>,
     },
@@ -122,6 +133,7 @@ pub fn spawn(
                 let _ = ready.send(Ok(Info {
                     description: "模拟回复（--mock）".into(),
                     path: String::new(),
+                    device: Device::Cpu,
                     models: Vec::new(),
                 }));
                 mock(&inbox);
@@ -260,13 +272,18 @@ fn serve(
     };
     let mut workbench = Workbench::new(MODEL_ROOT, options.clone());
     let default = workbench.resolve(&options.model);
-    let default = match default.and_then(|path| workbench.load(&path).map(|_| path)) {
-        Ok(path) => path,
-        Err(error) => {
-            let _ = ready.send(Err(error));
-            return;
-        }
-    };
+    let (default, default_device, description) =
+        match default.and_then(|path| workbench.load(&path).map(|e| (path, e))) {
+            Ok((path, engine)) => {
+                let eff = workbench.effective_device(&path, workbench.device());
+                let desc = engine.description();
+                (path, eff, desc)
+            }
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        };
     let knowledge = match knowledge_path {
         Some(dir) => match KnowledgeBase::open(&dir) {
             Ok(base) => Some(Arc::new(base)),
@@ -277,28 +294,26 @@ fn serve(
         },
         None => None,
     };
-    let description = workbench
-        .load(&default)
-        .map(|engine| engine.description())
-        .unwrap_or_default();
-    let device = workbench.device();
+    // 列出全部本地对话模型（包括仅 CPU/Hybrid 可跑的大模型，切换时自动适配设备）。
     let models = workbench
         .models()
         .iter()
-        .filter(|model| device != Device::Gpu || model.runs_on_gpu())
         .map(|model| ModelChoice {
             name: model.name.clone(),
             path: model.path.display().to_string(),
             summary: model.summary(),
+            gpu_supported: model.runs_on_gpu(),
         })
         .collect();
     let _ = ready.send(Ok(Info {
         description,
         path: default.display().to_string(),
+        device: default_device,
         models,
     }));
-    // 会话 → (对话, 最近使用的序号)。
-    let mut conversations: HashMap<String, (Conversation, u64)> = HashMap::new();
+    // 会话 → (对话, 设备, 系统提示词, 最近使用的序号)。
+    let mut conversations: HashMap<String, (Conversation, Device, Option<String>, u64)> =
+        HashMap::new();
     let mut clock = 0u64;
     let searcher = Searcher::new();
     let toolbox = Toolbox::with_knowledge(&workbench, knowledge);
@@ -311,23 +326,29 @@ fn serve(
             Job::Switch {
                 client,
                 model,
+                device,
+                system: sys_override,
                 history,
                 replies,
             } => {
+                let wanted_dev = device.unwrap_or(default_device);
+                let active_sys = sys_override.or_else(|| system.clone());
                 let result = workbench.find(&model).and_then(|path| {
-                    let engine = workbench.load(&path)?;
+                    let (engine, actual_dev) = workbench.load_on(&path, wanted_dev)?;
                     let description = engine.description();
-                    let context = if let Some((conversation, used)) = conversations.get_mut(&client)
+                    let context = if let Some((conversation, conv_dev, conv_sys, used)) =
+                        conversations.get_mut(&client)
+                        && *conv_sys == active_sys
                     {
                         conversation
                             .switch_engine(engine)
                             .map_err(|error| error.to_string())?;
+                        *conv_dev = actual_dev;
                         *used = clock;
                         Some(conversation.context())
                     } else {
-                        // 还没有对话：先确认历史放得进新模型。
                         let mut conversation = engine
-                            .conversation(system.as_deref())
+                            .conversation(active_sys.as_deref())
                             .map_err(|error| error.to_string())?;
                         if !history.is_empty() {
                             conversation
@@ -335,12 +356,21 @@ fn serve(
                                 .map_err(|error| error.to_string())?;
                         }
                         let context = Some(conversation.context());
-                        insert(&mut conversations, limit, client, conversation, clock);
+                        insert(
+                            &mut conversations,
+                            limit,
+                            client,
+                            conversation,
+                            actual_dev,
+                            active_sys,
+                            clock,
+                        );
                         context
                     };
                     Ok(SwitchedModel {
                         path: path.display().to_string(),
                         description,
+                        device: actual_dev,
                         context,
                     })
                 });
@@ -349,6 +379,8 @@ fn serve(
             Job::Retry {
                 client,
                 model,
+                device,
+                system: sys_override,
                 options,
                 tools,
                 history,
@@ -357,18 +389,35 @@ fn serve(
             } => {
                 let toolbox = tools.then_some(&toolbox);
                 let wanted = model.map(PathBuf::from).unwrap_or_else(|| default.clone());
-                let current = conversations.get(&client).is_some_and(|(conversation, _)| {
-                    conversation.engine().model_path() == wanted.as_path()
-                        && conversation.turns().len() == history.len()
-                });
+                let wanted_dev =
+                    workbench.effective_device(&wanted, device.unwrap_or(default_device));
+                let active_sys = sys_override.or_else(|| system.clone());
+                let current =
+                    conversations
+                        .get(&client)
+                        .is_some_and(|(conversation, dev, sys, _)| {
+                            conversation.engine().model_path() == wanted.as_path()
+                                && *dev == wanted_dev
+                                && *sys == active_sys
+                                && conversation.turns().len() == history.len()
+                        });
                 if !current {
                     conversations.remove(&client);
-                    match start(&mut workbench, &wanted, system.as_deref(), toolbox, history) {
-                        Ok(conversation) => insert(
+                    match start(
+                        &mut workbench,
+                        &wanted,
+                        wanted_dev,
+                        active_sys.as_deref(),
+                        toolbox,
+                        history,
+                    ) {
+                        Ok((conversation, actual_dev)) => insert(
                             &mut conversations,
                             limit,
                             client.clone(),
                             conversation,
+                            actual_dev,
+                            active_sys,
                             clock,
                         ),
                         Err(error) => {
@@ -377,7 +426,7 @@ fn serve(
                         }
                     }
                 }
-                let (conversation, used) = conversations.get_mut(&client).expect("刚加入");
+                let (conversation, _, _, used) = conversations.get_mut(&client).expect("刚加入");
                 *used = clock;
                 if conversation.tools_enabled() != tools
                     && let Err(error) = conversation.set_tools(toolbox)
@@ -426,6 +475,8 @@ fn serve(
             Job::Send {
                 client,
                 model,
+                device,
+                system: sys_override,
                 prompt,
                 options,
                 search,
@@ -436,19 +487,36 @@ fn serve(
             } => {
                 let toolbox = tools.then_some(&toolbox);
                 let wanted = model.map(PathBuf::from).unwrap_or_else(|| default.clone());
-                let current = conversations.get(&client).is_some_and(|(conversation, _)| {
-                    conversation.engine().model_path() == wanted.as_path()
-                });
+                let wanted_dev =
+                    workbench.effective_device(&wanted, device.unwrap_or(default_device));
+                let active_sys = sys_override.or_else(|| system.clone());
+                let current =
+                    conversations
+                        .get(&client)
+                        .is_some_and(|(conversation, dev, sys, _)| {
+                            conversation.engine().model_path() == wanted.as_path()
+                                && *dev == wanted_dev
+                                && *sys == active_sys
+                        });
                 let mut freshly_started = false;
                 if !current {
                     conversations.remove(&client);
-                    match start(&mut workbench, &wanted, system.as_deref(), toolbox, history) {
-                        Ok(conversation) => {
+                    match start(
+                        &mut workbench,
+                        &wanted,
+                        wanted_dev,
+                        active_sys.as_deref(),
+                        toolbox,
+                        history,
+                    ) {
+                        Ok((conversation, actual_dev)) => {
                             insert(
                                 &mut conversations,
                                 limit,
                                 client.clone(),
                                 conversation,
+                                actual_dev,
+                                active_sys,
                                 clock,
                             );
                             freshly_started = true;
@@ -459,7 +527,7 @@ fn serve(
                         }
                     }
                 }
-                let (conversation, used) = conversations.get_mut(&client).expect("刚加入");
+                let (conversation, _, _, used) = conversations.get_mut(&client).expect("刚加入");
                 *used = clock;
                 // 刚刚新建并设置过工具时不再重复 rebuild。
                 if !freshly_started
@@ -524,15 +592,16 @@ fn serve(
     }
 }
 
-/// 在指定的模型上新建对话（打开或不打开工具），按历史重放。
+/// 在指定的模型与设备上新建对话（打开或不打开工具），按历史重放。
 fn start(
     workbench: &mut Workbench,
     model: &Path,
+    device: Device,
     system: Option<&str>,
     toolbox: Option<&Toolbox>,
     history: Vec<Turn>,
-) -> Result<Conversation, String> {
-    let engine = workbench.load(model)?;
+) -> Result<(Conversation, Device), String> {
+    let (engine, actual_dev) = workbench.load_on(model, device)?;
     let mut conversation = engine
         .conversation(system)
         .map_err(|error| error.to_string())?;
@@ -544,21 +613,23 @@ fn start(
             .restore(history)
             .map_err(|error| error.to_string())?;
     }
-    Ok(conversation)
+    Ok((conversation, actual_dev))
 }
 
 /// 加入一个对话；超过上限时释放最久没用的。
 fn insert(
-    conversations: &mut HashMap<String, (Conversation, u64)>,
+    conversations: &mut HashMap<String, (Conversation, Device, Option<String>, u64)>,
     limit: usize,
     client: String,
     conversation: Conversation,
+    device: Device,
+    system: Option<String>,
     clock: u64,
 ) {
     while conversations.len() >= limit {
         let oldest = conversations
             .iter()
-            .min_by_key(|(_, (_, used))| *used)
+            .min_by_key(|(_, (_, _, _, used))| *used)
             .map(|(key, _)| key.clone());
         match oldest {
             Some(oldest) => {
@@ -567,5 +638,5 @@ fn insert(
             None => break,
         }
     }
-    conversations.insert(client, (conversation, clock));
+    conversations.insert(client, (conversation, device, system, clock));
 }

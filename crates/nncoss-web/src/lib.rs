@@ -32,7 +32,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nncoss_chat::options::{Args, COMMON_OPTIONS};
-use nncoss_chat::{GenerationOptions, Turn};
+use nncoss_chat::{Device, GenerationOptions, Turn};
 use nncoss_nn::{DeviceKind, DeviceOptions};
 
 use audio_hub::AudioStudio;
@@ -40,14 +40,16 @@ use form::Form;
 pub use listen::Hearing;
 pub use markdown::escape_html;
 use models_view::ModelVerifier;
-use page::Streaming;
-use shell::ShellStatus;
+use page::{ChatSettingsView, Streaming};
+use shell::{ShellStatus, Theme, ThreadSummary};
 pub use speech::Speech;
-pub use vision_hub::{StreamSource, VisionStudio};
+pub use vision_hub::{StreamSource, VisionStudio, VisionTab};
 pub use worker::{Backend, ModelChoice};
 use worker::{Job, Piece};
 
 const COOKIE_NAME: &str = "nncoss_sid";
+const THEME_COOKIE: &str = "nncoss_theme";
+const MAX_SAVED_THREADS: usize = 20;
 const MAX_BODY: usize = 64 * 1024;
 /// multipart 文件上传（语音输入、图片质检、ASR 音频识别）的上限。
 const MAX_UPLOAD: usize = 32 * 1024 * 1024;
@@ -63,8 +65,18 @@ const WAIT_IDLE: Duration = Duration::from_secs(30);
 /// 内存中保留的浏览器会话数上限，超出时淘汰最久未活跃且空闲的会话。
 const MAX_CLIENTS: usize = 256;
 
-#[derive(Default)]
+#[derive(Clone)]
+struct SavedThread {
+    id: u64,
+    title: String,
+    turns: Vec<Turn>,
+    context: Option<(usize, usize)>,
+}
+
 struct ClientState {
+    active_thread_id: u64,
+    next_thread_id: u64,
+    saved_threads: Vec<SavedThread>,
     turns: Vec<Turn>,
     /// 页面序号：每次发送与清空加一；提交的序号不同时表示是旧页面（刷新重发）。
     serial: u64,
@@ -81,8 +93,96 @@ struct ClientState {
     tools: Option<bool>,
     /// 这个会话选的模型（None 为默认模型）与它的说明。
     model: Option<(String, String)>,
-    /// 下一次显示页面时的一条提示（换模型的结果）。
+    /// 这个会话选的计算设备（None 跟随服务端默认设备）。
+    device: Option<Device>,
+    /// 会话级温度覆盖（None 跟随默认）。
+    temperature: Option<f32>,
+    /// 会话级最大输出 Token 覆盖（None 跟随默认）。
+    max_new_tokens: Option<usize>,
+    /// 会话级系统提示词覆盖（None 跟随默认）。
+    system_prompt: Option<String>,
+    /// 下一次显示页面时的一条提示（换模型／换设备／保存参数的结果）。
     notice: Option<String>,
+}
+
+impl Default for ClientState {
+    fn default() -> Self {
+        Self {
+            active_thread_id: 1,
+            next_thread_id: 2,
+            saved_threads: Vec::new(),
+            turns: Vec::new(),
+            serial: 0,
+            busy: false,
+            stop: Arc::new(AtomicBool::new(false)),
+            context: None,
+            thinking: None,
+            search: None,
+            tools: None,
+            model: None,
+            device: None,
+            temperature: None,
+            max_new_tokens: None,
+            system_prompt: None,
+            notice: None,
+        }
+    }
+}
+
+impl ClientState {
+    fn thread_summaries(&self) -> Vec<ThreadSummary> {
+        if self.turns.is_empty() && self.saved_threads.is_empty() {
+            return Vec::new();
+        }
+        let mut list = Vec::with_capacity(self.saved_threads.len() + 1);
+        list.push(ThreadSummary {
+            id: self.active_thread_id,
+            title: thread_title(&self.turns),
+            turns: self.turns.len(),
+            active: true,
+        });
+        for saved in &self.saved_threads {
+            list.push(ThreadSummary {
+                id: saved.id,
+                title: saved.title.clone(),
+                turns: saved.turns.len(),
+                active: false,
+            });
+        }
+        list
+    }
+
+    fn archive_active_if_nonempty(&mut self) {
+        if self.turns.is_empty() {
+            return;
+        }
+        let saved = SavedThread {
+            id: self.active_thread_id,
+            title: thread_title(&self.turns),
+            turns: std::mem::take(&mut self.turns),
+            context: self.context.take(),
+        };
+        self.saved_threads.retain(|t| t.id != saved.id);
+        self.saved_threads.insert(0, saved);
+        self.saved_threads.truncate(MAX_SAVED_THREADS);
+    }
+}
+
+fn thread_title(turns: &[Turn]) -> String {
+    let Some(first) = turns.first() else {
+        return "新对话".into();
+    };
+    let compact: String = first.user.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return "新对话".into();
+    }
+    let mut chars = compact.chars();
+    let prefix: String = chars.by_ref().take(22).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
 }
 
 #[derive(Default)]
@@ -133,6 +233,7 @@ pub struct App {
     tools: bool,
     /// 默认模型的文件与可选的模型。
     default_model: String,
+    default_system: Option<String>,
     models: Vec<ModelChoice>,
     options: GenerationOptions,
     clients: Mutex<HashMap<String, Arc<Client>>>,
@@ -147,8 +248,8 @@ pub struct App {
     audio_studio: AudioStudio,
     /// 模型 SHA-256 校验调度器（大文件异步计算，防阻塞 HTTP）。
     verifier: Arc<ModelVerifier>,
-    /// 当前对话引擎的设备模式（CPU / GPU / Hybrid）。
-    active_device: DeviceKind,
+    /// 默认对话引擎的设备模式（CPU / GPU / Hybrid，各会话可在网页内即时切换）。
+    default_device: Device,
     /// 启动时检测到的本机 Vulkan GPU 名称（不可用时为 None）。
     gpu_name: Option<String>,
     /// 与模型中心完全同口径的本地模型总数（侧边栏徽章用）。
@@ -172,6 +273,7 @@ impl App {
         knowledge: Option<PathBuf>,
         options: GenerationOptions,
     ) -> Result<Self, String> {
+        let default_system = system.clone();
         let (jobs, info) = worker::spawn(backend, system, knowledge)?;
         Ok(Self {
             jobs: Mutex::new(jobs),
@@ -179,6 +281,7 @@ impl App {
             search: false,
             tools: false,
             default_model: info.path,
+            default_system,
             models: info.models,
             options,
             clients: Mutex::new(HashMap::new()),
@@ -188,17 +291,32 @@ impl App {
             vision: VisionStudio::new(None, DeviceOptions::default()),
             audio_studio: AudioStudio::new(),
             verifier: ModelVerifier::new(),
-            active_device: DeviceKind::Cpu,
+            default_device: info.device,
             gpu_name: None,
             discovered_models: 0,
         })
     }
 
-    fn shell_status(&self) -> ShellStatus {
+    fn lookup_client(&self, cookie: Option<&str>) -> Option<Arc<Client>> {
+        let id = cookie.and_then(valid_session_id)?;
+        self.clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    fn shell_status_for(
+        &self,
+        theme: Theme,
+        current_path: &str,
+        state: Option<&ClientState>,
+    ) -> ShellStatus {
         let vision_ready = self.vision.is_ready();
         let tts_ready = self.speech.is_some();
         let asr_ready = self.hearing.is_some();
         let gpu_available = self.gpu_name.is_some();
+        let active_device = state.and_then(|s| s.device).unwrap_or(self.default_device);
         let model_count = if self.discovered_models > 0 {
             self.discovered_models
         } else {
@@ -207,14 +325,15 @@ impl App {
                 + usize::from(tts_ready)
                 + usize::from(asr_ready)
         };
-        let device_label = match (self.active_device, self.gpu_name.as_deref()) {
-            (DeviceKind::Gpu, Some(name)) => format!("GPU：{name}"),
-            (DeviceKind::Gpu, None) => "Vulkan GPU · WASM 同构".into(),
-            (DeviceKind::Hybrid, Some(name)) => format!("协同：{name} + CPU"),
-            (DeviceKind::Hybrid, None) => "CPU+GPU 协同 · WASM 同构".into(),
-            (DeviceKind::Cpu, Some(name)) => format!("CPU（可用 GPU：{name}）"),
-            (DeviceKind::Cpu, None) => "CPU 多线程 · WASM 同构".into(),
+        let device_label = match (active_device, self.gpu_name.as_deref()) {
+            (Device::Gpu, Some(name)) => format!("GPU：{name}"),
+            (Device::Gpu, None) => "Vulkan GPU · WASM 同构".into(),
+            (Device::Hybrid, Some(name)) => format!("协同：{name} + CPU"),
+            (Device::Hybrid, None) => "CPU+GPU 协同 · WASM 同构".into(),
+            (Device::Cpu, Some(name)) => format!("CPU（可切 GPU：{name}）"),
+            (Device::Cpu, None) => "CPU 多线程 · WASM 同构".into(),
         };
+        let threads = state.map(ClientState::thread_summaries).unwrap_or_default();
         ShellStatus {
             vision_ready,
             vision_streaming: self.vision.is_streaming(),
@@ -223,6 +342,52 @@ impl App {
             model_count,
             gpu_available,
             device_label,
+            theme,
+            current_path: current_path.to_string(),
+            threads,
+        }
+    }
+
+    fn shell_status_from_cookie(
+        &self,
+        theme: Theme,
+        current_path: &str,
+        cookie: Option<&str>,
+    ) -> ShellStatus {
+        match self.lookup_client(cookie) {
+            Some(client) => {
+                let state = client.lock();
+                self.shell_status_for(theme, current_path, Some(&state))
+            }
+            None => self.shell_status_for(theme, current_path, None),
+        }
+    }
+
+    fn effective_options(&self, state: &ClientState, thinking: bool) -> GenerationOptions {
+        let mut options = self.options;
+        options.thinking = thinking;
+        if let Some(temp) = state.temperature {
+            options.sampling.temperature = temp;
+        }
+        if let Some(max_tokens) = state.max_new_tokens {
+            options.max_new_tokens = max_tokens;
+        }
+        options
+    }
+
+    fn settings_view(&self, state: &ClientState) -> ChatSettingsView {
+        ChatSettingsView {
+            temperature: state
+                .temperature
+                .unwrap_or(self.options.sampling.temperature),
+            max_new_tokens: state.max_new_tokens.unwrap_or(self.options.max_new_tokens),
+            system_prompt: state
+                .system_prompt
+                .clone()
+                .or_else(|| self.default_system.clone())
+                .unwrap_or_default(),
+            device: state.device.unwrap_or(self.default_device),
+            gpu_available: self.gpu_name.is_some(),
         }
     }
 
@@ -266,20 +431,23 @@ impl App {
         (id, true, client)
     }
 
-    /// 页面开头：标题栏（含选模型）与这个会话的模型说明。
-    fn head(&self, state: &ClientState, streaming: bool) -> String {
+    /// 页面开头：标题栏（含一键选模型、设备切换与参数浮层）与这个会话的模型说明。
+    fn head(&self, state: &ClientState, theme: Theme, streaming: bool) -> String {
         let (path, description) = state
             .model
             .as_ref()
             .map(|(path, description)| (path.as_str(), description.as_str()))
             .unwrap_or((self.default_model.as_str(), self.description.as_str()));
+        let settings = self.settings_view(state);
+        let status = self.shell_status_for(theme, "/", Some(state));
         page::head_with_status(
             description,
             state.context,
             &self.models,
             path,
             streaming,
-            &self.shell_status(),
+            &settings,
+            &status,
         )
     }
 
@@ -292,9 +460,9 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// 完整的页面（不在生成）。显示一次换模型的提示。
-    fn page(&self, state: &mut ClientState) -> String {
-        let mut html = self.head(state, false);
+    /// 完整的页面（不在生成）。显示一次换模型／换设备／参数保存提示。
+    fn page(&self, state: &mut ClientState, theme: Theme) -> String {
+        let mut html = self.head(state, theme, false);
         html.push_str(&page::composer(
             state.serial,
             state.thinking.unwrap_or(self.options.thinking),
@@ -326,54 +494,88 @@ impl App {
     pub fn respond(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
         let path = request.target.split('?').next().unwrap_or("/");
         let cookie = request_cookie(&request.headers);
+        let theme = request_theme(&request.headers);
         match (request.method.as_str(), path) {
             ("GET", "/healthz") => Response::text(200, "ok").write(out),
             ("GET", "/favicon.ico") => Response::text(204, "").write(out),
             ("GET", "/") => {
                 let (id, set_cookie, client) = self.client(cookie.as_deref());
-                let html = self.page(&mut client.lock());
+                let html = self.page(&mut client.lock(), theme);
                 Response::html(200, html, set_cookie.then(|| set_cookie_header(&id))).write(out)
             }
-            ("POST", "/chat") => self.chat(request, cookie.as_deref(), out),
-            ("POST", "/retry") => self.retry(cookie.as_deref(), out),
-            ("GET", "/export") => self.export(cookie.as_deref(), out),
-            ("GET", "/speech") => self.speech(request, cookie.as_deref(), out),
-            ("POST", "/model") => {
-                let (id, set_cookie, client) = self.client(cookie.as_deref());
-                let cookie = set_cookie.then(|| set_cookie_header(&id));
-                let Ok(Some(model)) = form_value(&request.body, "model") else {
+            ("POST", "/theme") => {
+                let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body)
+                else {
                     return Response::text(400, "invalid form").write(out);
                 };
-                // 标记 busy 后立即释放状态锁，避免阻塞加载模型期间饿死同一会话的其他请求。
-                let history = {
-                    let mut state = client.stop_and_wait();
-                    state.busy = true;
-                    state.turns.clone()
-                };
-                let (replies, reply) = channel();
-                let sent = self.send_job(Job::Switch {
-                    client: id,
-                    model: model.clone(),
-                    history,
-                    replies,
-                });
-                let result = if sent { reply.recv().ok() } else { None };
-                let mut state = client.lock();
-                state.notice = Some(match result {
-                    Some(Ok(switched)) => {
-                        let notice = format!("已换成 {}，对话接着用。", switched.description);
-                        state.model = Some((switched.path, switched.description));
-                        state.context = switched.context;
-                        notice
-                    }
-                    Some(Err(error)) => format!("没有换模型：{error}"),
-                    None => "推理线程已退出".to_string(),
-                });
-                state.busy = false;
-                drop(state);
-                client.idle.notify_all();
-                Response::redirect("/", cookie).write(out)
+                let next_theme = Theme::parse(
+                    form.text("theme")
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        .unwrap_or("auto"),
+                );
+                let next = safe_next_path(form.text("next").ok().flatten().as_deref());
+                Response::redirect(next, Some(set_theme_cookie(next_theme))).write(out)
             }
+            ("POST", "/device") => self.switch_device(request, cookie.as_deref(), out),
+            ("POST", "/chat") => self.chat(request, cookie.as_deref(), theme, out),
+            ("POST", "/retry") => self.retry(cookie.as_deref(), theme, out),
+            ("POST", "/chat/new") => {
+                let (id, set_cookie, client) = self.client(cookie.as_deref());
+                let mut state = client.stop_and_wait();
+                if !state.turns.is_empty() {
+                    state.archive_active_if_nonempty();
+                    state.active_thread_id = state.next_thread_id;
+                    state.next_thread_id += 1;
+                    state.serial += 1;
+                }
+                drop(state);
+                self.send_job(Job::Reset { client: id.clone() });
+                Response::redirect("/", set_cookie.then(|| set_cookie_header(&id))).write(out)
+            }
+            ("POST", "/chat/select") => {
+                let (id, set_cookie, client) = self.client(cookie.as_deref());
+                let Ok(Some(raw_id)) = form_value(&request.body, "id") else {
+                    return Response::text(400, "invalid form").write(out);
+                };
+                let Ok(target_id) = raw_id.parse::<u64>() else {
+                    return Response::text(400, "invalid id").write(out);
+                };
+                let mut state = client.stop_and_wait();
+                if target_id != state.active_thread_id
+                    && let Some(pos) = state.saved_threads.iter().position(|t| t.id == target_id)
+                {
+                    let selected = state.saved_threads.remove(pos);
+                    state.archive_active_if_nonempty();
+                    state.active_thread_id = selected.id;
+                    state.turns = selected.turns;
+                    state.context = selected.context;
+                    state.serial += 1;
+                    drop(state);
+                    self.send_job(Job::Reset { client: id.clone() });
+                } else {
+                    drop(state);
+                }
+                Response::redirect("/", set_cookie.then(|| set_cookie_header(&id))).write(out)
+            }
+            ("POST", "/chat/delete") => {
+                let (id, set_cookie, client) = self.client(cookie.as_deref());
+                let Ok(Some(raw_id)) = form_value(&request.body, "id") else {
+                    return Response::text(400, "invalid form").write(out);
+                };
+                let Ok(target_id) = raw_id.parse::<u64>() else {
+                    return Response::text(400, "invalid id").write(out);
+                };
+                let mut state = client.stop_and_wait();
+                state.saved_threads.retain(|t| t.id != target_id);
+                drop(state);
+                Response::redirect("/", set_cookie.then(|| set_cookie_header(&id))).write(out)
+            }
+            ("POST", "/chat/settings") => self.chat_settings(request, cookie.as_deref(), out),
+            ("GET", "/export") => self.export(cookie.as_deref(), out),
+            ("GET", "/speech") => self.speech(request, cookie.as_deref(), out),
+            ("POST", "/model") => self.switch_model(request, cookie.as_deref(), out),
             ("POST", "/stop") => {
                 let (id, set_cookie, client) = self.client(cookie.as_deref());
                 drop(client.stop_and_wait());
@@ -391,8 +593,28 @@ impl App {
             }
             // ---------------- 视觉质检工作台（/vision） ----------------
             ("GET", "/vision") => {
-                let html = self.vision.render_page(&self.shell_status());
+                let query = request.target.split_once('?').map_or("", |(_, q)| q);
+                let tab = VisionTab::parse(
+                    form_value(query.as_bytes(), "tab")
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                );
+                let src = form_value(query.as_bytes(), "src")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "demo".into());
+                let current_path = match tab {
+                    VisionTab::Inspect => "/vision",
+                    VisionTab::Stream => "/vision?tab=stream",
+                    VisionTab::Archive => "/vision?tab=archive",
+                };
+                let status = self.shell_status_from_cookie(theme, current_path, cookie.as_deref());
+                let html = self.vision.render_page(tab, &src, &status);
                 Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out)
+            }
+            ("POST", "/vision/device") => {
+                self.vision_device(request, cookie.as_deref(), theme, out)
             }
             ("GET", "/vision/panel") => {
                 let html = self.vision.render_panel();
@@ -430,14 +652,16 @@ impl App {
                 }
                 Err(err) => Response::text(404, &err).write(out),
             },
-            ("POST", "/vision/inspect") => self.vision_inspect(request, out),
+            ("POST", "/vision/inspect") => {
+                self.vision_inspect(request, cookie.as_deref(), theme, out)
+            }
             ("POST", "/vision/demo-step") => {
                 let target_step = form_value(&request.body, "step")
                     .ok()
                     .flatten()
                     .and_then(|v| v.parse::<usize>().ok());
                 if let Err(err) = self.vision.step_demo_to(target_step) {
-                    let html = self.vision_error_page(&err);
+                    let html = self.vision_error_page(&err, theme, cookie.as_deref());
                     return Response::html_with_policy(200, html, None, VISION_CSP, "DENY")
                         .write(out);
                 }
@@ -445,17 +669,21 @@ impl App {
             }
             ("POST", "/vision/demo-recheck") => {
                 if let Err(err) = self.vision.run_recheck_demo() {
-                    let html = self.vision_error_page(&err);
+                    let html = self.vision_error_page(&err, theme, cookie.as_deref());
                     return Response::html_with_policy(200, html, None, VISION_CSP, "DENY")
                         .write(out);
                 }
                 Response::redirect("/vision", None).write(out)
             }
-            ("POST", "/vision/archive/import") => self.vision_archive_import(request, out),
-            ("POST", "/vision/stream/start") => self.vision_stream_start(request, out),
+            ("POST", "/vision/archive/import") => {
+                self.vision_archive_import(request, cookie.as_deref(), theme, out)
+            }
+            ("POST", "/vision/stream/start") => {
+                self.vision_stream_start(request, cookie.as_deref(), theme, out)
+            }
             ("POST", "/vision/stream/stop") => {
                 self.vision.stop_stream();
-                Response::redirect("/vision", None).write(out)
+                Response::redirect("/vision?tab=stream", None).write(out)
             }
             ("POST", "/vision/archive") => {
                 self.vision.archive_active();
@@ -468,10 +696,11 @@ impl App {
             ("POST", "/vision/config") => self.vision_config(request, out),
             // ---------------- 语音工作台（/audio） ----------------
             ("GET", "/audio") => {
+                let status = self.shell_status_from_cookie(theme, "/audio", cookie.as_deref());
                 let html = self.audio_studio.render_page(
                     self.speech.as_ref(),
                     self.hearing.as_ref(),
-                    &self.shell_status(),
+                    &status,
                 );
                 Response::html(200, html, None).write(out)
             }
@@ -479,15 +708,24 @@ impl App {
             ("POST", "/audio/tts") => self.audio_tts(request, out),
             ("POST", "/audio/asr") => self.audio_asr(request, out),
             // ---------------- 模型与运行时中心（/models） ----------------
-            ("GET", "/models") => self.models_page(cookie.as_deref(), None, out),
-            ("POST", "/models/verify") => self.models_verify(request, cookie.as_deref(), out),
+            ("GET", "/models") => self.models_page(cookie.as_deref(), theme, None, out),
+            ("POST", "/models/verify") => {
+                self.models_verify(request, cookie.as_deref(), theme, out)
+            }
             (
                 _,
-                "/chat"
+                "/theme"
+                | "/device"
+                | "/chat"
                 | "/retry"
+                | "/chat/new"
+                | "/chat/select"
+                | "/chat/delete"
+                | "/chat/settings"
                 | "/stop"
                 | "/reset"
                 | "/model"
+                | "/vision/device"
                 | "/vision/inspect"
                 | "/vision/demo-step"
                 | "/vision/demo-recheck"
@@ -525,7 +763,243 @@ impl App {
         }
     }
 
-    fn vision_inspect(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+    fn switch_model(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let (id, set_cookie, client) = self.client(cookie);
+        let cookie_header = set_cookie.then(|| set_cookie_header(&id));
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let Ok(Some(model)) = form.text("model") else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let next = safe_next_path(form.text("next").ok().flatten().as_deref());
+        // 标记 busy 后立即释放状态锁，避免阻塞加载模型期间饿死同一会话的其他请求。
+        let (wanted_dev, system, history) = {
+            let mut state = client.stop_and_wait();
+            state.busy = true;
+            (
+                state.device.unwrap_or(self.default_device),
+                state.system_prompt.clone(),
+                state.turns.clone(),
+            )
+        };
+        let (replies, reply) = channel();
+        let sent = self.send_job(Job::Switch {
+            client: id,
+            model,
+            device: Some(wanted_dev),
+            system,
+            history,
+            replies,
+        });
+        let result = if sent { reply.recv().ok() } else { None };
+        let mut state = client.lock();
+        state.notice = Some(match result {
+            Some(Ok(switched)) => {
+                let notice = if switched.device != wanted_dev {
+                    format!(
+                        "已换成 {}（该模型自动使用 {} 模式），对话接着用。",
+                        switched.description,
+                        device_display_name(switched.device),
+                    )
+                } else {
+                    format!("已换成 {}，对话接着用。", switched.description)
+                };
+                state.model = Some((switched.path, switched.description));
+                state.device = Some(switched.device);
+                state.context = switched.context;
+                notice
+            }
+            Some(Err(error)) => format!("没有换模型：{error}"),
+            None => "推理线程已退出".to_string(),
+        });
+        state.busy = false;
+        drop(state);
+        client.idle.notify_all();
+        Response::redirect(next, cookie_header).write(out)
+    }
+
+    fn switch_device(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let (id, set_cookie, client) = self.client(cookie);
+        let cookie_header = set_cookie.then(|| set_cookie_header(&id));
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let Some(wanted_dev) = form
+            .text("device")
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(parse_device_name)
+        else {
+            return Response::text(400, "invalid device").write(out);
+        };
+        let next = safe_next_path(form.text("next").ok().flatten().as_deref());
+        // 模拟模式直接更新会话设备状态，方便单元测试与无模型预览。
+        if self.default_model.is_empty() {
+            let mut state = client.stop_and_wait();
+            state.device = Some(wanted_dev);
+            state.notice = Some(format!(
+                "已切换至 {} 模式。",
+                device_display_name(wanted_dev)
+            ));
+            drop(state);
+            return Response::redirect(next, cookie_header).write(out);
+        }
+        let (model_path, system, history) = {
+            let mut state = client.stop_and_wait();
+            state.busy = true;
+            let path = state
+                .model
+                .as_ref()
+                .map(|(p, _)| p.clone())
+                .unwrap_or_else(|| self.default_model.clone());
+            (path, state.system_prompt.clone(), state.turns.clone())
+        };
+        let (replies, reply) = channel();
+        let sent = self.send_job(Job::Switch {
+            client: id,
+            model: model_path,
+            device: Some(wanted_dev),
+            system,
+            history,
+            replies,
+        });
+        let result = if sent { reply.recv().ok() } else { None };
+        let mut state = client.lock();
+        state.notice = Some(match result {
+            Some(Ok(switched)) => {
+                let notice = if switched.device == wanted_dev {
+                    format!(
+                        "已切换至 {}（{}）。",
+                        device_display_name(switched.device),
+                        switched.description,
+                    )
+                } else {
+                    format!(
+                        "当前模型暂不支持纯 {}，已自动运行于 {}（{}）。",
+                        device_display_name(wanted_dev),
+                        device_display_name(switched.device),
+                        switched.description,
+                    )
+                };
+                state.model = Some((switched.path, switched.description));
+                state.device = Some(switched.device);
+                state.context = switched.context;
+                notice
+            }
+            Some(Err(error)) => format!("未能切换计算设备：{error}"),
+            None => "推理线程已退出".to_string(),
+        });
+        state.busy = false;
+        drop(state);
+        client.idle.notify_all();
+        Response::redirect(next, cookie_header).write(out)
+    }
+
+    fn chat_settings(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let (id, set_cookie, client) = self.client(cookie);
+        let cookie_header = set_cookie.then(|| set_cookie_header(&id));
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let temp = form
+            .text("temperature")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 2.0));
+        let max_tokens = form
+            .text("max_tokens")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| v.min(8192));
+        let system = form.text("system").ok().flatten().map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.chars().take(2000).collect::<String>())
+            }
+        });
+        let mut state = client.stop_and_wait();
+        if let Some(t) = temp {
+            state.temperature = Some(t);
+        }
+        if let Some(m) = max_tokens {
+            state.max_new_tokens = Some(m);
+        }
+        let mut reset_worker = false;
+        if let Some(sys_opt) = system
+            && state.system_prompt != sys_opt
+        {
+            state.system_prompt = sys_opt;
+            reset_worker = true;
+        }
+        state.notice = Some("已保存对话生成参数。".into());
+        drop(state);
+        if reset_worker {
+            self.send_job(Job::Reset { client: id });
+        }
+        Response::redirect("/", cookie_header).write(out)
+    }
+
+    fn vision_device(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        theme: Theme,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let Ok(Some(dev)) = form.text("device") else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let kind = match dev.as_str() {
+            "gpu" => DeviceKind::Gpu,
+            "cpu" => DeviceKind::Cpu,
+            _ => return Response::text(400, "invalid device").write(out),
+        };
+        let next = form
+            .text("next")
+            .ok()
+            .flatten()
+            .as_deref()
+            .map(|p| safe_next_path(Some(p)))
+            .unwrap_or("/vision");
+        if let Err(err) = self.vision.set_device_kind(kind) {
+            let html = self.vision_error_page(&err, theme, cookie);
+            return Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out);
+        }
+        Response::redirect(next, None).write(out)
+    }
+
+    fn vision_inspect(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        theme: Theme,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
         let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
             return Response::text(400, "invalid form").write(out);
         };
@@ -536,28 +1010,40 @@ impl App {
             .map(|f| (f.filename.as_deref().unwrap_or("image"), f.value.as_slice()))
             .collect();
         if let Err(err) = self.vision.inspect_batch(&batch, archive_before) {
-            let html = self.vision_error_page(&err);
+            let html = self.vision_error_page(&err, theme, cookie);
             return Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out);
         }
         Response::redirect("/vision", None).write(out)
     }
 
-    fn vision_archive_import(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+    fn vision_archive_import(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        theme: Theme,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
         let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
             return Response::text(400, "invalid form").write(out);
         };
         let Some(file) = form.file("archive") else {
-            let html = self.vision_error_page("请选择要导入的 JSON 档案文件。");
+            let html = self.vision_error_page("请选择要导入的 JSON 档案文件。", theme, cookie);
             return Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out);
         };
         if let Err(err) = self.vision.import_archive_json(&file.value) {
-            let html = self.vision_error_page(&err);
+            let html = self.vision_error_page(&err, theme, cookie);
             return Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out);
         }
-        Response::redirect("/vision", None).write(out)
+        Response::redirect("/vision?tab=archive", None).write(out)
     }
 
-    fn vision_stream_start(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+    fn vision_stream_start(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        theme: Theme,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
         let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
             return Response::text(400, "invalid form").write(out);
         };
@@ -607,10 +1093,18 @@ impl App {
         };
         let result = source.and_then(|src| self.vision.start_stream(src));
         if let Err(err) = result {
-            let html = self.vision_error_page(&err);
-            return Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out);
+            let status = self.shell_status_from_cookie(theme, "/vision?tab=stream", cookie);
+            let mut page = self.vision.render_page(VisionTab::Stream, &kind, &status);
+            let banner = format!(
+                "<main class=\"workspace\">\n<div class=\"banner banner-error\">{}</div>\n",
+                escape_html(&err)
+            );
+            if let Some(pos) = page.find("<main class=\"workspace\">\n") {
+                page.replace_range(pos..pos + "<main class=\"workspace\">\n".len(), &banner);
+            }
+            return Response::html_with_policy(200, page, None, VISION_CSP, "DENY").write(out);
         }
-        Response::redirect("/vision", None).write(out)
+        Response::redirect("/vision?tab=stream", None).write(out)
     }
 
     fn vision_config(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
@@ -629,12 +1123,20 @@ impl App {
             .flatten()
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(0.45);
+        let next = form
+            .text("next")
+            .ok()
+            .flatten()
+            .as_deref()
+            .map(|p| safe_next_path(Some(p)))
+            .unwrap_or("/vision");
         self.vision.update_config(mm_per_px, score);
-        Response::redirect("/vision", None).write(out)
+        Response::redirect(next, None).write(out)
     }
 
-    fn vision_error_page(&self, error: &str) -> String {
-        let mut page = self.vision.render_page(&self.shell_status());
+    fn vision_error_page(&self, error: &str, theme: Theme, cookie: Option<&str>) -> String {
+        let status = self.shell_status_from_cookie(theme, "/vision", cookie);
+        let mut page = self.vision.render_page(VisionTab::Inspect, "demo", &status);
         let banner = format!(
             "<main class=\"workspace\">\n<div class=\"banner banner-error\">{}</div>\n",
             escape_html(error)
@@ -695,29 +1197,40 @@ impl App {
     fn models_page(
         &self,
         cookie: Option<&str>,
+        theme: Theme,
         verify_error: Option<&str>,
         out: &mut dyn Write,
     ) -> io::Result<()> {
-        let (path, desc) = cookie
-            .and_then(valid_session_id)
-            .and_then(|id| {
-                self.clients
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .get(&id)
-                    .cloned()
-            })
-            .and_then(|client| client.lock().model.clone())
-            .unwrap_or_else(|| (self.default_model.clone(), self.description.clone()));
-        let html = models_view::render_page(
-            &path,
-            &desc,
-            self.active_device,
-            self.gpu_name.as_deref(),
-            &self.verifier,
+        let (path, desc, active_device, notice, status) = match self.lookup_client(cookie) {
+            Some(client) => {
+                let mut state = client.lock();
+                let (p, d) = state
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| (self.default_model.clone(), self.description.clone()));
+                let dev = state.device.unwrap_or(self.default_device);
+                let note = state.notice.take();
+                let st = self.shell_status_for(theme, "/models", Some(&state));
+                (p, d, dev, note, st)
+            }
+            None => (
+                self.default_model.clone(),
+                self.description.clone(),
+                self.default_device,
+                None,
+                self.shell_status_for(theme, "/models", None),
+            ),
+        };
+        let html = models_view::render_page(&models_view::ModelsPageCtx {
+            current_llm_path: &path,
+            current_llm_desc: &desc,
+            active_device,
+            gpu_name: self.gpu_name.as_deref(),
+            verifier: &self.verifier,
+            notice: notice.as_deref(),
             verify_error,
-            &self.shell_status(),
-        );
+            shell_status: &status,
+        });
         Response::html(200, html, None).write(out)
     }
 
@@ -725,6 +1238,7 @@ impl App {
         &self,
         request: &Request,
         cookie: Option<&str>,
+        theme: Theme,
         out: &mut dyn Write,
     ) -> io::Result<()> {
         let Ok(Some(path)) = form_value(&request.body, "path") else {
@@ -732,7 +1246,7 @@ impl App {
         };
         match self.verifier.request(&path) {
             Ok(_) => Response::redirect("/models", None).write(out),
-            Err(err) => self.models_page(cookie, Some(&err), out),
+            Err(err) => self.models_page(cookie, theme, Some(&err), out),
         }
     }
 
@@ -775,7 +1289,7 @@ impl App {
     }
 
     /// `POST /retry`：重新生成上一轮回复（流式输出，保持零 JS）。
-    fn retry(&self, cookie: Option<&str>, out: &mut dyn Write) -> io::Result<()> {
+    fn retry(&self, cookie: Option<&str>, theme: Theme, out: &mut dyn Write) -> io::Result<()> {
         let (id, set_cookie, client) = self.client(cookie);
         let cookie_header = set_cookie.then(|| set_cookie_header(&id));
         let mut state = client.stop_and_wait();
@@ -793,7 +1307,10 @@ impl App {
         state.stop = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&state.stop);
         let model = state.model.clone();
-        let mut html = self.head(&state, true);
+        let device = state.device;
+        let system = state.system_prompt.clone();
+        let options = self.effective_options(&state, thinking);
+        let mut html = self.head(&state, theme, true);
         html.push_str(&page::composer(
             state.serial,
             thinking,
@@ -814,13 +1331,11 @@ impl App {
         html.push_str(&start);
 
         let (replies, pieces) = channel();
-        let options = GenerationOptions {
-            thinking,
-            ..self.options
-        };
         if !self.send_job(Job::Retry {
             client: id,
             model: model.map(|(path, _)| path),
+            device,
+            system,
             options,
             tools,
             history,
@@ -952,7 +1467,13 @@ impl App {
         Response::audio(&wav, range).write(out)
     }
 
-    fn chat(&self, request: &Request, cookie: Option<&str>, out: &mut dyn Write) -> io::Result<()> {
+    fn chat(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        theme: Theme,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
         let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
             return Response::text(400, "invalid form").write(out);
         };
@@ -996,7 +1517,7 @@ impl App {
                     Err(error) => {
                         let mut state = client.lock();
                         state.notice = Some(format!("语音识别失败：{error}"));
-                        let html = self.page(&mut state);
+                        let html = self.page(&mut state, theme);
                         return Response::html(200, html, cookie_header).write(out);
                     }
                 }
@@ -1006,7 +1527,7 @@ impl App {
         let mut state = client.lock();
         // 空消息，或旧页面（刷新时重新提交）：只显示当前的对话。
         if prompt.is_empty() || serial.is_some_and(|serial| serial != state.serial) {
-            let html = self.page(&mut state);
+            let html = self.page(&mut state, theme);
             return Response::html(200, html, cookie_header).write(out);
         }
         // 上一轮还在生成（另一个标签页或刚离开的页面）：先停下来。
@@ -1039,7 +1560,10 @@ impl App {
         let stop = Arc::clone(&state.stop);
         let history = state.turns.clone();
         let model = state.model.clone();
-        let mut html = self.head(&state, true);
+        let device = state.device;
+        let system = state.system_prompt.clone();
+        let options = self.effective_options(&state, thinking);
+        let mut html = self.head(&state, theme, true);
         html.push_str(&page::composer(
             state.serial,
             thinking,
@@ -1063,13 +1587,11 @@ impl App {
         html.push_str(&start);
 
         let (replies, pieces) = channel();
-        let options = GenerationOptions {
-            thinking,
-            ..self.options
-        };
         if !self.send_job(Job::Send {
             client: id,
             model: model.map(|(path, _)| path),
+            device,
+            system,
             prompt: prompt.to_string(),
             search,
             tools,
@@ -1152,6 +1674,58 @@ fn valid_session_id(value: &str) -> Option<String> {
 
 fn set_cookie_header(id: &str) -> String {
     format!("{COOKIE_NAME}={id}; Path=/; HttpOnly; SameSite=Lax")
+}
+
+fn set_theme_cookie(theme: Theme) -> String {
+    format!(
+        "{THEME_COOKIE}={}; Path=/; Max-Age=31536000; SameSite=Lax",
+        theme.as_str()
+    )
+}
+
+fn request_theme(headers: &[(String, String)]) -> Theme {
+    headers
+        .iter()
+        .filter(|(name, _)| name == "cookie")
+        .flat_map(|(_, value)| value.split(';'))
+        .filter_map(|part| part.trim().split_once('='))
+        .find_map(|(name, value)| {
+            if name.trim() == THEME_COOKIE {
+                Some(Theme::parse(value))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// 白名单校验站内跳转地址，彻底杜绝开放重定向。
+fn safe_next_path(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some("/vision") => "/vision",
+        Some("/vision?tab=stream") => "/vision?tab=stream",
+        Some("/vision?tab=archive") => "/vision?tab=archive",
+        Some("/audio") => "/audio",
+        Some("/models") => "/models",
+        _ => "/",
+    }
+}
+
+fn parse_device_name(raw: &str) -> Option<Device> {
+    match raw.trim() {
+        "gpu" => Some(Device::Gpu),
+        "hybrid" => Some(Device::Hybrid),
+        "cpu" => Some(Device::Cpu),
+        _ => None,
+    }
+}
+
+fn device_display_name(device: Device) -> &'static str {
+    match device {
+        Device::Gpu => "GPU",
+        Device::Hybrid => "CPU+GPU 协同",
+        Device::Cpu => "CPU",
+    }
 }
 
 /// 请求头的值（名字已是小写）。
@@ -1530,7 +2104,6 @@ pub fn serve(options: Options) -> Result<(), String> {
     )?;
     app.search = options.chat.search;
     app.tools = options.chat.tools || has_knowledge;
-    app.active_device = device_options.kind;
     if !options.mock {
         app.gpu_name = nncoss_nn::Device::gpu().ok().map(|dev| dev.name());
         app.discovered_models =

@@ -1,4 +1,4 @@
-//! 统一工作台外壳（App Shell）：左侧导航轨、品牌标识与跨模态状态摘要。
+//! 统一工作台外壳（App Shell）：左侧导航轨、商业级多对话列表、运行时状态与一键主题切换。
 
 use crate::markdown::escape_html;
 use crate::style::STYLE;
@@ -12,6 +12,42 @@ pub enum Section {
     Models,
 }
 
+/// 界面外观主题（存于 Cookie，全站一键切换，零 JS）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// 左侧栏显示的单个会话摘要。
+#[derive(Clone, Debug)]
+pub struct ThreadSummary {
+    pub id: u64,
+    pub title: String,
+    pub turns: usize,
+    pub active: bool,
+}
+
 /// 侧边栏展示的实时能力摘要（与模型中心共享同一计数口径）。
 #[derive(Clone, Debug, Default)]
 pub struct ShellStatus {
@@ -22,6 +58,9 @@ pub struct ShellStatus {
     pub model_count: usize,
     pub gpu_available: bool,
     pub device_label: String,
+    pub theme: Theme,
+    pub current_path: String,
+    pub threads: Vec<ThreadSummary>,
 }
 
 const FAVICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%230f766e'/%3E%3Cstop offset='100%25' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M9 22V10h3l6.5 8V10H22v12h-3l-6.5-8v8H9z' fill='white'/%3E%3C/svg%3E";
@@ -61,7 +100,85 @@ fn nav_link(
     )
 }
 
-/// 生成统一 HTML 文档头、左侧导航轨，并开启主舞台容器 `<div class="stage ...">`。
+fn render_threads(threads: &[ThreadSummary]) -> String {
+    let mut rows = String::new();
+    for item in threads {
+        let row_cls = if item.active {
+            "thread-row active"
+        } else {
+            "thread-row"
+        };
+        let count = if item.turns > 0 {
+            format!("<span class=\"nav-badge\">{}</span>", item.turns)
+        } else {
+            String::new()
+        };
+        let del = if !item.active {
+            format!(
+                "<form method=\"post\" action=\"/chat/delete\">\
+                   <input type=\"hidden\" name=\"id\" value=\"{}\">\
+                   <button class=\"thread-del\" type=\"submit\" title=\"删除此会话\" aria-label=\"删除此会话\">×</button>\
+                 </form>",
+                item.id
+            )
+        } else {
+            String::new()
+        };
+        rows.push_str(&format!(
+            "<div class=\"{row_cls}\">\
+               <form class=\"thread-select\" method=\"post\" action=\"/chat/select\">\
+                 <input type=\"hidden\" name=\"id\" value=\"{}\">\
+                 <button class=\"thread-btn\" type=\"submit\" title=\"{}\">\
+                   <span class=\"thread-title\">{}</span>{count}\
+                 </button>\
+               </form>{del}\
+             </div>",
+            item.id,
+            escape_html(&item.title),
+            escape_html(&item.title),
+        ));
+    }
+    format!(
+        "<section class=\"thread-section\" aria-label=\"对话列表\">\
+           <form method=\"post\" action=\"/chat/new\">\
+             <button class=\"new-chat-btn\" type=\"submit\">＋ 新建对话</button>\
+           </form>\
+           <div class=\"thread-list\">{rows}</div>\
+         </section>"
+    )
+}
+
+fn render_theme_switch(theme: Theme, current_path: &str) -> String {
+    let next = if current_path.is_empty() {
+        "/"
+    } else {
+        current_path
+    };
+    let btn = |val: Theme, label: &str| {
+        let cls = if theme == val {
+            "seg-btn is-active"
+        } else {
+            "seg-btn"
+        };
+        format!(
+            "<form method=\"post\" action=\"/theme\">\
+               <input type=\"hidden\" name=\"theme\" value=\"{}\">\
+               <input type=\"hidden\" name=\"next\" value=\"{}\">\
+               <button class=\"{cls}\" type=\"submit\">{label}</button>\
+             </form>",
+            val.as_str(),
+            escape_html(next),
+        )
+    };
+    format!(
+        "<div class=\"seg-group seg-full\" role=\"group\" aria-label=\"外观主题\">{}{}{}</div>",
+        btn(Theme::Light, "浅色"),
+        btn(Theme::Auto, "自动"),
+        btn(Theme::Dark, "深色"),
+    )
+}
+
+/// 生成统一 HTML 文档头、左侧导航轨、多对话列表与主题切换，开启主舞台容器。
 pub fn start(
     title: &str,
     streaming: bool,
@@ -103,8 +220,11 @@ pub fn start(
         "CPU 多线程 · WASM 同构".to_string()
     };
 
+    let threads_html = render_threads(&status.threads);
+    let theme_html = render_theme_switch(status.theme, &status.current_path);
+
     format!(
-        "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n\
+        "<!doctype html>\n<html lang=\"zh-CN\" data-theme=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <title>{}</title>\n\
          <link rel=\"icon\" href=\"{FAVICON}\">\n\
@@ -125,12 +245,15 @@ pub fn start(
              {}\n\
              {}\n\
            </nav>\n\
+           {threads_html}\n\
            <div class=\"rail-footer\">\n\
              <div class=\"rail-footer-title\"><span class=\"{runtime_dot}\"></span>统一运行时</div>\n\
-             <div class=\"rail-footer-sub\">{runtime_desc}<br>纯 Rust · 零 JavaScript</div>\n\
+             <div class=\"rail-footer-sub\">{runtime_desc}</div>\n\
+             {theme_html}\n\
            </div>\n\
          </aside>\n\
          <div class=\"stage {stage_class}\">\n",
+        status.theme.as_str(),
         escape_html(title),
         nav_link(
             "/",

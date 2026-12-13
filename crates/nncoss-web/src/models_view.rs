@@ -1,14 +1,102 @@
 //! 模型与设备中心（`/models`）：统一展示本地全部模态（LLM / Vision / ASR / TTS）的
-//! `.nncoss` 与 `.gguf` 模型包、硬件运行时状态，并支持安全范围内的按需 SHA-256 校验与一键切换。
+//! `.nncoss` 与 `.gguf` 模型包、当前运行设备兼容状态，并提供防阻塞的按需 SHA-256 校验。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 
 use nncoss_chat::workbench::{self, MODEL_ROOT};
-use nncoss_nn::Package;
+use nncoss_nn::{DeviceKind, Package};
 
 use crate::markdown::escape_html;
 use crate::shell::{self, Section, ShellStatus};
+
+/// 超过 1 GiB 的模型包走后台线程计算 SHA-256，避免阻塞 HTTP 请求线程导致浏览器卡死。
+const SYNC_HASH_LIMIT_BYTES: u64 = 1u64 << 30;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 单个文件的 SHA-256 校验状态。
+#[derive(Clone, Debug)]
+pub enum VerifyEntry {
+    Running { size_label: String },
+    Done(String),
+    Failed(String),
+}
+
+/// 进程级 SHA-256 校验缓存与后台任务调度器。
+#[derive(Default)]
+pub struct ModelVerifier {
+    entries: Mutex<HashMap<String, VerifyEntry>>,
+    last_target: Mutex<Option<String>>,
+}
+
+impl ModelVerifier {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// 触发安全范围内的 SHA-256 校验（严格限制在 `model/` 内，大文件自动转后台线程）。
+    pub fn request(self: &Arc<Self>, requested_path: &str) -> Result<String, String> {
+        let (display, canon_file, bytes) = resolve_safe_model_file(requested_path)?;
+        {
+            let mut last = lock(&self.last_target);
+            *last = Some(display.clone());
+        }
+        {
+            let map = lock(&self.entries);
+            if matches!(
+                map.get(&display),
+                Some(VerifyEntry::Done(_) | VerifyEntry::Running { .. })
+            ) {
+                return Ok(display);
+            }
+        }
+        if bytes <= SYNC_HASH_LIMIT_BYTES {
+            let outcome = match nncoss_core::sha256::sha256_file(&canon_file) {
+                Ok(digest) => VerifyEntry::Done(digest),
+                Err(err) => VerifyEntry::Failed(format!("读取失败：{err}")),
+            };
+            lock(&self.entries).insert(display.clone(), outcome);
+            return Ok(display);
+        }
+
+        lock(&self.entries).insert(
+            display.clone(),
+            VerifyEntry::Running {
+                size_label: format_bytes(bytes),
+            },
+        );
+        let verifier = Arc::clone(self);
+        let key = display.clone();
+        thread::Builder::new()
+            .name("nncoss-sha256".into())
+            .spawn(move || {
+                let outcome = match nncoss_core::sha256::sha256_file(&canon_file) {
+                    Ok(digest) => VerifyEntry::Done(digest),
+                    Err(err) => VerifyEntry::Failed(format!("计算失败：{err}")),
+                };
+                lock(&verifier.entries).insert(key, outcome);
+            })
+            .map_err(|e| format!("启动后台校验线程失败：{e}"))?;
+        Ok(display)
+    }
+
+    pub fn last_banner(&self) -> Option<(String, VerifyEntry)> {
+        let key = lock(&self.last_target).clone()?;
+        let entry = lock(&self.entries).get(&key)?.clone();
+        Some((key, entry))
+    }
+
+    pub fn status_of(&self, display_path: &str) -> Option<VerifyEntry> {
+        lock(&self.entries).get(display_path).cloned()
+    }
+}
 
 /// 模型中心扫描得到的统一模型条目。
 pub struct RegisteredModel {
@@ -20,6 +108,8 @@ pub struct RegisteredModel {
     pub detail: String,
     pub bytes: u64,
     pub gpu_supported: bool,
+    /// 同目录已有原生 `.nncoss` 时，对应的 `.gguf` 标为次要源权重，避免主次混淆。
+    pub secondary_source: bool,
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -34,19 +124,36 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// 扫描 `root` 下全部本地模型（LLM、Vision、TTS、ASR）。
+/// 扫描 `root` 下全部本地模型（LLM、Vision、TTS、ASR），供 `/models` 与侧边栏共用同一口径。
 pub fn scan_all_models(root: &Path) -> Vec<RegisteredModel> {
     let mut items = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
     // 1. 对话大模型（.nncoss 与 .gguf）
-    for info in workbench::scan(root) {
+    let llm_list = workbench::scan(root);
+    let nncoss_stems: HashSet<(Option<PathBuf>, String)> = llm_list
+        .iter()
+        .filter(|m| m.format() != "gguf")
+        .filter_map(|m| {
+            let stem = m.path.file_stem()?.to_string_lossy().into_owned();
+            Some((m.path.parent().map(Path::to_path_buf), stem))
+        })
+        .collect();
+
+    for info in llm_list {
         let params_b = info.parameters() as f64 / 1e9;
         let detail = if params_b >= 0.05 {
-            format!("{params_b:.2}B 参数")
+            format!("总权重 {params_b:.1}B")
         } else {
-            format!("{:.1}M 参数", info.parameters() as f64 / 1e6)
+            format!("总权重 {:.1}M", info.parameters() as f64 / 1e6)
         };
+        let is_secondary_gguf = info.format() == "gguf"
+            && info.path.file_stem().is_some_and(|stem| {
+                nncoss_stems.contains(&(
+                    info.path.parent().map(Path::to_path_buf),
+                    stem.to_string_lossy().into_owned(),
+                ))
+            });
         seen.insert(info.path.clone());
         items.push(RegisteredModel {
             kind: "llm",
@@ -57,6 +164,7 @@ pub fn scan_all_models(root: &Path) -> Vec<RegisteredModel> {
             detail,
             bytes: info.bytes,
             gpu_supported: info.runs_on_gpu(),
+            secondary_source: is_secondary_gguf,
         });
     }
 
@@ -99,10 +207,11 @@ pub fn scan_all_models(root: &Path) -> Vec<RegisteredModel> {
             detail,
             bytes,
             gpu_supported,
+            secondary_source: false,
         });
     }
 
-    // 3. 目录形式回退（未打包为 .nncoss 的本地 HF 目录）
+    // 3. 目录形式回退（未打包为 .nncoss 的本地目录）
     let dir_fallbacks: [(&str, &str, Option<PathBuf>, &str); 3] = [
         (
             "vision",
@@ -141,6 +250,7 @@ pub fn scan_all_models(root: &Path) -> Vec<RegisteredModel> {
                 detail: detail.to_string(),
                 bytes,
                 gpu_supported: true,
+                secondary_source: false,
             });
         }
     }
@@ -148,8 +258,7 @@ pub fn scan_all_models(root: &Path) -> Vec<RegisteredModel> {
     items
 }
 
-/// 严格限定在 `model/` 目录内计算单文件 SHA-256，防止任意路径遍历。
-pub fn verify_model_sha256(requested_path: &str) -> Result<(String, String), String> {
+fn resolve_safe_model_file(requested_path: &str) -> Result<(String, PathBuf, u64), String> {
     let root = Path::new(MODEL_ROOT);
     let canon_root = std::fs::canonicalize(root)
         .map_err(|e| format!("模型目录 {} 不可访问：{e}", root.display()))?;
@@ -159,23 +268,27 @@ pub fn verify_model_sha256(requested_path: &str) -> Result<(String, String), Str
     if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
         return Err("仅允许校验 model/ 目录内的常规模型文件".into());
     }
-    let digest = nncoss_core::sha256::sha256_file(&canon_file)
-        .map_err(|e| format!("计算 SHA-256 失败：{e}"))?;
+    let bytes = std::fs::metadata(&canon_file).map(|m| m.len()).unwrap_or(0);
     let display = canon_file
         .strip_prefix(&canon_root)
         .map(|rel| format!("{MODEL_ROOT}/{}", rel.display()))
         .unwrap_or_else(|_| requested_path.to_string());
-    Ok((display, digest))
+    Ok((display, canon_file, bytes))
 }
 
-/// 渲染 `/models` 模型与设备中心页面。
+/// 渲染 `/models` 模型与运行时中心页面。
 pub fn render_page(
     current_llm_path: &str,
     current_llm_desc: &str,
-    verified: Option<&Result<(String, String), String>>,
+    active_device: DeviceKind,
+    verifier: &ModelVerifier,
+    verify_error: Option<&str>,
     shell_status: &ShellStatus,
 ) -> String {
     let models = scan_all_models(Path::new(MODEL_ROOT));
+    let mut synced_status = shell_status.clone();
+    synced_status.model_count = models.len();
+
     let llm_count = models.iter().filter(|m| m.kind == "llm").count();
     let vision_count = models.iter().filter(|m| m.kind == "vision").count();
     let audio_count = models
@@ -191,14 +304,21 @@ pub fn render_page(
         false,
         Section::Models,
         "stage-scroll",
-        shell_status,
+        &synced_status,
     );
+
+    let mode_pill = match active_device {
+        DeviceKind::Gpu => "<span class=\"pill pill-good\">当前模式：GPU</span>",
+        DeviceKind::Hybrid => "<span class=\"pill pill-accent\">当前模式：CPU+GPU 协同</span>",
+        DeviceKind::Cpu => "<span class=\"pill\">当前模式：CPU</span>",
+    };
 
     html.push_str(&format!(
         "<header class=\"bar\">\
            <div class=\"bar-heading\">\
-             <h1>模型与运行时中心</h1>\
-             <span class=\"bar-sub\">当前对话模型：{}</span>\
+             <h1>模型中心</h1>\
+             {mode_pill}\
+             <span class=\"bar-sub\">当前对话：{}</span>\
            </div>\
            <div class=\"bar-actions\">\
              <a class=\"action-link btn-sm\" href=\"/\">返回对话</a>\
@@ -209,32 +329,47 @@ pub fn render_page(
         escape_html(current_llm_desc),
     ));
 
-    if let Some(res) = verified {
-        match res {
-            Ok((path, digest)) => {
+    if let Some(err) = verify_error {
+        html.push_str(&format!(
+            "<div class=\"banner banner-error\">校验失败：{}</div>\n",
+            escape_html(err)
+        ));
+    } else if let Some((path, entry)) = verifier.last_banner() {
+        match entry {
+            VerifyEntry::Running { size_label } => {
                 html.push_str(&format!(
                     "<div class=\"banner banner-info\">\
-                       <div><strong>SHA-256 校验完成</strong> · <code>{}</code><br>\
-                       <span class=\"mono\">{digest}</span></div>\
+                       正在后台计算 <code>{}</code>（{size_label}）的 SHA-256，不阻塞页面操作。\
+                       <a class=\"action-link btn-sm\" href=\"/models\">刷新查看进度</a>\
                      </div>\n",
-                    escape_html(path),
+                    escape_html(&path),
                 ));
             }
-            Err(err) => {
+            VerifyEntry::Done(digest) => {
                 html.push_str(&format!(
-                    "<div class=\"banner banner-error\">校验失败：{}</div>\n",
-                    escape_html(err),
+                    "<div class=\"banner banner-info\">\
+                       <strong>SHA-256 校验通过</strong> · <code>{}</code><br>\
+                       <span class=\"mono\">{digest}</span>\
+                     </div>\n",
+                    escape_html(&path),
+                ));
+            }
+            VerifyEntry::Failed(err) => {
+                html.push_str(&format!(
+                    "<div class=\"banner banner-error\"><code>{}</code> 校验失败：{}</div>\n",
+                    escape_html(&path),
+                    escape_html(&err),
                 ));
             }
         }
     }
 
-    let gpu_val = if shell_status.gpu_available {
+    let gpu_val = if synced_status.gpu_available {
         "Vulkan 就绪"
     } else {
-        "CPU 模式"
+        "仅 CPU"
     };
-    let gpu_cls = if shell_status.gpu_available {
+    let gpu_cls = if synced_status.gpu_available {
         "kpi-card kpi-good"
     } else {
         "kpi-card"
@@ -242,10 +377,10 @@ pub fn render_page(
 
     html.push_str(&format!(
         "<section class=\"kpi-grid\">\
-           <div class=\"kpi-card kpi-accent\"><div class=\"kpi-label\">已发现本地模型</div><div class=\"kpi-value\">{}</div><div class=\"kpi-sub\">目录：<code>{MODEL_ROOT}/</code></div></div>\
+           <div class=\"kpi-card kpi-accent\"><div class=\"kpi-label\">本地模型总数</div><div class=\"kpi-value\">{}</div><div class=\"kpi-sub\">目录：<code>{MODEL_ROOT}/</code></div></div>\
            <div class=\"kpi-card\"><div class=\"kpi-label\">对话大模型 (LLM)</div><div class=\"kpi-value\">{llm_count}</div><div class=\"kpi-sub\">.nncoss / .gguf</div></div>\
-           <div class=\"kpi-card\"><div class=\"kpi-label\">视觉 &amp; 语音模型</div><div class=\"kpi-value\">{} / {}</div><div class=\"kpi-sub\">Vision / ASR·TTS</div></div>\
-           <div class=\"{gpu_cls}\"><div class=\"kpi-label\">主机计算运行时</div><div class=\"kpi-value kpi-value-sm\">{gpu_val}</div><div class=\"kpi-sub\">CPU {cpu_threads} 逻辑线程 · WASM 同构</div></div>\
+           <div class=\"kpi-card\"><div class=\"kpi-label\">视觉 &amp; 语音</div><div class=\"kpi-value\">{} / {}</div><div class=\"kpi-sub\">Vision / ASR·TTS</div></div>\
+           <div class=\"{gpu_cls}\"><div class=\"kpi-label\">本机计算环境</div><div class=\"kpi-value kpi-value-sm\">{gpu_val}</div><div class=\"kpi-sub\">CPU {cpu_threads} 线程 · WASM 同构</div></div>\
          </section>\n",
         models.len(),
         vision_count,
@@ -256,7 +391,7 @@ pub fn render_page(
         html.push_str(
             "<section class=\"card\">\
                <h2 class=\"card-title\">未在 <code>model/</code> 目录下发现模型文件</h2>\
-               <p class=\"card-sub\">可参考 <code>docs/models.md</code> 下载或打包对话模型、视觉质检模型与语音模型，放置到 <code>model/</code> 后刷新页面即可自动识别。</p>\
+               <p class=\"card-sub\">可参考 <code>docs/models.md</code> 下载或打包对话模型、视觉质检模型与语音模型，放入 <code>model/</code> 后刷新即可自动识别。</p>\
              </section>\n",
         );
     } else {
@@ -264,6 +399,11 @@ pub fn render_page(
         for m in &models {
             let path_str = m.path.display().to_string();
             let is_current = m.kind == "llm" && path_str == current_llm_path;
+            let card_cls = if m.secondary_source {
+                "model-card is-secondary"
+            } else {
+                "model-card"
+            };
             let kind_pill = match m.kind {
                 "llm" => "pill pill-accent",
                 "vision" => "pill pill-good",
@@ -271,14 +411,16 @@ pub fn render_page(
                 _ => "pill",
             };
             let current_badge = if is_current {
-                "<span class=\"pill pill-good\">当前对话使用中</span>"
+                "<span class=\"pill pill-good\">当前对话中</span>"
+            } else if m.secondary_source {
+                "<span class=\"pill\">源权重（推荐用 .nncoss）</span>"
             } else {
                 ""
             };
             let device_tag = if m.gpu_supported {
                 "<span class=\"pill\">CPU / GPU</span>"
             } else {
-                "<span class=\"pill\">CPU</span>"
+                "<span class=\"pill pill-warn\">仅 CPU / Hybrid</span>"
             };
             let size_tag = if m.bytes > 0 {
                 format!("<span class=\"pill\">{}</span>", format_bytes(m.bytes))
@@ -286,17 +428,23 @@ pub fn render_page(
                 String::new()
             };
 
+            let incompatible_with_gpu =
+                m.kind == "llm" && active_device == DeviceKind::Gpu && !m.gpu_supported;
             let primary_action = match m.kind {
-                "llm" if !is_current => format!(
+                "llm" if is_current => {
+                    "<a class=\"action-link btn-sm btn-primary\" href=\"/\">继续对话</a>".into()
+                }
+                "llm" if incompatible_with_gpu => format!(
+                    "<span class=\"muted\" title=\"当前以 --gpu 启动，此大模型需使用 nncoss web --model {}（CPU 或 --hybrid）启动\">需 CPU / Hybrid 模式启动</span>",
+                    escape_html(&path_str),
+                ),
+                "llm" => format!(
                     "<form method=\"post\" action=\"/model\">\
                        <input type=\"hidden\" name=\"model\" value=\"{}\">\
                        <button class=\"btn-sm btn-primary\" type=\"submit\">切换为对话模型</button>\
                      </form>",
                     escape_html(&path_str),
                 ),
-                "llm" => {
-                    "<a class=\"action-link btn-sm btn-primary\" href=\"/\">打开对话</a>".into()
-                }
                 "vision" => {
                     "<a class=\"action-link btn-sm btn-primary\" href=\"/vision\">打开视觉质检</a>"
                         .into()
@@ -309,10 +457,16 @@ pub fn render_page(
             };
 
             let verify_btn = if m.path.is_file() {
+                let label = match verifier.status_of(&path_str) {
+                    Some(VerifyEntry::Running { .. }) => "后台校验中…",
+                    Some(VerifyEntry::Done(_)) => "已校验 SHA-256",
+                    _ if m.bytes > SYNC_HASH_LIMIT_BYTES => "后台校验 SHA-256",
+                    _ => "校验 SHA-256",
+                };
                 format!(
                     "<form method=\"post\" action=\"/models/verify\">\
                        <input type=\"hidden\" name=\"path\" value=\"{}\">\
-                       <button class=\"btn-sm btn-ghost\" type=\"submit\">校验 SHA-256</button>\
+                       <button class=\"btn-sm btn-ghost\" type=\"submit\">{label}</button>\
                      </form>",
                     escape_html(&path_str),
                 )
@@ -321,7 +475,7 @@ pub fn render_page(
             };
 
             html.push_str(&format!(
-                "<article class=\"model-card\">\
+                "<article class=\"{card_cls}\">\
                    <div class=\"model-card-head\">\
                      <div>\
                        <div class=\"model-name\">{}</div>\

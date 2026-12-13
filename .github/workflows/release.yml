@@ -1,0 +1,141 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-native:
+    name: build-native (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: x86_64-linux
+            os: ubuntu-latest
+            archive: tar.gz
+          - label: aarch64-macos
+            os: macos-latest
+            archive: tar.gz
+          - label: x86_64-windows
+            os: windows-latest
+            archive: zip
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "release-${{ matrix.label }}"
+      - name: Build native release artifacts
+        run: cargo build --release -p nncoss-cli -p nncoss-llm -p nncoss-runtime
+      - name: Verify native CLI smoke check
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ./target/release/nncoss.exe verify chunked --chunk-bytes 7 crates/nncoss-llm/tests/fixtures/tiny_v1.nncossllm
+          else
+            ./target/release/nncoss verify chunked --chunk-bytes 7 crates/nncoss-llm/tests/fixtures/tiny_v1.nncossllm
+          fi
+      - name: Package release archive
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+            TAG="dev-${GITHUB_SHA::7}"
+          fi
+          STAGE="nncoss-${TAG}-${{ matrix.label }}"
+          mkdir -p "dist/${STAGE}"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cp target/release/nncoss target/release/libnncoss_llm.so target/release/libnncoss_runtime.so target/release/libnncoss_runtime.a "dist/${STAGE}/"
+            tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            cp target/release/nncoss target/release/libnncoss_llm.dylib target/release/libnncoss_runtime.dylib target/release/libnncoss_runtime.a "dist/${STAGE}/"
+            tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          else
+            cp target/release/nncoss.exe target/release/nncoss_llm.dll target/release/nncoss_runtime.dll target/release/nncoss_runtime.lib "dist/${STAGE}/"
+            if [ -f target/release/nncoss_llm.dll.lib ]; then
+              cp target/release/nncoss_llm.dll.lib "dist/${STAGE}/"
+            fi
+            if [ -f target/release/nncoss_runtime.dll.lib ]; then
+              cp target/release/nncoss_runtime.dll.lib "dist/${STAGE}/"
+            fi
+            pwsh -NoProfile -Command "Compress-Archive -Path 'dist/${STAGE}' -DestinationPath 'dist/${STAGE}.zip' -Force"
+          fi
+      - name: Upload native artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.label }}
+          path: dist/nncoss-*.${{ matrix.archive }}
+          if-no-files-found: error
+
+  build-wasm:
+    name: build-wasm (wasm32-unknown-unknown)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure WASM target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "release-wasm32"
+      - name: Build WASM release artifacts
+        run: cargo build --release -p nncoss-llm -p nncoss-runtime --target wasm32-unknown-unknown
+      - name: Package WASM archive
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+            TAG="dev-${GITHUB_SHA::7}"
+          fi
+          STAGE="nncoss-${TAG}-wasm32"
+          mkdir -p "dist/${STAGE}"
+          cp target/wasm32-unknown-unknown/release/nncoss_llm.wasm target/wasm32-unknown-unknown/release/nncoss_runtime.wasm "dist/${STAGE}/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+      - name: Upload WASM artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-wasm32
+          path: dist/nncoss-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish-github-release
+    needs: [build-native, build-wasm]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: sha256sum nncoss-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${TAG}" release-assets/* --title "nncoss ${TAG}" --generate-notes --repo "${GITHUB_REPOSITORY}"
+          fi

@@ -639,7 +639,17 @@ def cmd_models(args):
     cases = []
     if args.tiny:
         for pkg in build_tiny_packages(args.nncoss):
+            subprocess.run([str(args.nncoss), "verify", "inspect", str(pkg)], check=True, capture_output=True)
+            subprocess.run([str(args.nncoss), "verify", "chunked", "--chunk-bytes", "512", str(pkg)], check=True, capture_output=True)
             cases.append((pkg, {"prompt": "w1 w2 w3 w4", "max_tokens": 24, "stop": False}, None))
+        tiny_vision = WORK / "tiny-vision.nncoss"
+        subprocess.run(
+            [str(args.nncoss), "vision", "train", "--input-size", "64", "--steps", "1", "--batch", "2", "--out", str(tiny_vision)],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run([str(args.nncoss), "verify", "inspect", str(tiny_vision)], check=True, capture_output=True)
+        cases.append((tiny_vision, {"raw_width": 64, "raw_height": 64, "mm_per_px": 0.5, "score_threshold": 0.05}, None))
     models = args.model or ([] if args.tiny else [ROOT / p for p in FOUND_MODELS if (ROOT / p).is_file()])
     models.sort(key=lambda m: package_kind(m) == "asr")
     cases += [(m, DEFAULT_REQUESTS.get(package_kind(m), {}), None) for m in models]
@@ -654,12 +664,15 @@ def cmd_models(args):
             if not data_path.is_file():
                 continue
         elif kind == "vision" and data_path is None:
-            data_path = WORK / "vision_256x256.rgb"
-            buf = bytearray([232, 228, 220] * (256 * 256))
-            for y in range(256):
-                for x in range(256):
-                    if ((x - 128) / 28.0) ** 2 + ((y - 128) / 24.0) ** 2 <= 1.0:
-                        off = (y * 256 + x) * 3
+            vw, vh = int(req.get("raw_width", 256)), int(req.get("raw_height", 256))
+            data_path = WORK / f"vision_{vw}x{vh}.rgb"
+            buf = bytearray([232, 228, 220] * (vw * vh))
+            cx, cy = vw / 2.0, vh / 2.0
+            rx, ry = max(vw * 0.12, 4.0), max(vh * 0.10, 4.0)
+            for y in range(vh):
+                for x in range(vw):
+                    if ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1.0:
+                        off = (y * vw + x) * 3
                         buf[off:off + 3] = b"\x70\x38\x1e"
             data_path.write_bytes(buf)
         nat_o, nat_b, nat_t = run_native_cli(args.nncoss, model, req, data_path, f"{kind}-{model.stem}")

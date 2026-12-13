@@ -4,6 +4,12 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -32,26 +38,32 @@ jobs:
           persist-credentials: false
       - name: Configure Rust
         run: rustup component add clippy rustfmt && rustup target add wasm32-unknown-unknown
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "llm-wasm"
       - name: Check Rust formatting
         run: cargo fmt --all --check
-      - name: Run Clippy
-        run: cargo clippy -p nncoss-core -p nncoss-llm -p nncoss-web -p nncoss-knowledge -p nncoss-edit -p nncoss-chat -p nncoss-cli -p nncoss-nn -p nncoss-audio -p nncoss-train -p nncoss-tts -p nncoss-asr -p nncoss-vision -p nncoss-runtime --all-targets -- -D warnings
-      - name: Run Clippy on WASM layers
-        run: cargo clippy -p nncoss-core -p nncoss-nn -p nncoss-llm -p nncoss-vision -p nncoss-runtime --target wasm32-unknown-unknown -- -D warnings
-      - name: Test native runtime
-        run: cargo test -p nncoss-core && cargo test -p nncoss-llm && cargo test -p nncoss-llm --release && cargo test -p nncoss-web && cargo test -p nncoss-knowledge && cargo test -p nncoss-edit && cargo test -p nncoss-chat && cargo test -p nncoss-cli && cargo test -p nncoss-nn && cargo test -p nncoss-audio && cargo test -p nncoss-train && cargo test -p nncoss-tts && cargo test -p nncoss-asr && cargo test -p nncoss-vision && cargo test -p nncoss-runtime
-      - name: Build native runtime
-        run: cargo build -p nncoss-llm --release
-      - name: Build WASM runtime
-        run: cargo build -p nncoss-llm --release --target wasm32-unknown-unknown && cargo build -p nncoss-runtime --release --target wasm32-unknown-unknown
-      - name: Install WASM validation runtime
+      - name: Run Clippy on native workspace
+        run: cargo clippy --workspace --exclude nncoss-gpu --exclude nncoss-gpuc --exclude nncoss-gpu-kernels --all-targets -- -D warnings
+      - name: Run Clippy on WASM crates
+        run: cargo clippy -p nncoss-core -p nncoss-nn -p nncoss-audio -p nncoss-llm -p nncoss-asr -p nncoss-tts -p nncoss-vision -p nncoss-runtime --target wasm32-unknown-unknown -- -D warnings
+      - name: Test native workspace
+        run: cargo test --workspace --exclude nncoss-gpu --exclude nncoss-gpu-kernels && cargo test -p nncoss-llm --release
+      - name: Build native release libraries and CLI
+        run: cargo build --release -p nncoss-llm -p nncoss-runtime -p nncoss-cli
+      - name: Verify pure-Rust CLI chunked loader
+        run: target/release/nncoss verify chunked --chunk-bytes 7 crates/nncoss-llm/tests/fixtures/tiny_v1.nncossllm
+      - name: Build WASM release artifacts
+        run: cargo build --release -p nncoss-llm -p nncoss-runtime --target wasm32-unknown-unknown
+      - name: Install WASM validation host
         run: python3 -m pip install wasmtime==50.0.1
-      - name: Compare native and WASM inference
+      - name: Compare native and WASM LLM ABI
         run: python3 tools/check_wasm.py abi
       - name: Compare native and WASM against PyTorch goldens
         run: python3 tools/check_wasm.py golden
-      - name: Compare unified runtime on native and WASM
-        run: cargo build -p nncoss-cli && python3 tools/check_wasm.py models --tiny --nncoss target/debug/nncoss
+      - name: Compare unified runtime on native and WASM (f32, INT8, Q4, vision)
+        run: python3 tools/check_wasm.py models --tiny --nncoss target/release/nncoss
 
   gpu-acceptance:
     name: gpu-acceptance
@@ -64,13 +76,17 @@ jobs:
           persist-credentials: false
       - name: Configure Rust
         run: rustup component add clippy rustfmt && rustup target add wasm32-unknown-unknown
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "gpu-vulkan"
       - name: Install software Vulkan device
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
       - name: Check committed SPIR-V against kernel sources
         run: cargo run -p nncoss-gpuc -- build --check
       - name: Check Rust formatting
         run: cargo fmt --all --check
-      - name: Run Clippy
+      - name: Run Clippy on GPU crates
         run: cargo clippy -p nncoss-gpu -p nncoss-gpuc -p nncoss-gpu-kernels --all-targets -- -D warnings
       - name: Run Clippy on WASM kernels
         run: cargo clippy -p nncoss-gpu-kernels --target wasm32-unknown-unknown -- -D warnings

@@ -1,6 +1,6 @@
 # CI/CD 验收
 
-当前仓库包含设计文档、零依赖底层底座 `nncoss-core`、统一因果语言模型引擎 `nncoss-llm`（稠密快路径、混合／MoE 模块化路径与纯 Rust GGUF 加载），以及基于它们的 `nncoss-chat`（对话引擎、命令行与终端界面）、`nncoss-cli`（统一命令 `nncoss`）、`nncoss-nn`（量化感知通用层、权重与分词器）、`nncoss-audio`（音频）、`nncoss-train`（训练）、`nncoss-tts`（语音合成）、`nncoss-asr`（语音识别）、`nncoss-runtime`（统一运行接口）、`nncoss-web`、`nncoss-knowledge` 与 `nncoss-edit`，验收由 [CI 工作流](../.github/workflows/ci.yml)中的 `docs-acceptance`、`llm-acceptance` 与 `gpu-acceptance` 检查完成。工作流在推送和 PR 更新时运行，不按修改路径跳过检查。
+当前仓库包含设计文档、零依赖底层底座 `nncoss-core`、统一因果语言模型引擎 `nncoss-llm`（稠密快路径、混合／MoE 模块化路径与纯 Rust GGUF 加载），以及基于它们的 `nncoss-chat`（对话引擎、命令行与终端界面）、`nncoss-cli`（统一命令 `nncoss`）、`nncoss-nn`（量化感知通用层、权重与分词器）、`nncoss-audio`（音频）、`nncoss-train`（训练）、`nncoss-tts`（语音合成）、`nncoss-asr`（语音识别）、`nncoss-vision`（实时视觉质检）、`nncoss-runtime`（统一运行接口）、`nncoss-web`、`nncoss-knowledge` 与 `nncoss-edit`，验收由 [CI 工作流](../.github/workflows/ci.yml) 中的 `docs-acceptance`、`llm-acceptance` 与 `gpu-acceptance` 三个必需检查完成。工作流在 PR 更新、`main` 推送及手动触发（`workflow_dispatch`）时运行，不按修改路径跳过检查，并通过 `concurrency` 在 PR 连续推送时自动取消过期的在途任务；Cargo 依赖与构建产物通过按 commit SHA 固定的 `Swatinem/rust-cache` 缓存加速。多平台发布由 [Release 工作流](../.github/workflows/release.yml) 承担。
 
 ## 文档检查
 
@@ -20,8 +20,8 @@
 `llm-acceptance` 执行以下检查：
 
 - `cargo fmt --all --check`。
-- `cargo clippy -p nncoss-core -p nncoss-llm -p nncoss-web -p nncoss-knowledge -p nncoss-edit -p nncoss-chat -p nncoss-cli -p nncoss-nn -p nncoss-audio -p nncoss-train -p nncoss-tts -p nncoss-asr -p nncoss-vision -p nncoss-runtime --all-targets -- -D warnings`；`nncoss-core`、`nncoss-nn`、`nncoss-llm`、`nncoss-vision` 与 `nncoss-runtime` 另在 `wasm32-unknown-unknown` 目标上执行 Clippy。
-- 执行 `cargo test -p nncoss-core`，覆盖跨平台数学与半精度往返、纯 Rust SHA-256、无锁窃取线程池、F32/BF16/Q8/Q4（含最小二乘步长搜索与纯 Rust GPTQ）量化线性核与 SIMD 对拍、采样器、随机读存储，以及纯 Rust 分片 GGUF v2/v3 解析与 15 种 GGML 量化格式反量化／融合点积一致性。
+- `cargo clippy --workspace --exclude nncoss-gpu --exclude nncoss-gpuc --exclude nncoss-gpu-kernels --all-targets -- -D warnings`；全部 8 个 WASM 目标 crate（`nncoss-core`、`nncoss-nn`、`nncoss-audio`、`nncoss-llm`、`nncoss-asr`、`nncoss-tts`、`nncoss-vision` 与 `nncoss-runtime`）另在 `wasm32-unknown-unknown` 目标上直接执行 Clippy。
+- 执行单次并行的 `cargo test --workspace --exclude nncoss-gpu --exclude nncoss-gpu-kernels` 与 `cargo test -p nncoss-llm --release`，覆盖全部非 GPU crate 的单元测试与集成测试：
 - 在 debug 与 release 下执行 `cargo test -p nncoss-llm`，覆盖模型解析与非法头字段、分块加载在各特性组合、每个二分切点、每个截断长度与各错误路径上同整块加载的一致性、手算 RoPE 与 GQA 头映射、采样、KV Cache 扩容失败与回退、prefill／decode 失败后的状态保持，以及多层 GQA 模型各特性组合上的增量解码与无缓存参考前向对拍；纯 Rust GPTQ 校准量化与 ncnn_llm INT8 目录导入；int8 KV Cache 的按行缩放与扩容、注意力在 f32／f16／int8 三种缓存上与标量参考逐位一致、Hadamard 旋转的正交性，以及 int8 缓存下的 logits 与参考前向的偏差；输入通道稀疏化的按列副本在全保留时与稠密 Q4 内核一致、丢弃通道时等于把这些输入置零后的稠密结果，标量与 AVX2 路径一致，拼接矩阵与多任务分行正确，会话中全保留时与稠密 decode 一致、各部分可单独启用，非 Q4 模型与非法比例被拒绝，并验证 release 的原生 ABI panic 映射、分配错误回归和测试模型与已提交夹具逐字节一致。
 - 执行 `cargo test -p nncoss-web`，覆盖表单解码（含 multipart 与上传的文件）、HTML 转义、Cookie、mock 对话历史、重试（`/retry`）、导出（`/export`）与重置，朗读的播放器、`/speech` 的会话与摘要检查和 Range 响应、语音输入的表单，以及纯 Rust 集成测试 `tests/web_ui.rs`（以 `--mock` 拉起本地 HTTP 服务，验证 `/healthz`、POST 表单、多轮历史、UTF-8、HTML 转义、空消息、重置与双 Cookie 隔离，不加载模型）。
 - 执行 `cargo test -p nncoss-knowledge`，覆盖 Unicode 归一化、加权多粒度中英文检索分词与 BM25F／RRF 排序、段落导入与笔记持久化、笔记去重与 IDF 加权依据检查、工具调用解析（含 LaTeX 反斜杠的容错）、模板与动态 EOS、资料写进提问的提示格式、追问把握的选项概率归一化，以及防 SSRF 网页抓取与正文提取，不加载模型、不访问网络。
@@ -46,11 +46,11 @@
 
   `nncoss-llm` 的测试另外覆盖以嵌入为输入的 prefill／decode 与以 token 为输入逐位相同、隐藏状态乘输出层等于 logits、关闭 logits，以及流式写出的模型与 `write_model` 逐字节相同、`encoded_length` 等于写出的长度。与 PyTorch 参考实现的对拍（`tools/check_tts.py` 与 `tools/check_asr.py`）需要本地的模型（约 2.3 GB 与 1.9 GB），只在本地执行，不构成 GitHub 验收；用真实模型生成的模型包与目录的输出是否逐字节相同，同样只在本地检查（结果见 [format.md](format.md#实测)）。
 - 执行 `cargo test -p nncoss-edit`，覆盖 f32、Q4、INT8（块长 32／64）与 bf16 嵌入模型上按神经元、门控、KV／Q 头、偏置、词嵌入、输出层和 Norm 元素的缩放、删除整层／置零子层、重复索引与浮点溢出的原子拒绝、`diff`／`merge` 及来源记录，以及改动后模型仍能被加载器正确加载。
-- 分别构建原生（`nncoss-llm`）与 `wasm32-unknown-unknown` 发布产物（`nncoss-llm` 与统一运行接口 `nncoss-runtime`）。
+- 分别构建原生发布产物（`nncoss-llm` 动态库、`nncoss-runtime` 动态库与静态库 C ABI、`nncoss` CLI）与 `wasm32-unknown-unknown` 发布产物（`nncoss_llm.wasm` 与 `nncoss_runtime.wasm`），并运行纯 Rust `nncoss verify chunked --chunk-bytes 7` 核验分块加载。
 - 使用薄 Python `wasmtime==50.0.1` 宿主 `tools/check_wasm.py` 执行三项 WASM 对拍：
   - `python3 tools/check_wasm.py abi`：读取已提交的 tiny decoder 夹具，比较原生与 WASM 的 prefill、采样、decode、reset 行为及 logits，以及各错误路径的状态码与错误消息；同一夹具再以 7 字节分块经 `nncoss_llm_model_loader_*` 加载，要求 logits 与整块加载逐位一致，并比较截断、声明长度不足、超长写入与重复结束的错误。
   - `python3 tools/check_wasm.py golden`：对原生和 WASM 运行 6 组 PyTorch／Hugging Face golden 夹具（Llama/Qwen2/Qwen3 合成模型的逐位置 logits、prefill 切分与贪心生成），不安装 PyTorch。
-  - `python3 tools/check_wasm.py models --tiny --nncoss target/debug/nncoss`（[统一运行接口](runtime.md)）：用 `nncoss pack` 把随机权重的小 Qwen3 打成 f32、INT8 与 Q4 三个模型包，原生的 `nncoss run` 与 WASM 模块（经宿主导入 `nncoss_host.read` 按位置读包）跑同一个请求，生成的 token 必须相同。语音识别、语音合成与视觉质检的真实模型对拍需要本地的模型，只在本地执行；`--gpu` 另把原生 GPU 的结果与原生 CPU 比较，也只在本地执行（结果见 [benchmarks.md](benchmarks.md#统一接口的-wasm-与原生对拍)）。
+  - `python3 tools/check_wasm.py models --tiny --nncoss target/release/nncoss`（[统一运行接口](runtime.md)）：用 `nncoss pack` 把随机权重的小 Qwen3 打成 f32、INT8 与 Q4 三个模型包，并用 `nncoss vision train --input-size 64 --steps 1` 直接产出微型视觉模型包，先经纯 Rust `nncoss verify inspect`/`chunked` 核验，再由原生 `nncoss run` 与 `nncoss_runtime.wasm`（经宿主导入 `nncoss_host.read` 按位置读包）跑同一个请求，要求生成的 token 及视觉检测框／不可逆锁存／坏果概率完全一致。语音识别、语音合成与真实视觉模型的对拍需要本地模型，只在本地执行；`--gpu` 另把原生 GPU 的结果与原生 CPU 比较，也只在本地执行（结果见 [benchmarks.md](benchmarks.md#统一接口的-wasm-与原生对拍)）。
 - 使用 `tools/make_golden_llm.py` 重新生成夹具时，需在仓库外环境安装 `tools/golden_requirements.txt` 的固定依赖；生成器会复现 Hugging Face f64 参考并运行反向变异对照测试。
 
 本地执行完整 LLM 验收需先安装 Rust 的 `wasm32-unknown-unknown` 目标，构建原生与 WASM 发布产物，并在 Python 环境安装对应版本的 `wasmtime`。真实模型导出、量化、蒸馏与质量校验均已由纯 Rust `nncoss pack` / `nncoss train distill` / `nncoss verify` 承担，默认 CI 不下载公开模型；tiny decoder 对拍通过不代表任何具体公开模型已经完成数值或性能验收。`bench` 示例与 `tools/check_wasm.py bench` 仅用于本地记录基线，不属于 CI 检查。`nncoss verify chunked` 与 `nncoss verify q4` 对本地导出的真实模型包（获取方法见[模型说明](models.md)）进行分块一致性与 Q4/f32 分布校验，同样只在本地执行；模型文件不入库，CI 无法运行该检查，其结果不构成 GitHub 验收。
@@ -66,6 +66,14 @@
 - “一致”在 `Gpu::bit_exact()` 为真的设备上是逐位相同，否则是最大误差不超过最大 logit 的 5%。lavapipe 会合并乘加，`Gpu::new` 检测到后给内核加上 NoContraction，之后是逐位相同的设备，CI 中逐位比较；exp 与 SiLU 不比较非有限输入（lavapipe 把 `x × 0` 当作 0）。lavapipe 在调用线程上编译着色器，测试以 `RUST_MIN_STACK=33554432` 运行；并行的测试线程偶尔让 lavapipe 崩溃（SIGSEGV），所以用 `--test-threads=1` 逐个运行。同一步还运行 `nncoss-chat` 中 GPU 上的对话与 CPU 贪心生成相同的测试，以及 `nncoss-nn` 中名字含 `gpu` 的测试。会话的测试检查用完的 GPU 会话留给下一次复用时从空的上下文开始、设置回到默认、结果与 CPU 相同，容量按 256 取整、最多留 2 个；`gpu_tests` 用随机权重的各种层（线性层、两种归一化、各种激活与门控 MLP、Snake、三种卷积与转置卷积、注意力与 RoPE、Transformer 块、数组的相加、缩放相加、限幅、切片与拼接）在 GPU 与 CPU 上各算一遍，`Gpu::bit_exact()` 为真时逐位比较，否则相对误差不超过 1e-4；超出内核范围的注意力回到 CPU 计算，结果仍然相同。
 
 lavapipe 在 CPU 上执行 Vulkan，只验证 SPIR-V 与主机代码；真实 GPU 上的结果与速度只在本地测量。
+
+## 多平台发布 CD
+
+[Release 工作流](../.github/workflows/release.yml)在推送 `v*` 标签或手动 `workflow_dispatch` 时运行，不占用日常 PR 的 CI 配额：
+
+- **原生构建矩阵**：在 `ubuntu-latest`（`x86_64-linux`）、`macos-latest`（`aarch64-macos`）与 `windows-latest`（`x86_64-windows`）上分别构建 release 版 `nncoss` CLI、`nncoss-llm` 动态库及 `nncoss-runtime` 动态库／静态库，并运行 `nncoss verify chunked` 冒烟验证后打包归档。
+- **WASM 构建**：在 `ubuntu-latest` 上构建 `wasm32-unknown-unknown` release 版 `nncoss_llm.wasm` 与 `nncoss_runtime.wasm` 并归档。
+- **发布汇总**：仅在 `refs/tags/v*` 触发时授予最小权限 `contents: write`，汇总四份压缩包并生成 `SHA256SUMS.txt` 发布到 GitHub Releases。
 
 ## GitHub 合并门禁
 

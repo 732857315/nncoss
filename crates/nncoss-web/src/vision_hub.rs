@@ -1,11 +1,9 @@
 //! 视觉质检工作台后端与视图（纯 Rust + HTML5 + CSS3，零 JavaScript）：
 //!
-//! - 与对话／模型中心统一在同一端口（`nncoss web`），按需懒加载 `nncoss-vision` 模型；
-//! - 零闪烁设计：右侧遥测直接原生渲染在 `/vision` 页面内（彻底消除双层滚动条与每秒白屏刷新）；
-//! - 支持 7 步逐帧交互演示（F1–F6 连续锁定与由好变坏永久锁存 + F7 跨图旋转 Re-ID 复检）、
-//!   一键完整闭环、单图上传质检与实时 MJPEG 流；
-//! - 实时流启动前先同步校验目录 / MJPEG 连通性 / 本机 `ffmpeg` 可用性，并在无浏览端连接
-//!   超过 8 秒后自动停流释放 GPU/CPU。
+//! - 7 步可直达可视化演示时间轴（F1 入镜 → F3 好果 → F5 由好变坏永久锁存 → F6 翻面不回退 → F7 跨图 Re-ID）；
+//! - 支持单图／多图批量上传质检（可选每张自动归档测跨图 Re-ID）、一键下载标注 PNG、
+//!   持久身份档案 JSON 导出与导入（跨重启保留坏果锁存记忆）；
+//! - 实时流启动前同步校验目录／HTTP MJPEG 连通性／系统 `ffmpeg`，无观看连接 8 秒后自动停流释放 GPU。
 
 use std::fs;
 use std::io::{self, Write};
@@ -19,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use nncoss_nn::{Device, DeviceOptions};
 use nncoss_vision::{
-    ChestnutRecord, FrameInspection, InspectionTracker, MatchSource, QualityVerdict, RgbImage,
-    ScaleCalibration, VisionModel, demo_sequence,
+    ChestnutRecord, FrameInspection, InspectionArchive, InspectionTracker, MatchSource,
+    QualityVerdict, RgbImage, ScaleCalibration, VisionModel, demo_sequence,
 };
 
 use crate::markdown::escape_html;
@@ -30,10 +28,20 @@ use crate::style::STYLE;
 /// 无任何前端拉取 MJPEG 流超过此时长后，自动停止后台推理线程以释放 GPU/CPU。
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 
+const STEP_LABELS: [(&str, &str); 7] = [
+    ("F1", "入镜"),
+    ("F2", "锁定"),
+    ("F3", "好果"),
+    ("F4", "露缺陷"),
+    ("F5", "坏果锁存"),
+    ("F6", "翻面不退"),
+    ("F7", "跨图Re-ID"),
+];
+
 const STEP_NOTES: [&str; 7] = [
     "第 1/7 帧：两颗板栗首次入镜，进入初始观测（待确认）",
     "第 2/7 帧：连续运动轨迹锁定（IoU 关联），累计确认帧",
-    "第 3/7 帧：大果 #2 与小果 #1 均确认为好果，开始估算体积与重量",
+    "第 3/7 帧：大果 #2 与小果 #1 均确认为好果，估算三轴体积与理论重量",
     "第 4/7 帧：大果 #2 滚动露出虫眼与霉斑，触发坏果预警",
     "第 5/7 帧：大果 #2 触发「由好变坏·永久锁存」，小果 #1 仍保持好果",
     "第 6/7 帧：大果 #2 翻回完好面——严格遵守单调不变量，依然锁存为坏果绝不回退",
@@ -100,13 +108,9 @@ impl Default for VisionState {
 /// 实时流输入源类型。
 #[derive(Clone, Debug)]
 pub enum StreamSource {
-    /// 内置 6 帧板栗质检循环演示流（零外部依赖）。
     Demo { fps: f32 },
-    /// 本地图片目录循环流。
     Dir { path: PathBuf, fps: f32 },
-    /// 局域网 HTTP MJPEG 摄像头（纯 Rust 解析）。
     MjpegUrl { url: String },
-    /// 本机摄像头（需系统安装 ffmpeg）。
     Camera { device: String, fps: f32 },
 }
 
@@ -220,98 +224,142 @@ impl VisionStudio {
         Ok(frame)
     }
 
-    /// 处理单张上传图片的质检请求。
-    pub fn inspect_upload(
+    /// 批量或单张上传图片质检（支持 `<input type="file" multiple>` 一次连检多图）。
+    pub fn inspect_batch(
         &self,
-        filename: &str,
-        bytes: &[u8],
+        files: &[(&str, &[u8])],
         archive_before: bool,
     ) -> Result<(), String> {
+        if files.is_empty() {
+            return Err("请先选择至少一张图片文件。".into());
+        }
         self.stop_stream();
-        let img = RgbImage::decode(bytes)?;
-        let name = if filename.is_empty() {
-            "上传图像"
-        } else {
-            filename
-        };
-        let frame = self.process_image(name, &img, archive_before, true)?;
+        let total = files.len();
+        let mut last_frame = None;
+        let mut total_reid = 0usize;
+        let mut total_ms = 0.0f64;
+        for (idx, &(raw_name, bytes)) in files.iter().enumerate() {
+            let img = RgbImage::decode(bytes)?;
+            let name = if raw_name.is_empty() {
+                "上传图像"
+            } else {
+                raw_name
+            };
+            let is_last = idx + 1 == total;
+            let frame = self.process_image(name, &img, archive_before, is_last)?;
+            total_reid += frame.summary.reidentified_count;
+            total_ms += frame.inference_ms;
+            last_frame = Some((name.to_string(), frame));
+        }
         lock(&self.state).demo_step = 0;
-        let suffix = if archive_before {
-            "（已归档旧轨迹并执行跨图 Re-ID）"
-        } else {
-            ""
-        };
-        self.set_notice(
-            false,
-            format!(
-                "已完成「{name}」质检{suffix}：检出 {} 颗（好 {} / 坏锁存 {} / 待确认 {}），耗时 {:.1} ms。",
-                frame.summary.visible_total,
-                frame.summary.visible_good,
-                frame.summary.visible_bad,
-                frame.summary.visible_pending,
-                frame.inference_ms
-            ),
-        );
+        if let Some((last_name, frame)) = last_frame {
+            let mode = if archive_before {
+                "（已归档旧轨迹执行跨图 Re-ID）"
+            } else {
+                ""
+            };
+            let msg = if total == 1 {
+                format!(
+                    "已完成「{last_name}」质检{mode}：检出 {} 颗（好 {} / 坏锁存 {} / 待确认 {}），耗时 {:.1} ms。",
+                    frame.summary.visible_total,
+                    frame.summary.visible_good,
+                    frame.summary.visible_bad,
+                    frame.summary.visible_pending,
+                    frame.inference_ms
+                )
+            } else {
+                format!(
+                    "已完成批量 {total} 张图片质检{mode}（总推理 {:.1} ms，跨图 Re-ID 累计命中 {total_reid} 次；当前展示最后一张「{last_name}」）。",
+                    total_ms
+                )
+            };
+            self.set_notice(false, msg);
+        }
         Ok(())
     }
 
-    /// 逐帧步进演示（1..=7）：每点一次推进一帧，清晰展示“好果 → 坏果永久锁存 → 翻面不回退 → 跨图 Re-ID”。
-    pub fn step_demo(&self) -> Result<(), String> {
+    /// 步进或直达演示时间轴的任意步骤（`target = None` 表示推进到下一步，`Some(1..=7)` 表示精准定位到该步）。
+    pub fn step_demo_to(&self, target: Option<usize>) -> Result<(), String> {
         self.stop_stream();
         let (seq, recheck_img) = demo_sequence();
-        let next_step = {
+        let current = lock(&self.state).demo_step;
+        let goal = match target {
+            Some(s) => s.clamp(1, 7),
+            None => {
+                if current >= 7 {
+                    1
+                } else {
+                    current + 1
+                }
+            }
+        };
+
+        // 如果目标是回退或跨步，从头干净重放到 goal，保证追踪器状态与目标帧完全严格一致。
+        let start_from = if goal == current + 1 && current > 0 {
+            goal
+        } else {
             let mut st = lock(&self.state);
-            let next = if st.demo_step >= 7 {
-                1
-            } else {
-                st.demo_step + 1
-            };
-            if next == 1
-                && let Some(tracker) = &mut st.tracker
-            {
+            if let Some(tracker) = &mut st.tracker {
                 tracker.reset();
             }
-            next
+            1
         };
-        if next_step <= 6 {
-            let img = &seq[next_step - 1];
-            self.process_image(&format!("步进演示 F{next_step}/7"), img, false, true)?;
-        } else {
-            self.process_image("步进演示 F7/7 · 跨图 Re-ID 复检", &recheck_img, true, true)?;
+
+        for step in start_from..=goal {
+            let is_final = step == goal;
+            if step <= 6 {
+                let img = &seq[step - 1];
+                self.process_image(&format!("演示 F{step}/7"), img, false, is_final)?;
+            } else {
+                self.process_image("演示 F7/7 · 跨图 Re-ID 复检", &recheck_img, true, is_final)?;
+            }
         }
         {
             let mut st = lock(&self.state);
-            st.demo_step = next_step;
-            st.notice = Some((false, STEP_NOTES[next_step - 1].to_string()));
+            st.demo_step = goal;
+            st.notice = Some((false, STEP_NOTES[goal - 1].to_string()));
         }
         Ok(())
     }
 
     /// 一键执行完整 7 步闭环演示（前 6 帧锁存 + 第 7 帧跨图旋转 Re-ID 复检）。
     pub fn run_recheck_demo(&self) -> Result<(), String> {
+        self.step_demo_to(Some(7))
+    }
+
+    /// 导出当前持久身份档案 JSON（供跨重启保存与复检）。
+    pub fn export_archive_json(&self) -> Result<String, String> {
+        let st = lock(&self.state);
+        let Some(tracker) = &st.tracker else {
+            return Err("当前还没有可导出的追踪档案".into());
+        };
+        serde_json::to_string_pretty(&tracker.export_archive())
+            .map_err(|e| format!("序列化档案失败：{e}"))
+    }
+
+    /// 导入历史身份档案 JSON（自动全部置为归档态，下一张图片直接走跨图 Re-ID 复检）。
+    pub fn import_archive_json(&self, bytes: &[u8]) -> Result<(), String> {
         self.stop_stream();
-        let (seq, recheck_img) = demo_sequence();
-        {
-            let mut st = lock(&self.state);
-            if let Some(tracker) = &mut st.tracker {
-                tracker.reset();
-            }
-        }
-        for (idx, img) in seq.iter().enumerate() {
-            self.process_image(&format!("内置序列 F{}/6", idx + 1), img, false, false)?;
-        }
-        let recheck = self.process_image("跨图旋转复检图（Re-ID）", &recheck_img, true, true)?;
-        {
-            let mut st = lock(&self.state);
-            st.demo_step = 7;
-            st.notice = Some((
-                false,
-                format!(
-                    "一键闭环验证完成：前 6 帧已触发大果由好变坏永久锁存；归档后对旋转复检图命中 {} 颗历史板栗并永久继承坏果锁存。",
-                    recheck.summary.reidentified_count
-                ),
-            ));
-        }
+        let archive: InspectionArchive =
+            serde_json::from_slice(bytes).map_err(|e| format!("解析档案 JSON 失败：{e}"))?;
+        let count = archive.records.len();
+        let bad = archive
+            .records
+            .iter()
+            .filter(|r| r.quality.is_bad_locked())
+            .count();
+        let model_guard = self.ensure_model()?;
+        let model = model_guard.as_ref().expect("已加载视觉模型");
+        let mut st = lock(&self.state);
+        let tracker = Self::ensure_tracker(&mut st, model);
+        tracker.import_archive(archive);
+        st.demo_step = 0;
+        st.notice = Some((
+            false,
+            format!(
+                "已导入历史身份档案：共 {count} 颗板栗（其中 {bad} 颗处于不可逆坏果锁存），下次上传图像将自动执行跨图 Re-ID 匹配。"
+            ),
+        ));
         Ok(())
     }
 
@@ -643,7 +691,7 @@ impl VisionStudio {
         Ok(())
     }
 
-    /// 渲染 `/vision` 主页面：左视口与单列精简控制区 + 右原生遥测面板（零 iframe、零闪烁、零溢出）。
+    /// 渲染 `/vision` 主页面：左视口 + 7 步交互时间轴 + 批量上传与折叠抽屉 + 右原生工业级遥测面板。
     pub fn render_page(&self, shell_status: &ShellStatus) -> String {
         let (
             streaming,
@@ -697,8 +745,8 @@ impl VisionStudio {
         let disabled = if self.is_ready() { "" } else { " disabled" };
         let next_step_label = match demo_step {
             0 => "▶ 开始逐帧演示（1/7）".to_string(),
-            1..=6 => format!("▶ 下一帧演示（{}/7）", demo_step + 1),
-            _ => "↻ 重新逐帧演示（1/7）".to_string(),
+            1..=6 => format!("▶ 下一帧（{}/7）", demo_step + 1),
+            _ => "↻ 重播（1/7）".to_string(),
         };
 
         let mut html = shell::start(
@@ -709,6 +757,12 @@ impl VisionStudio {
             shell_status,
         );
 
+        let export_archive_link = if !records.is_empty() {
+            "<a class=\"action-link btn-sm btn-ghost\" href=\"/vision/archive.json\" download=\"chestnut-archive.json\">导出档案</a>"
+        } else {
+            ""
+        };
+
         html.push_str(&format!(
             "<header class=\"bar\">\
              <div class=\"bar-heading\">\
@@ -718,6 +772,7 @@ impl VisionStudio {
              </div>\
              <div class=\"bar-actions\">\
                <form method=\"post\" action=\"/vision/archive\"><button class=\"btn-sm\" type=\"submit\"{disabled}>归档测 Re-ID</button></form>\
+               {export_archive_link}\
                <form method=\"post\" action=\"/vision/reset\"><button class=\"btn-sm btn-ghost\" type=\"submit\">重置</button></form>\
                <a class=\"action-link btn-sm btn-ghost\" href=\"/vision/status.json\" target=\"_blank\">JSON</a>\
              </div>\
@@ -753,13 +808,22 @@ impl VisionStudio {
             "板栗质检视口".into()
         };
 
+        let download_png = if has_image && !streaming {
+            format!(
+                "<a class=\"action-link btn-sm\" href=\"/vision/result.png?v={frame_seq}\" download=\"nncoss-vision-f{frame_seq}.png\">下载 PNG</a>"
+            )
+        } else {
+            String::new()
+        };
+
         let viewport_controls = if streaming {
             "<form method=\"post\" action=\"/vision/stream/stop\"><button class=\"btn-sm btn-danger\" type=\"submit\">■ 停止实时流</button></form>".to_string()
         } else {
             format!(
                 "<div class=\"field-row\">\
                    <form method=\"post\" action=\"/vision/demo-step\"><button class=\"btn-sm btn-primary\" type=\"submit\"{disabled}>{next_step_label}</button></form>\
-                   <form method=\"post\" action=\"/vision/demo-recheck\"><button class=\"btn-sm\" type=\"submit\"{disabled}>⚡ 一键完整闭环</button></form>\
+                   <form method=\"post\" action=\"/vision/demo-recheck\"><button class=\"btn-sm\" type=\"submit\"{disabled}>⚡ 一键闭环</button></form>\
+                   {download_png}\
                  </div>"
             )
         };
@@ -775,7 +839,7 @@ impl VisionStudio {
             format!(
                 "<div class=\"viewport-empty\">\
                    <h3>板栗好坏质检 · 持久追踪 · 不可逆坏果锁存</h3>\
-                   <p>推荐先点击「开始逐帧演示」逐帧观察好果→露出缺陷永久锁存→翻回好面不回退→跨图 Re-ID 复检全过程，或直接在下方上传图像检验。</p>\
+                   <p>点击下方任意步骤或「开始逐帧演示」，观察好果确认 → 露出缺陷永久锁存 → 翻面不回退 → 跨图 Re-ID 复检全链路；也可直接批量上传图片。</p>\
                    <div class=\"viewport-actions\">\
                      <form method=\"post\" action=\"/vision/demo-step\"><button class=\"btn-primary\" type=\"submit\"{disabled}>{next_step_label}</button></form>\
                      <form method=\"post\" action=\"/vision/demo-recheck\"><button type=\"submit\"{disabled}>⚡ 一键完整闭环</button></form>\
@@ -784,6 +848,35 @@ impl VisionStudio {
             )
         };
 
+        // 7 步可视化时间轴：点击任意一步均可精准直达该帧状态。
+        let stepper_items: String = STEP_LABELS
+            .iter()
+            .enumerate()
+            .map(|(idx, (code, label))| {
+                let step_no = idx + 1;
+                let cls = if step_no == demo_step {
+                    "step-btn is-active"
+                } else if demo_step > 0 && step_no < demo_step {
+                    if step_no >= 5 {
+                        "step-btn is-latch"
+                    } else {
+                        "step-btn is-done"
+                    }
+                } else {
+                    "step-btn"
+                };
+                format!(
+                    "<form method=\"post\" action=\"/vision/demo-step\">\
+                       <input type=\"hidden\" name=\"step\" value=\"{step_no}\">\
+                       <button class=\"{cls}\" type=\"submit\" title=\"{}\"{disabled}>\
+                         <span class=\"step-num\">{code}</span><span>{label}</span>\
+                       </button>\
+                     </form>",
+                    STEP_NOTES[idx],
+                )
+            })
+            .collect();
+
         let camera_option = if self.has_ffmpeg {
             "<option value=\"camera\">本机摄像头（已检测到 ffmpeg）</option>"
         } else {
@@ -791,7 +884,7 @@ impl VisionStudio {
         };
 
         let telemetry_action = if streaming {
-            "<a class=\"action-link btn-sm\" href=\"/vision\">刷新最新遥测</a>"
+            "<a class=\"action-link btn-sm\" href=\"/vision\">刷新遥测</a>"
         } else {
             "<span class=\"muted\">实时同步</span>"
         };
@@ -805,14 +898,15 @@ impl VisionStudio {
                    <div class=\"viewport-bar\"><span>{viewport_title}</span>{viewport_controls}</div>\n\
                    <div class=\"viewport-stage\">{viewport_body}</div>\
                  </section>\n\
+                 <nav class=\"stepper\" aria-label=\"7 步质检验证时间轴\">{stepper_items}</nav>\n\
                  <section class=\"card\">\n\
-                   <div class=\"card-head\"><h2 class=\"card-title\">上传图片质检</h2><span class=\"pill\">PNG / JPG / BMP</span></div>\n\
+                   <div class=\"card-head\"><h2 class=\"card-title\">单图 / 批量多图质检</h2><span class=\"pill\">支持多选 PNG · JPG · BMP</span></div>\n\
                    <form class=\"field-grid\" method=\"post\" action=\"/vision/inspect\" enctype=\"multipart/form-data\">\n\
                      <div class=\"file-drop\">\n\
-                       <input type=\"file\" name=\"image\" accept=\"image/*\" required{disabled}>\n\
+                       <input type=\"file\" name=\"image\" accept=\"image/*\" multiple required{disabled}>\n\
                        <button class=\"btn-primary\" type=\"submit\"{disabled}>上传并检测</button>\n\
-                     </div>\
-                     <label class=\"check-line\"><input type=\"checkbox\" name=\"archive_before\">先归档当前活跃轨迹，对上传图像强制执行跨图 Re-ID 复检</label>\n\
+                     </div>\n\
+                     <label class=\"check-line\"><input type=\"checkbox\" name=\"archive_before\">每张检测前先归档活跃轨迹（检验跨图 Re-ID 是否认出同一颗板栗）</label>\n\
                    </form>\n\
                  </section>\n\
                  <details class=\"drawer\">\n\
@@ -840,8 +934,8 @@ impl VisionStudio {
                    </div>\n\
                  </details>\n\
                  <details class=\"drawer\">\n\
-                   <summary>物理标定与检出灵敏度（当前 {mm_per_px:.2} mm/px · 阈值 {score_threshold:.2}）</summary>\n\
-                   <div class=\"drawer-body\">\n\
+                   <summary>物理标定、检出阈值与历史档案导入（当前 {mm_per_px:.2} mm/px · 阈值 {score_threshold:.2}）</summary>\n\
+                   <div class=\"drawer-body field-grid\">\n\
                      <form class=\"field-row\" method=\"post\" action=\"/vision/config\">\n\
                        <label class=\"field-label\">物理比例（mm/px，0 表示仅像素）\n\
                          <input type=\"number\" name=\"mm_per_px\" step=\"0.01\" min=\"0\" max=\"20\" value=\"{mm_per_px:.2}\">\n\
@@ -850,6 +944,12 @@ impl VisionStudio {
                          <input type=\"number\" name=\"score\" step=\"0.05\" min=\"0.05\" max=\"0.95\" value=\"{score_threshold:.2}\">\n\
                        </label>\n\
                        <button type=\"submit\">应用</button>\n\
+                     </form>\n\
+                     <form class=\"field-grid\" method=\"post\" action=\"/vision/archive/import\" enctype=\"multipart/form-data\">\n\
+                       <div class=\"file-drop\">\n\
+                         <input type=\"file\" name=\"archive\" accept=\"application/json,.json\" required{disabled}>\n\
+                         <button type=\"submit\"{disabled}>导入历史档案 JSON</button>\n\
+                       </div>\n\
                      </form>\n\
                    </div>\n\
                  </details>\n\
@@ -892,7 +992,7 @@ fn render_telemetry_body(frame: Option<&FrameInspection>, records: &[ChestnutRec
             html.push_str(
                 "<div class=\"empty-panel\">\
                    <div class=\"card-title\">尚无检测结果</div>\
-                   <p class=\"card-sub\">点击左侧「开始逐帧演示」体验 7 步好→坏永久锁存与跨图 Re-ID 闭环，或上传图片立即质检。</p>\
+                   <p class=\"card-sub\">点击左侧时间轴的 F1–F7 任意步骤，或上传单张／多张板栗图片立即检测。</p>\
                  </div>\n",
             );
         }
@@ -921,6 +1021,11 @@ fn render_telemetry_body(frame: Option<&FrameInspection>, records: &[ChestnutRec
             if fr.objects.is_empty() {
                 html.push_str("<p class=\"muted\">本帧未检出超过阈值的目标。</p>\n");
             } else {
+                let max_diam = fr
+                    .objects
+                    .iter()
+                    .map(|o| o.physical.equivalent_diameter_px)
+                    .fold(1.0f32, f32::max);
                 html.push_str("<div class=\"obj-list\">\n");
                 for obj in &fr.objects {
                     let (card_cls, verdict_pill, defects_html) = match &obj.quality {
@@ -965,23 +1070,27 @@ fn render_telemetry_body(frame: Option<&FrameInspection>, records: &[ChestnutRec
                             } else {
                                 format!("坏果·永久锁存（F{latched_at_frame}）")
                             };
-                            let tags: String = defects
+                            let rows: String = defects
                                 .iter()
                                 .map(|(k, v)| {
+                                    let pct = (v.peak_confidence * 100.0).clamp(0.0, 100.0);
                                     format!(
-                                        "<span class=\"pill pill-bad\">{} {:.0}%</span>",
+                                        "<div class=\"defect-meter-row\">\
+                                           <span>{}</span>\
+                                           <meter min=\"0\" max=\"100\" value=\"{pct:.0}\"></meter>\
+                                           <span class=\"mono\">{pct:.0}%</span>\
+                                         </div>",
                                         escape_html(k),
-                                        v.peak_confidence * 100.0
                                     )
                                 })
                                 .collect();
                             (
                                 "obj-card is-bad",
                                 format!("<span class=\"pill pill-bad\">{badge}</span>"),
-                                if tags.is_empty() {
+                                if rows.is_empty() {
                                     String::new()
                                 } else {
-                                    format!("<div class=\"defect-row\">{tags}</div>")
+                                    format!("<div class=\"defect-meter-list\">{rows}</div>")
                                 },
                             )
                         }
@@ -1003,34 +1112,42 @@ fn render_telemetry_body(frame: Option<&FrameInspection>, records: &[ChestnutRec
                         ),
                     };
 
-                    let geom = match (
+                    let metrics_html = match (
                         obj.physical.length_mm,
                         obj.physical.width_mm,
                         obj.physical.thickness_mm,
                         obj.physical.volume_cm3,
                         obj.physical.theoretical_weight_g,
                     ) {
-                        (Some(l), Some(w), Some(t), Some(v), Some(wt)) => {
-                            let grade = obj.physical.size_grade.as_deref().unwrap_or("-");
-                            format!(
-                                "<span>{l:.1}×{w:.1}×{t:.1} mm</span>\
-                                 <span>体积 {v:.2} cm³</span>\
-                                 <span>理论重 {wt:.2} g</span>\
-                                 <span>{} (#{}/{}, {:+.1}%)</span>",
-                                escape_html(grade),
-                                obj.physical.size_rank,
-                                obj.physical.batch_count,
-                                obj.physical.relative_size_pct
-                            )
-                        }
+                        (Some(l), Some(w), Some(t), Some(v), Some(wt)) => format!(
+                            "<div class=\"obj-metrics\">\
+                               <div class=\"metric-cell\"><span class=\"metric-k\">三轴尺寸</span><span class=\"metric-v\">{l:.1}×{w:.1}×{t:.1}mm</span></div>\
+                               <div class=\"metric-cell\"><span class=\"metric-k\">空间体积</span><span class=\"metric-v\">{v:.2} cm³</span></div>\
+                               <div class=\"metric-cell\"><span class=\"metric-k\">满果理论重</span><span class=\"metric-v\">{wt:.2} g</span></div>\
+                             </div>"
+                        ),
                         _ => format!(
-                            "<span>等效直径 {:.1} px</span><span>排名 #{}/{} ({:+.1}%)</span>",
-                            obj.physical.equivalent_diameter_px,
-                            obj.physical.size_rank,
-                            obj.physical.batch_count,
-                            obj.physical.relative_size_pct
+                            "<div class=\"obj-metrics\">\
+                               <div class=\"metric-cell\"><span class=\"metric-k\">等效直径</span><span class=\"metric-v\">{:.1} px</span></div>\
+                             </div>",
+                            obj.physical.equivalent_diameter_px
                         ),
                     };
+
+                    let size_pct = ((obj.physical.equivalent_diameter_px / max_diam) * 100.0)
+                        .clamp(5.0, 100.0);
+                    let grade = obj.physical.size_grade.as_deref().unwrap_or("未分级");
+                    let rank_html = format!(
+                        "<div class=\"rank-bar\">\
+                           <span>{} · #{}/{}</span>\
+                           <meter class=\"size-meter\" min=\"0\" max=\"100\" value=\"{size_pct:.0}\"></meter>\
+                           <span class=\"mono\">{:+.1}%</span>\
+                         </div>",
+                        escape_html(grade),
+                        obj.physical.size_rank,
+                        obj.physical.batch_count,
+                        obj.physical.relative_size_pct,
+                    );
 
                     html.push_str(&format!(
                         "<article class=\"{card_cls}\">\
@@ -1040,7 +1157,8 @@ fn render_telemetry_body(frame: Option<&FrameInspection>, records: &[ChestnutRec
                            </div>\
                            <div class=\"defect-row\">{origin_pill}</div>\
                            {defects_html}\
-                           <div class=\"obj-metrics\">{geom}</div>\
+                           {metrics_html}\
+                           {rank_html}\
                          </article>\n",
                         obj.id
                     ));

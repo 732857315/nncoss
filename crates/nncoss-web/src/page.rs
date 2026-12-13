@@ -39,8 +39,15 @@ pub fn head_with_status(
     streaming: bool,
     status: &ShellStatus,
 ) -> String {
-    let context = match context {
-        Some((used, capacity)) if capacity > 0 => format!(" · 上下文 {used}/{capacity}"),
+    let context_badge = match context {
+        Some((used, capacity)) if capacity > 0 => {
+            let low = capacity * 60 / 100;
+            let high = capacity * 85 / 100;
+            format!(
+                "<span class=\"ctx-pill\" title=\"当前对话上下文占用\">上下文 {used}/{capacity}\
+                 <meter class=\"ctx-meter\" min=\"0\" max=\"{capacity}\" low=\"{low}\" high=\"{high}\" optimum=\"0\" value=\"{used}\"></meter></span>"
+            )
+        }
         _ => String::new(),
     };
     let picker = if models.len() > 1 {
@@ -79,7 +86,7 @@ pub fn head_with_status(
     html.push_str(&format!(
         "<header class=\"bar\">\
          <div class=\"bar-heading\"><h1>智能对话</h1>\
-         <span class=\"bar-sub\">{}{context}</span></div>{picker}</header>\n",
+         <span class=\"bar-sub\">{}</span>{context_badge}</div>{picker}</header>\n",
         escape_html(description),
     ));
     html
@@ -98,19 +105,33 @@ pub fn composer(
     let checked = if thinking { " checked" } else { "" };
     let searching = if search { " checked" } else { "" };
     let tooling = if tools { " checked" } else { "" };
-    let stop = if streaming {
-        "<form class=\"stop\" method=\"post\" action=\"/stop\"><button class=\"btn-sm\" type=\"submit\">停止生成</button></form>"
+    let stop_form = if streaming {
+        "<form class=\"hidden-form\" id=\"stop-form\" method=\"post\" action=\"/stop\"></form>"
     } else {
         ""
     };
-    // 流式结束后（出现 #done）通过 CSS 立即显露重试／导出／清空，无需刷新页面。
+    let aux_forms = if streaming || has_turns {
+        format!(
+            "{stop_form}\
+             <form class=\"hidden-form\" id=\"retry-form\" method=\"post\" action=\"/retry\"></form>\
+             <form class=\"hidden-form\" id=\"reset-form\" method=\"post\" action=\"/reset\"></form>"
+        )
+    } else {
+        String::new()
+    };
+    let stop_btn = if streaming {
+        "<button class=\"stop btn-sm btn-danger\" type=\"submit\" form=\"stop-form\">停止生成</button>"
+    } else {
+        ""
+    };
+    // 标准 HTML5 form 属性：把开关与操作收拢在单行底栏，无需嵌套表单，也无需 display:contents。
     let actions = if streaming || has_turns {
         format!(
-            "<div class=\"composer-actions\">{stop}\
+            "<div class=\"composer-actions\">{stop_btn}\
              <span class=\"after-done\">\
-               <form method=\"post\" action=\"/retry\"><button class=\"btn-sm btn-ghost\" type=\"submit\" title=\"重新生成上一轮回复\">重试</button></form>\
+               <button class=\"btn-sm btn-ghost\" type=\"submit\" form=\"retry-form\" title=\"重新生成上一轮回复\">重试</button>\
                <a class=\"action-link btn-sm btn-ghost\" href=\"/export\" download=\"nncoss-chat.md\" title=\"导出为 Markdown\">导出 MD</a>\
-               <form class=\"reset\" method=\"post\" action=\"/reset\"><button class=\"btn-sm btn-ghost\" type=\"submit\">清空</button></form>\
+               <button class=\"btn-sm btn-ghost\" type=\"submit\" form=\"reset-form\">清空</button>\
              </span></div>"
         )
     } else {
@@ -128,7 +149,7 @@ pub fn composer(
         ("", " required", "输入消息，按 Enter 发送…", "")
     };
     format!(
-        "<footer class=\"composer\"><div class=\"composer-dock\">\
+        "<footer class=\"composer\"><div class=\"composer-dock\">{aux_forms}\
          <form class=\"send\" method=\"post\" action=\"/chat\"{enctype}>\
          <input type=\"hidden\" name=\"serial\" value=\"{serial}\">\
          <div class=\"send-row\">\
@@ -137,14 +158,16 @@ pub fn composer(
            <button type=\"submit\">发送</button>\
          </div>\
          <div class=\"send-toggles\">\
-           {upload}\
-           <label class=\"think\"><input type=\"checkbox\" name=\"think\"{checked}>思考</label>\
-           <label class=\"think\"><input type=\"checkbox\" name=\"search\"{searching}>联网</label>\
-           <label class=\"think\" title=\"模型可以调用其他模型、联网搜索、打开网页、计算与查询时间\">\
-           <input type=\"checkbox\" name=\"tools\"{tooling}>工具</label>\
+           <div class=\"toggle-group\">\
+             {upload}\
+             <label class=\"think\"><input type=\"checkbox\" name=\"think\"{checked}>思考</label>\
+             <label class=\"think\"><input type=\"checkbox\" name=\"search\"{searching}>联网</label>\
+             <label class=\"think\" title=\"模型可以调用其他模型、联网搜索、打开网页、计算与查询时间\">\
+             <input type=\"checkbox\" name=\"tools\"{tooling}>工具</label>\
+           </div>\
+           {actions}\
          </div>\
          </form>\
-         {actions}\
          </div></footer>\n"
     )
 }

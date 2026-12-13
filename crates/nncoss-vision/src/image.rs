@@ -578,7 +578,7 @@ impl RgbImage {
     fn draw_ellipse(&mut self, e: ContourEllipse, color: [u8; 3]) {
         let (a, b) = (0.5 * e.major_px, 0.5 * e.minor_px);
         let (ca, sa) = (e.angle_rad.cos(), e.angle_rad.sin());
-        let steps = 48;
+        let steps = ((e.major_px + e.minor_px) * 1.8).clamp(64.0, 240.0) as usize;
         for i in 0..steps {
             let theta = (i as f32 / steps as f32) * std::f32::consts::TAU;
             let (lx, ly) = (a * theta.cos(), b * theta.sin());

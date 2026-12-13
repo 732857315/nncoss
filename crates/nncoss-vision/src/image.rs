@@ -1,0 +1,671 @@
+//! 纯 Rust 图像编解码、确定性 Letterbox 缩放、前景椭圆拟合、表皮外观描述子与 HUD 标注绘制。
+//!
+//! 全部基于纯 Rust 实现，零 C 依赖，在原生与 `wasm32-unknown-unknown` 上逐像素一致。
+
+use std::io::Cursor;
+
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::{ColorType, ImageEncoder, ImageReader};
+
+use crate::geometry::ContourEllipse;
+use crate::tracker::{BBox, FrameInspection, MatchSource, QualityVerdict, l2_normalize};
+
+/// 紧凑 RGB24 图像（`[H][W][3]`）。
+#[derive(Debug, Clone)]
+pub struct RgbImage {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<u8>,
+}
+
+/// Letterbox 预处理结果与坐标逆映射参数。
+#[derive(Debug, Clone)]
+pub struct Letterbox {
+    /// `[input_size][input_size][3]`，`[0, 1]` 归一化 RGB。
+    pub tensor: Vec<f32>,
+    pub input_size: usize,
+    pub orig_width: usize,
+    pub orig_height: usize,
+    pub scale: f32,
+    pub pad_x: f32,
+    pub pad_y: f32,
+}
+
+impl Letterbox {
+    /// 把 Letterbox 坐标系中的框映射回原图像素坐标并裁剪到图像边界内。
+    pub fn unmap_box(&self, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox {
+        let inv = 1.0 / self.scale.max(1e-6);
+        let max_x = self.orig_width as f32;
+        let max_y = self.orig_height as f32;
+        BBox {
+            x1: ((x1 - self.pad_x) * inv).clamp(0.0, max_x),
+            y1: ((y1 - self.pad_y) * inv).clamp(0.0, max_y),
+            x2: ((x2 - self.pad_x) * inv).clamp(0.0, max_x),
+            y2: ((y2 - self.pad_y) * inv).clamp(0.0, max_y),
+        }
+    }
+}
+
+impl RgbImage {
+    pub fn new(width: usize, height: usize, data: Vec<u8>) -> Result<Self, String> {
+        if width == 0 || height == 0 || data.len() != width * height * 3 {
+            return Err(format!(
+                "RGB24 图像尺寸不符：{width}×{height} 需要 {} 字节，实际 {} 字节",
+                width * height * 3,
+                data.len()
+            ));
+        }
+        Ok(Self {
+            width,
+            height,
+            data,
+        })
+    }
+
+    pub fn from_rgba(width: usize, height: usize, rgba: &[u8]) -> Result<Self, String> {
+        if width == 0 || height == 0 || rgba.len() != width * height * 4 {
+            return Err("RGBA32 图像尺寸不符".into());
+        }
+        let mut data = Vec::with_capacity(width * height * 3);
+        for px in rgba.chunks_exact(4) {
+            data.extend_from_slice(&px[..3]);
+        }
+        Ok(Self {
+            width,
+            height,
+            data,
+        })
+    }
+
+    /// 自动解码 PNG / JPEG / BMP / PNM 字节为 RGB24。
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| format!("识别图像格式失败：{e}"))?;
+        let dynamic = reader.decode().map_err(|e| format!("解码图像失败：{e}"))?;
+        let rgb = dynamic.to_rgb8();
+        let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+        Ok(Self {
+            width: w,
+            height: h,
+            data: rgb.into_raw(),
+        })
+    }
+
+    pub fn encode_png(&self) -> Result<Vec<u8>, String> {
+        let mut buf = Vec::new();
+        PngEncoder::new(&mut buf)
+            .write_image(
+                &self.data,
+                self.width as u32,
+                self.height as u32,
+                ColorType::Rgb8.into(),
+            )
+            .map_err(|e| format!("编码 PNG 失败：{e}"))?;
+        Ok(buf)
+    }
+
+    pub fn encode_jpeg(&self, quality: u8) -> Result<Vec<u8>, String> {
+        let mut buf = Vec::new();
+        JpegEncoder::new_with_quality(&mut buf, quality.clamp(20, 98))
+            .write_image(
+                &self.data,
+                self.width as u32,
+                self.height as u32,
+                ColorType::Rgb8.into(),
+            )
+            .map_err(|e| format!("编码 JPEG 失败：{e}"))?;
+        Ok(buf)
+    }
+
+    #[inline]
+    fn pixel(&self, x: usize, y: usize) -> [u8; 3] {
+        let off = (y * self.width + x) * 3;
+        [self.data[off], self.data[off + 1], self.data[off + 2]]
+    }
+
+    #[inline]
+    fn set_pixel(&mut self, x: isize, y: isize, color: [u8; 3]) {
+        if x < 0 || y < 0 || x >= self.width as isize || y >= self.height as isize {
+            return;
+        }
+        let off = (y as usize * self.width + x as usize) * 3;
+        self.data[off..off + 3].copy_from_slice(&color);
+    }
+
+    /// 确定性双线性等比 Letterbox 缩放（灰边填充 0.45，等价于 PyTorch `align_corners=False`）。
+    pub fn letterbox(&self, input_size: usize) -> Letterbox {
+        let scale =
+            (input_size as f32 / self.width as f32).min(input_size as f32 / self.height as f32);
+        let new_w = ((self.width as f32 * scale).round() as usize).clamp(1, input_size);
+        let new_h = ((self.height as f32 * scale).round() as usize).clamp(1, input_size);
+        let pad_x = (input_size - new_w) / 2;
+        let pad_y = (input_size - new_h) / 2;
+        let mut tensor = vec![0.45f32; input_size * input_size * 3];
+
+        let scale_x = self.width as f32 / new_w as f32;
+        let scale_y = self.height as f32 / new_h as f32;
+        let max_x = (self.width - 1) as f32;
+        let max_y = (self.height - 1) as f32;
+
+        for dy in 0..new_h {
+            let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_y);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(self.height - 1);
+            let fy = sy - y0 as f32;
+            let oy = pad_y + dy;
+            for dx in 0..new_w {
+                let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_x);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(self.width - 1);
+                let fx = sx - x0 as f32;
+
+                let p00 = self.pixel(x0, y0);
+                let p01 = self.pixel(x1, y0);
+                let p10 = self.pixel(x0, y1);
+                let p11 = self.pixel(x1, y1);
+
+                let w00 = (1.0 - fy) * (1.0 - fx);
+                let w01 = (1.0 - fy) * fx;
+                let w10 = fy * (1.0 - fx);
+                let w11 = fy * fx;
+
+                let off = (oy * input_size + (pad_x + dx)) * 3;
+                for c in 0..3 {
+                    let v = w00 * p00[c] as f32
+                        + w01 * p01[c] as f32
+                        + w10 * p10[c] as f32
+                        + w11 * p11[c] as f32;
+                    tensor[off + c] = v * (1.0 / 255.0);
+                }
+            }
+        }
+
+        Letterbox {
+            tensor,
+            input_size,
+            orig_width: self.width,
+            orig_height: self.height,
+            scale: new_w as f32 / self.width as f32,
+            pad_x: pad_x as f32,
+            pad_y: pad_y as f32,
+        }
+    }
+
+    /// 在检测框内进行前景-背景自适应分离并拟合主轴／次轴椭圆轮廓（用于精确尺寸与体积估算）。
+    pub fn extract_foreground_ellipse(&self, bbox: BBox) -> ContourEllipse {
+        let x1 = (bbox.x1.floor() as usize).min(self.width.saturating_sub(1));
+        let y1 = (bbox.y1.floor() as usize).min(self.height.saturating_sub(1));
+        let x2 = (bbox.x2.ceil() as usize).clamp(x1 + 1, self.width);
+        let y2 = (bbox.y2.ceil() as usize).clamp(y1 + 1, self.height);
+        let bw = (x2 - x1) as f32;
+        let bh = (y2 - y1) as f32;
+        let fallback = ContourEllipse {
+            cx: 0.5 * (x1 + x2) as f32,
+            cy: 0.5 * (y1 + y2) as f32,
+            major_px: bw.max(bh) * 0.92,
+            minor_px: bw.min(bh) * 0.92,
+            angle_rad: if bw >= bh {
+                0.0
+            } else {
+                std::f32::consts::FRAC_PI_2
+            },
+            area_px2: 0.25 * std::f32::consts::PI * bw * bh * 0.85,
+            solidity: 0.90,
+        };
+        if x2 - x1 < 6 || y2 - y1 < 6 {
+            return fallback;
+        }
+
+        // 用检测框最外圈 1 像素估计局部背景颜色均值
+        let mut bg = [0.0f32; 3];
+        let mut bg_n = 0.0f32;
+        for x in x1..x2 {
+            for &y in &[y1, y2 - 1] {
+                let p = self.pixel(x, y);
+                for c in 0..3 {
+                    bg[c] += p[c] as f32;
+                }
+                bg_n += 1.0;
+            }
+        }
+        for y in (y1 + 1)..(y2 - 1) {
+            for &x in &[x1, x2 - 1] {
+                let p = self.pixel(x, y);
+                for c in 0..3 {
+                    bg[c] += p[c] as f32;
+                }
+                bg_n += 1.0;
+            }
+        }
+        if bg_n <= 0.0 {
+            return fallback;
+        }
+        for c in &mut bg {
+            *c /= bg_n;
+        }
+
+        // 计算框内像素到背景均值的色距，用自适应阈值提取前景掩码
+        let mut dists = Vec::with_capacity((x2 - x1) * (y2 - y1));
+        for y in y1..y2 {
+            for x in x1..x2 {
+                let p = self.pixel(x, y);
+                let d = ((p[0] as f32 - bg[0]).powi(2)
+                    + (p[1] as f32 - bg[1]).powi(2)
+                    + (p[2] as f32 - bg[2]).powi(2))
+                .sqrt();
+                dists.push(d);
+            }
+        }
+        let max_d = dists.iter().copied().fold(0.0f32, f32::max);
+        if max_d < 18.0 {
+            return fallback;
+        }
+        let thresh = (max_d * 0.32).max(16.0);
+
+        // 对前景像素求一阶质心与二阶中心矩（PCA 椭圆拟合）
+        let (mut m00, mut mx, mut my) = (0.0f64, 0.0f64, 0.0f64);
+        let mut idx = 0usize;
+        for y in y1..y2 {
+            for x in x1..x2 {
+                if dists[idx] >= thresh {
+                    m00 += 1.0;
+                    mx += x as f64 + 0.5;
+                    my += y as f64 + 0.5;
+                }
+                idx += 1;
+            }
+        }
+        let box_area = (bw * bh) as f64;
+        if m00 < box_area * 0.18 || m00 > box_area * 0.96 {
+            return fallback;
+        }
+        let cx = mx / m00;
+        let cy = my / m00;
+        let (mut mu20, mut mu02, mut mu11) = (0.0f64, 0.0f64, 0.0f64);
+        idx = 0;
+        for y in y1..y2 {
+            for x in x1..x2 {
+                if dists[idx] >= thresh {
+                    let dx = x as f64 + 0.5 - cx;
+                    let dy = y as f64 + 0.5 - cy;
+                    mu20 += dx * dx;
+                    mu02 += dy * dy;
+                    mu11 += dx * dy;
+                }
+                idx += 1;
+            }
+        }
+        mu20 /= m00;
+        mu02 /= m00;
+        mu11 /= m00;
+
+        // 均匀实心椭圆的协方差特征值为 (a^2 / 4, b^2 / 4)，故全长 2a = 4 * sqrt(lambda_max)
+        let trace = mu20 + mu02;
+        let disc = ((mu20 - mu02).powi(2) + 4.0 * mu11 * mu11).sqrt();
+        let lam1 = (0.5 * (trace + disc)).max(0.25);
+        let lam2 = (0.5 * (trace - disc)).max(0.25);
+        let major_px = (4.0 * lam1.sqrt() as f32).clamp(2.0, (bw * bw + bh * bh).sqrt());
+        let minor_px = (4.0 * lam2.sqrt() as f32).clamp(2.0, major_px);
+        let angle_rad = (0.5 * (2.0 * mu11).atan2(mu20 - mu02)) as f32;
+        let ellipse_area = 0.25 * std::f32::consts::PI * major_px * minor_px;
+        let solidity = (m00 as f32 / ellipse_area.max(1.0)).clamp(0.2, 1.2);
+
+        ContourEllipse {
+            cx: cx as f32,
+            cy: cy as f32,
+            major_px,
+            minor_px,
+            angle_rad,
+            area_px2: m00 as f32,
+            solidity,
+        }
+    }
+
+    /// 32 维尺度不变表皮色泽 + 径向亮度 + 纹理对比描述子（与神经 Re-ID 向量融合，增强冷启动稳定性）。
+    pub fn shell_descriptor(&self, bbox: BBox) -> [f32; 32] {
+        let x1 = (bbox.x1.floor() as usize).min(self.width.saturating_sub(1));
+        let y1 = (bbox.y1.floor() as usize).min(self.height.saturating_sub(1));
+        let x2 = (bbox.x2.ceil() as usize).clamp(x1 + 1, self.width);
+        let y2 = (bbox.y2.ceil() as usize).clamp(y1 + 1, self.height);
+
+        // 12 维色调直方图 + 6 维饱和度直方图 + 6 维明度直方图 + 4 维径向环带亮度 + 4 维颜色矩
+        let mut hist = [0.0f32; 32];
+        let cx = 0.5 * (x1 + x2) as f32;
+        let cy = 0.5 * (y1 + y2) as f32;
+        let rx = (0.5 * (x2 - x1) as f32).max(1.0);
+        let ry = (0.5 * (y2 - y1) as f32).max(1.0);
+        let mut count = 0.0f32;
+        let mut ring_cnt = [0.0f32; 4];
+        let mut rgb_sum = [0.0f32; 3];
+        let mut luma_sq = 0.0f32;
+        let mut luma_sum = 0.0f32;
+
+        // 均匀采样最多 24×24 点，保证实时耗时 < 0.02 ms
+        let step_x = ((x2 - x1) / 24).max(1);
+        let step_y = ((y2 - y1) / 24).max(1);
+        let mut y = y1;
+        while y < y2 {
+            let mut x = x1;
+            while x < x2 {
+                let nx = (x as f32 + 0.5 - cx) / rx;
+                let ny = (y as f32 + 0.5 - cy) / ry;
+                let r2 = nx * nx + ny * ny;
+                if r2 <= 0.92 {
+                    let p = self.pixel(x, y);
+                    let (rf, gf, bf) = (
+                        p[0] as f32 / 255.0,
+                        p[1] as f32 / 255.0,
+                        p[2] as f32 / 255.0,
+                    );
+                    let (h, s, v) = rgb_to_hsv(rf, gf, bf);
+                    let hb = ((h * 12.0).floor() as usize).min(11);
+                    let sb = ((s * 6.0).floor() as usize).min(5);
+                    let vb = ((v * 6.0).floor() as usize).min(5);
+                    hist[hb] += 1.0;
+                    hist[12 + sb] += 1.0;
+                    hist[18 + vb] += 1.0;
+                    let ring = ((r2.sqrt() * 4.0).floor() as usize).min(3);
+                    hist[24 + ring] += v;
+                    ring_cnt[ring] += 1.0;
+                    rgb_sum[0] += rf;
+                    rgb_sum[1] += gf;
+                    rgb_sum[2] += bf;
+                    let luma = 0.299 * rf + 0.587 * gf + 0.114 * bf;
+                    luma_sum += luma;
+                    luma_sq += luma * luma;
+                    count += 1.0;
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+        if count > 0.0 {
+            for val in &mut hist[..24] {
+                *val /= count;
+            }
+            for i in 0..4 {
+                if ring_cnt[i] > 0.0 {
+                    hist[24 + i] /= ring_cnt[i];
+                }
+            }
+            hist[28] = rgb_sum[0] / count;
+            hist[29] = rgb_sum[1] / count;
+            hist[30] = rgb_sum[2] / count;
+            let mean_l = luma_sum / count;
+            hist[31] = (luma_sq / count - mean_l * mean_l).max(0.0).sqrt();
+        }
+        let norm = l2_normalize(&hist);
+        let mut out = [0.0f32; 32];
+        out.copy_from_slice(&norm);
+        out
+    }
+
+    /// 在图像副本上绘制实时检测框、拟合椭圆、锁定 ID、不可逆坏果锁存徽章与体积重量 HUD。
+    pub fn render_overlay(&self, frame: &FrameInspection) -> RgbImage {
+        let mut canvas = self.clone();
+
+        // 顶部状态栏（半透明深底）
+        let bar_h = 22.min(canvas.height);
+        for y in 0..bar_h {
+            for x in 0..canvas.width {
+                let p = canvas.pixel(x, y);
+                canvas.set_pixel(x as isize, y as isize, [p[0] / 3, p[1] / 3, p[2] / 3]);
+            }
+        }
+        let fps = if frame.inference_ms > 0.01 {
+            1000.0 / frame.inference_ms
+        } else {
+            0.0
+        };
+        let header = format!(
+            "NNCOSS VISION  F#{}  {:.1}FPS  VIS:{} [G:{} B:{} P:{}]  ARCHIVE:{} [BAD-LOCK:{}]",
+            frame.frame_index,
+            fps,
+            frame.summary.visible_total,
+            frame.summary.visible_good,
+            frame.summary.visible_bad,
+            frame.summary.visible_pending,
+            frame.summary.archive_total,
+            frame.summary.archive_bad_locked,
+        );
+        canvas.draw_text(6, 7, &header, [235, 245, 255]);
+
+        for obj in &frame.objects {
+            let color = match &obj.quality {
+                QualityVerdict::Good { .. } => [40, 215, 110],
+                QualityVerdict::Bad { .. } => [245, 55, 65],
+                QualityVerdict::Pending { .. } => [245, 185, 40],
+            };
+            canvas.draw_rect(obj.bbox, color, 2);
+            canvas.draw_ellipse(obj.ellipse, color);
+
+            // 若是跨图／跨中断 Re-ID 匹配回来的旧板栗，四角绘青色重识别角标
+            if matches!(obj.match_source, MatchSource::ReIdentified { .. }) {
+                canvas.draw_corners(obj.bbox, [40, 230, 255], 8);
+            }
+
+            let status_tag = match &obj.quality {
+                QualityVerdict::Good { .. } => "GOOD",
+                QualityVerdict::Bad {
+                    degraded_from_good: true,
+                    ..
+                } => "BAD[LOCK!]",
+                QualityVerdict::Bad { .. } => "BAD[LOCK]",
+                QualityVerdict::Pending { .. } => "CHECK",
+            };
+            let prev_tag = match &obj.match_source {
+                MatchSource::ReIdentified { similarity, .. } => {
+                    format!(" REID:{:.0}%", similarity * 100.0)
+                }
+                MatchSource::ContinuousTrack { .. } => " TRK".into(),
+                MatchSource::NewInstance => " NEW".into(),
+            };
+            let metric_tag = match (
+                obj.physical.length_mm,
+                obj.physical.volume_cm3,
+                obj.physical.theoretical_weight_g,
+            ) {
+                (Some(l), Some(v), Some(w)) => format!(" {:.1}mm {:.1}cm3 {:.1}g", l, v, w),
+                _ => format!(
+                    " #{}/{} {:+.0}%",
+                    obj.physical.size_rank,
+                    obj.physical.batch_count,
+                    obj.physical.relative_size_pct
+                ),
+            };
+            let label = format!("#{} {}{}{}", obj.id, status_tag, prev_tag, metric_tag);
+            let tx = (obj.bbox.x1.max(2.0) as isize).min(canvas.width.saturating_sub(2) as isize);
+            let ty = (obj.bbox.y1 as isize - 13).max(bar_h as isize + 2);
+            let bg_w = (label.len() as isize * 6 + 4).min(canvas.width as isize - tx);
+            for yy in (ty - 2)..(ty + 9) {
+                for xx in (tx - 2)..(tx + bg_w) {
+                    canvas.set_pixel(xx, yy, color);
+                }
+            }
+            let text_color = if matches!(obj.quality, QualityVerdict::Bad { .. }) {
+                [255, 255, 255]
+            } else {
+                [15, 20, 25]
+            };
+            canvas.draw_text(tx, ty, &label, text_color);
+        }
+
+        canvas
+    }
+
+    fn draw_rect(&mut self, b: BBox, color: [u8; 3], thickness: isize) {
+        let (x1, y1, x2, y2) = (
+            b.x1.round() as isize,
+            b.y1.round() as isize,
+            b.x2.round() as isize,
+            b.y2.round() as isize,
+        );
+        for t in 0..thickness {
+            for x in x1..=x2 {
+                self.set_pixel(x, y1 + t, color);
+                self.set_pixel(x, y2 - t, color);
+            }
+            for y in y1..=y2 {
+                self.set_pixel(x1 + t, y, color);
+                self.set_pixel(x2 - t, y, color);
+            }
+        }
+    }
+
+    fn draw_corners(&mut self, b: BBox, color: [u8; 3], len: isize) {
+        let (x1, y1, x2, y2) = (
+            b.x1.round() as isize,
+            b.y1.round() as isize,
+            b.x2.round() as isize,
+            b.y2.round() as isize,
+        );
+        for d in 0..len {
+            for t in 0..2 {
+                self.set_pixel(x1 + d, y1 + t, color);
+                self.set_pixel(x1 + t, y1 + d, color);
+                self.set_pixel(x2 - d, y1 + t, color);
+                self.set_pixel(x2 - t, y1 + d, color);
+                self.set_pixel(x1 + d, y2 - t, color);
+                self.set_pixel(x1 + t, y2 - d, color);
+                self.set_pixel(x2 - d, y2 - t, color);
+                self.set_pixel(x2 - t, y2 - d, color);
+            }
+        }
+    }
+
+    fn draw_ellipse(&mut self, e: ContourEllipse, color: [u8; 3]) {
+        let (a, b) = (0.5 * e.major_px, 0.5 * e.minor_px);
+        let (ca, sa) = (e.angle_rad.cos(), e.angle_rad.sin());
+        let steps = 48;
+        for i in 0..steps {
+            let theta = (i as f32 / steps as f32) * std::f32::consts::TAU;
+            let (lx, ly) = (a * theta.cos(), b * theta.sin());
+            let px = e.cx + lx * ca - ly * sa;
+            let py = e.cy + lx * sa + ly * ca;
+            self.set_pixel(px.round() as isize, py.round() as isize, color);
+        }
+    }
+
+    fn draw_text(&mut self, mut x: isize, y: isize, text: &str, color: [u8; 3]) {
+        for ch in text.bytes() {
+            let glyph = ascii_glyph_5x7(ch);
+            for (row, &bits) in glyph.iter().enumerate() {
+                for col in 0..5 {
+                    if (bits >> (4 - col)) & 1 != 0 {
+                        self.set_pixel(x + col as isize, y + row as isize, color);
+                    }
+                }
+            }
+            x += 6;
+        }
+    }
+}
+
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let h = if delta < 1e-6 {
+        0.0
+    } else if (max - r).abs() < 1e-6 {
+        (((g - b) / delta).rem_euclid(6.0)) / 6.0
+    } else if (max - g).abs() < 1e-6 {
+        (((b - r) / delta) + 2.0) / 6.0
+    } else {
+        (((r - g) / delta) + 4.0) / 6.0
+    };
+    let s = if max > 1e-6 { delta / max } else { 0.0 };
+    (
+        h.clamp(0.0, 0.9999),
+        s.clamp(0.0, 0.9999),
+        max.clamp(0.0, 0.9999),
+    )
+}
+
+/// 精简内置 5×7 ASCII 位图字模（零外部字体依赖，WASM 与原生通用）。
+fn ascii_glyph_5x7(ch: u8) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        b'3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        b'5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        b'6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        b'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        b'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        b'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        b'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        b'#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
+        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        b':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        b'+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        b'/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        b'%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        b'[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        b']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        _ => [0x00; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ellipse_fitting_measures_synthetic_chestnut_accurately() {
+        let (w, h) = (160, 120);
+        let mut data = vec![235u8; w * h * 3]; // 明亮桌面背景
+        // 画一颗中心 (80, 60)、长轴 48 px、短轴 36 px 的深棕色板栗
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f32 - 80.0) / 24.0;
+                let dy = (y as f32 - 60.0) / 18.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    let off = (y * w + x) * 3;
+                    data[off] = 105;
+                    data[off + 1] = 52;
+                    data[off + 2] = 28;
+                }
+            }
+        }
+        let img = RgbImage::new(w, h, data).unwrap();
+        let e = img.extract_foreground_ellipse(BBox {
+            x1: 48.0,
+            y1: 36.0,
+            x2: 112.0,
+            y2: 84.0,
+        });
+        assert!((e.major_px - 48.0).abs() < 2.5, "major={}", e.major_px);
+        assert!((e.minor_px - 36.0).abs() < 2.5, "minor={}", e.minor_px);
+        let png = img.encode_png().unwrap();
+        let decoded = RgbImage::decode(&png).unwrap();
+        assert_eq!((decoded.width, decoded.height), (w, h));
+    }
+}

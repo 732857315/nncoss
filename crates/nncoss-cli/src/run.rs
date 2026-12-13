@@ -10,13 +10,13 @@ use serde_json::Value;
 const USAGE: &str = "\
 用法: nncoss run --model <路径> [选项] [请求]
 
-用统一的接口运行任意种类的模型（对话 llm、语音识别 asr、语音合成 tts……）：模型包清单中的
+用统一的接口运行任意种类的模型（对话 llm、语音识别 asr、语音合成 tts、视觉质检 vision……）：模型包清单中的
 种类决定怎样加载；请求是 JSON，字段由模型决定（用 --info 查看）；结果的 JSON 写到标准输出，
 结果的字节（例如 WAV）写进 --out。与 nncoss-runtime 的 C ABI 及 WASM 模块是同一份代码。
 
 选项:
   --model <路径>          nncoss 模型包（.nncoss），或 Hugging Face 目录（要给 --kind）
-  --kind <种类>           模型的种类：llm、asr、tts
+  --kind <种类>           模型的种类：llm、asr、tts、vision
   --precision <int8|f32>  由 Hugging Face 目录加载时解码器的精度
   --device <cpu|gpu|hybrid> 在哪里计算，默认 cpu；--gpu / --hybrid 为快捷方式
   --approximate           GPU 允许近似浮点舍入（硬件不支持逐位精确时使用）

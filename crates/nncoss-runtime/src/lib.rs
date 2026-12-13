@@ -24,6 +24,7 @@ pub const MODELS: &[(&str, Loader)] = &[
     (nncoss_llm::KIND, nncoss_llm::load_task),
     (nncoss_asr::KIND, nncoss_asr::load_task),
     (nncoss_tts::KIND, nncoss_tts::load_task),
+    (nncoss_vision::KIND, nncoss_vision::load_task),
 ];
 
 /// 已注册的种类。
@@ -91,7 +92,7 @@ mod tests {
 
     #[test]
     fn registry_and_options() {
-        assert_eq!(kinds(), ["llm", "asr", "tts"]);
+        assert_eq!(kinds(), ["llm", "asr", "tts", "vision"]);
         let (kind, options) = parse_options(&json!({"kind": "asr", "precision": "f32"})).unwrap();
         assert_eq!(kind.as_deref(), Some("asr"));
         assert_eq!(options.precision, Some(nncoss_llm::WritePrecision::F32));

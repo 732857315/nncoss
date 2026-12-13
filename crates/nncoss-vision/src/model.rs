@@ -1,0 +1,436 @@
+//! 多尺度无锚框 FPN 检测 + RoIAlign 多任务质检网络（完全由 `nncoss-nn` 通用层组成）。
+//!
+//! 前向只写一次：全部重卷积均为普通二维卷积（`groups = 1`），在 CPU AVX2、Vulkan GPU
+//! （`nn_gemm_conv2d`）与 WASM（`+simd128`）上严格逐位一致。
+
+use std::path::Path;
+
+use nncoss_nn::clock::Stopwatch;
+use nncoss_nn::layers::{
+    Activation, Conv2d, GlobalAvgPool2d, Linear, RoiBox, Upsample2d, roi_align2d_array,
+};
+use nncoss_nn::math::exp;
+use nncoss_nn::{Array, Device, Packed, Scope, Source};
+
+use crate::KIND;
+use crate::config::VisionConfig;
+use crate::image::RgbImage;
+use crate::tracker::{BBox, DetectionObservation, l2_normalize};
+
+/// 4 阶段残差下采样块：`down(3×3 s=2) → SiLU → res1(3×3) → SiLU → res2(3×3) + skip → SiLU`。
+struct ResStage {
+    down: Conv2d,
+    res1: Conv2d,
+    res2: Conv2d,
+}
+
+impl ResStage {
+    fn load(scope: &Scope, name: &str) -> Result<Self, String> {
+        let s = scope.scope(name);
+        Ok(Self {
+            down: Conv2d::load(&s, "down")?.stride((2, 2)).padding((1, 1)),
+            res1: Conv2d::load(&s, "res1")?.padding((1, 1)),
+            res2: Conv2d::load(&s, "res2")?.padding((1, 1)),
+        })
+    }
+
+    fn run(&self, x: &Array, h: usize, w: usize) -> Result<(Array, usize, usize), String> {
+        let (h0, oh, ow) = self.down.run(x, h, w)?;
+        let h0 = Activation::Silu.run(h0)?;
+        let (h1, _, _) = self.res1.run(&h0, oh, ow)?;
+        let h1 = Activation::Silu.run(h1)?;
+        let (h2, _, _) = self.res2.run(&h1, oh, ow)?;
+        let out = Activation::Silu.run(h2.add(&h0)?)?;
+        Ok((out, oh, ow))
+    }
+}
+
+/// 单个尺度的无锚框检测头：`conv(3×3) → SiLU → pred(1×1 → 5)`。
+struct DetHead {
+    conv: Conv2d,
+    pred: Conv2d,
+}
+
+impl DetHead {
+    fn load(scope: &Scope, name: &str) -> Result<Self, String> {
+        let s = scope.scope(name);
+        Ok(Self {
+            conv: Conv2d::load(&s, "conv")?.padding((1, 1)),
+            pred: Conv2d::load(&s, "pred")?,
+        })
+    }
+
+    fn run(&self, x: &Array, h: usize, w: usize) -> Result<Vec<f32>, String> {
+        let (feat, oh, ow) = self.conv.run(x, h, w)?;
+        let feat = Activation::Silu.run(feat)?;
+        let (out, _, _) = self.pred.run(&feat, oh, ow)?;
+        out.into_vec()
+    }
+}
+
+/// 统一视觉质检模型（支持 `.nncoss` 模型包或含 `config.json` + `model.safetensors` 的目录）。
+pub struct VisionModel {
+    config: VisionConfig,
+    device: Device,
+    stages: [ResStage; 4],
+    lat4: Conv2d,
+    lat3: Conv2d,
+    p3_fuse: Conv2d,
+    det_p3: DetHead,
+    det_p4: DetHead,
+    roi_conv: Conv2d,
+    head_fc: Linear,
+    quality_head: Linear,
+    good_type_head: Option<Linear>,
+    bad_type_head: Option<Linear>,
+    embed_head: Linear,
+}
+
+/// 金字塔特征与双尺度原始检测图（供 `detect` 与跨目标数值对拍共用）。
+pub struct PyramidOutput {
+    pub p3: Array,
+    pub p3_h: usize,
+    pub p3_w: usize,
+    pub pred_p3: Vec<f32>,
+    pub pred_p4: Vec<f32>,
+}
+
+/// 单帧推理原始结果（供无状态检测、数值对拍或送入 `InspectionTracker`）。
+#[derive(Debug, Clone)]
+pub struct DetectOutput {
+    pub observations: Vec<DetectionObservation>,
+    pub inference_ms: f64,
+}
+
+impl VisionModel {
+    pub fn from_path(path: &Path) -> Result<Self, String> {
+        Self::from_source(&Source::open(path)?)
+    }
+
+    pub fn from_source(source: &Source) -> Result<Self, String> {
+        let config_text = source.read_string("config.json")?;
+        let config: VisionConfig = serde_json::from_str(&config_text)
+            .map_err(|e| format!("解析 config.json 失败：{e}"))?;
+        config.validate()?;
+        let weights = source.weights("model.safetensors")?;
+        let scope = weights.scope("");
+
+        let stages = [
+            ResStage::load(&scope, "backbone.s1")?,
+            ResStage::load(&scope, "backbone.s2")?,
+            ResStage::load(&scope, "backbone.s3")?,
+            ResStage::load(&scope, "backbone.s4")?,
+        ];
+        let lat4 = Conv2d::load(&scope, "neck.lat4")?;
+        let lat3 = Conv2d::load(&scope, "neck.lat3")?;
+        let p3_fuse = Conv2d::load(&scope, "neck.p3_fuse")?.padding((1, 1));
+        let det_p3 = DetHead::load(&scope, "det.p3")?;
+        let det_p4 = DetHead::load(&scope, "det.p4")?;
+        let roi_conv = Conv2d::load(&scope, "roi.conv")?.padding((1, 1));
+        let head_fc = Linear::load(&scope, "roi.fc")?;
+        let quality_head = Linear::load(&scope, "roi.quality")?;
+        let good_type_head = if config.good_types.is_empty() {
+            None
+        } else {
+            let head = Linear::load(&scope, "roi.good_types")?;
+            if head.outputs() != config.good_types.len() {
+                return Err("roi.good_types 输出维度与 config.good_types 数量不符".into());
+            }
+            Some(head)
+        };
+        let bad_type_head = if config.bad_types.is_empty() {
+            None
+        } else {
+            let head = Linear::load(&scope, "roi.bad_types")?;
+            if head.outputs() != config.bad_types.len() {
+                return Err("roi.bad_types 输出维度与 config.bad_types 数量不符".into());
+            }
+            Some(head)
+        };
+        let embed_head = Linear::load(&scope, "roi.embed")?;
+        if embed_head.outputs() != config.embed_dim {
+            return Err("roi.embed 输出维度与 config.embed_dim 不符".into());
+        }
+
+        Ok(Self {
+            config,
+            device: Device::Cpu,
+            stages,
+            lat4,
+            lat3,
+            p3_fuse,
+            det_p3,
+            det_p4,
+            roi_conv,
+            head_fc,
+            quality_head,
+            good_type_head,
+            bad_type_head,
+            embed_head,
+        })
+    }
+
+    pub fn on_device(mut self, device: Device) -> Self {
+        self.device = device;
+        self
+    }
+
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub fn config(&self) -> &VisionConfig {
+        &self.config
+    }
+
+    /// 供数值对拍（PyTorch ↔ CPU ↔ GPU ↔ WASM）直接暴露 P3/P4 原始检测图与首特征张量。
+    pub fn forward_pyramid(&self, letterbox_rgb: &[f32]) -> Result<PyramidOutput, String> {
+        let s = self.config.input_size;
+        let x = self.device.array(letterbox_rgb.to_vec())?;
+        let (x1, h1, w1) = self.stages[0].run(&x, s, s)?;
+        let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
+        let (c3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
+        let (c4, h4, w4) = self.stages[3].run(&c3, h3, w3)?;
+
+        let (p4, p4_h, p4_w) = self.lat4.run(&c4, h4, w4)?;
+        let p4 = Activation::Silu.run(p4)?;
+        let (p3_lat, p3_h, p3_w) = self.lat3.run(&c3, h3, w3)?;
+        let p3_lat = Activation::Silu.run(p3_lat)?;
+        let (p4_up, up_h, up_w) =
+            Upsample2d::new((2, 2)).run(&p4, p4_h, p4_w, self.config.fpn_channels)?;
+        if (up_h, up_w) != (p3_h, p3_w) {
+            return Err(format!(
+                "FPN 尺寸不匹配：up=({up_h},{up_w}) != p3=({p3_h},{p3_w})"
+            ));
+        }
+        let p3_sum = p3_lat.add(&p4_up)?;
+        let (p3, _, _) = self.p3_fuse.run(&p3_sum, p3_h, p3_w)?;
+        let p3 = Activation::Silu.run(p3)?;
+
+        let pred_p3 = self.det_p3.run(&p3, p3_h, p3_w)?;
+        let pred_p4 = self.det_p4.run(&p4, p4_h, p4_w)?;
+        Ok(PyramidOutput {
+            p3,
+            p3_h,
+            p3_w,
+            pred_p3,
+            pred_p4,
+        })
+    }
+
+    /// 执行整张 RGB 图像的检测 + RoIAlign 多任务质检 + 轮廓椭圆拟合 + 组合外观嵌入。
+    pub fn detect(
+        &self,
+        image: &RgbImage,
+        score_override: Option<f32>,
+    ) -> Result<DetectOutput, String> {
+        let timer = Stopwatch::start();
+        let lb = image.letterbox(self.config.input_size);
+        let PyramidOutput {
+            p3,
+            p3_h,
+            p3_w,
+            pred_p3,
+            pred_p4,
+        } = self.forward_pyramid(&lb.tensor)?;
+
+        let score_thr = score_override.unwrap_or(self.config.score_threshold);
+        let mut candidates = Vec::new();
+        decode_scale(&pred_p3, p3_h, p3_w, 8.0, score_thr, &mut candidates);
+        decode_scale(
+            &pred_p4,
+            p3_h / 2,
+            p3_w / 2,
+            16.0,
+            score_thr,
+            &mut candidates,
+        );
+        let kept = nms(&mut candidates, self.config.nms_iou_threshold, 64);
+
+        let mut observations = Vec::with_capacity(kept.len());
+        if !kept.is_empty() {
+            let rois: Vec<RoiBox> = kept
+                .iter()
+                .map(|c| RoiBox {
+                    x1: c.lb_box.x1 / 8.0,
+                    y1: c.lb_box.y1 / 8.0,
+                    x2: c.lb_box.x2 / 8.0,
+                    y2: c.lb_box.y2 / 8.0,
+                })
+                .collect();
+
+            let rs = self.config.roi_size;
+            let fpn_c = self.config.fpn_channels;
+            let pooled = roi_align2d_array(&p3, p3_h, p3_w, fpn_c, &rois, rs, rs, 2)?;
+            let pooled_host = pooled.to_vec()?;
+            let per_roi = rs * rs * fpn_c;
+
+            // 逐 RoI 通过共享卷积头 + GAP，合并成批矩阵送入全连接多任务头
+            let mut roi_vecs = Vec::with_capacity(kept.len() * fpn_c);
+            for i in 0..kept.len() {
+                let slice = self
+                    .device
+                    .array(pooled_host[i * per_roi..(i + 1) * per_roi].to_vec())?;
+                let (conv_out, ch, cw) = self.roi_conv.run(&slice, rs, rs)?;
+                let conv_out = Activation::Silu.run(conv_out)?;
+                let gap = GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?;
+                roi_vecs.extend_from_slice(&gap.into_vec()?);
+            }
+            let batch_feat = self.device.array(roi_vecs)?;
+            let hidden = Activation::Silu.run(self.head_fc.run(&batch_feat)?)?;
+
+            let qual_logits = self.quality_head.run(&hidden)?.into_vec()?;
+            let good_logits = match &self.good_type_head {
+                Some(h) => Some(h.run(&hidden)?.into_vec()?),
+                None => None,
+            };
+            let bad_logits = match &self.bad_type_head {
+                Some(h) => Some(h.run(&hidden)?.into_vec()?),
+                None => None,
+            };
+            let embeds = self.embed_head.run(&hidden)?.into_vec()?;
+            let edim = self.config.embed_dim;
+
+            for (i, cand) in kept.iter().enumerate() {
+                let orig_box = lb.unmap_box(
+                    cand.lb_box.x1,
+                    cand.lb_box.y1,
+                    cand.lb_box.x2,
+                    cand.lb_box.y2,
+                );
+                let ellipse = image.extract_foreground_ellipse(orig_box);
+                let bad_prob = sigmoid(qual_logits[i]);
+
+                let good_type_probs = if let Some(gl) = &good_logits {
+                    let k = self.config.good_types.len();
+                    let probs = softmax(&gl[i * k..(i + 1) * k]);
+                    self.config.good_types.iter().cloned().zip(probs).collect()
+                } else {
+                    Vec::new()
+                };
+
+                let bad_type_probs = if let Some(bl) = &bad_logits {
+                    let k = self.config.bad_types.len();
+                    self.config
+                        .bad_types
+                        .iter()
+                        .cloned()
+                        .zip(bl[i * k..(i + 1) * k].iter().map(|&v| sigmoid(v)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                // 组合外观嵌入：神经 Re-ID 特征（权重 0.72）+ 表皮色泽纹理描述子（权重 0.28）
+                let neural = l2_normalize(&embeds[i * edim..(i + 1) * edim]);
+                let shell = image.shell_descriptor(orig_box);
+                let mut combined = Vec::with_capacity(edim + shell.len());
+                for v in neural {
+                    combined.push(v * 0.72);
+                }
+                for v in shell {
+                    combined.push(v * 0.28);
+                }
+                let embedding = l2_normalize(&combined);
+
+                observations.push(DetectionObservation {
+                    bbox: orig_box,
+                    det_score: cand.score,
+                    ellipse,
+                    bad_prob,
+                    good_type_probs,
+                    bad_type_probs,
+                    embedding,
+                });
+            }
+        }
+
+        Ok(DetectOutput {
+            observations,
+            inference_ms: timer.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+}
+
+/// 由目录（`config.json` + `model.safetensors`）打包为单个原生 `.nncoss` 模型包（`kind = "vision"`）。
+pub fn pack(
+    directory: &Path,
+    output: &Path,
+    _precision: nncoss_nn::WritePrecision,
+) -> Result<Packed, String> {
+    nncoss_nn::pack(directory, output, KIND, VisionModel::from_source)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Candidate {
+    lb_box: BBox,
+    score: f32,
+}
+
+fn sigmoid(x: f32) -> f32 {
+    let clamped = x.clamp(-30.0, 30.0);
+    1.0 / (1.0 + exp(-clamped))
+}
+
+fn softmax(logits: &[f32]) -> Vec<f32> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f32> = logits
+        .iter()
+        .map(|&v| exp((v - max).clamp(-30.0, 0.0)))
+        .collect();
+    let sum: f32 = exps.iter().sum::<f32>().max(1e-12);
+    exps.into_iter().map(|v| v / sum).collect()
+}
+
+fn decode_scale(
+    pred: &[f32],
+    h: usize,
+    w: usize,
+    stride: f32,
+    score_thr: f32,
+    out: &mut Vec<Candidate>,
+) {
+    debug_assert_eq!(pred.len(), h * w * 5);
+    for gy in 0..h {
+        for gx in 0..w {
+            let off = (gy * w + gx) * 5;
+            let score = sigmoid(pred[off]);
+            if score < score_thr {
+                continue;
+            }
+            let cx = (gx as f32 + sigmoid(pred[off + 1])) * stride;
+            let cy = (gy as f32 + sigmoid(pred[off + 2])) * stride;
+            let bw = exp(pred[off + 3].clamp(-4.0, 4.0)) * stride * 2.0;
+            let bh = exp(pred[off + 4].clamp(-4.0, 4.0)) * stride * 2.0;
+            out.push(Candidate {
+                lb_box: BBox {
+                    x1: cx - 0.5 * bw,
+                    y1: cy - 0.5 * bh,
+                    x2: cx + 0.5 * bw,
+                    y2: cy + 0.5 * bh,
+                },
+                score,
+            });
+        }
+    }
+}
+
+fn nms(candidates: &mut [Candidate], iou_thr: f32, max_det: usize) -> Vec<Candidate> {
+    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut kept: Vec<Candidate> = Vec::new();
+    for cand in candidates.iter().copied() {
+        if kept
+            .iter()
+            .all(|other| cand.lb_box.iou(other.lb_box) <= iou_thr)
+        {
+            kept.push(cand);
+            if kept.len() >= max_det {
+                break;
+            }
+        }
+    }
+    kept
+}

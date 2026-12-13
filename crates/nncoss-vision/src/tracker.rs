@@ -1,0 +1,940 @@
+//! 持久多目标追踪锁定、跨视角／跨图重识别（Re-ID）与不可逆单调坏果锁存状态机。
+//!
+//! 核心不变量（面向板栗质检业务硬约束）：
+//! 1. **持续锁定**：视频连续帧通过 Kalman 预测 + IoU + 外观嵌入 + 尺寸一致性做最优关联；
+//! 2. **是不是之前的板栗**：短暂遮挡或跨图片／重新放入镜头时，通过多视角外观档案库（每颗板栗
+//!    最多保存 8 个不同朝向的代表性嵌入）+ 尺寸容差做 Re-ID 复检匹配，并明确标出
+//!    `is_previous_instance` 与匹配相似度；
+//! 3. **不可逆单调坏果锁存**：每颗板栗一旦由 `Pending` 或 `Good` 确认为 `Bad`，将**永久锁存
+//!    为 `Bad`**（记录首次锁存帧、是否由好变坏 `degraded_from_good` 与累积缺陷集合），即使
+//!    之后翻面露出完好一侧也绝不回退为 `Good`。
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{LatchPolicy, PhysicalPrior};
+use crate::geometry::{
+    ContourEllipse, MultiViewGeometry, PhysicalEstimate, ScaleCalibration,
+    annotate_batch_comparison,
+};
+
+/// 图像坐标系中的检测框 `[x1, y1, x2, y2]`（像素）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct BBox {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+}
+
+impl BBox {
+    pub fn width(self) -> f32 {
+        (self.x2 - self.x1).max(0.0)
+    }
+
+    pub fn height(self) -> f32 {
+        (self.y2 - self.y1).max(0.0)
+    }
+
+    pub fn cx(self) -> f32 {
+        0.5 * (self.x1 + self.x2)
+    }
+
+    pub fn cy(self) -> f32 {
+        0.5 * (self.y1 + self.y2)
+    }
+
+    pub fn area(self) -> f32 {
+        self.width() * self.height()
+    }
+
+    pub fn iou(self, other: BBox) -> f32 {
+        let ix1 = self.x1.max(other.x1);
+        let iy1 = self.y1.max(other.y1);
+        let ix2 = self.x2.min(other.x2);
+        let iy2 = self.y2.min(other.y2);
+        let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+        let union = self.area() + other.area() - inter;
+        if union > 1e-6 { inter / union } else { 0.0 }
+    }
+}
+
+/// 单帧检测 + 多任务分类与外观特征（由 `VisionModel` 产生，送入 `InspectionTracker`）。
+#[derive(Debug, Clone)]
+pub struct DetectionObservation {
+    pub bbox: BBox,
+    pub det_score: f32,
+    pub ellipse: ContourEllipse,
+    /// 坏果概率（`[0, 1]`）；好果概率为 `1 - bad_prob`。
+    pub bad_prob: f32,
+    /// 好果细分类型概率表（与 `config.good_types` 对齐）。
+    pub good_type_probs: Vec<(String, f32)>,
+    /// 坏果多标签缺陷概率表（与 `config.bad_types` 对齐）。
+    pub bad_type_probs: Vec<(String, f32)>,
+    /// L2 归一化组合外观嵌入（神经 Re-ID 向量 + 表皮色泽纹理描述子）。
+    pub embedding: Vec<f32>,
+}
+
+/// 单种缺陷的累积证据。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DefectEvidence {
+    pub peak_confidence: f32,
+    pub hit_frames: u32,
+    pub first_seen_frame: u64,
+    pub last_seen_frame: u64,
+}
+
+/// 不可逆单调好坏质量状态机。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum QualityVerdict {
+    /// 刚出现，尚未凑齐连续确认帧。
+    Pending {
+        good_streak: u32,
+        bad_streak: u32,
+        last_bad_prob: f32,
+    },
+    /// 已确认为好果（仍持续监控：一旦露出坏面或变质即永久转为 `Bad`）。
+    Good {
+        /// 最可能的好果细类（若未配置好果细类则为 None）。
+        subtype: Option<String>,
+        subtype_confidence: f32,
+        subtype_scores: BTreeMap<String, f32>,
+        confirm_frames: u32,
+        bad_streak: u32,
+    },
+    /// 终态坏果锁存：一旦进入本状态**永不回退为 Good**，仅持续累积新发现的缺陷类型与最高置信度。
+    Bad {
+        defects: BTreeMap<String, DefectEvidence>,
+        peak_bad_prob: f32,
+        latched_at_frame: u64,
+        /// 是否由先前已确认的 `Good` 变坏／滚转露出缺陷而来。
+        degraded_from_good: bool,
+    },
+}
+
+impl QualityVerdict {
+    pub fn new() -> Self {
+        Self::Pending {
+            good_streak: 0,
+            bad_streak: 0,
+            last_bad_prob: 0.0,
+        }
+    }
+
+    pub fn is_bad_locked(&self) -> bool {
+        matches!(self, Self::Bad { .. })
+    }
+
+    pub fn is_good(&self) -> bool {
+        matches!(self, Self::Good { .. })
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Pending { .. } => "pending",
+            Self::Good { .. } => "good",
+            Self::Bad { .. } => "bad",
+        }
+    }
+
+    /// 吸收新一帧的质量观测；严格遵守 `Pending/Good → Bad` 单调不可逆不变量。
+    pub fn update(
+        &mut self,
+        frame_index: u64,
+        bad_prob: f32,
+        good_type_probs: &[(String, f32)],
+        bad_type_probs: &[(String, f32)],
+        policy: &LatchPolicy,
+    ) {
+        let mut active_defects = Vec::new();
+        for (name, prob) in bad_type_probs {
+            if *prob >= policy.defect_label_threshold {
+                active_defects.push((name.clone(), *prob));
+            }
+        }
+        let is_bad_frame = bad_prob >= policy.bad_threshold || !active_defects.is_empty();
+        let instant_bad = bad_prob >= policy.bad_instant_threshold
+            || active_defects
+                .iter()
+                .any(|(_, p)| *p >= policy.bad_instant_threshold);
+
+        match self {
+            // 终态锁存：绝不回退！仅在后续角度再发现缺陷时补充证据账本。
+            Self::Bad {
+                defects,
+                peak_bad_prob,
+                ..
+            } => {
+                if bad_prob > *peak_bad_prob {
+                    *peak_bad_prob = bad_prob;
+                }
+                for (name, prob) in active_defects {
+                    let entry = defects.entry(name).or_insert(DefectEvidence {
+                        peak_confidence: prob,
+                        hit_frames: 0,
+                        first_seen_frame: frame_index,
+                        last_seen_frame: frame_index,
+                    });
+                    entry.peak_confidence = entry.peak_confidence.max(prob);
+                    entry.hit_frames += 1;
+                    entry.last_seen_frame = frame_index;
+                }
+            }
+            Self::Good {
+                subtype,
+                subtype_confidence,
+                subtype_scores,
+                confirm_frames,
+                bad_streak,
+            } => {
+                if is_bad_frame {
+                    *bad_streak += 1;
+                    if instant_bad || *bad_streak >= policy.bad_confirm_frames {
+                        let defects = seed_defects(frame_index, bad_prob, active_defects);
+                        *self = Self::Bad {
+                            defects,
+                            peak_bad_prob: bad_prob,
+                            latched_at_frame: frame_index,
+                            degraded_from_good: true,
+                        };
+                    }
+                } else {
+                    *bad_streak = 0;
+                    *confirm_frames += 1;
+                    merge_good_subtypes(
+                        subtype,
+                        subtype_confidence,
+                        subtype_scores,
+                        good_type_probs,
+                    );
+                }
+            }
+            Self::Pending {
+                good_streak,
+                bad_streak,
+                last_bad_prob,
+            } => {
+                *last_bad_prob = bad_prob;
+                if is_bad_frame {
+                    *bad_streak += 1;
+                    *good_streak = 0;
+                    if instant_bad || *bad_streak >= policy.bad_confirm_frames {
+                        let defects = seed_defects(frame_index, bad_prob, active_defects);
+                        *self = Self::Bad {
+                            defects,
+                            peak_bad_prob: bad_prob,
+                            latched_at_frame: frame_index,
+                            degraded_from_good: false,
+                        };
+                    }
+                } else {
+                    *good_streak += 1;
+                    *bad_streak = 0;
+                    if *good_streak >= policy.good_confirm_frames {
+                        let mut subtype = None;
+                        let mut subtype_confidence = 0.0;
+                        let mut subtype_scores = BTreeMap::new();
+                        merge_good_subtypes(
+                            &mut subtype,
+                            &mut subtype_confidence,
+                            &mut subtype_scores,
+                            good_type_probs,
+                        );
+                        *self = Self::Good {
+                            subtype,
+                            subtype_confidence,
+                            subtype_scores,
+                            confirm_frames: *good_streak,
+                            bad_streak: 0,
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Default for QualityVerdict {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn seed_defects(
+    frame_index: u64,
+    bad_prob: f32,
+    active_defects: Vec<(String, f32)>,
+) -> BTreeMap<String, DefectEvidence> {
+    let mut defects = BTreeMap::new();
+    for (name, prob) in active_defects {
+        defects.insert(
+            name,
+            DefectEvidence {
+                peak_confidence: prob,
+                hit_frames: 1,
+                first_seen_frame: frame_index,
+                last_seen_frame: frame_index,
+            },
+        );
+    }
+    if defects.is_empty() {
+        defects.insert(
+            "综合坏果".into(),
+            DefectEvidence {
+                peak_confidence: bad_prob,
+                hit_frames: 1,
+                first_seen_frame: frame_index,
+                last_seen_frame: frame_index,
+            },
+        );
+    }
+    defects
+}
+
+fn merge_good_subtypes(
+    best_name: &mut Option<String>,
+    best_conf: &mut f32,
+    ema_scores: &mut BTreeMap<String, f32>,
+    probs: &[(String, f32)],
+) {
+    if probs.is_empty() {
+        return;
+    }
+    const ALPHA: f32 = 0.35;
+    for (name, prob) in probs {
+        ema_scores
+            .entry(name.clone())
+            .and_modify(|v| *v = (1.0 - ALPHA) * *v + ALPHA * *prob)
+            .or_insert(*prob);
+    }
+    if let Some((name, score)) = ema_scores.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
+        *best_name = Some(name.clone());
+        *best_conf = *score;
+    }
+}
+
+/// 轻量常速 2D 框平滑滤波器（预测下一帧位置以稳定追踪滚动板栗）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BoxFilter {
+    cx: f32,
+    cy: f32,
+    w: f32,
+    h: f32,
+    vx: f32,
+    vy: f32,
+}
+
+impl BoxFilter {
+    fn new(b: BBox) -> Self {
+        Self {
+            cx: b.cx(),
+            cy: b.cy(),
+            w: b.width(),
+            h: b.height(),
+            vx: 0.0,
+            vy: 0.0,
+        }
+    }
+
+    fn predict(&mut self) -> BBox {
+        self.cx += self.vx;
+        self.cy += self.vy;
+        self.vx *= 0.85;
+        self.vy *= 0.85;
+        self.bbox()
+    }
+
+    fn update(&mut self, b: BBox) {
+        let (ncx, ncy) = (b.cx(), b.cy());
+        self.vx = 0.55 * self.vx + 0.45 * (ncx - self.cx);
+        self.vy = 0.55 * self.vy + 0.45 * (ncy - self.cy);
+        self.cx = 0.25 * self.cx + 0.75 * ncx;
+        self.cy = 0.25 * self.cy + 0.75 * ncy;
+        self.w = 0.30 * self.w + 0.70 * b.width();
+        self.h = 0.30 * self.h + 0.70 * b.height();
+    }
+
+    fn bbox(&self) -> BBox {
+        BBox {
+            x1: self.cx - 0.5 * self.w,
+            y1: self.cy - 0.5 * self.h,
+            x2: self.cx + 0.5 * self.w,
+            y2: self.cy + 0.5 * self.h,
+        }
+    }
+}
+
+/// 单颗板栗的多视角外观特征库（最多保存 8 个角度多样化的 L2 归一化嵌入）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MultiViewGallery {
+    pub templates: Vec<Vec<f32>>,
+}
+
+const MAX_GALLERY_VIEWS: usize = 8;
+
+impl MultiViewGallery {
+    pub fn max_similarity(&self, emb: &[f32]) -> f32 {
+        self.templates
+            .iter()
+            .map(|t| cosine_similarity(t, emb))
+            .fold(0.0f32, f32::max)
+    }
+
+    /// 角度多样化插入：若与已有视角差异明显则新增视角模板，否则平滑更新最相似视角。
+    pub fn absorb(&mut self, emb: &[f32]) {
+        if emb.is_empty() {
+            return;
+        }
+        if self.templates.is_empty() {
+            self.templates.push(l2_normalize(emb));
+            return;
+        }
+        let (best_idx, best_sim) = self
+            .templates
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (i, cosine_similarity(t, emb)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        if best_sim < 0.92 && self.templates.len() < MAX_GALLERY_VIEWS {
+            self.templates.push(l2_normalize(emb));
+        } else {
+            let target = &mut self.templates[best_idx];
+            if target.len() == emb.len() {
+                for (t, &e) in target.iter_mut().zip(emb) {
+                    *t = 0.80 * *t + 0.20 * e;
+                }
+                *target = l2_normalize(target);
+            }
+        }
+    }
+}
+
+/// 目标匹配来源：清晰回答“是不是之前见过的板栗”。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MatchSource {
+    /// 连续视频帧内直接锁定（同一运动轨迹）。
+    ContinuousTrack { iou: f32, similarity: f32 },
+    /// 跨遮挡或跨图片通过外观 + 尺寸重识别确认为之前的同一颗板栗。
+    ReIdentified {
+        similarity: f32,
+        previous_last_seen_frame: u64,
+    },
+    /// 首次出现的新板栗。
+    NewInstance,
+}
+
+/// 档案中持久保存的单颗板栗实体记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChestnutRecord {
+    pub id: u64,
+    pub first_seen_frame: u64,
+    pub last_seen_frame: u64,
+    pub seen_count: u64,
+    pub missed_frames: u32,
+    pub active: bool,
+    filter: BoxFilter,
+    pub gallery: MultiViewGallery,
+    pub quality: QualityVerdict,
+    pub geometry: MultiViewGeometry,
+}
+
+/// 单帧输出的单颗板栗实时检测与锁定结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackedObject {
+    pub id: u64,
+    pub bbox: BBox,
+    pub ellipse: ContourEllipse,
+    pub det_score: f32,
+    pub bad_prob: f32,
+    /// 是否确认为先前出现过的板栗（连续追踪或跨图 Re-ID 命中）。
+    pub is_previous_instance: bool,
+    pub match_source: MatchSource,
+    pub first_seen_frame: u64,
+    pub seen_count: u64,
+    pub quality: QualityVerdict,
+    pub physical: PhysicalEstimate,
+}
+
+/// 单帧汇总统计。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrameSummary {
+    pub visible_total: usize,
+    pub visible_good: usize,
+    pub visible_bad: usize,
+    pub visible_pending: usize,
+    pub reidentified_count: usize,
+    pub archive_total: usize,
+    pub archive_good: usize,
+    pub archive_bad_locked: usize,
+}
+
+/// 单帧完整质检结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrameInspection {
+    pub frame_index: u64,
+    pub inference_ms: f64,
+    pub objects: Vec<TrackedObject>,
+    pub summary: FrameSummary,
+}
+
+/// 可持久化到磁盘（JSON）的板栗身份档案库，实现跨会话／跨图片重识别与坏果永久记忆。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InspectionArchive {
+    pub version: u32,
+    pub frame_index: u64,
+    pub next_id: u64,
+    pub records: Vec<ChestnutRecord>,
+}
+
+/// 持久多目标追踪与板栗质量锁存引擎。
+pub struct InspectionTracker {
+    frame_index: u64,
+    next_id: u64,
+    policy: LatchPolicy,
+    prior: PhysicalPrior,
+    calibration: ScaleCalibration,
+    records: Vec<ChestnutRecord>,
+}
+
+impl InspectionTracker {
+    pub fn new(policy: LatchPolicy, prior: PhysicalPrior, calibration: ScaleCalibration) -> Self {
+        Self {
+            frame_index: 0,
+            next_id: 1,
+            policy,
+            prior,
+            calibration,
+            records: Vec::new(),
+        }
+    }
+
+    pub fn set_calibration(&mut self, calibration: ScaleCalibration) {
+        self.calibration = calibration;
+    }
+
+    pub fn calibration(&self) -> &ScaleCalibration {
+        &self.calibration
+    }
+
+    pub fn reset(&mut self) {
+        self.frame_index = 0;
+        self.next_id = 1;
+        self.records.clear();
+    }
+
+    pub fn export_archive(&self) -> InspectionArchive {
+        InspectionArchive {
+            version: 1,
+            frame_index: self.frame_index,
+            next_id: self.next_id,
+            records: self.records.clone(),
+        }
+    }
+
+    pub fn import_archive(&mut self, archive: InspectionArchive) {
+        self.frame_index = archive.frame_index;
+        self.next_id = archive
+            .next_id
+            .max(archive.records.iter().map(|r| r.id + 1).max().unwrap_or(1));
+        self.records = archive.records;
+        // 跨会话加载时全部标记为归档态，下一帧通过 Re-ID 复检匹配。
+        for rec in &mut self.records {
+            rec.active = false;
+        }
+    }
+
+    /// 跨独立静态图片对比时调用：把活跃轨迹转入归档，强制下一张图走外观+尺寸 Re-ID 复检。
+    pub fn archive_active_tracks(&mut self) {
+        for rec in &mut self.records {
+            rec.active = false;
+        }
+    }
+
+    pub fn records(&self) -> &[ChestnutRecord] {
+        &self.records
+    }
+
+    /// 推进一帧：关联追踪 / Re-ID 复检 / 单调坏果锁存 / 多视角体积重量估算 / 同批尺寸对比。
+    pub fn step(
+        &mut self,
+        observations: &[DetectionObservation],
+        inference_ms: f64,
+    ) -> FrameInspection {
+        self.frame_index += 1;
+        let frame = self.frame_index;
+
+        // 1. 预测活跃轨迹下一帧位置
+        let mut predicted: Vec<(usize, BBox)> = Vec::new();
+        for (idx, rec) in self.records.iter_mut().enumerate() {
+            if rec.active {
+                predicted.push((idx, rec.filter.predict()));
+            }
+        }
+
+        let mut matched_obs = vec![false; observations.len()];
+        let mut matched_rec = vec![false; self.records.len()];
+        let mut assignments: Vec<(usize, usize, MatchSource)> = Vec::new();
+
+        // 2. 第一阶段：连续活跃轨迹关联（IoU + 外观相似度 + 尺寸一致性综合打分）
+        let mut stage1_pairs: Vec<(f32, usize, usize, f32, f32)> = Vec::new();
+        for &(rec_idx, pred_box) in &predicted {
+            let rec = &self.records[rec_idx];
+            let rec_diam = rec.geometry.robust_diameter_px();
+            for (obs_idx, obs) in observations.iter().enumerate() {
+                let iou = pred_box.iou(obs.bbox);
+                let sim = rec.gallery.max_similarity(&obs.embedding);
+                let obs_diam = (obs.ellipse.major_px * obs.ellipse.minor_px)
+                    .max(0.0)
+                    .sqrt();
+                let size_ok = size_compatible(rec_diam, obs_diam, self.policy.size_tolerance);
+                if iou >= 0.20 || (iou >= 0.05 && sim >= self.policy.reid_threshold && size_ok) {
+                    let score = 0.65 * iou + 0.35 * sim.max(0.0);
+                    stage1_pairs.push((score, rec_idx, obs_idx, iou, sim));
+                }
+            }
+        }
+        stage1_pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, rec_idx, obs_idx, iou, sim) in stage1_pairs {
+            if !matched_rec[rec_idx] && !matched_obs[obs_idx] {
+                matched_rec[rec_idx] = true;
+                matched_obs[obs_idx] = true;
+                assignments.push((
+                    rec_idx,
+                    obs_idx,
+                    MatchSource::ContinuousTrack {
+                        iou: (iou * 1000.0).round() / 1000.0,
+                        similarity: (sim * 1000.0).round() / 1000.0,
+                    },
+                ));
+            }
+        }
+
+        // 3. 第二阶段：未命中观测与历史／遮挡档案库做外观 + 尺寸 Re-ID 复检（“是不是之前的板栗”）
+        let mut stage2_pairs: Vec<(f32, usize, usize, f32)> = Vec::new();
+        for (rec_idx, rec) in self.records.iter().enumerate() {
+            if matched_rec[rec_idx] {
+                continue;
+            }
+            let rec_diam = rec.geometry.robust_diameter_px();
+            for (obs_idx, obs) in observations.iter().enumerate() {
+                if matched_obs[obs_idx] {
+                    continue;
+                }
+                let obs_diam = (obs.ellipse.major_px * obs.ellipse.minor_px)
+                    .max(0.0)
+                    .sqrt();
+                if !size_compatible(rec_diam, obs_diam, self.policy.size_tolerance) {
+                    continue;
+                }
+                let sim = rec.gallery.max_similarity(&obs.embedding);
+                if sim >= self.policy.reid_threshold {
+                    stage2_pairs.push((sim, rec_idx, obs_idx, sim));
+                }
+            }
+        }
+        stage2_pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, rec_idx, obs_idx, sim) in stage2_pairs {
+            if !matched_rec[rec_idx] && !matched_obs[obs_idx] {
+                matched_rec[rec_idx] = true;
+                matched_obs[obs_idx] = true;
+                let prev_frame = self.records[rec_idx].last_seen_frame;
+                assignments.push((
+                    rec_idx,
+                    obs_idx,
+                    MatchSource::ReIdentified {
+                        similarity: (sim * 1000.0).round() / 1000.0,
+                        previous_last_seen_frame: prev_frame,
+                    },
+                ));
+            }
+        }
+
+        // 4. 更新未命中的活跃轨迹丢失计数，超限时转入持久档案
+        for (rec_idx, rec) in self.records.iter_mut().enumerate() {
+            if rec.active && !matched_rec[rec_idx] {
+                rec.missed_frames += 1;
+                if rec.missed_frames > self.policy.max_missed_frames {
+                    rec.active = false;
+                }
+            }
+        }
+
+        // 5. 为剩余全新观测创建新的锁定实体
+        for (obs_idx, obs) in observations.iter().enumerate() {
+            if matched_obs[obs_idx] {
+                continue;
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            let rec_idx = self.records.len();
+            self.records.push(ChestnutRecord {
+                id,
+                first_seen_frame: frame,
+                last_seen_frame: frame,
+                seen_count: 0,
+                missed_frames: 0,
+                active: true,
+                filter: BoxFilter::new(obs.bbox),
+                gallery: MultiViewGallery::default(),
+                quality: QualityVerdict::new(),
+                geometry: MultiViewGeometry::default(),
+            });
+            assignments.push((rec_idx, obs_idx, MatchSource::NewInstance));
+        }
+
+        // 6. 吸收观测、推进单调坏果锁存器、更新多视角物理测量
+        let mut objects = Vec::with_capacity(assignments.len());
+        let mut estimates = Vec::with_capacity(assignments.len());
+        for (rec_idx, obs_idx, match_source) in assignments {
+            let obs = &observations[obs_idx];
+            let rec = &mut self.records[rec_idx];
+            let is_previous = !matches!(match_source, MatchSource::NewInstance);
+            if matches!(match_source, MatchSource::ReIdentified { .. }) {
+                rec.filter = BoxFilter::new(obs.bbox);
+            } else {
+                rec.filter.update(obs.bbox);
+            }
+            rec.active = true;
+            rec.missed_frames = 0;
+            rec.last_seen_frame = frame;
+            rec.seen_count += 1;
+            rec.gallery.absorb(&obs.embedding);
+            rec.geometry.observe(&obs.ellipse, &self.calibration);
+            rec.quality.update(
+                frame,
+                obs.bad_prob,
+                &obs.good_type_probs,
+                &obs.bad_type_probs,
+                &self.policy,
+            );
+
+            let good_sub = match &rec.quality {
+                QualityVerdict::Good { subtype, .. } => subtype.as_deref(),
+                _ => None,
+            };
+            let est = rec.geometry.estimate(&self.prior, good_sub);
+            estimates.push(est);
+            objects.push(TrackedObject {
+                id: rec.id,
+                bbox: obs.bbox,
+                ellipse: obs.ellipse,
+                det_score: obs.det_score,
+                bad_prob: obs.bad_prob,
+                is_previous_instance: is_previous,
+                match_source,
+                first_seen_frame: rec.first_seen_frame,
+                seen_count: rec.seen_count,
+                quality: rec.quality.clone(),
+                physical: estimates.last().unwrap().clone(),
+            });
+        }
+
+        // 7. 批次内尺寸排名与相对对比
+        annotate_batch_comparison(&mut estimates);
+        for (obj, est) in objects.iter_mut().zip(estimates) {
+            obj.physical = est;
+        }
+        objects.sort_by_key(|o| o.id);
+
+        let summary = FrameSummary {
+            visible_total: objects.len(),
+            visible_good: objects.iter().filter(|o| o.quality.is_good()).count(),
+            visible_bad: objects.iter().filter(|o| o.quality.is_bad_locked()).count(),
+            visible_pending: objects
+                .iter()
+                .filter(|o| matches!(o.quality, QualityVerdict::Pending { .. }))
+                .count(),
+            reidentified_count: objects
+                .iter()
+                .filter(|o| matches!(o.match_source, MatchSource::ReIdentified { .. }))
+                .count(),
+            archive_total: self.records.len(),
+            archive_good: self.records.iter().filter(|r| r.quality.is_good()).count(),
+            archive_bad_locked: self
+                .records
+                .iter()
+                .filter(|r| r.quality.is_bad_locked())
+                .count(),
+        };
+
+        FrameInspection {
+            frame_index: frame,
+            inference_ms,
+            objects,
+            summary,
+        }
+    }
+}
+
+fn size_compatible(a: f32, b: f32, tol: f32) -> bool {
+    if a <= 1e-3 || b <= 1e-3 {
+        return true;
+    }
+    ((a - b).abs() / a.max(b)) <= tol
+}
+
+pub fn l2_normalize(v: &[f32]) -> Vec<f32> {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 1e-12 {
+        v.iter().map(|x| x / norm).collect()
+    } else {
+        v.to_vec()
+    }
+}
+
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obs(
+        x: f32,
+        y: f32,
+        bad_prob: f32,
+        bad_types: Vec<(&str, f32)>,
+        emb: Vec<f32>,
+    ) -> DetectionObservation {
+        DetectionObservation {
+            bbox: BBox {
+                x1: x,
+                y1: y,
+                x2: x + 60.0,
+                y2: y + 54.0,
+            },
+            det_score: 0.95,
+            ellipse: ContourEllipse {
+                cx: x + 30.0,
+                cy: y + 27.0,
+                major_px: 58.0,
+                minor_px: 52.0,
+                angle_rad: 0.0,
+                area_px2: 2300.0,
+                solidity: 0.96,
+            },
+            bad_prob,
+            good_type_probs: vec![("标准中果".into(), 0.85), ("小果".into(), 0.15)],
+            bad_type_probs: bad_types
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+            embedding: l2_normalize(&emb),
+        }
+    }
+
+    #[test]
+    fn good_chestnut_turning_bad_is_permanently_latched_and_reidentified() {
+        let mut tracker = InspectionTracker::new(
+            LatchPolicy::default(),
+            PhysicalPrior::default(),
+            ScaleCalibration::MmPerPixel { mm_per_px: 0.5 },
+        );
+        let chestnut_a = vec![1.0, 0.2, -0.3, 0.5];
+        let chestnut_b = vec![-0.4, 0.9, 0.3, -0.2];
+
+        // 连续 3 帧完好 -> 确认为 Good("标准中果")
+        for step in 0..3 {
+            let res = tracker.step(
+                &[obs(
+                    20.0 + step as f32 * 4.0,
+                    30.0,
+                    0.05,
+                    vec![],
+                    chestnut_a.clone(),
+                )],
+                1.0,
+            );
+            assert_eq!(res.objects.len(), 1);
+            assert_eq!(res.objects[0].id, 1);
+            if step == 2 {
+                assert!(matches!(
+                    res.objects[0].quality,
+                    QualityVerdict::Good { ref subtype, .. } if subtype.as_deref() == Some("标准中果")
+                ));
+            }
+        }
+
+        // 第 4–5 帧滚转露出虫眼 -> 永久锁存为 Bad 且标记 degraded_from_good = true
+        tracker.step(
+            &[obs(
+                32.0,
+                30.0,
+                0.72,
+                vec![("虫眼", 0.78)],
+                chestnut_a.clone(),
+            )],
+            1.0,
+        );
+        let latched = tracker.step(
+            &[obs(
+                36.0,
+                30.0,
+                0.76,
+                vec![("虫眼", 0.82)],
+                chestnut_a.clone(),
+            )],
+            1.0,
+        );
+        match &latched.objects[0].quality {
+            QualityVerdict::Bad {
+                defects,
+                degraded_from_good,
+                ..
+            } => {
+                assert!(*degraded_from_good);
+                assert!(defects.contains_key("虫眼"));
+            }
+            other => panic!("expected Bad locked, got {other:?}"),
+        }
+
+        // 即使后续 10 帧完全翻回完好一面（bad_prob = 0.01），也必须永远保持 Bad！
+        for k in 0..10 {
+            let res = tracker.step(
+                &[obs(40.0 + k as f32, 30.0, 0.01, vec![], chestnut_a.clone())],
+                1.0,
+            );
+            assert!(res.objects[0].quality.is_bad_locked());
+        }
+
+        // 跨图／跨会话存档并重新检测：把板栗 A 放到完全不同位置 + 引入新板栗 B
+        let archive = tracker.export_archive();
+        let json = serde_json::to_string(&archive).unwrap();
+        let restored: InspectionArchive = serde_json::from_str(&json).unwrap();
+        let mut tracker2 = InspectionTracker::new(
+            LatchPolicy::default(),
+            PhysicalPrior::default(),
+            ScaleCalibration::MmPerPixel { mm_per_px: 0.5 },
+        );
+        tracker2.import_archive(restored);
+
+        let recheck = tracker2.step(
+            &[
+                obs(240.0, 180.0, 0.02, vec![], chestnut_a),
+                obs(50.0, 200.0, 0.05, vec![], chestnut_b),
+            ],
+            1.0,
+        );
+        assert_eq!(recheck.objects.len(), 2);
+        let obj1 = recheck.objects.iter().find(|o| o.id == 1).unwrap();
+        let obj2 = recheck.objects.iter().find(|o| o.id == 2).unwrap();
+        // #1 确认为之前的板栗，并直接继承 Bad 终态锁存！
+        assert!(obj1.is_previous_instance);
+        assert!(matches!(
+            obj1.match_source,
+            MatchSource::ReIdentified { .. }
+        ));
+        assert!(obj1.quality.is_bad_locked());
+        // #2 确认为新板栗
+        assert!(!obj2.is_previous_instance);
+        assert!(matches!(obj2.match_source, MatchSource::NewInstance));
+    }
+}

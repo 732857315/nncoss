@@ -187,7 +187,8 @@ f32 模型每层 9 次调度：RMSNorm、Q/K/V、RoPE、注意力、各段合并
 | `Attention`（RoPE、QK 归一化、四种掩码） | `nn_rope`、`nn_attention`（每组一个 (头, 位置)） | 一个位置看到的范围超过 4096 个位置 |
 | `Conv1d` | 普通卷积 `nn_gemm_conv1d`（隐式 im2col）、深度可分离 `nn_depthwise1d`、只有一个输出通道的 `nn_conv1d_single` | 分组卷积 |
 | `ConvTranspose1d` | 分块用 `nn_gemm` 算出每个输入时刻的贡献，再由 `nn_overlap_add` 重叠相加 | — |
-| `Conv2d` | `nn_gemm_conv2d`（隐式 im2col） | — |
+| `Conv2d` | 普通卷积 `nn_gemm_conv2d`（隐式 im2col） | 深度可分离与分组二维卷积 |
+| `MaxPool2d`、`AvgPool2d`、`GlobalAvgPool2d`、`Upsample2d`、`roi_align2d` | — | 暂在 CPU 上计算并保持逐位一致 |
 | `Array` 的相加、缩放相加、限幅、切片、拼接、截断 | `nn_add`、`nn_add_scaled`、`nn_clamp`；切片与拼接是显存内的复制 | — |
 
 在 CPU 上计算时读回输入，用 CPU 的实现算完再上传，结果相同，只是慢。

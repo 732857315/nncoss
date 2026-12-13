@@ -25,7 +25,7 @@ WASM 承载可移植的计算与扩展模块；LLVM 负责优化与目标代码�
 
 「枢」是门轴，也是中枢。吻灵枢想做模型的枢纽：外部模型迁移进来，自己的模型训练出来，最终都能部署出去；同时保持克制，只接管你不想写的部分，点到为止。
 
-> **项目状态**：当前仓库包含设计文档、验收工具、`nncoss-llm` 早期原型，以及基于它的本地对话界面 `nncoss-web`、文本转语音 `nncoss-tts`、语音识别 `nncoss-asr`、外部知识库 `nncoss-knowledge` 与权重改写工具 `nncoss-edit`；`nncoss-runtime` 让这些模型经同一个接口在命令行、原生 C ABI 与 WASM 上运行。`nncoss-llm` 已能构建并执行 WASM 与原生 decoder-only 推理，但尚无可安装的完整框架软件包或浏览器 JavaScript 宿主示例。公开模型与训练数据属于本地实验产物，未纳入 CI 模型验收。除[快速开始](#快速开始)、[WASM LLM 原型](#wasm-llm-推理原型)与[知识库与权重改写实验](#知识库与权重改写实验)明确列出的能力外，下文 API、平台与命令仍为设计目标或使用草案。
+> **项目状态**：当前仓库包含设计文档、验收工具、`nncoss-llm` 早期原型，以及基于它的本地对话界面 `nncoss-web`、文本转语音 `nncoss-tts`、语音识别 `nncoss-asr`、实时视觉质检 `nncoss-vision`、外部知识库 `nncoss-knowledge` 与权重改写工具 `nncoss-edit`；`nncoss-runtime` 让这些模型经同一个接口在命令行、原生 C ABI 与 WASM 上运行。`nncoss-llm` 已能构建并执行 WASM 与原生 decoder-only 推理，但尚无可安装的完整框架软件包或浏览器 JavaScript 宿主示例。公开模型与训练数据属于本地实验产物，未纳入 CI 模型验收。除[快速开始](#快速开始)、[WASM LLM 原型](#wasm-llm-推理原型)与[知识库与权重改写实验](#知识库与权重改写实验)明确列出的能力外，下文 API、平台与命令仍为设计目标或使用草案。
 >
 > **当前优先级**：框架主线先完成可复现的最小纵向原型，以 f32 张量、标量 CPU 内核和固定结构的 MLP 为边界，验证 WASM 与原生 CPU 的数值一致性，再打通 MNIST 训练闭环。`nncoss-llm` 作为独立实验原型提前验证 LLM 会话、KV Cache 与 WASM ABI，不代表框架 v0.1 已完成；GPU、通用迁移和更多平台仍在核心链路验证后分批推进。
 
@@ -57,7 +57,8 @@ target/release/nncoss web                                        # 浏览器界�
 target/release/nncoss models                                     # 列出本地的模型
 target/release/nncoss tts --play "你好"                          # 文本转语音（先下载语音模型，见下文）
 target/release/nncoss asr 录音.m4a                                # 语音识别（先下载识别模型，见下文）
-target/release/nncoss pack model/Qwen3-ASR-0.6B                  # 把 Hugging Face 目录转成 nncoss 模型包
+target/release/nncoss vision --image 板栗.jpg --mm-per-px 0.15    # 实时视觉质检、追踪锁定与体积重量估算
+target/release/nncoss pack model/Qwen3-ASR-0.6B                  # 把模型目录或 GGUF 转成 nncoss 模型包
 target/release/nncoss run --model 模型.nncoss '{"prompt": "你好"}'  # 任意模型包的统一接口，见下文
 ```
 

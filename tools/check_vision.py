@@ -170,12 +170,16 @@ def verify_chestnut_scenario(nncoss: Path, pkg_path: Path, out_dir: Path) -> Non
         return max(frame["objects"], key=lambda o: o["physical"]["equivalent_diameter_px"])
 
     a_f3 = pick_largest(f3)
+    b_f3 = min(f3["objects"], key=lambda o: o["physical"]["equivalent_diameter_px"])
     a_f5 = next(o for o in f5["objects"] if o["id"] == a_f3["id"])
     a_f6 = next(o for o in f6["objects"] if o["id"] == a_f3["id"])
-    print(f"[scenario] Chestnut #{a_f3['id']} F3={a_f3['quality']['status']} -> F5={a_f5['quality']} -> F6={a_f6['quality']['status']}")
-    assert a_f3["quality"]["status"] == "good", f"F3 expected good, got {a_f3['quality']}"
-    assert a_f5["quality"]["status"] == "bad" and a_f5["quality"]["degraded_from_good"], f"F5 expected degraded bad, got {a_f5['quality']}"
-    assert a_f6["quality"]["status"] == "bad", f"F6 flipped back to good! Latch violated: {a_f6['quality']}"
+    b_f6 = next(o for o in f6["objects"] if o["id"] == b_f3["id"])
+    print(f"[scenario] Chestnut A #{a_f3['id']} F3={a_f3['quality']} -> F5={a_f5['quality']} -> F6={a_f6['quality']['status']}")
+    print(f"[scenario] Chestnut B #{b_f3['id']} F3={b_f3['quality']} -> F6={b_f6['quality']}")
+    assert a_f3["quality"]["status"] == "good", f"A F3 expected good, got {a_f3['quality']}"
+    assert b_f3["quality"]["status"] == "good" and b_f6["quality"]["status"] == "good", f"Healthy B falsely flagged bad: {b_f6['quality']}"
+    assert a_f5["quality"]["status"] == "bad" and a_f5["quality"]["degraded_from_good"], f"A F5 expected degraded bad, got {a_f5['quality']}"
+    assert a_f6["quality"]["status"] == "bad", f"A F6 flipped back to good! Latch violated: {a_f6['quality']}"
     assert a_f6["physical"]["calibrated"] is True
     assert a_f6["physical"]["volume_cm3"] > 0 and a_f6["physical"]["theoretical_weight_g"] > 0
     print(

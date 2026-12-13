@@ -29,7 +29,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from safetensors.torch import save_file
 
 GOOD_TYPES = ["特大圆果", "标准中果", "小果", "扁果"]
@@ -133,7 +133,7 @@ class DetHead(nn.Module):
     def __init__(self, fpn: int):
         super().__init__()
         self.conv = ConvBnSilu(fpn, fpn, k=3, stride=1, padding=1)
-        self.pred = nn.Conv2d(fpn, 5, k=1, stride=1, padding=0, bias=True)
+        self.pred = nn.Conv2d(fpn, 5, kernel_size=1, stride=1, padding=0, bias=True)
         # 初期背景偏置，稳定检测器收敛
         nn.init.constant_(self.pred.bias[0], -2.2)
 
@@ -302,7 +302,7 @@ def load_real_chestnut_crops(cache_dir: Path, max_crops: int = 80) -> list[Image
             raw = img_struct.get("bytes")
             if not raw:
                 continue
-            im = Image.open(io.BytesIO(raw)).convert("RGB")
+            im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")
             iw, ih = im.size
             for box, cat in zip(objs["bbox"], objs["categories"]):
                 if cat != 0:
@@ -310,9 +310,11 @@ def load_real_chestnut_crops(cache_dir: Path, max_crops: int = 80) -> list[Image
                 x, y, bw, bh = box
                 if bw < 28 or bh < 28 or bw > iw * 0.4 or bh > ih * 0.4:
                     continue
-                crop = im.crop((max(0, x), max(0, y), min(iw, x + bw), min(ih, y + bh))).resize(
-                    (96, 96), Image.Resampling.BILINEAR
-                )
+                x1, y1 = max(0.0, float(x)), max(0.0, float(y))
+                x2, y2 = min(float(iw), x1 + float(bw)), min(float(ih), y1 + float(bh))
+                if x2 - x1 < 24 or y2 - y1 < 24:
+                    continue
+                crop = im.crop((x1, y1, x2, y2)).resize((96, 96), Image.Resampling.BILINEAR)
                 crops.append(crop)
                 crop.save(crops_dir / f"crop_{len(crops):04d}.png")
                 if len(crops) >= max_crops:
@@ -351,11 +353,18 @@ def render_chestnut_sprite(
     else:
         mdraw.ellipse((2, 2, w - 3, h - 3), fill=255)
 
-    if base_crop is not None and rng.random() < 0.55:
-        tex = base_crop.resize((w, h), Image.Resampling.BILINEAR)
-        arr = np.asarray(tex, dtype=np.float32)
-        tint = np.array(shell_tint, dtype=np.float32)
-        arr = np.clip(0.65 * arr + 0.35 * tint[None, None, :], 0, 255).astype(np.uint8)
+    if base_crop is not None and rng.random() < 0.50:
+        # 仅取真实板栗中心 70% 纯壳面纹理，避免把果园泥土／草叶边缘当作伪缺陷注入好果
+        cw, ch = base_crop.size
+        mx, my = int(cw * 0.15), int(ch * 0.15)
+        inner = base_crop.crop((mx, my, cw - mx, ch - my)).resize((w, h), Image.Resampling.BILINEAR)
+        arr = np.asarray(inner, dtype=np.float32)
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        nx = (xx - w * 0.45) / max(w * 0.5, 1.0)
+        ny = (yy - h * 0.42) / max(h * 0.5, 1.0)
+        shade = np.clip(1.12 - 0.40 * (nx * nx + ny * ny), 0.55, 1.15)[:, :, None]
+        tint = np.array(shell_tint, dtype=np.float32)[None, None, :]
+        arr = np.clip((0.40 * arr + 0.60 * tint) * shade, 0, 255).astype(np.uint8)
         sprite = Image.fromarray(arr, mode="RGB")
     else:
         arr = np.zeros((h, w, 3), dtype=np.float32)
@@ -522,8 +531,9 @@ def build_training_batch(
             img2 = Image.new("RGB", (input_size, input_size), (bg_val, bg_val - 4, bg_val - 8))
             objs2 = []
             for o in objs1:
-                sp = o["sprite"].rotate(rng.uniform(-14, 14), resample=Image.Resampling.BILINEAR, expand=True)
-                mk = o["mask"].rotate(rng.uniform(-14, 14), resample=Image.Resampling.BILINEAR, expand=True)
+                delta_ang = rng.uniform(-14, 14)
+                sp = o["sprite"].rotate(delta_ang, resample=Image.Resampling.BILINEAR, expand=True)
+                mk = o["mask"].rotate(delta_ang, resample=Image.Resampling.BILINEAR, expand=True)
                 # 微光照扰动
                 gain = rng.uniform(0.88, 1.12)
                 sp_arr = np.clip(np.asarray(sp, dtype=np.float32) * gain, 0, 255).astype(np.uint8)
@@ -576,8 +586,8 @@ def compute_loss(
                 gy = int(min(max(cy / stride, 0), gh - 1))
                 obj_t[b, gy, gx] = 1.0
                 box_mask[b, gy, gx] = True
-                dx_t[b, gy, gx] = (cx / stride - gx).clamp(0.05, 0.95)
-                dy_t[b, gy, gx] = (cy / stride - gy).clamp(0.05, 0.95)
+                dx_t[b, gy, gx] = min(max(cx / stride - gx, 0.05), 0.95)
+                dy_t[b, gy, gx] = min(max(cy / stride - gy, 0.05), 0.95)
                 lw_t[b, gy, gx] = math.log(max(bw / (stride * 2.0), 1e-3))
                 lh_t[b, gy, gx] = math.log(max(bh / (stride * 2.0), 1e-3))
         pos_w = torch.tensor(6.0, device=device)
@@ -638,7 +648,9 @@ def compute_loss(
     loss_def = rois["quality"].sum() * 0.0
     if "bad_types" in rois:
         y_def_t = torch.tensor(y_def, dtype=torch.float32, device=device)
-        loss_def = F.binary_cross_entropy_with_logits(rois["bad_types"], y_def_t)
+        # 适度正样本加权（1.6）保持概率校准在 0.5 附近，既提升多标签缺陷召回又避免误报
+        def_pos_w = torch.full((len(BAD_TYPES),), 1.6, device=device)
+        loss_def = F.binary_cross_entropy_with_logits(rois["bad_types"], y_def_t, pos_weight=def_pos_w)
 
     # 监督对比 Re-ID 损失：同一颗板栗不同视角余弦相似度趋近 1，不同板栗压低到 < 0.25
     emb = rois["embed"]
@@ -708,6 +720,59 @@ def main() -> None:
                 f"def={parts['def']:.3f} reid={parts['reid']:.3f})  {time.time()-t0:.1f}s",
                 flush=True,
             )
+
+    # 独立验证集快速评估：好/坏准确率、好果细类准确率、坏果细类召回与 Re-ID 余弦间隔
+    model.eval()
+    eval_rng = random.Random(args.seed + 999)
+    qual_ok = qual_tot = good_ok = good_tot = def_tp = def_fn = def_fp = 0
+    pos_sims, neg_sims = [], []
+    with torch.no_grad():
+        for _ in range(12):
+            e_imgs, e_targets = build_training_batch(eval_rng, real_crops, 8, args.input_size)
+            p3, _, _ = model.forward_pyramid(e_imgs)
+            b_idx, boxes, y_bad, y_good, y_def, pids = [], [], [], [], [], []
+            for b in range(e_imgs.shape[0]):
+                for o in e_targets[b]:
+                    x1, y1, x2, y2 = o["bbox"]
+                    b_idx.append(b)
+                    boxes.append([x1 / 8.0, y1 / 8.0, x2 / 8.0, y2 / 8.0])
+                    y_bad.append(o["is_bad"])
+                    y_good.append(o["good_type"])
+                    y_def.append(o["defects"])
+                    pids.append((b // 2) * 100 + o["inst_key"])
+            if not boxes:
+                continue
+            r = model.forward_rois(p3, torch.tensor(b_idx), torch.tensor(boxes, dtype=torch.float32))
+            p_bad = torch.sigmoid(r["quality"]).tolist()
+            p_good = r["good_types"].argmax(dim=-1).tolist()
+            p_def = torch.sigmoid(r["bad_types"]).tolist()
+            for i in range(len(boxes)):
+                pred_b = p_bad[i] >= 0.5
+                true_b = y_bad[i] >= 0.5
+                qual_ok += int(pred_b == true_b)
+                qual_tot += 1
+                if not true_b:
+                    good_ok += int(p_good[i] == y_good[i])
+                    good_tot += 1
+                true_set = set(y_def[i])
+                pred_set = {k for k, v in enumerate(p_def[i]) if pred_b and v >= 0.45}
+                def_tp += len(true_set & pred_set)
+                def_fn += len(true_set - pred_set)
+                def_fp += len(pred_set - true_set)
+            sim = (r["embed"] @ r["embed"].T).cpu()
+            for i in range(len(pids)):
+                for j in range(i + 1, len(pids)):
+                    (pos_sims if pids[i] == pids[j] else neg_sims).append(float(sim[i, j]))
+    prec = def_tp / max(def_tp + def_fp, 1)
+    rec = def_tp / max(def_tp + def_fn, 1)
+    f1 = 2 * prec * rec / max(prec + rec, 1e-6)
+    print(
+        f"[eval] Good/Bad Acc={100*qual_ok/max(qual_tot,1):.1f}% ({qual_ok}/{qual_tot}) | "
+        f"Good-Subtype Acc={100*good_ok/max(good_tot,1):.1f}% ({good_ok}/{good_tot}) | "
+        f"Bad-Defect F1={100*f1:.1f}% (P={100*prec:.1f}% R={100*rec:.1f}%) | "
+        f"Re-ID pos={np.mean(pos_sims):.3f} vs neg={np.mean(neg_sims):.3f}",
+        flush=True,
+    )
 
     # 导出折叠后权重与 config.json
     src_dir = args.out_dir / f"{args.name}-src"

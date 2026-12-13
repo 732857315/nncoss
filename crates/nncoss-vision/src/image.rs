@@ -420,7 +420,7 @@ impl RgbImage {
             0.0
         };
         let header = format!(
-            "NNCOSS VISION  F#{}  {:.1}FPS  VIS:{} [G:{} B:{} P:{}]  ARCHIVE:{} [BAD-LOCK:{}]",
+            "F#{} {:.1}FPS VIS:{} G:{} B:{} P:{} ARC:{}(B:{})",
             frame.frame_index,
             fps,
             frame.summary.visible_total,
@@ -476,9 +476,10 @@ impl RgbImage {
                 ),
             };
             let label = format!("#{} {}{}{}", obj.id, status_tag, prev_tag, metric_tag);
-            let tx = (obj.bbox.x1.max(2.0) as isize).min(canvas.width.saturating_sub(2) as isize);
+            let bg_w = (label.len() as isize * 6 + 4).min(canvas.width as isize - 4);
+            let max_tx = (canvas.width as isize - bg_w - 2).max(2);
+            let tx = (obj.bbox.x1.max(2.0) as isize).min(max_tx);
             let ty = (obj.bbox.y1 as isize - 13).max(bar_h as isize + 2);
-            let bg_w = (label.len() as isize * 6 + 4).min(canvas.width as isize - tx);
             for yy in (ty - 2)..(ty + 9) {
                 for xx in (tx - 2)..(tx + bg_w) {
                     canvas.set_pixel(xx, yy, color);

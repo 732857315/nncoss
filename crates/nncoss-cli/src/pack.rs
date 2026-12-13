@@ -239,7 +239,7 @@ pub fn table(root: &Path) -> String {
         .map(|(name, _)| name.chars().count())
         .max()
         .unwrap_or(0);
-    let mut lines = vec!["其他模型（nncoss asr／tts 与对话中的语音使用）：".to_string()];
+    let mut lines = vec!["其他模型（nncoss asr／tts／vision 与统一接口使用）：".to_string()];
     for (name, note) in rows {
         let padding = " ".repeat(width - name.chars().count());
         lines.push(format!("  {name}{padding}  {note}"));
@@ -303,6 +303,11 @@ fn run(args: Args) -> Result<(), String> {
                     known.join("、")
                 )
             })?;
+        let write_precision = if model_type == nncoss_vision::MODEL_TYPE {
+            WritePrecision::F32
+        } else {
+            write_precision
+        };
         eprintln!(
             "正在把 {}（{name}）转换成 {}（{}）……",
             input.display(),

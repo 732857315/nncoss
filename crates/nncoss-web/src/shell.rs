@@ -100,7 +100,12 @@ fn nav_link(
     )
 }
 
-fn render_threads(threads: &[ThreadSummary]) -> String {
+fn render_threads(threads: &[ThreadSummary], current_path: &str) -> String {
+    let next = if current_path.is_empty() {
+        "/"
+    } else {
+        current_path
+    };
     let mut rows = String::new();
     for item in threads {
         let row_cls = if item.active {
@@ -117,9 +122,11 @@ fn render_threads(threads: &[ThreadSummary]) -> String {
             format!(
                 "<form method=\"post\" action=\"/chat/delete\">\
                    <input type=\"hidden\" name=\"id\" value=\"{}\">\
+                   <input type=\"hidden\" name=\"next\" value=\"{}\">\
                    <button class=\"thread-del\" type=\"submit\" title=\"删除此会话\" aria-label=\"删除此会话\">×</button>\
                  </form>",
-                item.id
+                item.id,
+                escape_html(next),
             )
         } else {
             String::new()
@@ -220,7 +227,7 @@ pub fn start(
         "CPU 多线程 · WASM 同构".to_string()
     };
 
-    let threads_html = render_threads(&status.threads);
+    let threads_html = render_threads(&status.threads, &status.current_path);
     let theme_html = render_theme_switch(status.theme, &status.current_path);
 
     format!(

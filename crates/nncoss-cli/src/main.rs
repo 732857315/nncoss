@@ -19,7 +19,7 @@ nncoss：基于 WASM 与 LLVM 的跨平台神经网络框架（早期原型）
   chat      命令行对话：交互，或用 --prompt／管道回答一次
   tui       全屏的终端对话界面
   web       统一多模态浏览器工作台（对话 / 视觉质检 / 语音 / 模型中心，默认 http://127.0.0.1:8765/）
-  train     训练模型：从头训练、全参数微调或 LoRA，写出的模型可以直接对话
+  train     训练模型：从头训练、全参数微调、LoRA 或 Q4 KL 蒸馏（train distill），写出的模型可以直接对话
   tts       文本转语音：写成 WAV 文件或直接播放（Qwen3-TTS，CPU／GPU）
   asr       语音识别：把音频文件识别成文字（Qwen3-ASR，CPU／GPU）
   vision    实时视觉质检与追踪锁定：检测、好坏与细分类、Re-ID 复检、不可逆坏果锁存与体积重量估算
@@ -29,8 +29,8 @@ nncoss：基于 WASM 与 LLVM 的跨平台神经网络框架（早期原型）
   models    列出本地的模型（默认 model/ 目录；支持 --json）
   help      显示本帮助；nncoss <命令> --help 查看各命令的选项
 
-三种对话界面都可以用 --model <名字或路径> 选模型、--gpu 或 --hybrid 在显卡／协同模式下运行，对话中可以换模型
-（命令行与终端界面用 /model，终端界面也可以按 F2，网页在标题栏选）。";
+三种对话界面都可以用 --model <名字或路径> 选模型、--gpu 或 --hybrid 在显卡／协同模式下运行，运行中随时切换模型与设备
+（命令行与终端界面用 /model，终端界面也可以按 F2，网页在顶栏模型浮层、设备分段控件或 /models 模型中心一键切换）。";
 
 fn models(arguments: &[String]) -> ExitCode {
     let mut json_output = false;
@@ -39,9 +39,9 @@ fn models(arguments: &[String]) -> ExitCode {
         match argument.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "用法: nncoss models [--json] [目录]\n\n列出目录（默认 {MODEL_ROOT}/）与其下一层子目录中的对话模型（.nncoss）：\n\
+                    "用法: nncoss models [--json] [目录]\n\n列出目录（默认 {MODEL_ROOT}/）与其下一层子目录中的对话模型（.nncoss 与 .gguf）：\n\
                      名字、格式、参数量、大小与可以运行的设备。对话中用 /model <名字> 换模型。\n\
-                     之后列出其他模型（语音识别、语音合成）的模型包：种类、格式与大小。\n\
+                     之后列出其他模型（视觉质检、语音识别、语音合成）的模型包：种类、格式与大小。\n\
                      加上 --json 时以结构化 JSON 输出全部模型信息。"
                 );
                 return ExitCode::SUCCESS;

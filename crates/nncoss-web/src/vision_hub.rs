@@ -144,8 +144,16 @@ pub struct VisionStudio {
 }
 
 impl VisionStudio {
-    pub fn new(model_path: Option<PathBuf>, device: DeviceOptions) -> Arc<Self> {
-        let has_ffmpeg = model_path.is_some() && detect_ffmpeg();
+    pub fn new(model_path: Option<PathBuf>, mut device: DeviceOptions) -> Arc<Self> {
+        // 视觉模型暂无 Hybrid 拆分路径；若全局以 --hybrid 启动，有 GPU 时映射到 GPU，否则回退 CPU。
+        if device.kind == nncoss_nn::DeviceKind::Hybrid {
+            device.kind = if Device::gpu_with(device.preference, device.precision).is_ok() {
+                nncoss_nn::DeviceKind::Gpu
+            } else {
+                nncoss_nn::DeviceKind::Cpu
+            };
+        }
+        let has_ffmpeg = detect_ffmpeg();
         Arc::new(Self {
             model_path,
             device: Mutex::new(device),
@@ -259,6 +267,9 @@ impl VisionStudio {
             st.last_jpeg = jpeg;
             if encode_png {
                 st.last_png = png;
+            } else {
+                // 清空旧 PNG，防止实时流自动停止或批量中途出错时 /vision/result.png 返回过期旧帧。
+                st.last_png.clear();
             }
             st.frame_seq += 1;
             self.frame_cond.notify_all();
@@ -394,7 +405,7 @@ impl VisionStudio {
         let model = model_guard.as_ref().expect("已加载视觉模型");
         let mut st = lock(&self.state);
         let tracker = Self::ensure_tracker(&mut st, model);
-        tracker.import_archive(archive);
+        tracker.import_archive(archive)?;
         st.demo_step = 0;
         st.notice = Some((
             false,
@@ -442,6 +453,29 @@ impl VisionStudio {
         thread::Builder::new()
             .name("nncoss-vision-stream".into())
             .spawn(move || {
+                struct StreamCleanup {
+                    studio: Arc<VisionStudio>,
+                    gen_id: u64,
+                    finished: bool,
+                }
+                impl Drop for StreamCleanup {
+                    fn drop(&mut self) {
+                        if !self.finished {
+                            let mut st = lock(&self.studio.state);
+                            if st.stream_gen == self.gen_id {
+                                st.streaming = false;
+                                st.notice =
+                                    Some((true, "实时流线程异常中断，已自动恢复空闲状态。".into()));
+                                self.studio.frame_cond.notify_all();
+                            }
+                        }
+                    }
+                }
+                let mut guard = StreamCleanup {
+                    studio: Arc::clone(&studio),
+                    gen_id,
+                    finished: false,
+                };
                 let result = studio.stream_loop(source, &stop);
                 let mut st = lock(&studio.state);
                 if st.stream_gen == gen_id {
@@ -453,6 +487,7 @@ impl VisionStudio {
                     }
                     studio.frame_cond.notify_all();
                 }
+                guard.finished = true;
             })
             .map_err(|e| format!("启动实时流线程失败：{e}"))?;
         Ok(())
@@ -473,15 +508,7 @@ impl VisionStudio {
                 }
             }
             StreamSource::MjpegUrl { url } => {
-                let rest = url
-                    .strip_prefix("http://")
-                    .ok_or("局域网 MJPEG 流地址必须以 http:// 开头")?;
-                let host_port = rest.split('/').next().unwrap_or("");
-                let addr_str = if host_port.contains(':') {
-                    host_port.to_string()
-                } else {
-                    format!("{host_port}:80")
-                };
+                let (_, addr_str, _) = nncoss_vision::cli::parse_http_mjpeg_url(url)?;
                 let mut addrs = addr_str
                     .to_socket_addrs()
                     .map_err(|e| format!("无法解析地址 {addr_str}：{e}"))?;
@@ -511,7 +538,8 @@ impl VisionStudio {
         match source {
             StreamSource::Demo { fps } => {
                 let (seq, _) = demo_sequence();
-                let interval = Duration::from_secs_f32(1.0 / fps.clamp(0.5, 15.0));
+                let safe_fps = if fps.is_finite() { fps } else { 1.5 }.clamp(0.5, 15.0);
+                let interval = Duration::from_secs_f32(1.0 / safe_fps);
                 while !stop.load(Ordering::Relaxed) && !self.viewer_expired() {
                     {
                         let mut st = lock(&self.state);
@@ -532,7 +560,8 @@ impl VisionStudio {
             }
             StreamSource::Dir { path, fps } => {
                 let files = collect_dir_images(&path)?;
-                let interval = Duration::from_secs_f32(1.0 / fps.clamp(0.5, 30.0));
+                let safe_fps = if fps.is_finite() { fps } else { 2.0 }.clamp(0.5, 30.0);
+                let interval = Duration::from_secs_f32(1.0 / safe_fps);
                 while !stop.load(Ordering::Relaxed) && !self.viewer_expired() {
                     for p in &files {
                         if stop.load(Ordering::Relaxed) || self.viewer_expired() {
@@ -625,8 +654,12 @@ impl VisionStudio {
 
     pub fn update_config(&self, mm_per_px: f32, score_threshold: f32) {
         let mut st = lock(&self.state);
-        st.mm_per_px = mm_per_px.clamp(0.0, 20.0);
-        st.score_threshold = score_threshold.clamp(0.05, 0.95);
+        if mm_per_px.is_finite() {
+            st.mm_per_px = mm_per_px.clamp(0.0, 20.0);
+        }
+        if score_threshold.is_finite() {
+            st.score_threshold = score_threshold.clamp(0.05, 0.95);
+        }
         let cal = if st.mm_per_px > 0.0 {
             ScaleCalibration::MmPerPixel {
                 mm_per_px: st.mm_per_px,
@@ -846,9 +879,9 @@ impl VisionStudio {
              </div>\
              <div class=\"bar-actions\">\
                {dev_toggle}\
-               <form method=\"post\" action=\"/vision/archive\"><button class=\"btn-sm\" type=\"submit\"{disabled}>归档测 Re-ID</button></form>\
+               <form method=\"post\" action=\"/vision/archive\"><input type=\"hidden\" name=\"next\" value=\"{current_vision_path}\"><button class=\"btn-sm\" type=\"submit\"{disabled}>归档测 Re-ID</button></form>\
                {export_archive_link}\
-               <form method=\"post\" action=\"/vision/reset\"><button class=\"btn-sm btn-ghost\" type=\"submit\">重置</button></form>\
+               <form method=\"post\" action=\"/vision/reset\"><input type=\"hidden\" name=\"next\" value=\"{current_vision_path}\"><button class=\"btn-sm btn-ghost\" type=\"submit\">重置</button></form>\
                <a class=\"action-link btn-sm btn-ghost\" href=\"/vision/status.json\" target=\"_blank\">JSON</a>\
              </div>\
              </header>\n\

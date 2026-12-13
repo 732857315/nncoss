@@ -140,6 +140,8 @@ pub struct App {
     /// 上一次绘制时对话区的总行数与高度（滚动时用）。
     total: usize,
     height: usize,
+    /// `/retry` 期间暂存被撤回的上一条助手回复，失败时原样恢复避免界面与对话历史脱节。
+    retry_backup: Option<(usize, Message)>,
 }
 
 const HELP: &[(&str, &str)] = &[
@@ -212,6 +214,7 @@ impl App {
             stop,
             total: 0,
             height: 0,
+            retry_backup: None,
         }
     }
 
@@ -336,6 +339,7 @@ impl App {
                 used,
                 capacity,
             } => {
+                self.retry_backup = None;
                 (self.used, self.capacity) = (used, capacity);
                 self.state = State::Ready;
                 if let Some(message) = self.streaming_reply() {
@@ -366,6 +370,10 @@ impl App {
             Event::Failed(error) => {
                 self.state = State::Ready;
                 self.finish_failed_reply();
+                if let Some((index, previous)) = self.retry_backup.take() {
+                    let pos = index.min(self.messages.len());
+                    self.messages.insert(pos, previous);
+                }
                 self.error(error);
             }
             Event::ToolCall(call) => {
@@ -688,7 +696,8 @@ impl App {
             self.error("还没有可以重新生成的回复");
             return;
         };
-        self.messages.remove(index);
+        let removed = self.messages.remove(index);
+        self.retry_backup = Some((index, removed));
         self.start_reply();
         let _ = self.commands.send(Command::Retry {
             options: self.options,
@@ -1116,10 +1125,12 @@ impl App {
     /// 选模型的列表：当前模型前有 ●，选中的一行反色；列表长时随选中的一项滚动。
     fn draw_picker(&self, frame: &mut Frame<'_>, area: Rect, selected: usize) {
         let width = area.width.min(96);
-        let height = (self.models.len() as u16 + 2).clamp(3, area.height.saturating_sub(2).max(3));
+        let height = (self.models.len() as u16 + 2)
+            .clamp(3, area.height.saturating_sub(2).max(3))
+            .min(area.height);
         let popup = Rect {
-            x: area.x + (area.width - width) / 2,
-            y: area.y + (area.height - height) / 2,
+            x: area.x + area.width.saturating_sub(width) / 2,
+            y: area.y + area.height.saturating_sub(height) / 2,
             width,
             height,
         };
@@ -1662,11 +1673,11 @@ mod tests {
         assert!(matches!(inbox.try_recv(), Ok(Command::Retry { .. })));
         assert!(app.messages.iter().any(|m| m.text == "旁答"));
         assert!(!app.messages.iter().any(|m| m.text == "第一答"));
-        // 失败且尚无输出时自动清理空占位气泡。
+        // 失败且尚无输出时自动清理空占位气泡，并恢复被撤回的原回复（避免与底层对话历史脱节）。
         let before_fail = app.messages.len();
         app.handle_event(Event::Failed("超时".into()));
-        // 占位气泡被移除，新增 1 条错误消息，总数不变。
-        assert_eq!(app.messages.len(), before_fail);
+        assert_eq!(app.messages.len(), before_fail + 1);
+        assert!(app.messages.iter().any(|m| m.text == "第一答"));
         assert_eq!(app.messages.last().unwrap().role, Role::Error);
         // Tab 补全命令。
         typed(&mut app, "/ret");

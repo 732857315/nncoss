@@ -19,7 +19,7 @@ const USAGE: &str = "用法：
   nncoss-know ask    --store <目录> --model <模型> --question <问题> [选项]
   nncoss-know batch  --store <目录> --model <模型> --input <题目.jsonl> --output <结果.jsonl> [选项]
   nncoss-know prompt (--question <问题> | --input <题目.jsonl> --output <提示.jsonl>) [--prefetch|--reference --store <目录>] [选项]
-  nncoss-know probe  --model <模型> --input <batch 结果.jsonl> --output <把握.jsonl> [--device cpu|gpu] [--kv …]
+  nncoss-know probe  --model <模型> --input <batch 结果.jsonl> --output <把握.jsonl> [--device cpu|gpu|hybrid] [--kv …]
                      对每条作答记录追问最终选项，输出 A–D 的概率（单选题；记录须以作答回复结束，即 --no-learn）
 
 选项：

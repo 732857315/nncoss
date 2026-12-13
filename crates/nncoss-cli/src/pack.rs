@@ -107,21 +107,27 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
             "--calibration-tokens" => {
                 let raw = value()?;
                 calibration_tokens = raw
-                    .parse()
-                    .map_err(|_| format!("--calibration-tokens 需要正整数：{raw}"))?;
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| format!("--calibration-tokens 需要正整数：{raw}"))?;
             }
             "--max-context" => {
                 let raw = value()?;
                 max_context = Some(
-                    raw.parse()
-                        .map_err(|_| format!("--max-context 需要正整数：{raw}"))?,
+                    raw.parse::<usize>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| format!("--max-context 需要正整数：{raw}"))?,
                 );
             }
             "--rope-theta" => {
                 let raw = value()?;
                 rope_theta = Some(
-                    raw.parse()
-                        .map_err(|_| format!("--rope-theta 需要有效浮点数：{raw}"))?,
+                    raw.parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .ok_or_else(|| format!("--rope-theta 需要大于 0 的有限浮点数：{raw}"))?,
                 );
             }
             "--embeddings" => {
@@ -133,7 +139,7 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
                 };
             }
             "--force" => force = true,
-            other if other.starts_with("--") => {
+            other if other.starts_with('-') => {
                 return Err(format!("未知参数：{other}（--help 查看用法）"));
             }
             _ if input.is_some() => return Err("只能给出一个模型目录、GGUF 或解码器文件".into()),

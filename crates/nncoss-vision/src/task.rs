@@ -47,7 +47,12 @@ pub struct VisionTask {
 
 /// 加载视觉质检模型，作为 [`Task`]。
 pub fn load_task(source: &Source, options: &LoadOptions) -> Result<Box<dyn Task>, String> {
-    let device = Device::open_with(&options.device_options())?;
+    let mut dev_opts = options.device_options();
+    // 视觉模型暂无 CPU+GPU 拆分路径，请求 Hybrid 时直接映射到 GPU，避免静默回退到 CPU。
+    if dev_opts.kind == nncoss_nn::DeviceKind::Hybrid {
+        dev_opts.kind = nncoss_nn::DeviceKind::Gpu;
+    }
+    let device = Device::open_with(&dev_opts)?;
     let model = VisionModel::from_source(source)?.on_device(device);
     let cfg = model.config().clone();
     let tracker = InspectionTracker::new(cfg.latch, cfg.physical, ScaleCalibration::PixelsOnly);
@@ -63,8 +68,7 @@ impl VisionTask {
             .tracker
             .lock()
             .map_err(|_| "视觉追踪器状态锁异常".to_string())?;
-        tracker.import_archive(archive);
-        Ok(())
+        tracker.import_archive(archive)
     }
 
     fn execute(&self, request: &Value, input: &[u8]) -> Result<Output, String> {
@@ -115,21 +119,28 @@ impl VisionTask {
                 tracker.reset();
             }
             if let Some(archive) = imported_archive {
-                tracker.import_archive(archive);
+                tracker.import_archive(archive)?;
             }
             if let Some(s) = mm_per_px {
-                if s <= 0.0 {
-                    return Err("mm_per_px 必须大于 0".into());
+                if !s.is_finite() || s <= 0.0 {
+                    return Err("mm_per_px 必须是大于 0 的有限浮点数".into());
                 }
                 tracker.set_calibration(ScaleCalibration::MmPerPixel { mm_per_px: s });
-            } else if let (Some(rm), Some(rp)) = (ref_mm, ref_px) {
-                if rm <= 0.0 || rp <= 0.0 {
-                    return Err("ref_mm 与 ref_px 必须大于 0".into());
+            } else if ref_mm.is_some() || ref_px.is_some() {
+                match (ref_mm, ref_px) {
+                    (Some(rm), Some(rp))
+                        if rm.is_finite() && rp.is_finite() && rm > 0.0 && rp > 0.0 =>
+                    {
+                        tracker.set_calibration(ScaleCalibration::ReferenceObject {
+                            ref_mm: rm,
+                            ref_px: rp,
+                        });
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err("ref_mm 与 ref_px 必须是大于 0 的有限浮点数".into());
+                    }
+                    _ => return Err("ref_mm 与 ref_px 必须同时给出".into()),
                 }
-                tracker.set_calibration(ScaleCalibration::ReferenceObject {
-                    ref_mm: rm,
-                    ref_px: rp,
-                });
             }
             if archive_tracks {
                 tracker.archive_active_tracks();

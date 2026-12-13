@@ -2,7 +2,7 @@
 
 模型包把一个模型运行所需的全部内容放进一个文件：配置与分词器文件、加载时用到的张量，以及预先转换好的解码器。加载时直接读入解码器，不再逐层转换与量化。
 
-nncoss 的所有模型都用模型包：对话模型（种类 `llm`，`nncoss chat`、`tui`、`web`、`train`、`nncoss-know` 与 `nncoss-edit`）、语音识别（`asr`）与文本转语音（`tts`）。解码器在包中按 nncoss-llm 的编码存放（f32、INT8 或 Q4，以前单独作为 `.nncossllm` 文件发布）；这种编码只是包的一部分，不再作为模型文件单独使用。
+nncoss 的所有模型都用模型包：对话模型（种类 `llm`，`nncoss chat`、`tui`、`web`、`train`、`nncoss-know` 与 `nncoss-edit`）、实时视觉质检（`vision`，`nncoss vision` 与 `nncoss web` 的 `/vision`）、语音识别（`asr`）与文本转语音（`tts`）。解码器在包中按 nncoss-llm 的编码存放（f32、INT8 或 Q4，以前单独作为 `.nncossllm` 文件发布）；这种编码只是包的一部分，不再作为模型文件单独使用。
 
 格式与生成代码都在通用库 `nncoss-nn`（`crates/nncoss-nn/src/package.rs` 与 `source.rs`），不为单个模型特化；对话模型的加载、打包与组装统一放在 `nncoss-llm`（`crates/nncoss-llm/src/task.rs`、`gguf.rs`、`ncnn.rs`、`gptq.rs` 与 `package_io.rs`），其余模型 crate 只提供一个调用 `nncoss_nn::pack` 的 `pack` 函数。`Source` 同时支持 Hugging Face 目录、`.nncoss` 模型包以及原生纯 Rust 读取的单文件／多分片 `.gguf`（如 `*-00001-of-0000N.gguf`）；单文件或多分片 GGUF、ncnn_llm INT8 目录与 Hugging Face 目录（含纯 Rust Q4／GPTQ 校准量化）均由纯 Rust `nncoss pack` 直接打包为原生 `.nncoss` 模型包，不再依赖 Python 导出脚本。
 
@@ -19,7 +19,7 @@ target/release/nncoss models                                          # 列出�
 target/release/nncoss asr --model model/Qwen3-ASR-0.6B-int8.nncoss 录音.wav
 ```
 
-- 由 Hugging Face 目录生成时，`nncoss pack` 按 `config.json` 的 `model_type` 选择模型：`qwen3`、`qwen2`、`llama`、`mistral`、`qwen4_moe`／`qwen4_moe_text`、`qwen3_asr` 或 `qwen3_tts`。默认输出与目录同级的 `<目录名>-<精度>.nncoss`；`--precision f32` 写出 f32 的解码器，只用于对拍。标准稠密模型在包中存为预编码解码器，混合／MoE 架构（如 Qwen4-MoE）保留原始张量并统一标记为 `kind = "llm"`。
+- 由 Hugging Face 目录生成时，`nncoss pack` 按 `config.json` 的 `model_type` 选择模型：`qwen3`、`qwen2`、`llama`、`mistral`、`qwen4_moe`／`qwen4_moe_text`、`qwen3_asr`、`qwen3_tts` 或 `nncoss_vision`。默认输出与目录同级的 `<目录名>-<精度>.nncoss`；`--precision f32` 写出 f32 的解码器，只用于对拍。标准稠密模型在包中存为预编码解码器，混合／MoE 架构（如 Qwen4-MoE）保留原始张量并统一标记为 `kind = "llm"`。
 - 由单文件／多分片 `.gguf`（或仅含 GGUF 的目录）生成时，`nncoss pack` 以流式分块（32 GiB 模型峰值内存约 169 MiB）打包为原生 `.nncoss`：预序列化 `tokenizer.json` 与归一化 `config.json` 进 `files`，稠密量化矩阵写入 `quant_tensors`，MoE 层的 `gate`/`up`/`down` 3D 专家重排为 **4 KiB 页对齐的连续单专家页**（`expert_pages`），并自动跳过末尾 MTP 草稿层。默认 `--precision native` 无损保留 GGML 分块编码（推理 logits 与源 GGUF 逐位一致），亦支持 `--precision q4`、`int8` 或 `f32`；默认输出同目录同名 `.nncoss`。
 - 由单独的解码器文件（以前的 `.nncossllm`，f32、INT8 或 Q4）生成时，解码器原样复制，与 `--tokenizer`（默认同目录的 `tokenizer.json`）一起装成对话模型的包，默认输出同名的 `.nncoss`。用 `nncoss pack` 直接由目录、GGUF 或 ncnn 目录打包时已直接写出模型包，不需要这一步；它只用来转换以前的文件。
 - 输出已存在时需要 `--force`。
@@ -118,7 +118,7 @@ llm::assemble(
 ```
 
 - `files`：模型中的文件，键是相对路径，用 `/` 分隔，不允许出现 `.`、`..`、空的部分、`\` 或以 `/` 开头，例如 `speech_tokenizer/config.json`。
-- `kind`：模型的种类，由生成它的代码给出：`llm`、`asr`、`tts`。加载时用它核对，把 ASR 的包交给 TTS 会报错。对话模型（`llm`）的分词器是 `tokenizer.json`，解码器在 `model.safetensors` 组的 `model` 处，与由 Hugging Face 目录生成时的位置相同；训练出的包另有 `train.json`，经 `nncoss-edit` 改写或融合出的包附带 `edits.json` 或 `merge.json`。
+- `kind`：模型的种类，由生成它的代码给出：`llm`、`vision`、`asr`、`tts`。加载时用它核对，把 ASR 的包交给 TTS 会报错。对话模型（`llm`）的分词器是 `tokenizer.json`，解码器在 `model.safetensors` 组的 `model` 处，与由 Hugging Face 目录生成时的位置相同；训练出的包另有 `train.json`，经 `nncoss-edit` 改写或融合出的包附带 `edits.json` 或 `merge.json`。
 - `weights`：按原来的 safetensors 文件名分组，例如 `model.safetensors`、`speech_tokenizer/model.safetensors`。分片的模型以未分片的名字作为组名。
   - `tensors`：张量名、`dtype`（`F32`、`F16`、`BF16`）、`shape` 与数据位置，数据与 safetensors 中的原始字节相同。
   - `decoders`：键是解码器在权重中的前缀，例如 `thinker.model`；`precision` 是解码器的格式 `f32`、`int8` 或 `q4`（取自解码器的头部），数据是 nncoss-llm 编码的完整解码器。
@@ -155,7 +155,7 @@ i7-9750H，12 线程，INT8。
 - TTS：分词结果、声码器波形、INT8 采样生成的码与 WAV；
 - Qwen4-35B-A3B-Q4_K_S：英／中／Rust 代码 3 组共 248 个贪心生成 token 与源 GGUF 逐 token 完全一致，流式打包 32.31 GiB GGUF 耗时 74.5 s、峰值 RSS 仅 169 MiB。
 
-两个包的 SHA-256 记在 [models.md](models.md)。
+上表各模型包的 SHA-256 记在 [models.md](models.md)。
 
 `cargo test -p nncoss-nn` 用一个很小的 Qwen3 结构目录检查以下几项：
 

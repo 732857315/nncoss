@@ -9,7 +9,7 @@ use serde_json::json;
 use super::{Context, Spec, Tool, ToolCall, calc, truncate};
 use crate::search::{CONTEXT_CHARS, listing};
 use crate::workbench::Workbench;
-use crate::{Device, Finish, GenerationOptions};
+use crate::{Finish, GenerationOptions};
 
 /// 被调用的模型不限长度时，最多生成的 token 数。
 const ASK_TOKENS: usize = 2048;
@@ -32,12 +32,10 @@ impl Tool for ListModels {
 
     fn call(&self, _call: &ToolCall, context: &mut Context<'_>) -> Result<String, String> {
         context.workbench.rescan();
-        let device = context.workbench.device();
         let lines: Vec<String> = context
             .workbench
             .models()
             .iter()
-            .filter(|model| device != Device::Gpu || model.runs_on_gpu())
             .map(|model| format!("{}: {}", model.name, model.summary()))
             .collect();
         if lines.is_empty() {
@@ -49,18 +47,16 @@ impl Tool for ListModels {
 
 /// 把问题交给另一个本地模型，返回它的回答。
 pub struct AskModel {
-    /// (名字, 说明)：当前设备能运行的模型。
+    /// (名字, 说明)：本地可用的对话模型（按需自动选择 GPU / Hybrid / CPU）。
     models: Vec<(String, String)>,
 }
 
 impl AskModel {
     pub fn new(workbench: &Workbench) -> Self {
-        let device = workbench.device();
         Self {
             models: workbench
                 .models()
                 .iter()
-                .filter(|model| device != Device::Gpu || model.runs_on_gpu())
                 .map(|model| (model.name.clone(), model.summary()))
                 .collect(),
         }
@@ -109,16 +105,6 @@ impl Tool for AskModel {
         let model = call.required("model")?;
         let prompt = call.required("prompt")?;
         let path = context.workbench.find(model)?;
-        if context.workbench.device() == Device::Gpu
-            && context
-                .workbench
-                .info(&path)
-                .is_some_and(|info| !info.runs_on_gpu())
-        {
-            return Err(format!(
-                "{model} is outside the GPU's supported range; choose another model"
-            ));
-        }
         let engine = context.workbench.load(&path)?;
         let mut conversation = engine
             .conversation(call.text("system"))

@@ -179,8 +179,26 @@ impl QuantEncoding {
                 let block = if matches!(self, Self::Q8_32) { 32 } else { 64 };
                 let n_blocks = q8_blocks(cols, block);
                 let width = n_blocks * block;
-                let scales_base = base_offset + (row * n_blocks * 4) as u64;
-                let codes_base = base_offset + (rows * n_blocks * 4 + row * width) as u64;
+                let row_u64 = row as u64;
+                let rows_u64 = rows as u64;
+                let scales_row_bytes = (n_blocks as u64)
+                    .checked_mul(4)
+                    .ok_or_else(|| "张量行偏移溢出".to_string())?;
+                let scales_base = base_offset
+                    .checked_add(
+                        row_u64
+                            .checked_mul(scales_row_bytes)
+                            .ok_or_else(|| "张量行偏移溢出".to_string())?,
+                    )
+                    .ok_or_else(|| "张量行偏移溢出".to_string())?;
+                let codes_base = base_offset
+                    .checked_add(
+                        rows_u64
+                            .checked_mul(scales_row_bytes)
+                            .and_then(|s| s.checked_add(row_u64.checked_mul(width as u64)?))
+                            .ok_or_else(|| "张量行偏移溢出".to_string())?,
+                    )
+                    .ok_or_else(|| "张量行偏移溢出".to_string())?;
                 let mut scales_raw = vec![0u8; n_blocks * 4];
                 let mut codes_raw = vec![0u8; width];
                 storage.read_at(scales_base, &mut scales_raw)?;
@@ -200,16 +218,39 @@ impl QuantEncoding {
             Self::Q4 => {
                 let groups = cols.div_ceil(Q4_GROUP_SIZE);
                 let nibble_row = groups * (Q4_GROUP_SIZE / 2);
+                let row_u64 = row as u64;
+                let rows_u64 = rows as u64;
+                let groups_u64 = groups as u64;
+                let scale_off = base_offset
+                    .checked_add(
+                        row_u64
+                            .checked_mul(4)
+                            .ok_or_else(|| "张量行偏移溢出".to_string())?,
+                    )
+                    .ok_or_else(|| "张量行偏移溢出".to_string())?;
+                let codes_off = base_offset
+                    .checked_add(
+                        rows_u64
+                            .checked_mul(4)
+                            .and_then(|s| s.checked_add(row_u64.checked_mul(groups_u64)?))
+                            .ok_or_else(|| "张量行偏移溢出".to_string())?,
+                    )
+                    .ok_or_else(|| "张量行偏移溢出".to_string())?;
+                let nibbles_off = base_offset
+                    .checked_add(
+                        rows_u64
+                            .checked_mul(4u64.saturating_add(groups_u64))
+                            .and_then(|s| s.checked_add(row_u64.checked_mul(nibble_row as u64)?))
+                            .ok_or_else(|| "张量行偏移溢出".to_string())?,
+                    )
+                    .ok_or_else(|| "张量行偏移溢出".to_string())?;
                 let mut scale_raw = [0u8; 4];
-                storage.read_at(base_offset + (row * 4) as u64, &mut scale_raw)?;
+                storage.read_at(scale_off, &mut scale_raw)?;
                 let scale = f32::from_le_bytes(scale_raw);
                 let mut codes = vec![0u8; groups];
-                storage.read_at(base_offset + (rows * 4 + row * groups) as u64, &mut codes)?;
+                storage.read_at(codes_off, &mut codes)?;
                 let mut nibbles = vec![0u8; nibble_row];
-                storage.read_at(
-                    base_offset + (rows * (4 + groups) + row * nibble_row) as u64,
-                    &mut nibbles,
-                )?;
+                storage.read_at(nibbles_off, &mut nibbles)?;
                 for (index, value) in dst.iter_mut().enumerate() {
                     let step = scale * f32::from(codes[index / Q4_GROUP_SIZE] as i8);
                     let byte = nibbles[index / 2];
@@ -512,16 +553,16 @@ impl Package {
                     .and_then(|values| {
                         values
                             .iter()
-                            .map(|value| value.as_u64().map(|value| value as usize))
+                            .map(|value| value.as_u64().and_then(|v| usize::try_from(v).ok()))
                             .collect()
                     })
                     .ok_or_else(|| fail(format!("{name} 的 shape 无效")))?;
                 let span = span(&name, &tensor)?;
                 let elements = shape
                     .iter()
-                    .try_fold(1usize, |product, value| product.checked_mul(*value));
-                if elements.and_then(|count| count.checked_mul(dtype.size()))
-                    != Some(span.length as usize)
+                    .try_fold(1u64, |product, &value| product.checked_mul(value as u64));
+                if elements.and_then(|count| count.checked_mul(dtype.size() as u64))
+                    != Some(span.length)
                 {
                     return Err(fail(format!("{name} 的长度与形状不符")));
                 }
@@ -652,7 +693,9 @@ impl Package {
     }
 
     fn read_span(&self, span: Span) -> Result<Vec<u8>, String> {
-        self.storage.read_vec(span.offset, span.length as usize)
+        let len = usize::try_from(span.length)
+            .map_err(|_| format!("段长度 {} 超出当前平台可寻址范围", span.length))?;
+        self.storage.read_vec(span.offset, len)
     }
 
     /// 包中解码器共同的格式（q4、int8、f32 或清单声明的 format_label）。

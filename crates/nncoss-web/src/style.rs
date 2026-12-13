@@ -460,7 +460,6 @@ a:hover { text-decoration: underline; }
   background: var(--text-subtle);
 }
 .dot.good { background: var(--good); box-shadow: 0 0 0 3px var(--good-soft); }
-.dot.bad { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
 .dot.warn { background: var(--warn); }
 .dot.pulse { background: var(--good); animation: pulse-ring 1.8s ease-out infinite; }
 @keyframes pulse-ring {
@@ -553,12 +552,12 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   background: var(--accent-hover);
   border-color: var(--accent-hover);
 }
-.btn-danger, .stop button {
+.btn-danger, .stop {
   background: var(--bad-soft);
   border-color: rgba(220, 38, 38, 0.35);
   color: var(--bad);
 }
-.btn-danger:hover, .stop button:hover {
+.btn-danger:hover, .stop:hover {
   background: var(--bad);
   border-color: var(--bad);
   color: #fff;
@@ -584,7 +583,14 @@ select:focus, input:focus, textarea:focus {
   border-color: var(--accent);
   box-shadow: var(--shadow-focus);
 }
-.bar select { width: auto; max-width: 15rem; padding: 0.34rem 0.6rem; font-size: 0.82rem; }
+
+.hero-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
 
 .pill {
   display: inline-flex;
@@ -973,7 +979,6 @@ body.streaming:not(:has(#done)) .after-done { display: none; }
 .kpi-sub { font-size: 0.75rem; color: var(--text-subtle); }
 .kpi-good .kpi-value { color: var(--good); }
 .kpi-bad .kpi-value { color: var(--bad); }
-.kpi-warn .kpi-value { color: var(--warn); }
 .kpi-accent .kpi-value { color: var(--accent); }
 
 .card {
@@ -1004,30 +1009,6 @@ body.streaming:not(:has(#done)) .after-done { display: none; }
   gap: 1.1rem;
   align-items: start;
 }
-
-.drawer {
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-sm);
-  overflow: hidden;
-}
-.drawer summary {
-  cursor: pointer;
-  padding: 0.82rem 1.1rem;
-  font-size: 0.86rem;
-  font-weight: 650;
-  color: var(--text);
-  list-style: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.drawer summary::-webkit-details-marker { display: none; }
-.drawer summary::after { content: "▾"; color: var(--text-subtle); font-size: 0.85rem; }
-.drawer[open] summary { border-bottom: 1px solid var(--border); background: var(--bg-surface-2); }
-.drawer[open] summary::after { content: "▴"; }
-.drawer-body { padding: 1rem 1.1rem; }
 
 /* ---------------- 视觉质检工作台（/vision，零溢出零 iframe） ---------------- */
 .vision-layout {
@@ -1262,15 +1243,6 @@ body.streaming:not(:has(#done)) .after-done { display: none; }
   font-weight: 700;
   color: var(--text-muted);
   letter-spacing: 0.01em;
-}
-.cmd-snippet {
-  margin: 0;
-  padding: 0.45rem 0.65rem;
-  font-size: 0.74rem;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  overflow-x: auto;
 }
 .defect-row { display: flex; flex-wrap: wrap; gap: 0.35rem; }
 .archive-block {

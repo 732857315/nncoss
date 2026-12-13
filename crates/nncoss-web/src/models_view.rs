@@ -479,7 +479,8 @@ fn render_model_card(
     verifier: &ModelVerifier,
 ) -> String {
     let path_str = m.path.display().to_string();
-    let is_current = m.kind == "llm" && path_str == current_llm_path;
+    let is_current = m.kind == "llm"
+        && nncoss_chat::workbench::same_model_path(&m.path, Path::new(current_llm_path));
     let card_cls = if m.secondary_source {
         "model-card is-secondary"
     } else {

@@ -2,7 +2,7 @@
 
 模型文件不随 Git 仓库分发。nncoss 的模型都是模型包（`.nncoss`，格式见 [format.md](format.md)）：一个文件装着模型运行所需的全部内容，对话模型的包里有解码器与分词器，语音模型的包里还有其他张量。已发布的模型包与 school-r1 训练数据可从 Hugging Face 直接下载，本机不长期保留；其余模型在下文记录来源和生成方法，并给出测试机上得到的文件大小和 SHA-256，便于核对。整个 `model/` 目录都不纳入版本库，中间文件写到同样不入库的 `tmp/`。
 
-测试机为 Intel Core i7-9750H（6 核 12 线程、16 GiB 内存、macOS），Python 3.11。完整开发依赖见 [tools/knowledge_requirements.txt](../tools/knowledge_requirements.txt)，可用 `python3 -m pip install -r tools/knowledge_requirements.txt` 安装；只运行下面的已发布模型时使用更小的依赖集合。所有命令都从仓库根目录执行。
+测试机为 Intel Core i7-9750H（6 核 12 线程、16 GiB 内存、macOS），Python 3.11。模型打包、GPTQ 校准量化、Q4 蒸馏与视觉训练均已由纯 Rust `nncoss` 直接承担；仅在使用 `tools/` 中外部参考对拍或教材整理辅助脚本时，才需要按 [tools/knowledge_requirements.txt](../tools/knowledge_requirements.txt) 安装 Python 依赖。所有命令都从仓库根目录执行。
 
 ## 已发布模型与数据集
 
@@ -40,6 +40,7 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w7
 python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w732857315/nncoss-MNN-Pocket-0.3B', local_dir='model/MNN-Pocket-0.3B', allow_patterns=['*q4.nncoss'])"
 python3 -c "from huggingface_hub import hf_hub_download; hf_hub_download('w732857315/nncoss-Qwen3-ASR-0.6B', 'Qwen3-ASR-0.6B-int8.nncoss', local_dir='model')"
 python3 -c "from huggingface_hub import hf_hub_download; hf_hub_download('w732857315/nncoss-Qwen3-TTS-12Hz-0.6B-CustomVoice', 'Qwen3-TTS-12Hz-0.6B-CustomVoice-int8.nncoss', local_dir='model')"
+python3 -c "from huggingface_hub import hf_hub_download; hf_hub_download('w732857315/nncoss-chestnut-vision', 'chestnut-vision-v1.nncoss', local_dir='model/chestnut-vision')"
 ```
 
 `model/` 与其下一层子目录中的模型都会被自动找到：`nncoss chat` 不给 `--model` 时用 `model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss`，`--model` 也可以写模型名（例如 `qwen3-1.7b-q4-ls`）；`nncoss asr`、`nncoss tts` 与对话中的语音直接找到 `model/` 下的语音模型包。`nncoss models` 列出本地的全部模型。
@@ -66,7 +67,7 @@ python3 -m pip install datasets==3.2.0 pyarrow==17.0.0
 python3 -c "from datasets import load_dataset; data=load_dataset('w732857315/nncoss-qwen3-0.6b-school-r1-data', 'train', split='train'); print(len(data)); print(data[0]['text'])"
 ```
 
-数据集另有 `raw` 与 `questions` 配置、字段说明、生成和筛选流程，详见数据集卡。下载后可按下文表格用 `shasum -a 256 <文件>` 等工具核对哈希；完整开发、导出与校准依赖仍以 `tools/knowledge_requirements.txt` 为准。
+数据集另有 `raw` 与 `questions` 配置、字段说明、生成和筛选流程，详见数据集卡。下载后可按下文表格用纯 Rust `target/release/nncoss verify inspect <文件>` 或 `shasum -a 256 <文件>` 核对哈希。
 
 ## 基础模型
 
@@ -404,22 +405,28 @@ i7-9750H（6 核 12 线程、16 GiB RAM）+ AMD Radeon Pro 555X（4 GiB VRAM）�
 纯 Rust 训练、微调、实时流质检与跨目标对拍：
 
 ```bash
+# 0. 直接下载已发布的原生 .nncoss 视觉质检模型包（或用下方命令纯 Rust 从零训练）
+python3 -c "from huggingface_hub import hf_hub_download; hf_hub_download('w732857315/nncoss-chestnut-vision', 'chestnut-vision-v1.nncoss', local_dir='model/chestnut-vision')"
+
 # 1. 纯 Rust 训练并直接写出原生 .nncoss（零 Python / PyTorch；支持 --dataset <dir> / --crops <dir> / --resume 微调）
 NNCOSS_THREADS=6 target/release/nncoss vision train \
   --out model/chestnut-vision/chestnut-vision-v1.nncoss --input-size 256 --steps 320 --batch 8 --lr 0.003
 
-# 2. 单张或多张图片质检 + 跨图 Re-ID 存档 + 标注图输出
+# 2. 推荐：启动统一多模态工作台（对话 / 视觉质检 / 语音 / 模型中心，浏览器打开 http://127.0.0.1:8765/vision）
+target/release/nncoss web --gpu
+
+# 3. 命令行单张或多张图片质检 + 跨图 Re-ID 存档 + 标注图输出
 NNCOSS_THREADS=6 target/release/nncoss vision --model model/chestnut-vision/chestnut-vision-v1.nncoss \
   --mm-per-px 0.15 --archive tmp/chestnut_archive.json --save-vis tmp/vis_out --image a.jpg b.jpg
 
-# 3. 实时摄像头 / 视频 / 局域网 MJPEG / 图片目录流 + 零 JS 浏览器实时监控（打开 http://127.0.0.1:8766/stream.mjpg）
+# 4. 独立实时摄像头 / 视频 / 局域网 MJPEG / 图片目录流 + 零 JS 暗色监控页（http://127.0.0.1:8766/、/stream.mjpg、/status.json）
 NNCOSS_THREADS=6 target/release/nncoss vision --model model/chestnut-vision/chestnut-vision-v1.nncoss \
   --camera 0 --mm-per-px 0.15 --archive tmp/chestnut_archive.json --serve 127.0.0.1:8766
 # 也可直接接零外部依赖的 --mjpeg-url http://192.168.1.10:8080/video 或 --dir frames/ --fps 15 --loop
 
-# 4. 纯 Rust 端到端闭环验收（6 帧锁定、由好变坏永久锁存、翻回好面不回退、跨图 Re-ID、体积重量与 Vulkan GPU 0-ULP 对拍）
+# 5. 纯 Rust 端到端闭环验收（6 帧锁定、由好变坏永久锁存、翻回好面不回退、跨图 Re-ID、体积重量与 Vulkan GPU 0-ULP 对拍）
 NNCOSS_THREADS=6 target/release/nncoss vision verify --model model/chestnut-vision/chestnut-vision-v1.nncoss --gpu
 
-# 5. 统一 WASM / 原生 CPU / Vulkan GPU 对拍（复用统一宿主 check_wasm.py）
+# 6. 统一 WASM / 原生 CPU / Vulkan GPU 对拍（复用统一宿主 check_wasm.py）
 python3 tools/check_wasm.py models --model model/chestnut-vision/chestnut-vision-v1.nncoss --gpu
 ```

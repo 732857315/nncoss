@@ -49,10 +49,13 @@ impl Letterbox {
 
 impl RgbImage {
     pub fn new(width: usize, height: usize, data: Vec<u8>) -> Result<Self, String> {
-        if width == 0 || height == 0 || data.len() != width * height * 3 {
+        let expected = width
+            .checked_mul(height)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| format!("RGB24 图像尺寸溢出：{width}×{height}"))?;
+        if width == 0 || height == 0 || data.len() != expected {
             return Err(format!(
-                "RGB24 图像尺寸不符：{width}×{height} 需要 {} 字节，实际 {} 字节",
-                width * height * 3,
+                "RGB24 图像尺寸不符：{width}×{height} 需要 {expected} 字节，实际 {} 字节",
                 data.len()
             ));
         }
@@ -64,10 +67,18 @@ impl RgbImage {
     }
 
     pub fn from_rgba(width: usize, height: usize, rgba: &[u8]) -> Result<Self, String> {
-        if width == 0 || height == 0 || rgba.len() != width * height * 4 {
+        let expected_rgba = width
+            .checked_mul(height)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| format!("RGBA32 图像尺寸溢出：{width}×{height}"))?;
+        if width == 0 || height == 0 || rgba.len() != expected_rgba {
             return Err("RGBA32 图像尺寸不符".into());
         }
-        let mut data = Vec::with_capacity(width * height * 3);
+        let rgb_len = width
+            .checked_mul(height)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| format!("RGB24 图像尺寸溢出：{width}×{height}"))?;
+        let mut data = Vec::with_capacity(rgb_len);
         for px in rgba.chunks_exact(4) {
             data.extend_from_slice(&px[..3]);
         }

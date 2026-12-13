@@ -25,7 +25,7 @@ WASM 承载可移植的计算与扩展模块；LLVM 负责优化与目标代码�
 
 「枢」是门轴，也是中枢。吻灵枢想做模型的枢纽：外部模型迁移进来，自己的模型训练出来，最终都能部署出去；同时保持克制，只接管你不想写的部分，点到为止。
 
-> **项目状态**：当前仓库包含设计文档、验收工具、`nncoss-llm` 早期原型，以及基于它的本地对话界面 `nncoss-web`、文本转语音 `nncoss-tts`、语音识别 `nncoss-asr`、实时视觉质检 `nncoss-vision`、外部知识库 `nncoss-knowledge` 与权重改写工具 `nncoss-edit`；`nncoss-runtime` 让这些模型经同一个接口在命令行、原生 C ABI 与 WASM 上运行。`nncoss-llm` 已能构建并执行 WASM 与原生 decoder-only 推理，但尚无可安装的完整框架软件包或浏览器 JavaScript 宿主示例。公开模型与训练数据属于本地实验产物，未纳入 CI 模型验收。除[快速开始](#快速开始)、[WASM LLM 原型](#wasm-llm-推理原型)与[知识库与权重改写实验](#知识库与权重改写实验)明确列出的能力外，下文 API、平台与命令仍为设计目标或使用草案。
+> **项目状态**：当前仓库包含设计文档、验收工具、零依赖底座 `nncoss-core`、统一因果语言模型引擎 `nncoss-llm`（含稠密快路径、分片 GGUF 与 Qwen4-MoE 模块化路径），以及基于它们的统一多模态浏览器工作台 `nncoss-web`（`nncoss Studio`）、文本转语音 `nncoss-tts`、语音识别 `nncoss-asr`、实时视觉质检 `nncoss-vision`、外部知识库 `nncoss-knowledge` 与权重改写工具 `nncoss-edit`；`nncoss-runtime` 让这些模型经同一个接口在命令行、原生 C ABI 与 WASM 上运行。公开模型与训练数据属于本地实验产物，未纳入 CI 模型验收。除[快速开始](#快速开始)、[WASM LLM 原型](#wasm-llm-推理原型)与[知识库与权重改写实验](#知识库与权重改写实验)明确列出的能力外，下文 API、平台与命令仍为设计目标或使用草案。
 >
 > **当前优先级**：框架主线先完成可复现的最小纵向原型，以 f32 张量、标量 CPU 内核和固定结构的 MLP 为边界，验证 WASM 与原生 CPU 的数值一致性，再打通 MNIST 训练闭环。`nncoss-llm` 作为独立实验原型提前验证 LLM 会话、KV Cache 与 WASM ABI，不代表框架 v0.1 已完成；GPU、通用迁移和更多平台仍在核心链路验证后分批推进。
 
@@ -394,14 +394,14 @@ console.log("识别结果：", logits.argmax());
 
 ## WASM LLM 推理原型
 
-`crates/nncoss-llm` 参考 [ncnn 的 KV Cache 设计](https://github.com/Tencent/ncnn/wiki/kvcache)与 [ncnn_llm](https://github.com/futz12/ncnn_llm) 的嵌入／decoder／LM Head 拆分方式。当前可运行代码是 Rust 实现：标量路径作为参考与回退后端，x86_64 原生目标在检测到 AVX2 时启用向量化内核与线程池，`wasm32-unknown-unknown` 启用逐位一致的 WASM SIMD128 内核；采用会话持有的 KV Cache、prefill 与单 token decode，并复用绑定嵌入权重作为 LM Head；目标部署架构默认复用 ncnn 的 WASM 图执行与 KV Cache，但 ncnn 后端尚未接入，现有 `.wasm` 产物不包含 ncnn。
+`crates/nncoss-llm` 最初参考了 [ncnn 的 KV Cache 设计](https://github.com/Tencent/ncnn/wiki/kvcache)与 [ncnn_llm](https://github.com/futz12/ncnn_llm) 的嵌入／decoder／LM Head 拆分方式，现已完全采用原生 Rust 实现（不以 ncnn 作为默认后端，见[原生实现与对照基准](#原生实现与对照基准)）。标量路径作为参考与回退后端，x86_64 原生目标在检测到 AVX2 时启用向量化内核与线程池，`wasm32-unknown-unknown` 启用逐位一致的 WASM SIMD128 内核，Vulkan GPU 经 `nncoss-gpu` 运行并支持 `--hybrid` CPU+GPU 协同模式；现有 `.wasm` 与原生制品均不包含外部推理框架。
 
 ### 已实现范围
 
 | 能力 | 当前实现 |
 |------|----------|
-| 模型结构 | 单 batch decoder-only；RMSNorm、RoPE、GQA、SwiGLU；可选 QKV bias、QK norm；绑定或独立 LM Head |
-| 数值与算子 | f32 行主序矩阵乘按 16 通道分组求和，x86_64 AVX2、WASM SIMD128 与标量路径逐位一致，同一行权重对批内多个 token 复用并预取下一行；稳定 softmax 与 SiLU；可选 Q4 权重、块长 32／64 的 INT8 权重及 bf16／INT8 嵌入，与按组 int8 激活做整数点积；x86_64 AVX2、WASM SIMD128 内核与原生线程池均与标量路径逐位一致；RoPE 与指数函数使用不依赖平台 libm 的实现 |
+| 模型结构 | 单 batch 因果语言模型：标准稠密架构（Llama／Qwen2／Qwen3／Mistral，RMSNorm、RoPE、GQA、SwiGLU、可选 QKV bias、QK norm、绑定或独立 LM Head）与混合／MoE 架构（Qwen4-MoE：`GatedDeltaNet`、`QsaAttention`、`SparseMoe`、`HyperConnection`、`NgramPle`） |
+| 数值与算子 | f32、INT8（块长 32／64）、Q4、bf16 与纯 Rust 分片 GGUF（15 种 GGML 量化，含 `Q4_K`/`Q5_K`/`Q6_K` AVX2+F16C 融合核与 4 KiB 连续专家页 LRU 分页）；x86_64 AVX2、WASM SIMD128、Vulkan GPU 与标量路径逐位一致；RoPE 与数学函数统一在零依赖 `nncoss-core` 中实现 |
 | 会话 | 多 token prefill、单 token decode、KV Cache 几何增长与容量复用、reset、EOS 停止 |
 | 采样 | 贪心、temperature、top-k、top-p；可复现的 SplitMix64 随机序列 |
 | 调用接口 | Rust API 与版本为 1 的 WASM／原生 C ABI；模型可整块从内存加载，或按声明的总长度分块流式加载；会话独立持有权重生命周期 |
@@ -504,7 +504,7 @@ cargo run -p nncoss-llm --release --example bench -- --model model/Qwen3-0.6B/qw
 | 原生 decode（prompt 2048、生成 64） | — | 约 36 tokens/s |
 | 原生 prefill（24 token） | 31.2 tokens/s | 约 230 tokens/s |
 | 原生 prefill（1024 token） | — | 约 6.1 秒（约 165 tokens/s） |
-| WASM decode（wasmtime，标量） | 约 1.2 tokens/s | 约 1.1–1.3 tokens/s |
+| WASM decode（wasmtime，开启 `+simd128` 前标量基线） | 约 1.2 tokens/s | 约 1.1–1.3 tokens/s（`+simd128` 实测见[速度对比](docs/benchmarks.md)） |
 
 “优化前”为本次改动之前的 Q4 实现（每组 f32 scale、f32 激活）。表中数字是在机器较空闲时测得的；Q4 内核改为先按 token 分组再逐行之后，在机器空闲时（2026-11-27）交替测量、取中位数：Qwen3-1.7B prefill 256 token 从约 54.5 提高到约 67.5 tokens/s（+24%），单线程 Qwen3-0.6B prefill 256 token 从约 48.2 提高到约 58.4 tokens/s（+21%）；6 线程的 0.6B prefill 512、1024 token 不变（约 170、139 tokens/s），这时瓶颈已不在内核，而在每次矩阵运算的固定开销和线程等待。decode 不变，输出逐位相同。2026-11-26 在远程桌面、编辑器与其他测试同时运行时测得 0.6B 6 线程也提高了 18–31%，那是旧内核在干扰下更慢，不代表空闲时的收益。KV Cache 改为按头连续存放并对 Q4 模型使用 f16 之前，prompt 1024 的 decode 为 31 tokens/s，prefill 1024 个 token 约需 9.8 秒。单 token decode 每步需要读取全部约 317 MB 权重，另加随上下文增长的 KV Cache，速度受内存带宽限制。该机实测多线程顺序读带宽峰值约 30–33 GB/s，但受其他程序干扰时平均只有约 19–24 GB/s，对应的 decode 上限约为 75–100 tokens/s，当前已接近实际可用带宽。要稳定超过 100 tokens/s，需要更低比特的权重或带宽更高的硬件，这些均未采用，因为前者会降低质量。
 
@@ -577,15 +577,15 @@ target/release/nncoss train distill --teacher model/Qwen3-0.6B-f32.nncoss \
 `crates/nncoss-chat` 提供 Rust 编写的命令行对话与全屏的终端界面，以及它们与网页界面共用的对话引擎与模型工作台；`crates/nncoss-cli` 把三者合成统一命令 `nncoss`：`nncoss chat`、`nncoss tui`、`nncoss web` 与 `nncoss models`。原来的 `nncoss-chat`、`nncoss-tui`、`nncoss-web` 仍可直接运行。
 
 - **模型工作台**：
-  - `nncoss models`（加 `--json` 输出 JSON）列出 `model/` 与其下一层子目录中的对话模型包（`.nncoss`，只读清单与解码器的头部），显示格式、参数量、大小与可以运行的设备；之后列出语音识别与语音合成的模型包。
-  - `--model` 也可以给 Hugging Face 目录（支持 `qwen3`、`qwen2`、`llama`、`mistral`），加载时转成 INT8；`nncoss pack <目录>` 把它预先转成模型包。
+  - `nncoss models`（加 `--json` 输出 JSON）列出 `model/` 与其下一层子目录中的对话模型（`.nncoss` 与单/多分片 `.gguf`，只读清单或头部），显示格式、参数量、大小与可以运行的设备；之后列出视觉质检、语音识别与语音合成的模型包。
+  - `--model` 也支持 Hugging Face 目录（`qwen3`、`qwen2`、`llama`、`mistral`、`qwen4_moe`）与 `.gguf` 文件；`nncoss pack <路径>` 可预先打成原生 `.nncoss` 模型包（35B 级 MoE GGUF 支持低内存流式打包为 4 KiB 页对齐连续专家页，详见[模型说明](docs/models.md#qwen4-moe-原生-nncoss-与-gguf本地大参数量实测)）。
   - `--model` 可以写文件路径，也可以写模型名或名字的一部分。
   - 对话中可以换模型，已有的对话在新模型上按文字重放后接着说；历史放不进新模型的上下文时留在原来的模型上。
 - **对话**：
   - 按分词器自动识别聊天模板（ChatML、Llama 3、Mistral 或 Raw）进行多轮对话，KV Cache 跨轮保留，每轮只 prefill 新的部分。
 - 回复逐个 token 流式输出：多字节字符凑齐后才输出，思考与回答分开显示。
 - 回复默认不限长度，直到模型结束或上下文用满（`--decode` 可设上限）；生成时按 Ctrl-C 停止，已生成的部分留在对话里，可以接着说；空闲时 Ctrl-C 或 Ctrl-D 退出。
-- 默认在 CPU 上运行 Q4 模型（没有时用 f32）；`--gpu` 在 GPU 上运行 INT8、Q4 或 f32 模型（支持 `--approximate` 与 `--gpu-preference discrete|integrated`），不指定 `--model` 时优先 INT8（见 [GPU](docs/gpu.md)），并与语音合成／语音识别共用同一 GPU 设备实例。
+- 默认在 CPU 上运行 Q4 模型（没有时自动选用 `model/` 下已发现的模型）；`--gpu` 在独立显卡上运行，`--hybrid` 启用 CPU+GPU 协同模式（对大词表 LM Head 按行双总线并行，且支持 35B MoE 模型）；支持 `--approximate` 与 `--gpu-preference discrete|integrated`（见 [GPU](docs/gpu.md)），并与视觉质检／语音合成／语音识别共用同一 GPU 设备实例。
 - 支持 `--kv-precision f32|f16|i8`、`--knowledge <目录>`（挂接本地知识库）与 `--resume <文件.json>`（恢复已保存的对话快照）。
 
 ```bash
@@ -710,37 +710,29 @@ python3 tools/check_wasm.py run --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss --
 
 运行 WASM 目标仅需要 `wasmtime==50.0.1`（不再需要 Python `tokenizers`）。
 
-### 本地 Web 对话界面
+### 本地 Web 统一工作台（nncoss Studio）
 
-`crates/nncoss-web` 提供本地浏览器聊天界面：Rust HTTP 服务，页面不含 JavaScript，对话逻辑与命令行、终端界面共用 `nncoss-chat` 的引擎。服务默认只绑定 `127.0.0.1`。
-
-```bash
-cargo build -p nncoss-web --release
-target/release/nncoss-web
-```
-
-随后在浏览器打开 `http://127.0.0.1:8765/`。
-
-- **流式显示**：回复边生成边发给浏览器（响应不带长度，以关闭连接结束），逐段显示。对话区停在最新的内容，输入框固定在底部；回车发送，发送后输入框保持焦点。
-- **排版**：结束后显示排好版的 Markdown（标题、列表、粗体、代码、表格等），所有文字都先转义。
-- **思考与停止**：勾选“思考”时，思考过程实时显示，之后收起。生成时出现“停止”按钮，离开或停止加载页面也会停止生成，已生成的部分保留在对话中。
-- **会话与导出**：每轮下方显示 token 数、速度与首个 token 的时间，标题栏显示模型、设备与已用的上下文，并支持无 JS 的重试上一轮（`POST /retry`）与导出 Markdown（`GET /export`）。浏览器通过 HttpOnly Cookie 保持独立的会话与 KV Cache。
-- **刷新不重发**：页面带序号，刷新后重新提交表单不会再发一次。
-- **换模型**：标题栏可以选本地的模型（`--gpu` 时只列 GPU 能运行的），每个会话可以用不同的模型，换模型后对话接着用。
-- **联网**：勾选“联网”时先搜索（见[联网搜索](#联网搜索)），回答下方列出来源链接。
-- **工具**：勾选“工具”时模型可以调用工具（见[工具](#工具模型互相调用)），传入 `--knowledge <目录>` 时一并开放本地知识库检索，每次调用是回答之前可以展开的一块，生成中展开、之后收起。
-- **朗读**：`model/` 下有语音模型时，每个回答下面有一个播放器（见[文本转语音](#文本转语音nncoss-tts)），与对话共享同一计算设备。按下播放时服务端合成整段回答，返回支持 Range 的 WAV，合成过的缓存；第一次播放要先加载语音模型。`--speak` 时刚生成完的回答自动播放。
-- **语音输入**：`model/` 下有识别模型时，输入框旁有“语音”文件选择，手机上可以直接录音（见[语音识别](#语音识别nncoss-asr)），与对话共享同一计算设备。语音随表单上传（`multipart/form-data`，最大 32 MiB），服务端识别成文字后作为消息发出，同时输入的文字放在前面；第一次上传时加载识别模型。
-
-模型在一个推理线程中运行，一次生成一个回复，其他会话排队。默认模型与 `nncoss-chat` 相同，Q4 优先、没有时用 f32；`--gpu` 在 GPU 上运行 INT8、Q4 或 f32 模型，GPU 上同时保留的对话不超过 3 个（每个对话占一份 KV Cache 显存），被释放的对话再发消息时按历史重放。其余参数与 `nncoss-chat` 相同，另有 `--host`、`--port`、`--mock`：
+`crates/nncoss-web` 提供单端口统一多模态浏览器工作台（**100% 纯 Rust HTTP 服务 + HTML5 + CSS3，零 JavaScript**），默认只绑定 `127.0.0.1:8765`，一套入口整合全部模态能力，且在 `model/` 暂无对话模型时也能以待机模式正常启动（视觉、语音与模型中心立即可用）：
 
 ```bash
-target/release/nncoss-web --think --decode 4096
-target/release/nncoss-web --gpu --model model/Qwen3-0.6B-f32.nncoss
-target/release/nncoss-web --model /path/to/model.nncoss
+cargo build --release -p nncoss-cli
+target/release/nncoss web                              # CPU 启动统一工作台
+target/release/nncoss web --gpu                        # Vulkan GPU 模式启动（大参数模型切换时自动适配协同/CPU）
+target/release/nncoss web --hybrid --think             # CPU+GPU 协同模式启动
 ```
 
-无模型的 mock 验收已集成在纯 Rust 测试中（启动本地 `--mock` HTTP 服务，检查表单、UTF-8、HTML 转义、Cookie 隔离、空消息和清空操作）：
+打开 `http://127.0.0.1:8765/` 即可在左侧导航轨一键切换四个工作区：
+
+- **`/` 智能对话**：
+  - **流式排版与防重发**：回复边生成边流式输出并按 Markdown 排版（含代码块语言徽章与全量 HTML 转义）；携带会话序号防止刷新重发，支持零 JS 停止生成、流式完成后自动显露的重试（`POST /retry`）、导出 Markdown（`GET /export`）与清空（`POST /reset`）。
+  - **商业级网页内即时切换**：顶栏一键点击切换任意本地 LLM 模型浮层（包括 35B MoE，自动适配 `GPU / 协同 / CPU` 且大文件加载前自动释放空闲引擎）、`GPU | 协同 | CPU` 计算设备热切（`POST /device`）、上下文占用 `<meter>` 进度条，以及实时生成参数浮层（温度、最大输出 Token、系统提示词，`POST /chat/settings`）。
+  - **多对话历史与全站主题**：左侧栏提供「＋ 新建对话」与历史会话切换／删除（`/chat/new`、`/chat/select`、`/chat/delete`），左下角支持「浅色 / 自动 / 深色」全站主题一键切换（`POST /theme`，Cookie 持久化）。
+  - **多模态协同**：支持联网搜索（[联网搜索](#联网搜索)）、工具调用与本地知识库检索（`--knowledge`），以及与对话共享设备的语音输入（`multipart/form-data`，最大 32 MiB）和朗读播放器（Range WAV）。
+- **`/vision` 实时视觉质检**：内置 `nncoss-vision` 引擎，顶部三标签直达「质检与演示」（7 步交互时间轴、批量多图上传、标注 PNG 下载与工业级三轴／体积／理论重遥测）、「实时视频流」（内置演示流 / 本地目录 / HTTP MJPEG / 摄像头一点即切 + 8 秒无观看自动停流释放 GPU）与「标定与档案」（物理比例标定与跨重启 JSON 档案导出／导入），顶栏支持视觉引擎 `GPU | CPU` 热切（`POST /vision/device`）。
+- **`/audio` 语音工作台**：独立 Qwen3-TTS 语音合成试听下载与 Qwen3-ASR 语音转写（支持一键发往对话），未安装模型时展示清晰配置引导。
+- **`/models` 模型与运行时中心**：实时扫描 `model/` 下的全部 LLM / Vision / ASR / TTS 模型（按模态分组并显示真实 GPU 名称与磁盘占用），全部 LLM 均支持网页内一键切换，>1 GiB 大文件 SHA-256 校验自动走后台异步线程不阻塞页面。
+
+其余参数与 `nncoss chat` 一致（支持 `--host`、`--port`、`--mock` 等，详见 `nncoss web --help`）。无模型的 mock 验收已集成在纯 Rust 测试中（启动本地 `--mock` HTTP 服务，检查全部核心与工作台路由、UTF-8、HTML 转义、Cookie 隔离及安全头）：
 
 ```bash
 cargo test -p nncoss-web --test web_ui
@@ -794,24 +786,21 @@ target/release/nncoss train --init tiny --data corpus.txt --length 256 --steps 1
 
 GPU 训练与更快的反向仍是后续工作。
 
-### 通用部件（nncoss-nn 与 nncoss-audio）
+### 通用部件（nncoss-core、nncoss-nn 与 nncoss-audio）
 
-各个模型共用的部件放在两个通用库里，按配置与张量的形状工作，不针对某一个模型；模型的 crate（`nncoss-tts`、`nncoss-asr`）只描述部件怎样连接。
+框架采用五层无环架构（`nncoss-core → nncoss-gpu → nncoss-nn → nncoss-llm → 上层 crate`），各模型共用的底层与神经网络部件放在公共库里，按配置与张量形状工作，不针对某一个模型；模型 crate（`nncoss-llm`、`nncoss-vision`、`nncoss-tts`、`nncoss-asr`）只描述部件怎样连接。
 
+- `crates/nncoss-core`：零依赖基础底座，提供与平台无关的数学近似（exp、erf、tanh、sin 等，CPU／GPU／WASM 逐位一致）、FIPS 180-4 SHA-256、统一线程池、无锁分页存储、采样器、纯 Rust 分片 GGUF 解析器与全部 Q4／Q8／K-Quant 量化与编码核（含纯 Rust 最小二乘与 GPTQ）。
 - `crates/nncoss-nn`：
-  - 模型的来源 `Source`：Hugging Face 的模型目录或 nncoss 模型包，配置、分词器与权重都经它读，两种来源用同一份加载代码；
-  - nncoss 模型包（`.nncoss`）：一个文件装下模型加载时读过的配置、分词器、张量与预先转换好的解码器。包的内容不为每个模型手写，而是记录模型正常加载一次时读过的内容，格式见 [docs/format.md](docs/format.md)；
-  - 权重：safetensors（f32、f16、bf16）、Hugging Face 的分片（`*.index.json`）与模型包中的张量，按名字前缀取子模块；
-  - 层：线性层，一维卷积（步长、膨胀、两侧或因果填充、分组与深度可分离），一维转置卷积，二维卷积，LayerNorm 与 RMSNorm，激活（GELU、tanh 近似的 GELU、SiLU、ReLU），Snake／SnakeBeta，嵌入与 EMA 码本，多头注意力（分组查询、QK-norm、RoPE，全量、因果、滑动窗口与分块对角掩码），门控或两层的 MLP，Pre-norm 的 Transformer 块（Llama 与 Whisper 两种命名，层缩放与偏置自动识别），正弦位置编码；
-  - 解码器：把 Llama／Qwen 结构的 HF 解码器逐层转成 nncoss-llm 模型（INT8 或 f32），偏置与 QK-norm 自动识别，嵌入与输出层可以换成别的表；
-  - 分词器：读 `tokenizer.json`，或由 `vocab.json` 与 `merges.txt` 组装字节级 BPE；
-  - 分块的 f32 矩阵乘（nncoss-train 的训练也用它），每个结果的运算顺序与分块、线程数和指令集无关；
-  - 与平台无关的数学函数（exp、erf、tanh、sin 等，只用加减乘除与开方），各种层在原生、WASM 与 GPU 上逐位相同；
-  - 设备：激活 `Array` 在主机或显存中，各层的 `run` 在激活所在的设备上计算，权重 `Param` 第一次在 GPU 上用到时上传；解码器 `Decoder` 在 GPU 上用 nncoss-gpu 的 `GpuSession`，否则用 nncoss-llm 的 CPU 推理。模型的前向只写一次，加载时选择 CPU 或 GPU（见 [GPU](docs/gpu.md#各种层与所有模型)）；
-  - 统一的任务接口 `Task`：每种模型实现一次，就能经 [nncoss-runtime](#统一运行接口nncoss-runtime) 在命令行、原生 C ABI 与 WASM 上运行。
-- `crates/nncoss-audio`：WAV 读写（8／16／24／32 位整数与浮点，多声道混成单声道），其他格式交给系统的 ffmpeg 或 afconvert 转换，Kaiser 窗 sinc 重采样，梅尔频谱（Slaney／HTK，含 Whisper 的对数梅尔特征），系统播放器。
+  - 模型的来源 `Source`：Hugging Face 模型目录、`.nncoss` 模型包与 `.gguf` 文件，配置、分词器与权重都经它读，多种来源共用同一份加载代码；
+  - nncoss 模型包（`.nncoss`）：一个文件装下模型加载时读过的配置、分词器、张量、量化矩阵、4 KiB 对齐连续专家页或预编码解码器，格式见 [docs/format.md](docs/format.md)；
+  - 权重：safetensors（f32、f16、bf16）、Hugging Face 分片（`*.index.json`）与模型包中的张量，按名字前缀取子模块；
+  - 层：量化感知线性层（`WeightParam`/`Linear`）、1D／2D／转置／分组与深度可分离卷积、二维池化／上采样／`roi_align2d`、LayerNorm／RMSNorm／分组与门控范数、激活（GELU、tanh 近似 GELU、SiLU、ReLU）、Snake／SnakeBeta、嵌入与 EMA 码本、多头注意力、QSA 稀疏注意力、Gated DeltaNet、HyperConnection、SparseMoe、N-gram PLE、MLP、Pre-norm Transformer 块与正弦位置编码；
+  - 分词器与聊天模板：读 `tokenizer.json`、`vocab.json`+`merges.txt` 或 GGUF 元数据，自动识别 ChatML／Llama 3／Mistral／Raw 聊天模板；
+  - 设备与任务接口：激活 `Array` 在主机或显存中，各层的 `run` 在激活所在的设备上计算（支持 `Cpu`、`Gpu` 与 `Hybrid`），统一因果语言模型解码器 `Decoder`/`DecoderSession` 位于 `crates/nncoss-llm`（稠密模型在 GPU 支持范围内走 `GpuSession`，混合／MoE 模型走 `ModularModel`）；每种模型实现 `Task` 即可经 [nncoss-runtime](#统一运行接口nncoss-runtime) 在命令行、原生 C ABI 与 WASM 上运行。
+- `crates/nncoss-audio`：WAV 读写（8／16／24／32 位整数与浮点，多声道混成单声道），其他格式交给系统的 ffmpeg 或 afconvert 转换，Kaiser 窗 sinc 重采样，梅尔频谱（Slaney／HTK，含 Whisper 对数梅尔特征），系统播放器。
 
-把 nncoss-tts 改成用这些部件组成后，声码器波形、f32 与 INT8 的码、合成的 WAV 与分词结果都与改动前逐位相同。nncoss-asr 的音频编码器同样只由这些部件组成。
+`nncoss-tts`、`nncoss-asr`、`nncoss-vision` 与 `nncoss-llm` 的模块化路径均由这些通用部件直接拼装，确保原生 CPU、Vulkan GPU 与 WASM 运算顺序一致。
 
 ### 文本转语音（nncoss-tts）
 
@@ -823,7 +812,7 @@ GPU 训练与更快的反向仍是后续工作。
   - `nncoss pack <目录>` 把它转成 nncoss 模型包（[格式](docs/format.md)）：一个 1.79 GB 的文件，talker 与预测器已经转成 INT8，加载从约 6 s 缩短到约 2.7 s，输出与从目录加载逐字节相同。`model/` 下有模型包时优先使用。
 - **计算**：
   - talker（28 层 Qwen3）与多码本预测器（5 层）在加载时逐层转成 nncoss-llm 模型，经 `nncoss-nn` 解码器会话在 CPU 或 GPU（`--device gpu`／`--gpu`）上推理。默认 INT8（Q8_0 分块），`--precision f32` 只用于对拍。
-  - 文本投影与声码器保持 f32。声码器包括 RVQ 还原、滑动窗口 Transformer、ConvNeXt 与 SnakeBeta 卷积上采样，全部由 [nncoss-nn](#通用部件nncoss-nn-与-nncoss-audio) 的通用层组成。
+  - 文本投影与声码器保持 f32。声码器包括 RVQ 还原、滑动窗口 Transformer、ConvNeXt 与 SnakeBeta 卷积上采样，全部由 [nncoss-nn](#通用部件nncoss-corenncoss-nn-与-nncoss-audio) 的通用层组成。
   - 采样与官方实现相同：重复惩罚、温度、top-k、top-p，参数取自模型的 `generation_config.json`。声码器按官方方式解码，每块 300 帧，带 25 帧上下文。
 - **长文本**：按句切开逐句合成，每合成完一句就可以先播放；`--markdown` 时先略去代码块、链接地址、表格线与强调符号。
 - **对话中朗读**：
@@ -878,14 +867,14 @@ tmp/tts-env/bin/python -I tools/check_tts.py
 - **输入**：WAV 直接读取；MP3、M4A、FLAC、OGG 等格式交给系统的 ffmpeg 转换，macOS 上也可以用自带的 afconvert。读入后混成单声道，重采样到 16 kHz。
 - **计算**：
   - 特征：Whisper 的 128 维对数梅尔特征。
-  - 音频编码器（f32）：每 100 帧一块，经三层步长 2 的二维卷积下采样，再接 18 层 Transformer，注意力限制在约 8 秒的窗口内。全部由 [nncoss-nn](#通用部件nncoss-nn-与-nncoss-audio) 的通用层组成。
+  - 音频编码器（f32）：每 100 帧一块，经三层步长 2 的二维卷积下采样，再接 18 层 Transformer，注意力限制在约 8 秒的窗口内。全部由 [nncoss-nn](#通用部件nncoss-corenncoss-nn-与-nncoss-audio) 的通用层组成。
   - 文本解码器：28 层 Qwen3，加载时逐层转成 nncoss-llm 模型，默认 INT8（支持 `--device gpu`／`--gpu`），`--precision f32` 只用于对拍。提示中的音频占位符换成编码器的输出，贪心解码。
 - **长音频**：超过 5 分钟时在安静处切块，逐块识别后拼接。`--chunk-seconds` 改变块长。
 - **上下文**：`--context` 给出专有名词、人名等，帮助识别。例如在测试录音中，“吻灵枢”默认识别成“稳灵书”，加上 `--context 吻灵枢` 后识别正确。
 - **对话中的语音输入**：
   - 命令行与终端界面：`/listen <音频文件>`，可以把文件拖进终端；命令行 Tab 补全文件名。识别出的话作为这一轮的消息发出。终端界面在后台识别，Esc 停止。
   - 非交互：`nncoss chat --listen 问题.wav`，可以与 `--prompt` 交替给出。
-  - 网页：见[本地 Web 对话界面](#本地-web-对话界面)的“语音输入”，页面仍然没有 JavaScript。
+  - 网页：见[本地 Web 统一工作台](#本地-web-统一工作台nncoss-studio)的语音输入与 `/audio` 语音工作台，页面不含 JavaScript。
 
 ```bash
 cargo build --release -p nncoss-cli
@@ -927,20 +916,25 @@ tmp/tts-env/bin/python -I tools/check_asr.py --audio 录音.wav --language Chine
 - 时间戳（官方的 ForcedAligner 模型）；
 - 流式识别。
 
+### 实时视觉质检（nncoss-vision）
+
+`crates/nncoss-vision` 基于 `nncoss-nn` 通用二维视觉原语实现无锚框 FPN + RoIAlign 多任务质检引擎（好／坏主头、好果细类、坏果多标签缺陷与外观 Re-ID 嵌入），以及常速滤波追踪、跨图 Re-ID 持久身份档案、类型级不可逆坏果锁存状态机与椭圆三轴空间体积／理论重量估算。推理、纯 Rust 多任务自动微分训练（`nncoss vision train`，自动折叠 Conv+BN 并直写 `.nncoss`）、实时输入流（图片／目录／局域网 HTTP MJPEG／摄像头／视频）与端到端闭环验收（`nncoss vision verify --gpu`）均为 **100% 纯 Rust**，并直接内置于统一工作台 `nncoss web` 的 `/vision` 页面，详见[模型说明](docs/models.md#实时视觉质检模型板栗多任务原型)。
+
 ### 统一运行接口（nncoss-runtime）
 
-每种模型（对话 llm、语音识别 asr、语音合成 tts）实现同一个接口：请求是 JSON 加上可选的输入字节，结果是 JSON 加上可选的输出字节，并支持流式回调。`nncoss-runtime` 只有一张“种类 → 加载函数”的注册表，同一份代码有三种入口：命令 `nncoss run`（支持 `--stream` 与 `messages`）、原生动态库与静态库的 C ABI（含 `nncoss_runtime_run_stream`）、WASM 模块 `nncoss_runtime.wasm`（唯一的导入是宿主提供的按位置读取函数，模型包不必整个放进模块内存）。新的模型 crate 实现这个接口、在注册表里加一行，就在三种入口与 CPU、GPU 上都可用。
+每种模型（对话 `llm`、视觉质检 `vision`、语音识别 `asr`、语音合成 `tts`）实现同一个接口 `Task`：请求是 JSON 加上可选的输入字节，结果是 JSON 加上可选的输出字节，并支持流式回调。`nncoss-runtime` 只有一张“种类 → 加载函数”的注册表，同一份代码有三种入口：命令 `nncoss run`（支持 `--stream`、`messages` 与 `--device cpu|gpu|hybrid`）、原生动态库与静态库的 C ABI（含 `nncoss_runtime_run_stream`）、WASM 模块 `nncoss_runtime.wasm`（唯一的导入是宿主提供的按位置读取函数，模型包不必整个放进模块内存）。新的模型 crate 实现这个接口、在注册表里加一行，就在三种入口与 CPU、GPU 上都可用。
 
 ```bash
 cargo build --release -p nncoss-cli
 target/release/nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --input 录音.wav
 target/release/nncoss run --model model/Qwen3-TTS-12Hz-0.6B-CustomVoice-int8.nncoss --out 你好.wav '{"text": "你好"}'
 target/release/nncoss run --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss --device gpu '{"prompt": "The capital of France is"}'
+target/release/nncoss run --model model/chestnut-vision/chestnut-vision-v1.nncoss --input 样本.png --out 标注.png '{"annotate": true}'
 cargo build --release -p nncoss-runtime --target wasm32-unknown-unknown   # WASM 模块
 python3 tools/check_wasm.py models --gpu                                  # WASM、原生 CPU 与 GPU 对拍
 ```
 
-`--device gpu` 经 Vulkan 计算（macOS 上需要 MoltenVK 的环境变量，见 [GPU](docs/gpu.md#用法)），WASM 模块只有 CPU。对话、语音识别与语音合成的 WASM、原生 CPU 与 GPU 结果相同：生成的 token、识别的文字、语音合成的码与波形都逐位相同（[对拍结果](docs/benchmarks.md#统一接口的-wasm-与原生对拍)）。请求的字段、C ABI 与对拍方法见 [docs/runtime.md](docs/runtime.md)。
+`--device gpu` 与 `--device hybrid` 经 Vulkan 计算（macOS 上需要 MoltenVK 的环境变量，见 [GPU](docs/gpu.md#用法)），WASM 模块只有 CPU。对话、视觉质检、语音识别与语音合成的 WASM、原生 CPU 与 GPU 结果逐位一致（[对拍结果](docs/benchmarks.md#统一接口的-wasm-与原生对拍)）。请求的字段、C ABI 与对拍方法见 [docs/runtime.md](docs/runtime.md)。
 
 ### 基准
 
@@ -1081,7 +1075,7 @@ target/release/nncoss-know probe --model <模型.nncoss> --input <batch 结果.j
 `crates/nncoss-edit` 提供命令行 `nncoss-edit`，按 JSON 改动计划直接改写对话模型包中的解码器（支持 f32、Q4、INT8 块长 32／64 与 bf16 嵌入），分词器等其余内容原样保留并在写出包时记录 `edits.json` 或 `merge.json`，不做任何训练：
 
 - **缩放**：`{"op": "scale", "target": ..., "layer": ..., "index": [...], "factor": ...}`。支持 `mlp`（`up_proj` 行）、`gate`（`gate_proj` 行）、`kv_head`（`v_proj` 行）、`q_head`（`o_proj` 按块对齐的列）、`q_norm`、`k_norm`、`attn_norm`、`ffn_norm`、`final_norm`、`q_bias`、`k_bias`、`v_bias`、`token` 与 `lm_head`。写回前原子校验重复索引与浮点溢出；Q4 行 scale 不接受负数因子，INT8 负因子通过取反量化码保持还原系数非负。
-- **删层与子层置零**：`{"op": "drop_layers", "layers": [...]}` 删除整层并重编号；`{"op": "drop_sublayer", "layer": ..., "part": "attn"|"mlp"}` 置零指定子层（推理时跳过）。
+- **删层与子层置零**：`{"op": "drop_layers", "layers": [...]}` 删除整层并重编号；`{"op": "drop_sublayer", "layers": [...], "part": "attention"|"mlp"}` 置零指定子层（推理时跳过）。
 - **比较与融合**：`diff` 逐张量比较两个模型的差异；`merge` 按权重 `alpha` 线性融合两个同结构模型并支持 `--precision f32|int8`；`apply` 支持 `--dry-run` 预检。改动后默认用 `nncoss-llm` 的加载器检查模型能否加载，再原子地写出新文件。
 
 ```bash
@@ -1161,7 +1155,7 @@ migrate::verify(&model, "resnet50.reference.safetensors")?.assert_close(1e-4)?;
 数值校验 · 最大绝对误差 2.4e-5 · 余弦相似度 1.000000 · 通过（容差 1e-4）
 ```
 
-也可以用命令行一步完成；参考输入输出可用 `tools/export_reference.py` 在 PyTorch 侧导出：
+规划中的迁移命令示意（尚未实现）：
 
 ```bash
 # 迁移前先看一眼：键名、形状、参数量（ONNX 还会列出算子支持情况）
@@ -1217,15 +1211,15 @@ nncoss/
 │   ├── nncoss-tts/         # 文本转语音：Qwen3-TTS 的 talker、多码本预测器与声码器（CPU／GPU／WASM）
 │   ├── nncoss-asr/         # 语音识别：Qwen3-ASR 的音频编码器与文本解码器（CPU／GPU／WASM）
 │   ├── nncoss-vision/      # 实时视觉质检：多任务检测／分类／Re-ID、不可逆坏果锁存、体积重量估算、纯 Rust 训练与流式监控（CPU／GPU／WASM）
-│   ├── nncoss-chat/        # 命令行、终端界面、对话引擎、模型工作台与工具（CPU／GPU，流式输出）
-│   ├── nncoss-web/         # 本地浏览器对话界面（零 JS），原生后端与纯 Rust HTTP 集成测试
-│   ├── nncoss-knowledge/   # 外部知识库、BM25F/RRF 检索与笔记（CPU／GPU），命令行 nncoss-know
+│   ├── nncoss-chat/        # 命令行、终端界面、对话引擎、模型工作台与工具（CPU／GPU／协同，流式输出）
+│   ├── nncoss-web/         # 统一多模态浏览器工作台 nncoss Studio（零 JS：对话／视觉／语音／模型中心）与纯 Rust HTTP 集成测试
+│   ├── nncoss-knowledge/   # 外部知识库、BM25F/RRF 检索与笔记（CPU／GPU／协同），命令行 nncoss-know
 │   ├── nncoss-edit/        # 改写模型包中解码器的权重、删层与 diff／merge，命令行 nncoss-edit
-│   ├── nncoss-gpu-kernels/ # GPU 内核（no_std Rust）：decode、prefill，经 LLVM 编译为 SPIR-V
+│   ├── nncoss-gpu-kernels/ # GPU 内核（no_std Rust）：decode、prefill 与通用层，经 LLVM 编译为 SPIR-V
 │   ├── nncoss-gpuc/        # 把内核的 LLVM IR 改写为 SPIR-V 后端的形式，并由 `nncoss-gpuc build [--check]` 驱动完整构建与哈希校验
 │   └── nncoss-gpu/         # Vulkan 运行时与 GpuModel/GpuSession，嵌入生成的 SPIR-V
 ├── modelbook/              # 外部资料：测验题、课本清单、OI Wiki；课本 PDF 与知识库只保存在本机
-├── docs/                   # 文档：外部资料、模型、模型包格式、实验记录、GPU、CI/CD 验收、命名
+├── docs/                   # 文档：决策记录、速度基准、外部资料、模型、模型包格式、统一运行时、实验记录、GPU、CI/CD 验收、命名
 ├── tools/                  # 薄辅助脚本（Python）：wasmtime 宿主、文档校验、外部 PyTorch 参考对拍与公开资料下载／考评
 ├── model/                  # 本地模型文件，不入库，来源见 docs/models.md
 └── tmp/                    # 临时数据：实验输出、日志与中间文件，不入库
@@ -1240,14 +1234,11 @@ nncoss/
 │   ├── nncoss-engine/    # 引擎：张量、自动微分、内存管理、设备调度
 │   ├── nncoss-kernels/   # 内置算子与参考实现：AI 使用 Rust，编译为 WASM
 │   ├── nncoss-compiler/  # 编译器：WASM → LLVM IR → CPU 机器码 / GPU 内核
-│   ├── nncoss-nn/        # 层、激活、嵌入、损失、初始化
-│   ├── nncoss-train/     # 训练：优化器、学习率调度、Trainer、回调、断点
 │   ├── nncoss-infer/     # 推理：图捕获与优化、整模型编译、量化、推理会话
 │   ├── nncoss-models/    # 示例模型：MLP、LeNet、ResNet、Transformer、GPT、BERT
 │   ├── nncoss-migrate/   # 模型迁移：多来源导入、映射与转换、数值校验
 │   ├── nncoss-abi/       # Rust 实现的版本化接口：WASM 接口与原生 C ABI
-│   ├── nncoss-extensions/ # 扩展协议、注册与能力校验
-│   └── nncoss-cli/       # 命令行：build / compile / inspect / migrate
+│   └── nncoss-extensions/ # 扩展协议、注册与能力校验
 ├── bindings/             # 各语言绑定；非 Rust 程序代码由人类维护
 │   ├── js/               # JavaScript / TypeScript SDK
 │   └── python/           # Python 绑定；其他语言按需加入
@@ -1306,7 +1297,7 @@ nncoss/
 - **接口与平台**：贡献需遵守版本化调用或扩展协议。可移植核心与 WASM 扩展需通过所声明的 WASM / 原生路径测试；平台专用扩展需明确支持范围并在对应平台验证。
 - **验证与示例**：新内核需附带标量参考实现和数值对拍；新语言绑定需验证资源释放与错误传递；新功能需附带可复现示例。
 
-AI 协作的仓库规则见 [AGENTS.md](AGENTS.md)。当前文档阶段的检查范围、本地运行方式及 GitHub 门禁配置见 [CI/CD 验收](docs/ci.md)。
+AI 协作的仓库规则见 [AGENTS.md](AGENTS.md)。当前 CI/CD 验收检查范围（文档、原生／WASM LLM 与统一运行时对拍、GPU lavapipe 与多平台发布）、本地运行方式及 GitHub 门禁配置见 [CI/CD 验收](docs/ci.md)。
 
 ## 致谢
 

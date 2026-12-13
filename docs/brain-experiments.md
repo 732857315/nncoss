@@ -461,4 +461,4 @@ decode 受内存带宽限制，每生成一个 token 要读一遍全部权重：
 
 本文已经记录了全部结论和关键数据。需要查看原始脚本和数据时，可以检出提交 `aa625fd` 中的 `experiments/brain/` 目录。
 
-实验用到的模型不随仓库分发，来源和生成方法见[模型说明](models.md)；外部资料的获取方法见[外部资料](modelbook.md)。第五、六章的测评与测量都由 `tools/` 下的脚本完成，命令见下文，输出写到不入库的 `tmp/`。
+实验用到的模型不随仓库分发，来源和生成方法见[模型说明](models.md)；外部资料的获取方法见[外部资料](modelbook.md)。第五、六章提到的离线分析脚本（如 `tool_decision.py`、`retrieval_gate.py`、`input_sparsity.py` 等）已于纯 Rust 化清理中移出主树，历史版本归档于提交 `e4b3627`，现行考评与知识库检索分别由 `tools/quick_eval.py`、`tools/eval_gaokao.py` 与纯 Rust `nncoss-know` 承担，输出均写到不入库的 `tmp/`。

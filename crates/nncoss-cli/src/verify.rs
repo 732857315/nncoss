@@ -25,10 +25,10 @@ const USAGE: &str = "\
 
 子命令:
   q4        在 7 段内置真实文本上对比 Q4 与 f32 参考模型的 top-1 一致率、KL 散度与困惑度
-            选项：--model <Q4.nncoss> --reference <f32.nncoss>
+            选项：--model（或 --q4）<Q4.nncoss> --reference（或 --f32）<f32.nncoss>
                   [--min-top1 0.83] [--max-mean-kl 0.14] [--max-ppl-ratio 1.06]
   chunked   校验流式分块加载与整块加载的 logits 逐位一致
-            选项：<模型.nncoss> [--chunk-bytes 1048576]
+            选项：[--model] <模型.nncoss> [--chunk-bytes 1048576]
   inspect   打印模型包种类、格式、文件／解码器长度、整包与解码器 SHA-256
             选项：<模型.nncoss>
   -h, --help  显示帮助";
@@ -134,6 +134,19 @@ fn run_q4(arguments: Vec<String>) -> Result<(), String> {
                 log_softmax_f64(s_ref.last_logits().map_err(|e| e.to_string())?);
             let (act_lp, act_top1) =
                 log_softmax_f64(s_q4.last_logits().map_err(|e| e.to_string())?);
+            if exp_lp.len() != act_lp.len() {
+                return Err(format!(
+                    "参考模型词表大小 {} 与待测模型 {} 不一致",
+                    exp_lp.len(),
+                    act_lp.len()
+                ));
+            }
+            if target >= exp_lp.len() {
+                return Err(format!(
+                    "目标 token {target} 超出模型词表大小 {}",
+                    exp_lp.len()
+                ));
+            }
             if exp_top1 == act_top1 {
                 sample_agree += 1;
             }
@@ -199,7 +212,11 @@ fn run_chunked(arguments: Vec<String>) -> Result<(), String> {
             }
             "--chunk-bytes" => {
                 let raw = iter.next().ok_or("--chunk-bytes 缺少值")?;
-                chunk_bytes = raw.parse().map_err(|_| "--chunk-bytes 需要正整数")?;
+                chunk_bytes = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or("--chunk-bytes 需要正整数")?;
             }
             other if other.starts_with('-') => return Err(format!("未知参数：{other}")),
             other => path = Some(PathBuf::from(other)),

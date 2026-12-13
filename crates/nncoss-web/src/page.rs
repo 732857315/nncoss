@@ -121,9 +121,12 @@ pub fn head_with_status(
         _ => String::new(),
     };
 
+    let current_path = std::path::Path::new(current);
     let current_name = models
         .iter()
-        .find(|m| m.path == current)
+        .find(|m| {
+            nncoss_chat::workbench::same_model_path(std::path::Path::new(&m.path), current_path)
+        })
         .map(|m| m.name.as_str())
         .unwrap_or(description);
 
@@ -132,7 +135,10 @@ pub fn head_with_status(
         let items: String = models
             .iter()
             .map(|model| {
-                let is_cur = model.path == current;
+                let is_cur = nncoss_chat::workbench::same_model_path(
+                    std::path::Path::new(&model.path),
+                    current_path,
+                );
                 let cls = if is_cur {
                     "menu-item is-active"
                 } else {
@@ -196,10 +202,10 @@ pub fn head_with_status(
              <form class=\"field-grid\" method=\"post\" action=\"/chat/settings\">\
                <div class=\"field-row\">\
                  <label class=\"field-label\">温度（0 贪心 – 2 创意）\
-                   <input type=\"number\" name=\"temperature\" step=\"0.05\" min=\"0\" max=\"2\" value=\"{:.2}\">\
+                   <input type=\"number\" name=\"temperature\" step=\"0.01\" min=\"0\" max=\"2\" value=\"{:.2}\">\
                  </label>\
                  <label class=\"field-label\">最大输出 Token（0 不限）\
-                   <input type=\"number\" name=\"max_tokens\" step=\"64\" min=\"0\" max=\"8192\" value=\"{}\">\
+                   <input type=\"number\" name=\"max_tokens\" step=\"1\" min=\"0\" max=\"8192\" value=\"{}\">\
                  </label>\
                </div>\
                <label class=\"field-label\">系统提示词（留空使用默认）\
@@ -324,21 +330,76 @@ pub const CONVERSATION_START_EMPTY: &str = "<main class=\"scroller scroller-empt
 
 pub const PAGE_END: &str = "</div></main>\n</div></div>\n</body>\n</html>\n";
 
-pub const EMPTY: &str = concat!(
-    "<section class=\"empty-hero\">\n",
-    "  <div class=\"empty-emblem\" aria-hidden=\"true\">",
-    "<svg width=\"22\" height=\"22\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M5 19V5h3.2L15.8 14.4V5H19v14h-3.2L8.2 9.6V19H5z\" fill=\"currentColor\"/></svg>",
-    "</div>\n",
-    "  <h2>吻灵枢 · 本地多模态工作台</h2>\n",
-    "  <p class=\"empty\">还没有消息。直接输入问题开始本地对话，或尝试下面几个示例；也可在左侧切换视觉质检与模型中心。</p>\n",
-    "  <div class=\"starter-grid\">\n",
-    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"用 Rust 写一个泛型函数，计算切片的平均值与最大值，并附带简短说明。\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">Rust 代码示例</span><span class=\"starter-sub\">测试代码排版与本地生成速度</span></button></form>\n",
-    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"用简洁的三点对比说明 CPU、GPU 和 WebAssembly 各自最适合的场景。\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">架构概念对比</span><span class=\"starter-sub\">CPU / GPU / WASM 分工速览</span></button></form>\n",
-    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"甲乙两人相距 18 公里同时相向而行，甲每小时走 4 公里，乙每小时走 5 公里，几小时后相遇？请给出简明步骤。\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">逻辑与数学推理</span><span class=\"starter-sub\">检验基础推理与思考过程展示</span></button></form>\n",
-    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"把下面这句话润色成自然、简洁的技术文档英文：“这个本地模型推理很快，而且不需要联网。”\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">技术英文润色</span><span class=\"starter-sub\">简洁双语翻译与改写</span></button></form>\n",
-    "  </div>\n",
-    "</section>\n",
-);
+/// 空对话欢迎区（带当前会话序号与开关快照，点击示例卡片防刷新重发且不丢失用户开关）。
+pub fn empty(serial: u64, thinking: bool, search: bool, tools: bool, has_model: bool) -> String {
+    if !has_model {
+        return "<section class=\"empty-hero\">\n\
+                  <div class=\"empty-emblem\" aria-hidden=\"true\">\
+                    <svg width=\"22\" height=\"22\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M5 19V5h3.2L15.8 14.4V5H19v14h-3.2L8.2 9.6V19H5z\" fill=\"currentColor\"/></svg>\
+                  </div>\n\
+                  <h2>吻灵枢 · 本地多模态工作台（待机模式）</h2>\n\
+                  <p class=\"empty\">还没有消息。当前 <code>model/</code> 下未检测到本地对话模型，但左侧的视觉质检、语音工作台与模型中心均可立即使用；将任意 <code>.nncoss</code> 或 <code>.gguf</code> 模型放入 <code>model/</code> 后，到模型中心即可一键加载，无需重启服务。</p>\n\
+                  <div class=\"hero-actions\">\
+                    <a class=\"action-link btn-primary\" href=\"/models\">前往模型中心</a>\
+                    <a class=\"action-link\" href=\"/vision\">打开视觉质检</a>\
+                  </div>\n\
+                </section>\n"
+            .to_string();
+    }
+    let mut flags = format!("<input type=\"hidden\" name=\"serial\" value=\"{serial}\">");
+    if thinking {
+        flags.push_str("<input type=\"hidden\" name=\"think\" value=\"on\">");
+    }
+    if search {
+        flags.push_str("<input type=\"hidden\" name=\"search\" value=\"on\">");
+    }
+    if tools {
+        flags.push_str("<input type=\"hidden\" name=\"tools\" value=\"on\">");
+    }
+    let cards = [
+        (
+            "用 Rust 写一个泛型函数，计算切片的平均值与最大值，并附带简短说明。",
+            "Rust 代码示例",
+            "测试代码排版与本地生成速度",
+        ),
+        (
+            "用简洁的三点对比说明 CPU、GPU 和 WebAssembly 各自最适合的场景。",
+            "架构概念对比",
+            "CPU / GPU / WASM 分工速览",
+        ),
+        (
+            "甲乙两人相距 18 公里同时相向而行，甲每小时走 4 公里，乙每小时走 5 公里，几小时后相遇？请给出简明步骤。",
+            "逻辑与数学推理",
+            "检验基础推理与思考过程展示",
+        ),
+        (
+            "把下面这句话润色成自然、简洁的技术文档英文：“这个本地模型推理很快，而且不需要联网。”",
+            "技术英文润色",
+            "简洁双语翻译与改写",
+        ),
+    ];
+    let starter_html: String = cards
+        .iter()
+        .map(|(prompt, title, sub)| {
+            format!(
+                "    <form method=\"post\" action=\"/chat\">{flags}<input type=\"hidden\" name=\"prompt\" value=\"{}\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">{title}</span><span class=\"starter-sub\">{sub}</span></button></form>\n",
+                escape_html(prompt)
+            )
+        })
+        .collect();
+    format!(
+        "<section class=\"empty-hero\">\n\
+           <div class=\"empty-emblem\" aria-hidden=\"true\">\
+             <svg width=\"22\" height=\"22\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M5 19V5h3.2L15.8 14.4V5H19v14h-3.2L8.2 9.6V19H5z\" fill=\"currentColor\"/></svg>\
+           </div>\n\
+           <h2>吻灵枢 · 本地多模态工作台</h2>\n\
+           <p class=\"empty\">还没有消息。直接输入问题开始本地对话，或尝试下面几个示例；也可在左侧切换视觉质检与模型中心。</p>\n\
+           <div class=\"starter-grid\">\n\
+         {starter_html}\
+           </div>\n\
+         </section>\n"
+    )
+}
 
 pub fn notice(text: &str) -> String {
     format!("<p class=\"notice\">{}</p>\n", escape_html(text))

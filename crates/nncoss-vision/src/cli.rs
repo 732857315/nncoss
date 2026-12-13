@@ -10,8 +10,8 @@
 //!    不回退、跨图 Re-ID、空间体积／理论重量与可选 Vulkan GPU 0-ULP 逐位对拍）。
 
 use std::fs;
-use std::io::{self, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,6 +47,8 @@ const USAGE: &str = "\
 质检选项:
   --model <路径>                视觉模型包（.nncoss）或目录（默认查找 model/ 下 vision 包）
   --device <cpu|gpu>            运行设备（默认 cpu）；--gpu 为快捷方式
+  --approximate                 GPU 允许近似浮点舍入（硬件不支持逐位精确时使用）
+  --gpu-preference <d|i>        GPU 偏好：discrete（独立显卡，默认）或 integrated（集成显卡）
   --score <阈值>                覆盖检测置信度阈值（如 0.45）
   --size <W>x<H>                --camera / --video 抓取分辨率（默认 640x480）
   --fps <帧率>                  --dir / --camera 的目标帧率（默认 20）
@@ -56,7 +58,8 @@ const USAGE: &str = "\
   --archive <文件>              读取并更新持久板栗档案 JSON（跨图片／跨会话记住 ID 与坏果锁存）
   --reid-each-image             每张图片之间归档活跃轨迹，强制测试跨图 Re-ID（是不是之前的板栗）
   --save-vis <目录>             保存带标注框、拟合椭圆、ID 与好坏锁存状态的 PNG
-  --serve <host:port>           启动纯 Rust 零 JS 实时 MJPEG 监控（/stream.mjpg 与 /status.json）
+  --serve <host:port>           启动独立实时监控页（/ 暗色监控页、/stream.mjpg 与 /status.json；
+                                日常多模态使用推荐直接启动统一工作台 `nncoss web`，访问 /vision）
   --json                        以 JSON / JSONL 输出每帧完整结构化结果
   -h, --help                    显示帮助";
 
@@ -194,32 +197,40 @@ fn parse_inspect(arguments: Vec<String>) -> Result<Option<InspectArgs>, String> 
             }
             "--approximate" => device.precision = GpuPrecision::Approximate,
             "--score" => {
-                score = Some(
-                    next_val("--score")?
-                        .parse()
-                        .map_err(|_| "--score 必须是浮点数")?,
-                );
+                let v: f32 = next_val("--score")?
+                    .parse()
+                    .map_err(|_| "--score 必须是浮点数")?;
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err("--score 必须在 0.0 到 1.0 之间".into());
+                }
+                score = Some(v);
             }
             "--mm-per-px" => {
-                mm_per_px = Some(
-                    next_val("--mm-per-px")?
-                        .parse()
-                        .map_err(|_| "--mm-per-px 必须是正浮点数")?,
-                );
+                let v: f32 = next_val("--mm-per-px")?
+                    .parse()
+                    .map_err(|_| "--mm-per-px 必须是正浮点数")?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err("--mm-per-px 必须是大于 0 的有限浮点数".into());
+                }
+                mm_per_px = Some(v);
             }
             "--ref-mm" => {
-                ref_mm = Some(
-                    next_val("--ref-mm")?
-                        .parse()
-                        .map_err(|_| "--ref-mm 必须是正浮点数")?,
-                );
+                let v: f32 = next_val("--ref-mm")?
+                    .parse()
+                    .map_err(|_| "--ref-mm 必须是正浮点数")?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err("--ref-mm 必须是大于 0 的有限浮点数".into());
+                }
+                ref_mm = Some(v);
             }
             "--ref-px" => {
-                ref_px = Some(
-                    next_val("--ref-px")?
-                        .parse()
-                        .map_err(|_| "--ref-px 必须是正浮点数")?,
-                );
+                let v: f32 = next_val("--ref-px")?
+                    .parse()
+                    .map_err(|_| "--ref-px 必须是正浮点数")?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err("--ref-px 必须是大于 0 的有限浮点数".into());
+                }
+                ref_px = Some(v);
             }
             "--archive" => archive = Some(PathBuf::from(next_val("--archive")?)),
             "--reid-each-image" => reid_each_image = true,
@@ -234,20 +245,22 @@ fn parse_inspect(arguments: Vec<String>) -> Result<Option<InspectArgs>, String> 
     }
 
     let calibration = if let Some(s) = mm_per_px {
-        if s <= 0.0 {
-            return Err("--mm-per-px 必须大于 0".into());
-        }
         ScaleCalibration::MmPerPixel { mm_per_px: s }
-    } else if let (Some(rm), Some(rp)) = (ref_mm, ref_px) {
-        if rm <= 0.0 || rp <= 0.0 {
-            return Err("--ref-mm 与 --ref-px 必须大于 0".into());
-        }
-        ScaleCalibration::ReferenceObject {
-            ref_mm: rm,
-            ref_px: rp,
+    } else if ref_mm.is_some() || ref_px.is_some() {
+        match (ref_mm, ref_px) {
+            (Some(rm), Some(rp)) => ScaleCalibration::ReferenceObject {
+                ref_mm: rm,
+                ref_px: rp,
+            },
+            _ => return Err("--ref-mm 与 --ref-px 必须同时给出".into()),
         }
     } else {
         ScaleCalibration::PixelsOnly
+    };
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        return Err("--fps 必须是大于 0 的有限浮点数".into());
     };
 
     let input = if !images.is_empty() {
@@ -474,7 +487,7 @@ fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
     let restored: InspectionArchive =
         serde_json::from_str(&archive_json).map_err(|e| format!("反序列化档案失败：{e}"))?;
     let mut tracker2 = InspectionTracker::new(cfg.latch, cfg.physical, cal);
-    tracker2.import_archive(restored);
+    tracker2.import_archive(restored)?;
     let det_re = cpu_model.detect(&recheck_img, None)?;
     let fr_re = tracker2.step(&det_re.observations, det_re.inference_ms);
     if let Some(dir) = &save_vis {
@@ -542,12 +555,12 @@ fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
 // 纯 Rust 实时 HTTP MJPEG 客户端与服务端（零第三方 HTTP 依赖，零 JS）
 // ---------------------------------------------------------------------------
 
-/// 极简纯 Rust HTTP MJPEG 流客户端（直接解析 `multipart/x-mixed-replace` 中的 SOI `FFD8`..EOI `FFD9` 帧）。
-pub fn read_mjpeg_http_stream(
-    url: &str,
-    stop: &AtomicBool,
-    mut on_frame: impl FnMut(RgbImage) -> Result<(), String>,
-) -> Result<(), String> {
+/// 校验并解析 `http://` MJPEG 地址，防 CRLF 请求走私并正确支持 IPv6 字面量。
+/// 返回 `(host_header, connect_addr, path)`。
+pub fn parse_http_mjpeg_url(url: &str) -> Result<(String, String, String), String> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("MJPEG 地址不能包含空白或控制字符".into());
+    }
     let rest = url
         .strip_prefix("http://")
         .ok_or("目前 --mjpeg-url 仅支持 http:// 明文局域网流")?;
@@ -555,14 +568,45 @@ pub fn read_mjpeg_http_stream(
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let connect_addr = if host_port.contains(':') {
+    if host_port.is_empty() {
+        return Err("MJPEG 地址缺少主机名".into());
+    }
+    let connect_addr = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some(end) = after_bracket.find(']') else {
+            return Err("MJPEG 地址中的 IPv6 方括号未闭合".into());
+        };
+        let suffix = &after_bracket[end + 1..];
+        if suffix.is_empty() {
+            format!("{host_port}:80")
+        } else if suffix.starts_with(':') && suffix.len() > 1 {
+            host_port.to_string()
+        } else {
+            return Err("MJPEG 地址中的 IPv6 端口格式无效".into());
+        }
+    } else if host_port.contains(':') {
         host_port.to_string()
     } else {
         format!("{host_port}:80")
     };
-    let mut stream =
-        TcpStream::connect(&connect_addr).map_err(|e| format!("连接 {connect_addr} 失败：{e}"))?;
+    Ok((host_port.to_string(), connect_addr, path.to_string()))
+}
+
+/// 极简纯 Rust HTTP MJPEG 流客户端（直接解析 `multipart/x-mixed-replace` 中的 SOI `FFD8`..EOI `FFD9` 帧）。
+pub fn read_mjpeg_http_stream(
+    url: &str,
+    stop: &AtomicBool,
+    mut on_frame: impl FnMut(RgbImage) -> Result<(), String>,
+) -> Result<(), String> {
+    let (host_port, connect_addr, path) = parse_http_mjpeg_url(url)?;
+    let addr = connect_addr
+        .to_socket_addrs()
+        .map_err(|e| format!("解析 {connect_addr} 失败：{e}"))?
+        .next()
+        .ok_or_else(|| format!("无法解析地址 {connect_addr}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("连接 {connect_addr} 失败：{e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: nncoss-vision\r\nConnection: close\r\n\r\n"
     );
@@ -571,6 +615,41 @@ pub fn read_mjpeg_http_stream(
         .map_err(|e| format!("发送 MJPEG 请求失败：{e}"))?;
 
     let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let header_read = reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("读取 MJPEG 响应状态行失败：{e}"))?;
+    if header_read == 0 {
+        return Err("MJPEG 服务端在返回响应头前断开连接".into());
+    }
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status_code != 200 {
+        return Err(format!(
+            "MJPEG 服务端返回非 200 状态：{}",
+            status_line.trim()
+        ));
+    }
+    // 跳过响应头直到空行
+    let mut header_line = String::new();
+    let mut header_count = 0usize;
+    loop {
+        header_line.clear();
+        let n = reader
+            .read_line(&mut header_line)
+            .map_err(|e| format!("读取 MJPEG 响应头失败：{e}"))?;
+        if n == 0 || header_line == "\r\n" || header_line == "\n" {
+            break;
+        }
+        header_count += 1;
+        if header_count > 128 {
+            return Err("MJPEG 响应头过多".into());
+        }
+    }
+
     let mut chunk = [0u8; 8192];
     let mut buf: Vec<u8> = Vec::with_capacity(65536);
     while !stop.load(Ordering::Relaxed) {
@@ -626,6 +705,11 @@ pub fn read_ffmpeg_rgb_stream(
     stop: &AtomicBool,
     mut on_frame: impl FnMut(RgbImage) -> Result<(), String>,
 ) -> Result<(), String> {
+    let frame_bytes = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(3))
+        .filter(|&b| b > 0)
+        .ok_or_else(|| format!("ffmpeg 帧尺寸无效或溢出：{width}×{height}"))?;
     let mut child = Command::new("ffmpeg")
         .args(ffmpeg_args)
         .stdin(Stdio::null())
@@ -639,7 +723,7 @@ pub fn read_ffmpeg_rgb_stream(
         })?;
     let stdout = child.stdout.take().ok_or("无法接管 ffmpeg 输出流")?;
     let mut reader = BufReader::new(stdout);
-    let mut buf = vec![0u8; width * height * 3];
+    let mut buf = vec![0u8; frame_bytes];
     let mut res = Ok(());
     while !stop.load(Ordering::Relaxed) {
         match reader.read_exact(&mut buf) {
@@ -850,7 +934,13 @@ fn handle_http_client(mut stream: TcpStream, hub: &LiveBroadcaster) {
         let body = hub
             .state
             .lock()
-            .map(|s| s.status_json.clone())
+            .map(|s| {
+                if s.status_json.is_empty() {
+                    "{}".into()
+                } else {
+                    s.status_json.clone()
+                }
+            })
             .unwrap_or_else(|_| "{}".into());
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1026,7 +1116,7 @@ fn run_inspect(args: InspectArgs) -> Result<(), String> {
     if let Some(archive_path) = &args.archive
         && let Some(archive) = load_archive(archive_path)?
     {
-        tracker.import_archive(archive);
+        tracker.import_archive(archive)?;
     }
     if let Some(dir) = &args.save_vis {
         fs::create_dir_all(dir).map_err(|e| format!("创建标注输出目录失败：{e}"))?;
@@ -1162,8 +1252,13 @@ fn run_inspect(args: InspectArgs) -> Result<(), String> {
             })?;
         }
         InputMode::StreamRgb(w, h) => {
+            let frame_bytes = w
+                .checked_mul(h)
+                .and_then(|px| px.checked_mul(3))
+                .filter(|&b| b > 0)
+                .ok_or_else(|| format!("--stream-rgb 帧尺寸无效或溢出：{w}×{h}"))?;
             let mut reader = BufReader::new(io::stdin().lock());
-            let mut buf = vec![0u8; w * h * 3];
+            let mut buf = vec![0u8; frame_bytes];
             loop {
                 match reader.read_exact(&mut buf) {
                     Ok(()) => {

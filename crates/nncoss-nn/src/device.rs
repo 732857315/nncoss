@@ -514,14 +514,17 @@ impl Array {
 
     /// 第 offset 个起的 len 个。
     pub fn slice(&self, offset: usize, len: usize) -> Result<Array, String> {
-        if offset + len > self.len() {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| format!("取第 {offset} 个起的 {len} 个超出长度 {}", self.len()))?;
+        if end > self.len() {
             return Err(format!(
                 "取第 {offset} 个起的 {len} 个超出长度 {}",
                 self.len()
             ));
         }
         match self {
-            Self::Host(data) => Ok(Self::Host(data[offset..offset + len].to_vec())),
+            Self::Host(data) => Ok(Self::Host(data[offset..end].to_vec())),
             #[cfg(nncoss_gpu)]
             Self::Gpu(array) => array
                 .context()

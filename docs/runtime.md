@@ -10,7 +10,7 @@
 
 新的模型 crate 实现 `Task`，在 `crates/nncoss-runtime/src/lib.rs` 的 `MODELS` 里加一行，就在这三种入口上都可用，不需要另写绑定。
 
-设备也不需要每个模型分别处理：模型的前向用 `nncoss-nn` 的 `Array` 与量化感知通用层的 `run` 写一次，因果语言模型统一用 `nncoss-llm` 的 `Decoder` 会话（覆盖标准稠密模型、Qwen4-MoE 等混合／MoE 架构以及纯 Rust 读取的单文件／多分片 `.gguf`），加载选项 `device`（`cpu` 或 `gpu`）决定在哪里计算。原生入口可以选 GPU，WASM 模块只有 CPU。各层与解码器在 GPU 上的实现见 [GPU](gpu.md#各种层与所有模型)。
+设备也不需要每个模型分别处理：模型的前向用 `nncoss-nn` 的 `Array` 与量化感知通用层的 `run` 写一次，因果语言模型统一用 `nncoss-llm` 的 `Decoder` 会话（覆盖标准稠密模型、Qwen4-MoE 等混合／MoE 架构以及纯 Rust 读取的单文件／多分片 `.gguf`），加载选项 `device`（`cpu`、`gpu` 或 `hybrid`）决定在哪里计算。原生入口可以选 GPU 或 CPU+GPU 协同，WASM 模块只有 CPU。各层与解码器在 GPU 上的实现见 [GPU](gpu.md#各种层与所有模型)。
 
 ## 构建
 
@@ -67,14 +67,14 @@ nncoss run --model model/chestnut-vision/chestnut-vision-v1.nncoss --input 板�
 | `nncoss_runtime_result_json` / `_json_length` / `_bytes` / `_bytes_length` / `nncoss_runtime_result_free` | 读取与释放结果 |
 | `nncoss_runtime_close` | 关闭模型 |
 
-打开函数的加载选项是 JSON 对象（可以为空）：`kind`、`precision`、`device`（`cpu` 或 `gpu`，WASM 中只有 `cpu`）、`gpu_precision`（`exact` 或 `approximate`，也可写布尔值 `approximate`）、`gpu_preference`（`discrete` 或 `integrated`）。读取函数读满返回 0，否则返回非 0，加载或运行随之失败并给出错误。宿主传入的字节只在调用期间读取。WASM 中模型包不放进模块内存：解码器分块读入，嵌入表等按行读取，读到的字节直接写进模块内存中的目标位置。
+打开函数的加载选项是 JSON 对象（可以为空）：`kind`、`precision`、`device`（`cpu`、`gpu` 或 `hybrid`，WASM 中只有 `cpu`）、`gpu_precision`（`exact` 或 `approximate`，也可写布尔值 `approximate`）、`gpu_preference`（`discrete` 或 `integrated`）。读取函数读满返回 0，否则返回非 0，加载或运行随之失败并给出错误。宿主传入的字节只在调用期间读取。WASM 中模型包不放进模块内存：解码器分块读入，嵌入表等按行读取，读到的字节直接写进模块内存中的目标位置。
 
 ## 对拍
 
 `tools/check_wasm.py models` 用 wasmtime 运行 WASM 模块、实现 `nncoss_host.read`，与原生的 `nncoss run` 跑同一个模型包、同一个请求：对话模型比较生成的 token，语音识别比较语言与文本，语音合成比较每句的码与波形（最大逐点差不超过 1e-3，实际逐位相同），视觉质检（`--model <vision.nncoss>`）比较检测框、不可逆质量锁存状态与坏果概率。加上 `--gpu` 时原生再以 `--device gpu` 运行一次，用同样的方法与原生 CPU 比较。
 
 ```sh
-python3 tools/check_wasm.py models --tiny          # 随机权重的小 Qwen3（f32、INT8 与 Q4），CI 用
+python3 tools/check_wasm.py models --tiny          # 随机权重的小 Qwen3（f32、INT8、Q4）与 1 步微型视觉模型，CI 用
 python3 tools/check_wasm.py models                 # model/ 下的对话、语音合成与语音识别模型包
 python3 tools/check_wasm.py models --gpu           # 同上，另外比较原生 GPU 与原生 CPU
 ```

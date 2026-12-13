@@ -68,7 +68,7 @@
 - **与 llama.cpp 比（同一份 Q8_0 权重）**：nncoss 的 prefill 在 6 线程下是 llama.cpp 的 1.3–1.6 倍，1 线程约为 1.3 倍；decode 在 6 线程下快 9–17%，1 线程约为 llama.cpp 的 1.9–2.0 倍。
 - **与 ncnn_llm 比（同一个 INT8 模型）**：
   - 两边的 LM Head 都读 622 MB 的 f32 时，nncoss 的 decode 在 6 线程下约为 ncnn_llm 的 1.6 倍。
-  - ncnn_llm 加上 #61 后 LM Head 改读 bf16，每个 token 少读 311 MB，decode 反超 nncoss 约 10%。nncoss 的 INT8 模型目前 LM Head 只能是 f32。
+  - ncnn_llm 加上 #61 后 LM Head 改读 bf16，每个 token 少读 311 MB，decode 反超 nncoss 约 10%。本次测量时 nncoss 的 INT8 模型 LM Head 仍为 f32（后续版本已支持 bf16 与 INT8 LM Head，见 [模型说明](models.md#qwen3-06b-int8与-ncnn_llm-同一模型对比用)）。
   - prefill 仍是 ncnn_llm 快，6 线程约为 nncoss 的 1.3 倍，1 线程约为 1.1 倍。
 - **ncnn-MoE-Runtime**：在这台机器上明显慢。#28 让 decode 提高到原来的 3.8–5.4 倍，但 prefill 仍把量化权重还原成 f32 再做 f32 GEMM，只有其他框架的 1/4 到 1/6 左右。
 - **误差范围**：机器负载变化时，同一格两轮相差可达约 15%，小于这个幅度的差别不应解读。
@@ -172,7 +172,7 @@ nncoss 基准程序的最终链接，用 rustc 给出的同一条链接命令交
   - INT8：90.9 / 85.7 → 101.0–103.4 / 94.2–95.4；
   - MNN-Pocket：154.8 / 135.3 → 164.0–173.8 / 160.3–163.0。
 
-  这台 i7-9750H 受 Intel 的 JCC 勘误影响：热循环里的跳转跨越或止于 32 字节边界时用不上解码缓存，速度随代码在内存中的位置变化。三种做法都让热点落在了更好的位置，其中只有循环对齐是确定的，不依赖链接器碰巧的布局。nncoss 目前尚未采用其中任何一种。
+  这台 i7-9750H 受 Intel 的 JCC 勘误影响：热循环里的跳转跨越或止于 32 字节边界时用不上解码缓存，速度随代码在内存中的位置变化。三种做法都让热点落在了更好的位置，其中只有循环对齐是确定的，不依赖链接器碰巧的布局。本次测量后，仓库已在 `.cargo/config.toml` 中为 `x86_64` 目标默认启用 `-C llvm-args=-align-loops=32`。
 - **链接速度**：mold 最快，苹果 ld 次之，lld 23 最慢，但 nncoss 的链接只占构建时间很小的一部分。
 - **同一份权重下的框架差距**（第二轮，6 线程）基本不随工具链改变：
   - Q8_0 上 nncoss 的 prefill 约为 llama.cpp 的 1.4–1.6 倍。MNN-Pocket 各构建为 420.9–459.5 对 278.6–310.1，Qwen3 为 233.8–256.1 对 167.2–170.8。decode 快 11–25%。

@@ -23,7 +23,10 @@ use serde_json::json;
 pub enum Backend {
     /// 不加载模型，回复“MOCK_REPLY:”加上提问（验收与测试用）。
     Mock,
+    /// 显式指定的对话模型（加载失败时直接报错）。
     Engine(EngineOptions),
+    /// 自动模式：存在本地对话模型时自动加载；`model/` 为空时仍以待机态启动统一工作台（供 `/vision`、`/audio`、`/models` 使用）。
+    Auto(EngineOptions),
 }
 
 /// 页面上的模型选项。
@@ -36,10 +39,11 @@ pub struct ModelChoice {
 }
 
 pub struct Info {
-    /// 默认模型的说明与文件。
+    /// 默认模型的说明与文件（待机模式无对话模型时 path 为空）。
     pub description: String,
     pub path: String,
     pub device: Device,
+    pub is_mock: bool,
     pub models: Vec<ModelChoice>,
 }
 
@@ -134,11 +138,13 @@ pub fn spawn(
                     description: "模拟回复（--mock）".into(),
                     path: String::new(),
                     device: Device::Cpu,
+                    is_mock: true,
                     models: Vec::new(),
                 }));
                 mock(&inbox);
             }
-            Backend::Engine(options) => serve(options, system, knowledge, &inbox, &ready),
+            Backend::Engine(options) => serve(options, false, system, knowledge, &inbox, &ready),
+            Backend::Auto(options) => serve(options, true, system, knowledge, &inbox, &ready),
         })
         .map_err(|error| format!("无法创建推理线程：{error}"))?;
     let info = loaded
@@ -261,6 +267,7 @@ fn mock(inbox: &Receiver<Job>) {
 
 fn serve(
     options: EngineOptions,
+    allow_empty: bool,
     system: Option<String>,
     knowledge_path: Option<PathBuf>,
     inbox: &Receiver<Job>,
@@ -271,14 +278,19 @@ fn serve(
         Device::Gpu | Device::Hybrid => 3,
     };
     let mut workbench = Workbench::new(MODEL_ROOT, options.clone());
-    let default = workbench.resolve(&options.model);
-    let (default, default_device, description) =
-        match default.and_then(|path| workbench.load(&path).map(|e| (path, e))) {
+    let resolved = workbench.resolve(&options.model);
+    let (mut default, default_device, description) =
+        match resolved.and_then(|path| workbench.load(&path).map(|e| (path, e))) {
             Ok((path, engine)) => {
                 let eff = workbench.effective_device(&path, workbench.device());
                 let desc = engine.description();
-                (path, eff, desc)
+                (Some(path), eff, desc)
             }
+            Err(_) if allow_empty && workbench.models().is_empty() => (
+                None,
+                options.device,
+                "待机模式（未检测到本地对话模型，请先下载到 model/）".to_string(),
+            ),
             Err(error) => {
                 let _ = ready.send(Err(error));
                 return;
@@ -307,8 +319,12 @@ fn serve(
         .collect();
     let _ = ready.send(Ok(Info {
         description,
-        path: default.display().to_string(),
+        path: default
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
         device: default_device,
+        is_mock: false,
         models,
     }));
     // 会话 → (对话, 设备, 系统提示词, 最近使用的序号)。
@@ -331,10 +347,15 @@ fn serve(
                 history,
                 replies,
             } => {
+                // 每次切换前刷新本地模型目录，支持运行期间新放入 model/ 的模型立即加载。
+                workbench.rescan();
                 let wanted_dev = device.unwrap_or(default_device);
                 let active_sys = sys_override.or_else(|| system.clone());
                 let result = workbench.find(&model).and_then(|path| {
                     let (engine, actual_dev) = workbench.load_on(&path, wanted_dev)?;
+                    if default.is_none() {
+                        default = Some(path.clone());
+                    }
                     let description = engine.description();
                     let context = if let Some((conversation, conv_dev, conv_sys, used)) =
                         conversations.get_mut(&client)
@@ -388,7 +409,13 @@ fn serve(
                 replies,
             } => {
                 let toolbox = tools.then_some(&toolbox);
-                let wanted = model.map(PathBuf::from).unwrap_or_else(|| default.clone());
+                let Some(wanted) = model.map(PathBuf::from).or_else(|| default.clone()) else {
+                    let _ = replies.send(Piece::Failed(
+                        "当前尚未加载对话模型，请将模型包放入 model/ 后在 /models 页面切换加载。"
+                            .into(),
+                    ));
+                    continue;
+                };
                 let wanted_dev =
                     workbench.effective_device(&wanted, device.unwrap_or(default_device));
                 let active_sys = sys_override.or_else(|| system.clone());
@@ -396,8 +423,10 @@ fn serve(
                     conversations
                         .get(&client)
                         .is_some_and(|(conversation, dev, sys, _)| {
-                            conversation.engine().model_path() == wanted.as_path()
-                                && *dev == wanted_dev
+                            nncoss_chat::workbench::same_model_path(
+                                conversation.engine().model_path(),
+                                &wanted,
+                            ) && *dev == wanted_dev
                                 && *sys == active_sys
                                 && conversation.turns().len() == history.len()
                         });
@@ -486,7 +515,13 @@ fn serve(
                 replies,
             } => {
                 let toolbox = tools.then_some(&toolbox);
-                let wanted = model.map(PathBuf::from).unwrap_or_else(|| default.clone());
+                let Some(wanted) = model.map(PathBuf::from).or_else(|| default.clone()) else {
+                    let _ = replies.send(Piece::Failed(
+                        "当前尚未加载对话模型，请将模型包放入 model/ 后在 /models 页面切换加载。"
+                            .into(),
+                    ));
+                    continue;
+                };
                 let wanted_dev =
                     workbench.effective_device(&wanted, device.unwrap_or(default_device));
                 let active_sys = sys_override.or_else(|| system.clone());
@@ -494,9 +529,12 @@ fn serve(
                     conversations
                         .get(&client)
                         .is_some_and(|(conversation, dev, sys, _)| {
-                            conversation.engine().model_path() == wanted.as_path()
-                                && *dev == wanted_dev
+                            nncoss_chat::workbench::same_model_path(
+                                conversation.engine().model_path(),
+                                &wanted,
+                            ) && *dev == wanted_dev
                                 && *sys == active_sys
+                                && conversation.turns().len() == history.len()
                         });
                 let mut freshly_started = false;
                 if !current {

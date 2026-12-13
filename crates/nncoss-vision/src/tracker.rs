@@ -537,16 +537,31 @@ impl InspectionTracker {
         }
     }
 
-    pub fn import_archive(&mut self, archive: InspectionArchive) {
+    pub fn import_archive(&mut self, archive: InspectionArchive) -> Result<(), String> {
+        if archive.version != 1 {
+            return Err(format!(
+                "不支持的质检档案版本：{}（当前仅支持版本 1）",
+                archive.version
+            ));
+        }
         self.frame_index = archive.frame_index;
         self.next_id = archive
             .next_id
-            .max(archive.records.iter().map(|r| r.id + 1).max().unwrap_or(1));
+            .max(
+                archive
+                    .records
+                    .iter()
+                    .map(|r| r.id.saturating_add(1))
+                    .max()
+                    .unwrap_or(1),
+            )
+            .max(1);
         self.records = archive.records;
         // 跨会话加载时全部标记为归档态，下一帧通过 Re-ID 复检匹配。
         for rec in &mut self.records {
             rec.active = false;
         }
+        Ok(())
     }
 
     /// 跨独立静态图片对比时调用：把活跃轨迹转入归档，强制下一张图走外观+尺寸 Re-ID 复检。
@@ -916,7 +931,7 @@ mod tests {
             PhysicalPrior::default(),
             ScaleCalibration::MmPerPixel { mm_per_px: 0.5 },
         );
-        tracker2.import_archive(restored);
+        tracker2.import_archive(restored).unwrap();
 
         let recheck = tracker2.step(
             &[

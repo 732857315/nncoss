@@ -130,7 +130,7 @@ CPU 的运算顺序都是确定的（AVX2 与标量路径逐位相同，批量 p
 
 ### 近似模式
 
-`Gpu::with_precision(preference, Precision::Approximate)`（`llm` 示例以及 `nncoss run`／`chat`／`tui`／`web`／`tts`／`asr`／`nncoss-know` 的 `--approximate` 与 `--gpu-preference`）直接用设备的除法、开方与乘加，不改写内核，也不因浮点核对不合格而拒绝设备。结果只与 CPU 接近：INT8 激活的取整会放大细小的差别，生成的 token 可能与 CPU 不同，`Gpu::bit_exact()` 为假。`Gpu::new` 等同于默认的 `Precision::Exact`，不会自动退到近似模式。
+`Gpu::with_precision(preference, Precision::Approximate)`（`llm` 示例以及 `nncoss run`／`chat`／`tui`／`web`／`vision`／`tts`／`asr`／`nncoss-know` 的 `--approximate` 与 `--gpu-preference`）直接用设备的除法、开方与乘加，不改写内核，也不因浮点核对不合格而拒绝设备。结果只与 CPU 接近：INT8 激活的取整会放大细小的差别，生成的 token 可能与 CPU 不同，`Gpu::bit_exact()` 为假。`Gpu::new` 等同于默认的 `Precision::Exact`，不会自动退到近似模式。
 
 在 555X 上打开 MoltenVK 的快速数学（除法与开方变成近似，`Gpu::new` 原来会拒绝，与 #21 的现象相同），MNN-Pocket-0.3B Q8_0 的结果（256 个 token 的 prefill，64 步贪心 decode）：
 
@@ -171,7 +171,7 @@ f32 模型每层 9 次调度：RMSNorm、Q/K/V、RoPE、注意力、各段合并
 | 部分 | 作用 |
 |---|---|
 | `nncoss_gpu::nn::Context` | 一块 GPU 上的执行环境。激活放在显存里（`DeviceArray`），每个运算是一次调度，按顺序记进队列，读回结果时才录制成一个命令缓冲提交，中间结果不回到主机；上传与调度按缓冲区读写依赖插入屏障，批处理上传并在进程内复用 `vk::PipelineCache` 与持久传输命令缓冲。显存按大小分档复用；队列超过 512 次调度或新分配超过 512 MB 时先提交一次，限制峰值占用。 |
-| `nncoss_nn::Device` | `Cpu` 或 `Gpu`。`Device::open_with(DeviceOptions)` 打开进程共用的 GPU（按 `(偏好, 精度)` 缓存，默认独显、精确舍入；对话、语音合成、语音识别、网页与知识问答共用同一设备实例），没有 Vulkan 设备时报错。 |
+| `nncoss_nn::Device` | `Cpu`、`Gpu` 或 `Hybrid`（CPU + GPU 协同，对大词表 LM Head 按行双总线并行，并支持页对齐 MoE）。`Device::open_with(DeviceOptions)` 打开进程共用的 GPU（按 `(偏好, 精度)` 缓存，默认独显、精确舍入；对话、视觉、语音合成、语音识别、网页与知识问答共用同一设备实例），没有 Vulkan 设备时报错。 |
 | `nncoss_nn::Array` | 激活：主机上的 `Vec<f32>` 或显存中的 `DeviceArray`。各层的 `run` 在输入所在的设备上计算，`into_vec` 读回。 |
 | `nncoss_nn::Param`／`WeightParam` | 权重：主机上的 f32 或量化权重（`F32`／`BF16`／`Q8`／`Q4`／`Gguf`），第一次在某块 GPU 上用到时上传并缓存（BF16／Q8／Q4 直接复用预编译量化核）。 |
 | `nncoss_llm::Decoder`／`DecoderSession` | 统一因果语言模型解码器：稠密模型在 GPU 支持范围内用 `GpuSession`，混合／MoE 架构（如 Qwen4-MoE）由 `ModularModel` 经 `nncoss-nn` 通用层在 CPU／GPU／WASM 上运行，对外共享同一套会话接口。 |
@@ -369,7 +369,7 @@ Q4 模型（12-02，555X，256 个 token 的 prefill 与 64 步贪心 decode，�
 
 `GpuModel` 的支持范围（`nncoss_gpu::supports`，超出时 `Decoder` 在 CPU 上运行，原因在 `gpu_unsupported` 中）：
 
-- INT8 模型：投影矩阵为 INT8（块长 32 或 64），f16 KV Cache；hidden ≤ 2048，补齐后的 q_dim 与 intermediate ≤ 6144，Q 头不超过 32 个。
+- INT8 模型：投影矩阵为 INT8（块长 32 或 64），f16 KV Cache；hidden 与 q_dim ≤ 2048，补齐后的 intermediate ≤ 6144，`head_dim` 为块长的整数倍，Q 头不超过 32 个。
 - Q4 模型：全部矩阵为 Q4，f16 KV Cache；hidden 与 q_dim ≤ 2048，intermediate ≤ 6144，Q 头不超过 32 个。
 - f32 模型：f32 KV Cache；hidden、q_dim、intermediate 是 16 的倍数，hidden ≤ 8192。
 - 嵌入为 bf16、f32、INT8 或 Q4（INT8、Q4 只用于同类模型），LM Head 为 bf16、f32、INT8 或 Q4，f32 表的列数是 16 的倍数；head_dim 为 16 的倍数、2 的幂且不超过 256；上下文 ≤ 4096（`nncoss_gpu::MAX_CONTEXT`）。

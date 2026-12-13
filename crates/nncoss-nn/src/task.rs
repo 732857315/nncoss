@@ -170,7 +170,7 @@ impl<'a> Request<'a> {
             .map(|value| {
                 value
                     .as_u64()
-                    .map(|value| value as usize)
+                    .and_then(|v| usize::try_from(v).ok())
                     .ok_or(format!("{key} 必须是非负整数"))
             })
             .transpose()

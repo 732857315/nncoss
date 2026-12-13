@@ -237,11 +237,12 @@ impl TextModel {
         let needed =
             (prompt.len().saturating_add(max_tokens)).min(self.decoder.config().max_context);
         let mut session = self.decoder.session(&self.device, needed)?;
+        let cap_tokens = max_tokens.min(session.capacity().saturating_sub(prompt.len()));
         session.prefill(&prompt)?;
         let mut tokens = Vec::new();
         let mut finish = "length";
         let mut emitted = String::new();
-        while tokens.len() < max_tokens {
+        while tokens.len() < cap_tokens {
             let token = sampler.sample(session.last_logits()?).map_err(error)?;
             if stop && self.eos.contains(&token) {
                 finish = "eos";
@@ -253,12 +254,11 @@ impl TextModel {
                     .tokenizer
                     .decode(&tokens, false)
                     .map_err(|error| format!("解码 token 失败：{error}"))?;
-                let delta = decoded
-                    .strip_prefix(&emitted)
-                    .unwrap_or(&decoded)
-                    .to_string();
-                if !delta.is_empty() && !delta.ends_with('\u{FFFD}') {
-                    emitted.push_str(&delta);
+                let prefix_len = common_utf8_prefix_len(&emitted, &decoded);
+                let tail = &decoded[prefix_len..];
+                if !tail.is_empty() && !tail.ends_with('\u{FFFD}') {
+                    let delta = tail.to_string();
+                    emitted = decoded;
                     let chunk = StreamChunk::json(json!({"token": token, "delta": delta}));
                     if !callback(&chunk) {
                         finish = "stopped";
@@ -266,7 +266,7 @@ impl TextModel {
                     }
                 }
             }
-            if tokens.len() < max_tokens {
+            if tokens.len() < cap_tokens {
                 session.decode(token)?;
             }
         }
@@ -274,6 +274,18 @@ impl TextModel {
             .tokenizer
             .decode(&tokens, false)
             .map_err(|error| format!("解码 token 失败：{error}"))?;
+        if finish != "stopped"
+            && let Some(callback) = on_chunk.as_mut()
+        {
+            let prefix_len = common_utf8_prefix_len(&emitted, &text);
+            let remaining = &text[prefix_len..];
+            if !remaining.is_empty()
+                && let Some(&last_token) = tokens.last()
+            {
+                let chunk = StreamChunk::json(json!({"token": last_token, "delta": remaining}));
+                let _ = callback(&chunk);
+            }
+        }
         Ok(Output::json(json!({
             "text": text,
             "tokens": tokens,
@@ -281,6 +293,18 @@ impl TextModel {
             "finish": finish,
         })))
     }
+}
+
+fn common_utf8_prefix_len(a: &str, b: &str) -> usize {
+    let mut len = 0;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca == cb {
+            len += ca.len_utf8();
+        } else {
+            break;
+        }
+    }
+    len
 }
 
 impl Task for TextModel {

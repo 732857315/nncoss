@@ -613,7 +613,7 @@ fn voice_input_uploads_with_the_form_and_reports_failures() {
     let wav = nncoss_audio::wav_bytes(&[0.0; 1600], 16_000);
     let refused = voice_chat(&app, None, "", &wav);
     assert!(refused.body.contains("语音识别失败"), "{}", refused.body);
-    assert!(refused.body.contains(page::EMPTY));
+    assert!(refused.body.contains("还没有消息。"));
     // multipart 表单里只有文字时照常回答。
     let typed = voice_chat(&app, None, "你好", b"");
     assert!(typed.body.contains("MOCK_REPLY:你好"), "{}", typed.body);
@@ -907,4 +907,42 @@ fn commercial_switchers_support_theme_threads_device_and_settings() {
             "{route}"
         );
     }
+
+    // 5. NaN 配置与 MJPEG CRLF 注入防护 + 待机模式空状态 + 帮助文案不误报 --resume。
+    let nan_cfg = call(
+        &app,
+        "POST",
+        "/vision/config",
+        None,
+        "mm_per_px=NaN&score=NaN",
+    );
+    assert_eq!(nan_cfg.status, 303);
+    let st_json: serde_json::Value =
+        serde_json::from_str(&call(&app, "GET", "/vision/status.json", None, "").body).unwrap();
+    assert!(st_json["mm_per_px"].as_f64().unwrap().is_finite());
+    assert!(st_json["score_threshold"].as_f64().unwrap().is_finite());
+
+    let crlf = call(
+        &app,
+        "POST",
+        "/vision/stream/start",
+        None,
+        "source=mjpeg&target=http%3A%2F%2F127.0.0.1%2Fv%0D%0AInjected%3A1",
+    );
+    assert_eq!(crlf.status, 200);
+    assert!(crlf.body.contains("banner-error"));
+
+    let standby_html = page::empty(0, false, false, false, false);
+    assert!(standby_html.contains("待机模式"));
+    assert!(standby_html.contains("href=\"/models\""));
+
+    let starter_html = page::empty(7, true, false, true, true);
+    assert!(starter_html.contains("name=\"serial\" value=\"7\""));
+    assert!(starter_html.contains("name=\"think\" value=\"on\""));
+    assert!(starter_html.contains("name=\"tools\" value=\"on\""));
+
+    assert!(!usage().contains("--resume"));
+    assert!(nncoss_vision::cli::parse_http_mjpeg_url("http://[::1]/video").is_ok());
+    assert!(nncoss_vision::cli::parse_http_mjpeg_url("http://[::1]:8080/video").is_ok());
+    assert!(nncoss_vision::cli::parse_http_mjpeg_url("http://127.0.0.1/a\r\nb").is_err());
 }

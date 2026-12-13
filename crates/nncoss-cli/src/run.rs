@@ -15,7 +15,7 @@ const USAGE: &str = "\
 结果的字节（例如 WAV）写进 --out。与 nncoss-runtime 的 C ABI 及 WASM 模块是同一份代码。
 
 选项:
-  --model <路径>          nncoss 模型包（.nncoss），或 Hugging Face 目录（要给 --kind）
+  --model <路径>          nncoss 模型包（.nncoss）、GGUF 文件或 Hugging Face 目录（目录需给 --kind）
   --kind <种类>           模型的种类：llm、asr、tts、vision
   --precision <int8|f32>  由 Hugging Face 目录加载时解码器的精度
   --device <cpu|gpu|hybrid> 在哪里计算，默认 cpu；--gpu / --hybrid 为快捷方式
@@ -34,7 +34,8 @@ const USAGE: &str = "\
   nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --input 录音.wav
   nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --gpu --input 录音.wav
   nncoss run --model model/Qwen3-TTS-12Hz-0.6B-CustomVoice-int8.nncoss --out 你好.wav '{\"text\": \"你好\"}'
-  nncoss run --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss --stream '{\"prompt\": \"天空是\", \"max_tokens\": 16}'";
+  nncoss run --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss --stream '{\"prompt\": \"天空是\", \"max_tokens\": 16}'
+  nncoss run --model model/chestnut-vision/chestnut-vision-v1.nncoss --input 样本.png --out 标注.png '{\"annotate\": true}'";
 
 #[derive(Default)]
 struct Args {

@@ -60,17 +60,32 @@ pub enum Device {
     Hybrid,
 }
 
-/// 未指定模型时使用的文件。
+/// 未指定模型时使用的文件（优先默认 Qwen3-0.6B，不存在时回退到本地已发现的第一个对话模型）。
 pub fn default_model(device: Device) -> PathBuf {
     let candidates: &[&str] = match device {
         Device::Cpu | Device::Hybrid => &[DEFAULT_Q4_MODEL, DEFAULT_F32_MODEL],
         Device::Gpu => &[DEFAULT_INT8_MODEL, DEFAULT_F32_MODEL],
     };
-    candidates
+    if let Some(found) = candidates
         .iter()
         .map(PathBuf::from)
         .find(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from(candidates[candidates.len() - 1]))
+    {
+        return found;
+    }
+    let discovered = workbench::scan(Path::new(workbench::MODEL_ROOT));
+    if let Some(nncoss) = discovered.iter().find(|m| {
+        m.path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("nncoss"))
+    }) {
+        return nncoss.path.clone();
+    }
+    if let Some(any) = discovered.first() {
+        return any.path.clone();
+    }
+    PathBuf::from(candidates[candidates.len() - 1])
 }
 
 #[derive(Clone, Debug)]
@@ -586,8 +601,14 @@ impl Conversation {
             self.turns.push(last);
             return Err(error);
         }
+        let user = last.user.clone();
         let grounding = last.grounding.clone();
-        self.send_with(&last.user, grounding, options, host)
+        if let Err(error) = self.send_with(&user, grounding, options, host) {
+            self.turns.push(last);
+            let _ = self.rebuild();
+            return Err(error);
+        }
+        Ok(self.turns.last().expect("send_with 成功后已追加新回合"))
     }
 
     /// 对话的 Markdown 文本（保存用）。

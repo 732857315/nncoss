@@ -71,7 +71,7 @@ impl ModelInfo {
         let devices = if self.runs_on_gpu() {
             "CPU／GPU"
         } else {
-            "CPU"
+            "CPU／协同"
         };
         format!(
             "{} · {parameters:.1}B 参数 · {size} · {devices}",
@@ -183,6 +183,19 @@ fn find_gguf_entries(root: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// 规范化模型路径（用于缓存键与当前模型高亮比对，消除 `./model/...` 与绝对路径差异）。
+pub fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 比较两条模型路径是否指向同一个文件。
+pub fn same_model_path(a: &Path, b: &Path) -> bool {
+    a == b
+        || (!a.as_os_str().is_empty()
+            && !b.as_os_str().is_empty()
+            && canonical_or_raw(a) == canonical_or_raw(b))
+}
+
 /// 模型列表与已加载的引擎。
 pub struct Workbench {
     root: PathBuf,
@@ -250,7 +263,7 @@ impl Workbench {
     pub fn info(&self, path: &Path) -> Option<ModelInfo> {
         self.models
             .iter()
-            .find(|model| model.path == path)
+            .find(|model| same_model_path(&model.path, path))
             .cloned()
             .or_else(|| inspect(path))
     }
@@ -258,7 +271,8 @@ impl Workbench {
     /// 按模型能力解析实际运行设备：请求纯 GPU 但模型超出 GPU 限制时，自动回退到 Hybrid 或 CPU。
     pub fn effective_device(&self, path: &Path, requested: Device) -> Device {
         if requested == Device::Gpu && self.info(path).is_some_and(|info| !info.runs_on_gpu()) {
-            if nncoss_nn::Device::gpu().is_ok() {
+            let opts = self.template.device_options();
+            if nncoss_nn::Device::gpu_with(opts.preference, opts.precision).is_ok() {
                 Device::Hybrid
             } else {
                 Device::Cpu
@@ -281,46 +295,46 @@ impl Workbench {
         requested: Device,
     ) -> Result<(Arc<Engine>, Device), String> {
         let device = self.effective_device(path, requested);
+        let key = canonical_or_raw(path);
         if let Some(index) = self
             .engines
             .iter()
-            .position(|(file, used, _)| file == path && *used == device)
+            .position(|(file, used, _)| *file == key && *used == device)
         {
             let entry = self.engines.remove(index);
             let engine = Arc::clone(&entry.2);
             self.engines.push(entry);
             return Ok((engine, device));
         }
-        // 加载大文件前先释放全部空闲引擎，避免 32 GiB 模型与旧引擎争抢内存/显存。
+        // 加载前先按设备缓存预算预淘汰空闲引擎（大文件直接清空空闲引擎），避免切换时双倍显存/内存峰值。
         let large_file = self
             .info(path)
             .is_some_and(|info| info.bytes > (4u64 << 30));
         if large_file {
             self.engines
                 .retain(|(_, _, engine)| Arc::strong_count(engine) > 1);
+        } else {
+            let budget = match device {
+                Device::Cpu => CACHED_CPU,
+                Device::Gpu | Device::Hybrid => CACHED_GPU,
+            };
+            while self.idle_engines(device) >= budget {
+                if let Some(index) = self
+                    .engines
+                    .iter()
+                    .position(|(_, used, engine)| *used == device && Arc::strong_count(engine) == 1)
+                {
+                    self.engines.remove(index);
+                } else {
+                    break;
+                }
+            }
         }
         let mut options = self.template.clone();
         options.model = path.to_path_buf();
         options.device = device;
         let engine = Arc::new(Engine::load(&options)?);
-        self.engines
-            .push((path.to_path_buf(), device, Arc::clone(&engine)));
-        // 按设备上限淘汰最久未用且当前无人持有的空闲引擎，避免 CPU 内存或 GPU 显存无限增长。
-        let budget = match device {
-            Device::Cpu => CACHED_CPU,
-            Device::Gpu | Device::Hybrid => CACHED_GPU,
-        };
-        while self.idle_engines(device) > budget {
-            if let Some(index) = self
-                .engines
-                .iter()
-                .position(|(_, used, engine)| *used == device && Arc::strong_count(engine) == 1)
-            {
-                self.engines.remove(index);
-            } else {
-                break;
-            }
-        }
+        self.engines.push((key, device, Arc::clone(&engine)));
         Ok((engine, device))
     }
 

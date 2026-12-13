@@ -8,9 +8,8 @@ use nncoss_nn::GpuPreference;
 use crate::{Device, EngineOptions, GenerationOptions, default_model};
 
 /// 模型、设备与采样的参数说明（两个程序的帮助都包含这一段）。
-pub const COMMON_OPTIONS: &str = "  --model <路径>         模型包（.nncoss）或模型名；默认 CPU 用 model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss，
-                         GPU 用 model/Qwen3-0.6B/qwen3-0.6b-ncnn-int8.nncoss，
-                         不存在时都用 model/Qwen3-0.6B-f32.nncoss（下载与生成见 docs/models.md）
+pub const COMMON_OPTIONS: &str = "  --model <路径>         模型包（.nncoss）、GGUF 或模型名；未指定时自动选用 model/ 下的默认模型
+                         （下载与生成见 docs/models.md）
   --gpu                  在独立显卡上运行（INT8、Q4 与 f32 模型；macOS 上的环境变量见 docs/gpu.md）
   --hybrid               CPU + GPU 协同运行（多核 CPU 与独立显卡双总线并行）
   --approximate          GPU 允许近似浮点舍入（硬件不支持逐位精确时使用）
@@ -35,6 +34,8 @@ pub const COMMON_OPTIONS: &str = "  --model <路径>         模型包（.nncoss
 #[derive(Debug)]
 pub struct Args {
     pub engine: EngineOptions,
+    /// 用户是否显式传入了 `--model`。
+    pub model_explicit: bool,
     pub generation: GenerationOptions,
     pub system: Option<String>,
     pub threads: Option<usize>,
@@ -120,6 +121,7 @@ pub fn parse(arguments: Vec<String>, batch: bool) -> Result<Option<Args>, String
             other => return Err(format!("未知参数：{other}（--help 查看用法）")),
         }
     }
+    let model_explicit = model.is_some();
     engine.model = model.unwrap_or_else(|| default_model(engine.device));
     if threads == Some(0) {
         return Err("--threads 必须大于 0".into());
@@ -133,6 +135,7 @@ pub fn parse(arguments: Vec<String>, batch: bool) -> Result<Option<Args>, String
     }
     Ok(Some(Args {
         engine,
+        model_explicit,
         generation,
         system,
         threads,

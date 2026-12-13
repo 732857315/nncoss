@@ -32,8 +32,8 @@
 
 - 对外能力通过版本化 WASM 接口、原生 C ABI 或宿主桥接开放。Rust 是 AI 编写功能实现所用的语言，调用者和人类扩展作者可以选择任意语言。
 - 扩展需声明接口版本、输入输出约束、设备能力、运行依赖和支持平台。WASM 可移植扩展、原生扩展及宿主回调分别遵守对应的生命周期与内存约定。
-- 模型共用的部件（权重读取、各种层、解码器加载、分词与音频处理）放在通用库 `nncoss-nn` 与 `nncoss-audio`，按配置与张量形状工作，不为单个模型特化；模型的 crate 只描述部件怎样连接。
-- 每个模型都要能在 CPU、GPU 与 WASM 上运行，而且由通用部件提供，不为单个模型另写：前向用 `nncoss-nn` 的 `Array` 与各层的 `run` 写一次，解码器用 `Decoder` 会话，模型实现 `Task` 并在 `nncoss-runtime` 注册。新增的层同时提供 CPU 实现与 GPU 内核（暂时没有内核时在 CPU 上计算并说明），运算顺序在各目标上保持一致。
+- 框架采用五层无环架构（`nncoss-core → nncoss-gpu → nncoss-nn → nncoss-llm → 上层 crate`）：零依赖底座（数学、SHA-256、线程池、存储、采样、GGUF 解析与量化核）放在 `nncoss-core`，模型共用的通用部件（模型包与 `Source`、权重读取、1D/2D 与 MoE 量化感知通用层、分词器与聊天模板、设备与 `Task` 接口）放在 `nncoss-nn`，音频处理放在 `nncoss-audio`，统一因果语言模型解码器（稠密快路径与模块化 MoE）放在 `nncoss-llm`，按配置与张量形状工作，不为单个模型特化；模型 crate 只描述部件怎样连接。
+- 每个模型都要能在 CPU、GPU（含可选 CPU+GPU 协同）与 WASM 上运行，而且由通用部件提供，不为单个模型另写：前向用 `nncoss-nn` 的 `Array` 与各层的 `run` 写一次，因果语言模型统一用 `nncoss-llm` 的 `Decoder` 会话，模型实现 `Task` 并在 `nncoss-runtime` 注册。新增的层同时提供 CPU 实现与 GPU 内核（暂时没有内核时在 CPU 上计算并说明），运算顺序在各目标上保持一致。
 - LLVM 负责优化和目标代码生成；WASM 到 LLVM IR 的转换与 GPU 内核约束属于框架自身的编译器设计。
 
 ## 目录约定
@@ -45,5 +45,5 @@
 
 ## 当前阶段与验证
 
-- 当前仓库处于早期实现阶段，`nncoss-llm` 提供已经过原生与 WASM 对拍的有限 f32／INT8／Q4 推理原型；`nncoss-chat`、`nncoss-web`、`nncoss-train`、`nncoss-tts`、`nncoss-asr`、`nncoss-knowledge` 与 `nncoss-edit` 是基于它的本地工具与实验原型，`nncoss-nn` 与 `nncoss-audio` 是它们共用的部件，`nncoss-runtime` 让这些模型经同一个接口在命令行、原生 C ABI 与 WASM 上运行，`nncoss-gpu` 在 GPU 上运行解码器与各种层。其余未实现的 API、命令、绑定与平台支持仍应标为草案或规划，不描述为已经可用。
+- 当前仓库处于早期实现阶段（共 17 个 crate）：`nncoss-core` 提供零依赖基础与量化核；`nncoss-gpu`、`nncoss-gpuc` 与 `nncoss-gpu-kernels` 提供 Vulkan SPIR-V 编译器与 GPU 运行时；`nncoss-nn` 与 `nncoss-audio` 是各模型共用的通用部件；`nncoss-llm` 提供已经过原生与 WASM 对拍的 f32／INT8／Q4、分片 GGUF 与 Qwen4-MoE 统一因果语言模型引擎；`nncoss-vision`、`nncoss-tts`、`nncoss-asr` 实现实时视觉质检与语音能力，经 `nncoss-runtime` 在命令行、原生 C ABI 与 WASM 上统一运行；`nncoss-cli`、`nncoss-chat`、`nncoss-web`（统一多模态零 JS 浏览器工作台）、`nncoss-train`、`nncoss-knowledge` 与 `nncoss-edit` 是基于它们的工具与实验原型。其余未实现的 API、命令、绑定与平台支持仍应标为草案或规划，不描述为已经可用。
 - 文档变更检查术语、内部链接和示例的一致性。对变更涉及的 WASM 与原生目标执行相应验证；具体模型、平台专用实现只承诺其已声明并验证的支持范围。

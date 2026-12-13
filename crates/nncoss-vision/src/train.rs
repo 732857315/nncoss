@@ -898,11 +898,11 @@ impl TrainVisionNet {
             let b = weights.tensor(&format!("{name}.bias"), &[c1.out_c])?;
             c1.load_fused(&w, &b)
         };
-        for i in 0..4 {
+        for (i, stage) in self.stages.iter_mut().enumerate() {
             let p = format!("backbone.s{}", i + 1);
-            load_cb(&mut self.stages[i].down, &format!("{p}.down"))?;
-            load_cb(&mut self.stages[i].res1, &format!("{p}.res1"))?;
-            load_cb(&mut self.stages[i].res2, &format!("{p}.res2"))?;
+            load_cb(&mut stage.down, &format!("{p}.down"))?;
+            load_cb(&mut stage.res1, &format!("{p}.res1"))?;
+            load_cb(&mut stage.res2, &format!("{p}.res2"))?;
         }
         load_cb(&mut self.lat4, "neck.lat4")?;
         load_cb(&mut self.lat3, "neck.lat3")?;
@@ -1015,11 +1015,11 @@ impl TrainVisionNet {
             Ok(())
         };
 
-        for i in 0..4 {
+        for (i, stage) in self.stages.iter().enumerate() {
             let p = format!("backbone.s{}", i + 1);
-            put_cb(&mut builder, &format!("{p}.down"), &self.stages[i].down)?;
-            put_cb(&mut builder, &format!("{p}.res1"), &self.stages[i].res1)?;
-            put_cb(&mut builder, &format!("{p}.res2"), &self.stages[i].res2)?;
+            put_cb(&mut builder, &format!("{p}.down"), &stage.down)?;
+            put_cb(&mut builder, &format!("{p}.res1"), &stage.res1)?;
+            put_cb(&mut builder, &format!("{p}.res2"), &stage.res2)?;
         }
         put_cb(&mut builder, "neck.lat4", &self.lat4)?;
         put_cb(&mut builder, "neck.lat3", &self.lat3)?;

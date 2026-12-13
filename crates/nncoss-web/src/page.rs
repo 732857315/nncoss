@@ -5,11 +5,33 @@
 //! - 生成完毕出现 `#done` 时，零 JS 自动隐藏「停止生成」并立刻展示「重试」「导出 MD」「清空」；
 //! - 快捷示例只挑选小参数本地模型擅长且不依赖未训练专有名词的任务，避免首击幻觉。
 
-use nncoss_chat::{ToolUse, Turn};
+use nncoss_chat::{Device, ToolUse, Turn};
 
 use crate::ModelChoice;
 use crate::markdown::{escape_html, render};
 use crate::shell::{self, Section, ShellStatus};
+
+/// 对话生成参数（展示于顶栏「参数」浮层，网页内实时可调）。
+#[derive(Clone, Debug)]
+pub struct ChatSettingsView {
+    pub temperature: f32,
+    pub max_new_tokens: usize,
+    pub system_prompt: String,
+    pub device: Device,
+    pub gpu_available: bool,
+}
+
+impl Default for ChatSettingsView {
+    fn default() -> Self {
+        Self {
+            temperature: 0.7,
+            max_new_tokens: 1024,
+            system_prompt: String::new(),
+            device: Device::Cpu,
+            gpu_available: false,
+        }
+    }
+}
 
 /// 文档开头与对话顶栏（默认外壳状态，供单元测试使用）。
 #[cfg(test)]
@@ -26,17 +48,65 @@ pub fn head(
         models,
         current,
         streaming,
+        &ChatSettingsView::default(),
         &ShellStatus::default(),
     )
 }
 
-/// 文档开头与对话顶栏（带实时跨模态外壳状态）。
+fn device_short_label(device: Device) -> &'static str {
+    match device {
+        Device::Gpu => "GPU",
+        Device::Hybrid => "协同",
+        Device::Cpu => "CPU",
+    }
+}
+
+/// 商业级一键设备模式分段控件（GPU / 协同 / CPU，可在 `/` 与 `/models` 共用）。
+pub fn device_switcher(active: Device, gpu_available: bool, next_path: &str) -> String {
+    let options: &[(Device, &str, bool)] = if gpu_available {
+        &[
+            (Device::Gpu, "GPU", true),
+            (Device::Hybrid, "协同", true),
+            (Device::Cpu, "CPU", true),
+        ]
+    } else {
+        &[(Device::Cpu, "CPU", true)]
+    };
+    let buttons: String = options
+        .iter()
+        .map(|&(dev, label, enabled)| {
+            let cls = if dev == active {
+                "seg-btn is-active"
+            } else {
+                "seg-btn"
+            };
+            let key = match dev {
+                Device::Gpu => "gpu",
+                Device::Hybrid => "hybrid",
+                Device::Cpu => "cpu",
+            };
+            let dis = if enabled { "" } else { " disabled" };
+            format!(
+                "<form method=\"post\" action=\"/device\">\
+                   <input type=\"hidden\" name=\"device\" value=\"{key}\">\
+                   <input type=\"hidden\" name=\"next\" value=\"{}\">\
+                   <button class=\"{cls}\" type=\"submit\"{dis}>{label}</button>\
+                 </form>",
+                escape_html(next_path),
+            )
+        })
+        .collect();
+    format!("<div class=\"seg-group\" role=\"group\" aria-label=\"计算设备\">{buttons}</div>")
+}
+
+/// 文档开头与商业级对话顶栏：一键模型切换浮层 + 设备模式切换 + 上下文进度条 + 参数浮层。
 pub fn head_with_status(
     description: &str,
     context: Option<(usize, usize)>,
     models: &[ModelChoice],
     current: &str,
     streaming: bool,
+    settings: &ChatSettingsView,
     status: &ShellStatus,
 ) -> String {
     let context_badge = match context {
@@ -50,32 +120,100 @@ pub fn head_with_status(
         }
         _ => String::new(),
     };
-    let picker = if models.len() > 1 {
-        let options: String = models
+
+    let current_name = models
+        .iter()
+        .find(|m| m.path == current)
+        .map(|m| m.name.as_str())
+        .unwrap_or(description);
+
+    // 商业级一键点击切换模型浮层（无需 <select> + 二次点击「切换」按钮）
+    let model_popover = if models.len() > 1 {
+        let items: String = models
             .iter()
             .map(|model| {
+                let is_cur = model.path == current;
+                let cls = if is_cur {
+                    "menu-item is-active"
+                } else {
+                    "menu-item"
+                };
+                let mark = if is_cur {
+                    "<span class=\"pill pill-good\">✓ 当前</span>"
+                } else if !model.gpu_supported {
+                    "<span class=\"pill pill-warn\">自动协同/CPU</span>"
+                } else {
+                    "<span class=\"pill\">GPU / CPU</span>"
+                };
                 format!(
-                    "<option value=\"{}\" title=\"{}\"{}>{}</option>",
+                    "<form method=\"post\" action=\"/model\">\
+                       <input type=\"hidden\" name=\"model\" value=\"{}\">\
+                       <button class=\"{cls}\" type=\"submit\" title=\"{}\">\
+                         <span class=\"menu-item-top\"><span>{}</span>{mark}</span>\
+                         <span class=\"menu-item-sub\">{}</span>\
+                       </button>\
+                     </form>",
                     escape_html(&model.path),
                     escape_html(&model.summary),
-                    if model.path == current {
-                        " selected"
-                    } else {
-                        ""
-                    },
-                    escape_html(&model.name)
+                    escape_html(&model.name),
+                    escape_html(&model.summary),
                 )
             })
             .collect();
+        let dev_tag = device_short_label(settings.device);
         format!(
-            "<div class=\"bar-actions\">\
-             <form method=\"post\" action=\"/model\">\
-             <select name=\"model\" aria-label=\"模型\">{options}</select>\
-             <button class=\"btn-sm\" type=\"submit\">切换</button></form></div>"
+            "<details class=\"popover\">\
+               <summary aria-label=\"切换模型\">\
+                 <span>{}</span>\
+                 <span class=\"pill pill-accent\">{dev_tag}</span>\
+                 <span class=\"popover-caret\">▾</span>\
+               </summary>\
+               <div class=\"popover-menu\">\
+                 <div class=\"popover-head\"><span>选择对话模型（点击即切换）</span><a href=\"/models\">管理全部</a></div>\
+                 <div class=\"menu-list\">{items}</div>\
+               </div>\
+             </details>",
+            escape_html(current_name),
         )
+    } else {
+        format!(
+            "<span class=\"bar-sub\">{}</span>",
+            escape_html(description)
+        )
+    };
+
+    let dev_bar = if settings.gpu_available {
+        device_switcher(settings.device, true, "/")
     } else {
         String::new()
     };
+
+    let settings_popover = format!(
+        "<details class=\"popover popover-right\">\
+           <summary aria-label=\"对话参数\">参数 <span class=\"popover-caret\">▾</span></summary>\
+           <div class=\"popover-menu\">\
+             <div class=\"popover-head\"><span>生成参数与系统提示词</span></div>\
+             <form class=\"field-grid\" method=\"post\" action=\"/chat/settings\">\
+               <div class=\"field-row\">\
+                 <label class=\"field-label\">温度（0 贪心 – 2 创意）\
+                   <input type=\"number\" name=\"temperature\" step=\"0.05\" min=\"0\" max=\"2\" value=\"{:.2}\">\
+                 </label>\
+                 <label class=\"field-label\">最大输出 Token（0 不限）\
+                   <input type=\"number\" name=\"max_tokens\" step=\"64\" min=\"0\" max=\"8192\" value=\"{}\">\
+                 </label>\
+               </div>\
+               <label class=\"field-label\">系统提示词（留空使用默认）\
+                 <textarea name=\"system\" rows=\"3\" maxlength=\"2000\" placeholder=\"例如：你是一名简洁严谨的 Rust 架构师。\">{}</textarea>\
+               </label>\
+               <button class=\"btn-primary btn-sm\" type=\"submit\">保存参数</button>\
+             </form>\
+           </div>\
+         </details>",
+        settings.temperature,
+        settings.max_new_tokens,
+        escape_html(&settings.system_prompt),
+    );
+
     let mut html = shell::start(
         "智能对话 · nncoss Studio",
         streaming,
@@ -85,9 +223,16 @@ pub fn head_with_status(
     );
     html.push_str(&format!(
         "<header class=\"bar\">\
-         <div class=\"bar-heading\"><h1>智能对话</h1>\
-         <span class=\"bar-sub\">{}</span>{context_badge}</div>{picker}</header>\n",
-        escape_html(description),
+           <div class=\"bar-heading\">\
+             <h1>智能对话</h1>\
+             {model_popover}\
+             {context_badge}\
+           </div>\
+           <div class=\"bar-actions\">\
+             {dev_bar}\
+             {settings_popover}\
+           </div>\
+         </header>\n"
     ));
     html
 }

@@ -356,21 +356,24 @@ fn the_model_picker_lists_choices_and_marks_the_current_one() {
             name: "甲".into(),
             path: "model/a.nncoss".into(),
             summary: "Q4".into(),
+            gpu_supported: true,
         },
         ModelChoice {
             name: "<乙>".into(),
             path: "model/b.nncoss".into(),
             summary: "f32".into(),
+            gpu_supported: false,
         },
     ];
     let head = page::head("甲 · CPU", None, &models, "model/b.nncoss", false);
     assert!(head.contains("action=\"/model\""));
-    assert!(
-        head.contains(
-            "<option value=\"model/b.nncoss\" title=\"f32\" selected>&lt;乙&gt;</option>"
-        )
-    );
-    assert!(head.contains("<option value=\"model/a.nncoss\" title=\"Q4\">甲</option>"));
+    assert!(head.contains("value=\"model/b.nncoss\""));
+    assert!(head.contains("class=\"menu-item is-active\""));
+    assert!(head.contains("title=\"f32\""));
+    assert!(head.contains("&lt;乙&gt;"));
+    assert!(head.contains("value=\"model/a.nncoss\""));
+    assert!(head.contains("title=\"Q4\""));
+    assert!(head.contains("甲"));
 }
 
 #[test]
@@ -703,7 +706,25 @@ fn unified_studio_routes_share_shell_security_and_zero_js() {
     assert!(vision.body.contains("action=\"/vision/demo-step\""));
     assert!(vision.body.contains("name=\"step\" value=\"7\""));
     assert!(vision.body.contains("multiple"));
-    assert!(vision.body.contains("action=\"/vision/archive/import\""));
+    assert!(vision.body.contains("href=\"/vision?tab=stream\""));
+    assert!(vision.body.contains("href=\"/vision?tab=archive\""));
+    let vision_archive = call(&app, "GET", "/vision?tab=archive", None, "");
+    assert_eq!(vision_archive.status, 200);
+    assert!(
+        vision_archive
+            .body
+            .contains("action=\"/vision/archive/import\"")
+    );
+    assert!(!vision_archive.body.contains("<script"));
+    let vision_stream = call(&app, "GET", "/vision?tab=stream&src=mjpeg", None, "");
+    assert_eq!(vision_stream.status, 200);
+    assert!(
+        vision_stream
+            .body
+            .contains("name=\"source\" value=\"mjpeg\"")
+    );
+    assert!(vision_stream.body.contains("http://192.168.1.8:8080/video"));
+    assert!(!vision_stream.body.contains("<script"));
     assert_eq!(
         call(&app, "GET", "/vision/archive.json", None, "").status,
         404
@@ -722,10 +743,15 @@ fn unified_studio_routes_share_shell_security_and_zero_js() {
     assert!(!panel.body.contains("<script"));
     assert!(!panel.body.contains("http-equiv=\"refresh\""));
 
-    // /audio 未安装模型时展示干净的安装引导，而非全灰禁用死表单。
+    // /audio 未安装模型时主工作区展示干净的安装引导，而非全灰禁用死表单。
     let audio = call(&app, "GET", "/audio", None, "");
     assert!(audio.body.contains("nncoss pack"));
-    assert!(!audio.body.contains("<button"));
+    let audio_workspace = audio
+        .body
+        .split_once("<main class=\"workspace\">")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    assert!(!audio_workspace.contains("<button"));
 
     // 空对话页使用垂直居中容器；流式回复页包含完成后自动显露的重试与导出。
     let home = call(&app, "GET", "/", None, "");
@@ -775,5 +801,110 @@ fn multipart_upload_limit_allows_vision_and_asr_routes() {
         .into_bytes();
         raw.extend(std::iter::repeat_n(b'a', big));
         assert_eq!(read_request(raw.as_slice()).unwrap().body.len(), big);
+    }
+}
+
+#[test]
+fn commercial_switchers_support_theme_threads_device_and_settings() {
+    let app = app();
+
+    // 1. 一键主题切换 + 站内跳转白名单（防开放重定向）。
+    let dark = call(&app, "POST", "/theme", None, "theme=dark&next=/models");
+    assert_eq!(dark.status, 303);
+    assert_eq!(dark.header("Location"), Some("/models"));
+    assert!(
+        dark.header("Set-Cookie")
+            .unwrap_or("")
+            .contains("nncoss_theme=dark")
+    );
+    let evil = call(
+        &app,
+        "POST",
+        "/theme",
+        None,
+        "theme=light&next=https://evil.example",
+    );
+    assert_eq!(evil.status, 303);
+    assert_eq!(evil.header("Location"), Some("/"));
+
+    let req_dark = Request {
+        method: "GET".into(),
+        target: "/models".into(),
+        headers: vec![("cookie".into(), "nncoss_theme=dark".into())],
+        body: Vec::new(),
+    };
+    let mut out = Vec::new();
+    app.respond(&req_dark, &mut out).unwrap();
+    let dark_page = String::from_utf8(out).unwrap();
+    assert!(dark_page.contains("data-theme=\"dark\""));
+
+    // 2. 多对话新建、历史切换与删除（保持零 JS 且独立保留历史）。
+    let first = chat(&app, None, "话题甲");
+    let sid = first.session().unwrap();
+    assert!(first.body.contains("MOCK_REPLY:话题甲"));
+
+    let new_thread = call(&app, "POST", "/chat/new", Some(&sid), "");
+    assert_eq!(new_thread.status, 303);
+    assert_eq!(new_thread.header("Location"), Some("/"));
+    let empty_new = call(&app, "GET", "/", Some(&sid), "");
+    assert!(empty_new.body.contains("还没有消息。"));
+    assert!(empty_new.body.contains("话题甲"));
+
+    let second = chat(&app, Some(&sid), "话题乙");
+    assert!(second.body.contains("MOCK_REPLY:话题乙"));
+    assert!(!second.body.contains("MOCK_REPLY:话题甲"));
+
+    let select_first = call(&app, "POST", "/chat/select", Some(&sid), "id=1");
+    assert_eq!(select_first.status, 303);
+    let back_to_first = call(&app, "GET", "/", Some(&sid), "");
+    assert!(back_to_first.body.contains("MOCK_REPLY:话题甲"));
+    assert!(back_to_first.body.contains("话题乙"));
+
+    let del_second = call(&app, "POST", "/chat/delete", Some(&sid), "id=2");
+    assert_eq!(del_second.status, 303);
+    let after_del = call(&app, "GET", "/", Some(&sid), "");
+    assert!(!after_del.body.contains("话题乙"));
+
+    // 3. 在线设备模式切换与对话参数保存（不引入额外 required 干扰语音输入测试）。
+    let dev = call(
+        &app,
+        "POST",
+        "/device",
+        Some(&sid),
+        "device=hybrid&next=/models",
+    );
+    assert_eq!(dev.status, 303);
+    assert_eq!(dev.header("Location"), Some("/models"));
+    let models_after = call(&app, "GET", "/models", Some(&sid), "");
+    assert!(models_after.body.contains("CPU+GPU 协同"));
+
+    let cfg = call(
+        &app,
+        "POST",
+        "/chat/settings",
+        Some(&sid),
+        "temperature=0.35&max_tokens=512&system=Rust",
+    );
+    assert_eq!(cfg.status, 303);
+    let chat_after = call(&app, "GET", "/", Some(&sid), "");
+    assert!(chat_after.body.contains("value=\"0.35\""));
+    assert!(chat_after.body.contains("value=\"512\""));
+    assert!(chat_after.body.contains(">Rust</textarea>"));
+
+    // 4. 新路由的方法约束检查。
+    for route in [
+        "/theme",
+        "/device",
+        "/chat/new",
+        "/chat/select",
+        "/chat/delete",
+        "/chat/settings",
+        "/vision/device",
+    ] {
+        assert_eq!(
+            call(&app, "GET", route, Some(&sid), "").status,
+            405,
+            "{route}"
+        );
     }
 }

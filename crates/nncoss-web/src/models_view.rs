@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
+use nncoss_chat::Device;
 use nncoss_chat::workbench::{self, MODEL_ROOT};
-use nncoss_nn::{DeviceKind, Package};
+use nncoss_nn::Package;
 
 use crate::markdown::escape_html;
+use crate::page;
 use crate::shell::{self, Section, ShellStatus};
 
 /// 超过 1 GiB 的模型包走后台线程计算 SHA-256，避免阻塞 HTTP 请求线程导致浏览器卡死。
@@ -276,16 +278,30 @@ fn resolve_safe_model_file(requested_path: &str) -> Result<(String, PathBuf, u64
     Ok((display, canon_file, bytes))
 }
 
-/// 渲染 `/models` 模型与运行时中心页面（按模态清晰分组，展示真实 GPU 名称与磁盘占用）。
-pub fn render_page(
-    current_llm_path: &str,
-    current_llm_desc: &str,
-    active_device: DeviceKind,
-    gpu_name: Option<&str>,
-    verifier: &ModelVerifier,
-    verify_error: Option<&str>,
-    shell_status: &ShellStatus,
-) -> String {
+/// `/models` 模型中心页面渲染上下文。
+pub struct ModelsPageCtx<'a> {
+    pub current_llm_path: &'a str,
+    pub current_llm_desc: &'a str,
+    pub active_device: Device,
+    pub gpu_name: Option<&'a str>,
+    pub verifier: &'a ModelVerifier,
+    pub notice: Option<&'a str>,
+    pub verify_error: Option<&'a str>,
+    pub shell_status: &'a ShellStatus,
+}
+
+/// 渲染 `/models` 模型与运行时中心页面（按模态分组，全部模型网页内 1 键切换，支持设备即时切换）。
+pub fn render_page(ctx: &ModelsPageCtx<'_>) -> String {
+    let ModelsPageCtx {
+        current_llm_path,
+        current_llm_desc,
+        active_device,
+        gpu_name,
+        verifier,
+        notice,
+        verify_error,
+        shell_status,
+    } = *ctx;
     let models = scan_all_models(Path::new(MODEL_ROOT));
     let mut synced_status = shell_status.clone();
     synced_status.model_count = models.len();
@@ -309,27 +325,29 @@ pub fn render_page(
         &synced_status,
     );
 
-    let mode_pill = match active_device {
-        DeviceKind::Gpu => "<span class=\"pill pill-good\">当前模式：GPU</span>",
-        DeviceKind::Hybrid => "<span class=\"pill pill-accent\">当前模式：CPU+GPU 协同</span>",
-        DeviceKind::Cpu => "<span class=\"pill\">当前模式：CPU</span>",
-    };
+    let device_bar = page::device_switcher(active_device, synced_status.gpu_available, "/models");
 
     html.push_str(&format!(
         "<header class=\"bar\">\
            <div class=\"bar-heading\">\
              <h1>模型中心</h1>\
-             {mode_pill}\
              <span class=\"bar-sub\">当前对话：{}</span>\
            </div>\
            <div class=\"bar-actions\">\
+             {device_bar}\
              <a class=\"action-link btn-sm\" href=\"/\">返回对话</a>\
-             <a class=\"action-link btn-sm\" href=\"/vision\">前往视觉质检</a>\
            </div>\
          </header>\n\
          <main class=\"workspace\">\n",
         escape_html(current_llm_desc),
     ));
+
+    if let Some(msg) = notice {
+        html.push_str(&format!(
+            "<div class=\"banner banner-info\">{}</div>\n",
+            escape_html(msg)
+        ));
+    }
 
     if let Some(err) = verify_error {
         html.push_str(&format!(
@@ -457,7 +475,7 @@ pub fn render_page(
 fn render_model_card(
     m: &RegisteredModel,
     current_llm_path: &str,
-    active_device: DeviceKind,
+    active_device: Device,
     verifier: &ModelVerifier,
 ) -> String {
     let path_str = m.path.display().to_string();
@@ -474,7 +492,7 @@ fn render_model_card(
         _ => "pill",
     };
     let current_badge = if is_current {
-        "<span class=\"pill pill-good\">当前对话中</span>"
+        "<span class=\"pill pill-good\">✓ 当前对话中</span>"
     } else if m.secondary_source {
         "<span class=\"pill\">源权重（推荐用 .nncoss）</span>"
     } else {
@@ -483,7 +501,7 @@ fn render_model_card(
     let device_tag = if m.gpu_supported {
         "<span class=\"pill\">CPU / GPU</span>"
     } else {
-        "<span class=\"pill pill-warn\">仅 CPU / Hybrid</span>"
+        "<span class=\"pill pill-warn\">自动协同 / CPU</span>"
     };
     let size_tag = if m.bytes > 0 {
         format!("<span class=\"pill\">{}</span>", format_bytes(m.bytes))
@@ -491,31 +509,25 @@ fn render_model_card(
         String::new()
     };
 
-    let incompatible_with_gpu =
-        m.kind == "llm" && active_device == DeviceKind::Gpu && !m.gpu_supported;
-    let launch_hint = if incompatible_with_gpu {
-        format!(
-            "<pre class=\"cmd-snippet\">nncoss web --hybrid --model {}</pre>",
-            escape_html(&path_str),
-        )
-    } else {
-        String::new()
-    };
+    let auto_hybrid = m.kind == "llm" && active_device == Device::Gpu && !m.gpu_supported;
     let primary_action = match m.kind {
         "llm" if is_current => {
             "<a class=\"action-link btn-sm btn-primary\" href=\"/\">继续对话</a>".into()
         }
-        "llm" if incompatible_with_gpu => {
-            "<span class=\"muted\">当前为 --gpu 模式，请用上方命令切换 CPU / Hybrid 启动</span>"
-                .into()
+        "llm" => {
+            let label = if auto_hybrid {
+                "切换使用（自动协同）"
+            } else {
+                "立即切换使用"
+            };
+            format!(
+                "<form method=\"post\" action=\"/model\">\
+                   <input type=\"hidden\" name=\"model\" value=\"{}\">\
+                   <button class=\"btn-sm btn-primary\" type=\"submit\">{label}</button>\
+                 </form>",
+                escape_html(&path_str),
+            )
         }
-        "llm" => format!(
-            "<form method=\"post\" action=\"/model\">\
-               <input type=\"hidden\" name=\"model\" value=\"{}\">\
-               <button class=\"btn-sm btn-primary\" type=\"submit\">切换为对话模型</button>\
-             </form>",
-            escape_html(&path_str),
-        ),
         "vision" => {
             "<a class=\"action-link btn-sm btn-primary\" href=\"/vision\">打开视觉质检</a>".into()
         }
@@ -559,7 +571,6 @@ fn render_model_card(
              {size_tag}\
              {device_tag}\
            </div>\
-           {launch_hint}\
            <div class=\"model-actions\">{primary_action}{verify_btn}</div>\
          </article>\n",
         escape_html(&m.name),

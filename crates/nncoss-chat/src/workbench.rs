@@ -255,9 +255,32 @@ impl Workbench {
             .or_else(|| inspect(path))
     }
 
-    /// 加载模型（已加载的直接返回）。
+    /// 按模型能力解析实际运行设备：请求纯 GPU 但模型超出 GPU 限制时，自动回退到 Hybrid 或 CPU。
+    pub fn effective_device(&self, path: &Path, requested: Device) -> Device {
+        if requested == Device::Gpu && self.info(path).is_some_and(|info| !info.runs_on_gpu()) {
+            if nncoss_nn::Device::gpu().is_ok() {
+                Device::Hybrid
+            } else {
+                Device::Cpu
+            }
+        } else {
+            requested
+        }
+    }
+
+    /// 加载模型（使用默认模板设备，已加载的直接返回）。
     pub fn load(&mut self, path: &Path) -> Result<Arc<Engine>, String> {
-        let device = self.template.device;
+        self.load_on(path, self.template.device)
+            .map(|(engine, _)| engine)
+    }
+
+    /// 按指定设备加载模型（支持纯 GPU 不可行时自动回退 Hybrid/CPU），返回 `(引擎, 实际设备)`。
+    pub fn load_on(
+        &mut self,
+        path: &Path,
+        requested: Device,
+    ) -> Result<(Arc<Engine>, Device), String> {
+        let device = self.effective_device(path, requested);
         if let Some(index) = self
             .engines
             .iter()
@@ -266,10 +289,19 @@ impl Workbench {
             let entry = self.engines.remove(index);
             let engine = Arc::clone(&entry.2);
             self.engines.push(entry);
-            return Ok(engine);
+            return Ok((engine, device));
+        }
+        // 加载大文件前先释放全部空闲引擎，避免 32 GiB 模型与旧引擎争抢内存/显存。
+        let large_file = self
+            .info(path)
+            .is_some_and(|info| info.bytes > (4u64 << 30));
+        if large_file {
+            self.engines
+                .retain(|(_, _, engine)| Arc::strong_count(engine) > 1);
         }
         let mut options = self.template.clone();
         options.model = path.to_path_buf();
+        options.device = device;
         let engine = Arc::new(Engine::load(&options)?);
         self.engines
             .push((path.to_path_buf(), device, Arc::clone(&engine)));
@@ -289,7 +321,7 @@ impl Workbench {
                 break;
             }
         }
-        Ok(engine)
+        Ok((engine, device))
     }
 
     fn idle_engines(&self, device: Device) -> usize {

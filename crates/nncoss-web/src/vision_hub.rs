@@ -114,10 +114,29 @@ pub enum StreamSource {
     Camera { device: String, fps: f32 },
 }
 
+/// 视觉工作台视图标签（单页直达切换，告别折叠抽屉与死下拉框）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VisionTab {
+    #[default]
+    Inspect,
+    Stream,
+    Archive,
+}
+
+impl VisionTab {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.unwrap_or("inspect") {
+            "stream" => Self::Stream,
+            "archive" => Self::Archive,
+            _ => Self::Inspect,
+        }
+    }
+}
+
 /// 统一视觉质检工作台控制器。
 pub struct VisionStudio {
     model_path: Option<PathBuf>,
-    device: DeviceOptions,
+    device: Mutex<DeviceOptions>,
     has_ffmpeg: bool,
     model: Mutex<Option<VisionModel>>,
     state: Mutex<VisionState>,
@@ -129,12 +148,34 @@ impl VisionStudio {
         let has_ffmpeg = model_path.is_some() && detect_ffmpeg();
         Arc::new(Self {
             model_path,
-            device,
+            device: Mutex::new(device),
             has_ffmpeg,
             model: Mutex::new(None),
             state: Mutex::new(VisionState::default()),
             frame_cond: Condvar::new(),
         })
+    }
+
+    pub fn device_kind(&self) -> nncoss_nn::DeviceKind {
+        lock(&self.device).kind
+    }
+
+    /// 网页内实时切换视觉模型的运行设备（GPU / CPU），无需重启服务。
+    pub fn set_device_kind(&self, kind: nncoss_nn::DeviceKind) -> Result<(), String> {
+        self.stop_stream();
+        let mut opts = *lock(&self.device);
+        opts.kind = kind;
+        // 先试探目标设备可用性，避免切换后首次推理报错。
+        let _ = Device::open_with(&opts)?;
+        *lock(&self.device) = opts;
+        *lock(&self.model) = None;
+        let label = match kind {
+            nncoss_nn::DeviceKind::Gpu => "Vulkan GPU",
+            nncoss_nn::DeviceKind::Hybrid => "CPU+GPU 协同",
+            nncoss_nn::DeviceKind::Cpu => "CPU",
+        };
+        self.set_notice(false, format!("视觉质检引擎已实时切换至 {label}。"));
+        Ok(())
     }
 
     pub fn is_ready(&self) -> bool {
@@ -158,7 +199,8 @@ impl VisionStudio {
         };
         let mut guard = lock(&self.model);
         if guard.is_none() {
-            let device = Device::open_with(&self.device)?;
+            let opts = *lock(&self.device);
+            let device = Device::open_with(&opts)?;
             *guard = Some(VisionModel::from_path(path)?.on_device(device));
         }
         Ok(guard)
@@ -691,8 +733,13 @@ impl VisionStudio {
         Ok(())
     }
 
-    /// 渲染 `/vision` 主页面：左视口 + 7 步交互时间轴 + 批量上传与折叠抽屉 + 右原生工业级遥测面板。
-    pub fn render_page(&self, shell_status: &ShellStatus) -> String {
+    /// 渲染 `/vision` 主页面：商业级顶部模式切换栏（质检与演示 / 实时视频流 / 标定与档案）+ 一键 GPU/CPU 切换。
+    pub fn render_page(
+        &self,
+        tab: VisionTab,
+        stream_src: &str,
+        shell_status: &ShellStatus,
+    ) -> String {
         let (
             streaming,
             stream_desc,
@@ -757,6 +804,33 @@ impl VisionStudio {
             shell_status,
         );
 
+        let current_vision_path = match tab {
+            VisionTab::Inspect => "/vision",
+            VisionTab::Stream => "/vision?tab=stream",
+            VisionTab::Archive => "/vision?tab=archive",
+        };
+        let cur_dev = self.device_kind();
+        let dev_toggle = if shell_status.gpu_available {
+            let gpu_cls = if cur_dev == nncoss_nn::DeviceKind::Gpu {
+                "seg-btn is-active"
+            } else {
+                "seg-btn"
+            };
+            let cpu_cls = if cur_dev == nncoss_nn::DeviceKind::Cpu {
+                "seg-btn is-active"
+            } else {
+                "seg-btn"
+            };
+            format!(
+                "<div class=\"seg-group\" role=\"group\" aria-label=\"视觉运行设备\">\
+                   <form method=\"post\" action=\"/vision/device\"><input type=\"hidden\" name=\"device\" value=\"gpu\"><input type=\"hidden\" name=\"next\" value=\"{current_vision_path}\"><button class=\"{gpu_cls}\" type=\"submit\">GPU</button></form>\
+                   <form method=\"post\" action=\"/vision/device\"><input type=\"hidden\" name=\"device\" value=\"cpu\"><input type=\"hidden\" name=\"next\" value=\"{current_vision_path}\"><button class=\"{cpu_cls}\" type=\"submit\">CPU</button></form>\
+                 </div>"
+            )
+        } else {
+            String::new()
+        };
+
         let export_archive_link = if !records.is_empty() {
             "<a class=\"action-link btn-sm btn-ghost\" href=\"/vision/archive.json\" download=\"chestnut-archive.json\">导出档案</a>"
         } else {
@@ -768,9 +842,10 @@ impl VisionStudio {
              <div class=\"bar-heading\">\
                <h1>视觉质检</h1>\
                {state_pill}\
-               <span class=\"bar-sub\">{}（合成数据参考权重，支持 <code>nncoss vision train</code> 自训替换）</span>\
+               <span class=\"bar-sub\">{}（合成数据参考权重）</span>\
              </div>\
              <div class=\"bar-actions\">\
+               {dev_toggle}\
                <form method=\"post\" action=\"/vision/archive\"><button class=\"btn-sm\" type=\"submit\"{disabled}>归档测 Re-ID</button></form>\
                {export_archive_link}\
                <form method=\"post\" action=\"/vision/reset\"><button class=\"btn-sm btn-ghost\" type=\"submit\">重置</button></form>\
@@ -779,6 +854,23 @@ impl VisionStudio {
              </header>\n\
              <main class=\"workspace\">\n",
             escape_html(&model_label),
+        ));
+
+        let tab_link = |target: VisionTab, href: &str, label: &str| {
+            let cls = if tab == target {
+                "tab-link is-active"
+            } else {
+                "tab-link"
+            };
+            format!("<a class=\"{cls}\" href=\"{href}\">{label}</a>")
+        };
+        html.push_str(&format!(
+            "<nav class=\"tab-bar\" aria-label=\"视觉质检模式切换\">\
+               {}{}{}\
+             </nav>\n",
+            tab_link(VisionTab::Inspect, "/vision", "质检与演示"),
+            tab_link(VisionTab::Stream, "/vision?tab=stream", "实时视频流"),
+            tab_link(VisionTab::Archive, "/vision?tab=archive", "标定与档案"),
         ));
 
         if let Some((is_err, text)) = notice {
@@ -839,7 +931,7 @@ impl VisionStudio {
             format!(
                 "<div class=\"viewport-empty\">\
                    <h3>板栗好坏质检 · 持久追踪 · 不可逆坏果锁存</h3>\
-                   <p>点击下方任意步骤或「开始逐帧演示」，观察好果确认 → 露出缺陷永久锁存 → 翻面不回退 → 跨图 Re-ID 复检全链路；也可直接批量上传图片。</p>\
+                   <p>点击下方时间轴任意步骤（F1–F7）或「开始逐帧演示」，即可观察好果确认 → 坏果永久锁存 → 翻面不回退 → 跨图 Re-ID 复检全过程。</p>\
                    <div class=\"viewport-actions\">\
                      <form method=\"post\" action=\"/vision/demo-step\"><button class=\"btn-primary\" type=\"submit\"{disabled}>{next_step_label}</button></form>\
                      <form method=\"post\" action=\"/vision/demo-recheck\"><button type=\"submit\"{disabled}>⚡ 一键完整闭环</button></form>\
@@ -848,7 +940,6 @@ impl VisionStudio {
             )
         };
 
-        // 7 步可视化时间轴：点击任意一步均可精准直达该帧状态。
         let stepper_items: String = STEP_LABELS
             .iter()
             .enumerate()
@@ -877,90 +968,165 @@ impl VisionStudio {
             })
             .collect();
 
-        let camera_option = if self.has_ffmpeg {
-            "<option value=\"camera\">本机摄像头（已检测到 ffmpeg）</option>"
-        } else {
-            "<option value=\"camera\">本机摄像头（未安装 ffmpeg，需先 brew install ffmpeg）</option>"
-        };
-
         let telemetry_action = if streaming {
-            "<a class=\"action-link btn-sm\" href=\"/vision\">刷新遥测</a>"
+            "<a class=\"action-link btn-sm\" href=\"/vision?tab=stream\">刷新遥测</a>"
         } else {
             "<span class=\"muted\">实时同步</span>"
         };
-
         let telemetry_html = render_telemetry_body(frame.as_ref(), &records);
 
-        html.push_str(&format!(
-            "<div class=\"vision-layout\">\n\
-               <div class=\"vision-left\">\n\
-                 <section class=\"viewport-card\">\n\
-                   <div class=\"viewport-bar\"><span>{viewport_title}</span>{viewport_controls}</div>\n\
-                   <div class=\"viewport-stage\">{viewport_body}</div>\
-                 </section>\n\
-                 <nav class=\"stepper\" aria-label=\"7 步质检验证时间轴\">{stepper_items}</nav>\n\
-                 <section class=\"card\">\n\
-                   <div class=\"card-head\"><h2 class=\"card-title\">单图 / 批量多图质检</h2><span class=\"pill\">支持多选 PNG · JPG · BMP</span></div>\n\
-                   <form class=\"field-grid\" method=\"post\" action=\"/vision/inspect\" enctype=\"multipart/form-data\">\n\
-                     <div class=\"file-drop\">\n\
-                       <input type=\"file\" name=\"image\" accept=\"image/*\" multiple required{disabled}>\n\
-                       <button class=\"btn-primary\" type=\"submit\"{disabled}>上传并检测</button>\n\
+        match tab {
+            VisionTab::Inspect => {
+                html.push_str(&format!(
+                    "<div class=\"vision-layout\">\n\
+                       <div class=\"vision-left\">\n\
+                         <section class=\"viewport-card\">\n\
+                           <div class=\"viewport-bar\"><span>{viewport_title}</span>{viewport_controls}</div>\n\
+                           <div class=\"viewport-stage\">{viewport_body}</div>\
+                         </section>\n\
+                         <nav class=\"stepper\" aria-label=\"7 步质检验证时间轴\">{stepper_items}</nav>\n\
+                         <section class=\"card\">\n\
+                           <div class=\"card-head\"><h2 class=\"card-title\">单图 / 批量多图质检</h2><span class=\"pill\">支持多选 PNG · JPG · BMP</span></div>\n\
+                           <form class=\"field-grid\" method=\"post\" action=\"/vision/inspect\" enctype=\"multipart/form-data\">\n\
+                             <div class=\"file-drop\">\n\
+                               <input type=\"file\" name=\"image\" accept=\"image/*\" multiple required{disabled}>\n\
+                               <button class=\"btn-primary\" type=\"submit\"{disabled}>上传并检测</button>\n\
+                             </div>\n\
+                             <label class=\"check-line\"><input type=\"checkbox\" name=\"archive_before\">每张检测前先归档活跃轨迹（检验跨图 Re-ID 是否认出同一颗板栗）</label>\n\
+                           </form>\n\
+                         </section>\n\
+                       </div>\n\
+                       <aside class=\"card telemetry-card\">\n\
+                         <div class=\"card-head\"><h2 class=\"card-title\">检测详情与持久档案</h2>{telemetry_action}</div>\n\
+                         {telemetry_html}\n\
+                       </aside>\n\
+                     </div>\n"
+                ));
+            }
+            VisionTab::Stream => {
+                let src = match stream_src {
+                    "dir" | "mjpeg" | "camera" => stream_src,
+                    _ => "demo",
+                };
+                let src_pill = |id: &str, label: &str| {
+                    let cls = if src == id {
+                        "tab-link is-active"
+                    } else {
+                        "tab-link"
+                    };
+                    format!(
+                        "<a class=\"{cls}\" href=\"/vision?tab=stream&amp;src={id}\">{label}</a>"
+                    )
+                };
+                let src_fields = match src {
+                    "dir" => "<div class=\"field-row\">\
+                                <label class=\"field-label\">本地图片目录路径\
+                                  <input type=\"text\" name=\"target\" value=\"tmp/vision_check\" placeholder=\"例如 tmp/vision_check\" required>\
+                                </label>\
+                                <label class=\"field-label field-narrow\">FPS\
+                                  <input type=\"number\" name=\"fps\" step=\"0.5\" min=\"0.5\" max=\"30\" value=\"2.0\">\
+                                </label>\
+                              </div>".to_string(),
+                    "mjpeg" => "<label class=\"field-label\">局域网 HTTP MJPEG 摄像头流地址（手机 IP 摄像头 / ESP32-CAM）\
+                                  <input type=\"url\" name=\"target\" placeholder=\"http://192.168.1.8:8080/video\" required>\
+                                </label>".to_string(),
+                    "camera" => {
+                        let tip = if self.has_ffmpeg {
+                            "<span class=\"pill pill-good\">已检测到 ffmpeg</span>"
+                        } else {
+                            "<span class=\"pill pill-warn\">本机未安装 ffmpeg（macOS 可执行 brew install ffmpeg）</span>"
+                        };
+                        format!(
+                            "<div>{tip}</div>\
+                             <div class=\"field-row\">\
+                               <label class=\"field-label\">摄像头设备编号\
+                                 <input type=\"text\" name=\"target\" value=\"0\" placeholder=\"0\">\
+                               </label>\
+                               <label class=\"field-label field-narrow\">FPS\
+                                 <input type=\"number\" name=\"fps\" step=\"1\" min=\"1\" max=\"30\" value=\"15\">\
+                               </label>\
+                             </div>"
+                        )
+                    }
+                    _ => "<p class=\"card-sub\">零外部依赖，循环播放内置 6 帧板栗由好变坏锁存测试流（离开页面 8 秒自动停流释放 GPU）。</p>\
+                          <div class=\"field-row\">\
+                            <label class=\"field-label field-narrow\">播放帧率（FPS）\
+                              <input type=\"number\" name=\"fps\" step=\"0.5\" min=\"0.5\" max=\"15\" value=\"1.5\">\
+                            </label>\
+                          </div>".to_string(),
+                };
+                html.push_str(&format!(
+                    "<div class=\"vision-layout\">\n\
+                       <div class=\"vision-left\">\n\
+                         <section class=\"viewport-card\">\n\
+                           <div class=\"viewport-bar\"><span>{viewport_title}</span>{viewport_controls}</div>\n\
+                           <div class=\"viewport-stage\">{viewport_body}</div>\
+                         </section>\n\
+                         <section class=\"card\">\n\
+                           <div class=\"card-head\"><h2 class=\"card-title\">选择实时视频源（一点即切）</h2><span class=\"pill\">纯 Rust MJPEG</span></div>\n\
+                           <nav class=\"tab-bar\" aria-label=\"输入源类型\">\
+                             {}{}{}{}\
+                           </nav>\n\
+                           <form class=\"field-grid\" method=\"post\" action=\"/vision/stream/start\">\n\
+                             <input type=\"hidden\" name=\"source\" value=\"{src}\">\n\
+                             {src_fields}\n\
+                             <div class=\"field-row\"><button class=\"btn-primary\" type=\"submit\"{disabled}>启动实时监控</button></div>\n\
+                           </form>\n\
+                         </section>\n\
+                       </div>\n\
+                       <aside class=\"card telemetry-card\">\n\
+                         <div class=\"card-head\"><h2 class=\"card-title\">实时锁定与档案</h2>{telemetry_action}</div>\n\
+                         {telemetry_html}\n\
+                       </aside>\n\
+                     </div>\n",
+                    src_pill("demo", "内置演示流"),
+                    src_pill("dir", "本地目录"),
+                    src_pill("mjpeg", "HTTP MJPEG"),
+                    src_pill("camera", "本机摄像头"),
+                ));
+            }
+            VisionTab::Archive => {
+                let archive_table = if records.is_empty() {
+                    "<p class=\"card-sub\">当前档案库为空。运行一次逐帧演示或上传板栗图像，或导入历史 JSON 档案即可在此查看与管理。</p>".to_string()
+                } else {
+                    render_archive_table(&records)
+                };
+                html.push_str(&format!(
+                    "<div class=\"grid-2\">\n\
+                       <section class=\"card\">\n\
+                         <div class=\"card-head\"><h2 class=\"card-title\">物理标定与检出灵敏度</h2><span class=\"pill\">{mm_per_px:.2} mm/px</span></div>\n\
+                         <p class=\"card-sub\">用于从前景拟合椭圆计算三轴物理尺寸、椭球空间体积与满果理论重量。</p>\n\
+                         <form class=\"field-grid\" method=\"post\" action=\"/vision/config\">\n\
+                           <input type=\"hidden\" name=\"next\" value=\"/vision?tab=archive\">\n\
+                           <div class=\"field-row\">\n\
+                             <label class=\"field-label\">物理比例（mm/px，0 表示仅像素）\n\
+                               <input type=\"number\" name=\"mm_per_px\" step=\"0.01\" min=\"0\" max=\"20\" value=\"{mm_per_px:.2}\">\n\
+                             </label>\n\
+                             <label class=\"field-label\">置信度阈值（0.05 – 0.95）\n\
+                               <input type=\"number\" name=\"score\" step=\"0.05\" min=\"0.05\" max=\"0.95\" value=\"{score_threshold:.2}\">\n\
+                             </label>\n\
+                           </div>\n\
+                           <div class=\"field-row\"><button class=\"btn-primary\" type=\"submit\">保存标定参数</button></div>\n\
+                         </form>\n\
+                       </section>\n\
+                       <section class=\"card\">\n\
+                         <div class=\"card-head\"><h2 class=\"card-title\">持久身份档案导入 / 导出</h2><span class=\"pill\">跨重启记忆</span></div>\n\
+                         <p class=\"card-sub\">导入保存的 JSON 档案后，所有历史板栗与坏果永久锁存状态立即生效，下一张图片直接走跨图 Re-ID 复检。</p>\n\
+                         <form class=\"field-grid\" method=\"post\" action=\"/vision/archive/import\" enctype=\"multipart/form-data\">\n\
+                           <div class=\"file-drop\">\n\
+                             <input type=\"file\" name=\"archive\" accept=\"application/json,.json\" required{disabled}>\n\
+                             <button class=\"btn-primary\" type=\"submit\"{disabled}>导入 JSON 档案</button>\n\
+                           </div>\n\
+                         </form>\n\
+                         <div class=\"field-row\">{export_archive_link}</div>\n\
+                       </section>\n\
                      </div>\n\
-                     <label class=\"check-line\"><input type=\"checkbox\" name=\"archive_before\">每张检测前先归档活跃轨迹（检验跨图 Re-ID 是否认出同一颗板栗）</label>\n\
-                   </form>\n\
-                 </section>\n\
-                 <details class=\"drawer\">\n\
-                   <summary>实时视频与摄像头流接入（目录 / HTTP MJPEG / 摄像头）</summary>\n\
-                   <div class=\"drawer-body\">\n\
-                     <form class=\"field-grid\" method=\"post\" action=\"/vision/stream/start\">\n\
-                       <label class=\"field-label\">输入源\n\
-                         <select name=\"source\">\n\
-                           <option value=\"demo\">内置 6 帧循环演示流（零外部依赖）</option>\n\
-                           <option value=\"dir\">本地图片目录循环流</option>\n\
-                           <option value=\"mjpeg\">局域网 HTTP MJPEG 摄像头（手机 / ESP32-CAM）</option>\n\
-                           {camera_option}\n\
-                         </select>\n\
-                       </label>\n\
-                       <div class=\"field-row\">\n\
-                         <label class=\"field-label\">路径 / URL / 摄像头编号\n\
-                           <input type=\"text\" name=\"target\" placeholder=\"目录如 tmp/vision_check，或 http://192.168.1.8:8080/video，或 0\">\n\
-                         </label>\n\
-                         <label class=\"field-label field-narrow\">FPS\n\
-                           <input type=\"number\" name=\"fps\" step=\"0.5\" min=\"0.5\" max=\"30\" value=\"2.0\">\n\
-                         </label>\n\
-                       </div>\n\
-                       <div class=\"field-row\"><button class=\"btn-primary\" type=\"submit\"{disabled}>启动实时流</button></div>\n\
-                     </form>\n\
-                   </div>\n\
-                 </details>\n\
-                 <details class=\"drawer\">\n\
-                   <summary>物理标定、检出阈值与历史档案导入（当前 {mm_per_px:.2} mm/px · 阈值 {score_threshold:.2}）</summary>\n\
-                   <div class=\"drawer-body field-grid\">\n\
-                     <form class=\"field-row\" method=\"post\" action=\"/vision/config\">\n\
-                       <label class=\"field-label\">物理比例（mm/px，0 表示仅像素）\n\
-                         <input type=\"number\" name=\"mm_per_px\" step=\"0.01\" min=\"0\" max=\"20\" value=\"{mm_per_px:.2}\">\n\
-                       </label>\n\
-                       <label class=\"field-label\">置信度阈值（0.05 – 0.95）\n\
-                         <input type=\"number\" name=\"score\" step=\"0.05\" min=\"0.05\" max=\"0.95\" value=\"{score_threshold:.2}\">\n\
-                       </label>\n\
-                       <button type=\"submit\">应用</button>\n\
-                     </form>\n\
-                     <form class=\"field-grid\" method=\"post\" action=\"/vision/archive/import\" enctype=\"multipart/form-data\">\n\
-                       <div class=\"file-drop\">\n\
-                         <input type=\"file\" name=\"archive\" accept=\"application/json,.json\" required{disabled}>\n\
-                         <button type=\"submit\"{disabled}>导入历史档案 JSON</button>\n\
-                       </div>\n\
-                     </form>\n\
-                   </div>\n\
-                 </details>\n\
-               </div>\n\
-               <aside class=\"card telemetry-card\">\n\
-                 <div class=\"card-head\"><h2 class=\"card-title\">检测详情与持久档案</h2>{telemetry_action}</div>\n\
-                 {telemetry_html}\n\
-               </aside>\n\
-             </div>\n\
-             </main>\n"
-        ));
+                     <section class=\"card\">{archive_table}</section>\n"
+                ));
+            }
+        }
+
+        html.push_str("</main>\n");
         html.push_str(shell::END);
         html
     }

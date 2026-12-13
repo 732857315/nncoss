@@ -1,5 +1,6 @@
-//! 页面的 HTML。没有 JavaScript：
+//! 对话工作台页面（纯 Rust + HTML5 + CSS3，零 JavaScript）：
 //!
+//! - 挂载在 [`crate::shell`] 统一工作台外壳下，与视觉质检、语音工作台、模型中心共享导航与设计系统；
 //! - 回复边生成边发给浏览器（[`crate::App`] 的 `/chat`），浏览器逐段显示；
 //! - 对话区是 `flex-direction: column-reverse` 的滚动容器，新内容出现时停在底部；
 //! - 输入框在文档中排在对话之前（生成时就能看到），用 `order` 显示在底部；
@@ -12,96 +13,35 @@ use nncoss_chat::{ToolUse, Turn};
 
 use crate::ModelChoice;
 use crate::markdown::{escape_html, render};
+use crate::shell::{self, Section, ShellStatus};
 
-const STYLE: &str = r#"<style>
-:root {
-  color-scheme: light dark;
-  font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-  line-height: 1.6;
-  --line: color-mix(in srgb, CanvasText 16%, transparent);
-  --soft: color-mix(in srgb, CanvasText 6%, Canvas);
-  --accent: #2f7d5b;
-}
-* { box-sizing: border-box; }
-html, body { height: 100%; margin: 0; }
-body { display: flex; flex-direction: column; background: Canvas; color: CanvasText; }
-.bar { order: 0; display: flex; gap: 0.75rem; align-items: baseline; flex-wrap: wrap;
-  padding: 0.6rem max(1rem, (100% - 48rem) / 2); border-bottom: 1px solid var(--line); }
-.bar h1 { margin: 0; font-size: 1.05rem; }
-.bar span { font-size: 0.85rem; opacity: 0.7; }
-.bar form { margin-left: auto; display: flex; gap: 0.4rem; align-items: center; }
-.bar select { max-width: 16rem; padding: 0.3rem; font: inherit; font-size: 0.85rem;
-  border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); border-radius: 0.4rem;
-  background: Canvas; color: inherit; }
-.bar button { padding: 0.3rem 0.7rem; font-size: 0.85rem; }
-.notice { margin: 0; text-align: center; font-size: 0.85rem; opacity: 0.75; }
-.scroller { order: 1; flex: 1; overflow-y: auto; display: flex; flex-direction: column-reverse; }
-.chat { width: min(48rem, 100% - 2rem); margin: 0 auto; padding: 1rem 0; display: grid; gap: 1rem; }
-.message { display: grid; gap: 0.25rem; }
-.message .who { font-size: 0.8rem; font-weight: 600; opacity: 0.65; }
-.user .body { justify-self: end; max-width: 85%; background: var(--soft); border-radius: 0.9rem;
-  padding: 0.55rem 0.9rem; white-space: pre-wrap; overflow-wrap: anywhere; }
-.user .who { justify-self: end; }
-.assistant .body { overflow-wrap: anywhere; }
-.assistant .body > :first-child { margin-top: 0; }
-.assistant .body > :last-child { margin-bottom: 0; }
-.live { white-space: pre-wrap; }
-.live::after { content: "▍"; opacity: 0.6; }
-.rendered { display: none; }
-@supports selector(:has(*)) {
-  .rendered { display: block; }
-  .live:has(+ .rendered) { display: none; }
-}
-.thinking { border-left: 3px solid var(--line); padding: 0 0 0 0.75rem; opacity: 0.75; }
-.thinking summary { cursor: pointer; font-size: 0.85rem; }
-.thought { white-space: pre-wrap; font-size: 0.92rem; }
-.tool { border-left: 3px solid #c9a227; padding: 0 0 0 0.75rem; }
-.tool summary { cursor: pointer; font-size: 0.85rem; overflow-wrap: anywhere;
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
-.tool-output { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.85rem; opacity: 0.8;
-  max-height: 18rem; overflow-y: auto; }
-.meta { margin: 0; font-size: 0.78rem; opacity: 0.6; }
-.speech { display: block; height: 2rem; width: min(18rem, 100%); }
-.sources { margin: 0.25rem 0 0; padding-left: 1.5rem; font-size: 0.8rem; opacity: 0.8; }
-.sources a { color: inherit; }
-.error { color: #c0392b; }
-.empty { opacity: 0.65; text-align: center; padding: 2rem 0; }
-pre { background: var(--soft); padding: 0.75rem; border-radius: 0.5rem; overflow-x: auto; }
-code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 0.9em; }
-:not(pre) > code { background: var(--soft); padding: 0.1em 0.3em; border-radius: 0.3em; }
-table { border-collapse: collapse; }
-th, td { border: 1px solid var(--line); padding: 0.3rem 0.6rem; }
-blockquote { margin: 0; padding-left: 0.75rem; border-left: 3px solid var(--line); opacity: 0.85; }
-.composer { order: 2; border-top: 1px solid var(--line);
-  padding: 0.75rem max(1rem, (100% - 48rem) / 2); display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
-.action-link { padding: 0.55rem 0.9rem; font: inherit; border-radius: 0.6rem; text-decoration: none;
-  border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); background: var(--soft); color: inherit; }
-.action-link:hover { filter: brightness(1.1); }
-.send { flex: 1; display: flex; gap: 0.5rem; align-items: center; }
-.send input[type=text] { flex: 1; min-width: 0; padding: 0.6rem 0.8rem; font: inherit;
-  border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); border-radius: 0.6rem;
-  background: Canvas; color: inherit; }
-.think { font-size: 0.85rem; white-space: nowrap; display: flex; gap: 0.25rem; align-items: center; }
-.voice input[type=file] { max-width: 11rem; font-size: 0.75rem; }
-button { padding: 0.55rem 1rem; font: inherit; border-radius: 0.6rem; cursor: pointer;
-  border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); background: var(--soft); color: inherit; }
-.send button { background: var(--accent); border-color: var(--accent); color: white; }
-button:hover { filter: brightness(1.1); }
-:focus-visible { outline: 3px solid Highlight; outline-offset: 2px; }
-.stop { display: none; }
-body.streaming:not(:has(#done)) .stop { display: block; }
-.stop button { border-color: #c0392b; color: #c0392b; }
-form { margin: 0; }
-</style>"#;
-
-/// 文档开头与标题栏。`context` 为已用与可用的位置数（未知时为 None）；`models` 不止一个时
-/// 标题栏里有选模型的表单（`current` 为当前模型的文件）。
+/// 文档开头与对话顶栏（默认外壳状态，供单元测试使用）。
+#[cfg(test)]
 pub fn head(
     description: &str,
     context: Option<(usize, usize)>,
     models: &[ModelChoice],
     current: &str,
     streaming: bool,
+) -> String {
+    head_with_status(
+        description,
+        context,
+        models,
+        current,
+        streaming,
+        &ShellStatus::default(),
+    )
+}
+
+/// 文档开头与对话顶栏（带实时跨模态外壳状态）。
+pub fn head_with_status(
+    description: &str,
+    context: Option<(usize, usize)>,
+    models: &[ModelChoice],
+    current: &str,
+    streaming: bool,
+    status: &ShellStatus,
 ) -> String {
     let context = match context {
         Some((used, capacity)) if capacity > 0 => format!(" · 上下文 {used}/{capacity}"),
@@ -125,32 +65,34 @@ pub fn head(
             })
             .collect();
         format!(
-            "<form method=\"post\" action=\"/model\"><select name=\"model\" aria-label=\"模型\">{options}</select>\
-             <button type=\"submit\">换模型</button></form>"
+            "<div class=\"bar-actions\">\
+             <form method=\"post\" action=\"/model\">\
+             <select name=\"model\" aria-label=\"模型\">{options}</select>\
+             <button class=\"btn-sm\" type=\"submit\">换模型</button></form></div>"
         )
     } else {
         String::new()
     };
-    format!(
-        "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <title>nncoss 本地对话</title>\n\
-         <link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ctext y='13' font-size='14'%3En%3C/text%3E%3C/svg%3E\">\n\
-         {STYLE}\n</head>\n<body{}>\n\
-         <header class=\"bar\"><h1>nncoss 本地对话</h1><span>{}{context}</span>{picker}</header>\n",
-        if streaming {
-            " class=\"streaming\""
-        } else {
-            ""
-        },
+    let mut html = shell::start(
+        "智能对话 · nncoss Studio",
+        streaming,
+        Section::Chat,
+        "stage-chat",
+        status,
+    );
+    html.push_str(&format!(
+        "<header class=\"bar\">\
+         <div class=\"bar-heading\"><h1>智能对话</h1>\
+         <span class=\"bar-sub\">{}{context}</span></div>{picker}</header>\n",
         escape_html(description),
-    )
+    ));
+    html
 }
 
-/// 输入框与按钮。`serial` 防止刷新页面时重复发送；`thinking`、`search`、`tools` 是三个选项的
-/// 当前状态。
-/// 输入区。`voice` 为 true 时表单以 multipart/form-data 提交，带一个选择（或录制）语音的文件
-/// 输入，文字可以不填。
+/// 悬浮输入坞：输入框、能力开关（思考／联网／工具）、可选语音输入、停止／重试／导出／清空。
+///
+/// `serial` 防止刷新页面时重复发送；`voice` 为 true 时表单以 `multipart/form-data` 提交，
+/// 带一个选择（或录制）语音的文件输入，文字可以不填。
 pub fn composer(
     serial: u64,
     thinking: bool,
@@ -164,13 +106,13 @@ pub fn composer(
     let searching = if search { " checked" } else { "" };
     let tooling = if tools { " checked" } else { "" };
     let stop = if streaming {
-        "<form class=\"stop\" method=\"post\" action=\"/stop\"><button type=\"submit\">停止</button></form>"
+        "<form class=\"stop\" method=\"post\" action=\"/stop\"><button class=\"btn-sm\" type=\"submit\">停止生成</button></form>"
     } else {
         ""
     };
     let history_actions = if has_turns && !streaming {
-        "<form method=\"post\" action=\"/retry\"><button type=\"submit\" title=\"重新生成上一轮回复\">重试</button></form>\
-         <a class=\"action-link\" href=\"/export\" download=\"nncoss-chat.md\" title=\"导出为 Markdown\">导出</a>"
+        "<form method=\"post\" action=\"/retry\"><button class=\"btn-sm btn-ghost\" type=\"submit\" title=\"重新生成上一轮回复\">重试</button></form>\
+         <a class=\"action-link btn-sm btn-ghost\" href=\"/export\" download=\"nncoss-chat.md\" title=\"导出为 Markdown\">导出 MD</a>"
     } else {
         ""
     };
@@ -178,35 +120,57 @@ pub fn composer(
         (
             " enctype=\"multipart/form-data\"",
             "",
-            "输入消息或选择语音，按 Enter 发送",
+            "输入消息或选择语音，按 Enter 发送…",
             "<label class=\"think voice\" title=\"选择或录一段语音，识别成文字后发送（可以同时输入文字）\">\
              语音<input type=\"file\" name=\"audio\" accept=\"audio/*\"></label>",
         )
     } else {
-        ("", " required", "输入消息，按 Enter 发送", "")
+        ("", " required", "输入消息，按 Enter 发送…", "")
     };
     format!(
-        "<footer class=\"composer\">\
+        "<footer class=\"composer\"><div class=\"composer-dock\">\
          <form class=\"send\" method=\"post\" action=\"/chat\"{enctype}>\
          <input type=\"hidden\" name=\"serial\" value=\"{serial}\">\
-         <input type=\"text\" id=\"prompt\" name=\"prompt\"{required} autofocus autocomplete=\"off\" \
-         maxlength=\"4096\" placeholder=\"{placeholder}\" aria-label=\"输入消息\">{upload}\
-         <label class=\"think\"><input type=\"checkbox\" name=\"think\"{checked}>思考</label>\
-         <label class=\"think\"><input type=\"checkbox\" name=\"search\"{searching}>联网</label>\
-         <label class=\"think\" title=\"模型可以调用其他模型、联网搜索、打开网页、计算与查询时间\">\
-         <input type=\"checkbox\" name=\"tools\"{tooling}>工具</label>\
-         <button type=\"submit\">发送</button></form>{stop}{history_actions}\
-         <form class=\"reset\" method=\"post\" action=\"/reset\"><button type=\"submit\">清空</button></form>\
-         </footer>\n"
+         <div class=\"send-row\">\
+           <input type=\"text\" id=\"prompt\" name=\"prompt\"{required} autofocus autocomplete=\"off\" \
+           maxlength=\"4096\" placeholder=\"{placeholder}\" aria-label=\"输入消息\">\
+           <button type=\"submit\">发送</button>\
+         </div>\
+         <div class=\"toggles\">\
+           {upload}\
+           <label class=\"think\"><input type=\"checkbox\" name=\"think\"{checked}>思考</label>\
+           <label class=\"think\"><input type=\"checkbox\" name=\"search\"{searching}>联网</label>\
+           <label class=\"think\" title=\"模型可以调用其他模型、联网搜索、打开网页、计算与查询时间\">\
+           <input type=\"checkbox\" name=\"tools\"{tooling}>工具</label>\
+         </div>\
+         </form>\
+         <div class=\"dock-actions\">{stop}{history_actions}\
+         <form class=\"reset\" method=\"post\" action=\"/reset\"><button class=\"btn-sm btn-ghost\" type=\"submit\">清空</button></form>\
+         </div>\
+         </div></footer>\n"
     )
 }
 
 pub const CONVERSATION_START: &str =
     "<main class=\"scroller\"><div class=\"chat\" role=\"log\" aria-live=\"polite\">\n";
 
-pub const PAGE_END: &str = "</div></main>\n</body>\n</html>\n";
+pub const PAGE_END: &str = "</div></main>\n</div></div>\n</body>\n</html>\n";
 
-pub const EMPTY: &str = "<p class=\"empty\">还没有消息。</p>\n";
+pub const EMPTY: &str = concat!(
+    "<section class=\"empty-hero\">\n",
+    "  <div class=\"empty-emblem\" aria-hidden=\"true\">",
+    "<svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M5 19V5h3.2L15.8 14.4V5H19v14h-3.2L8.2 9.6V19H5z\" fill=\"currentColor\"/></svg>",
+    "</div>\n",
+    "  <h2>吻灵枢 · 统一智能工作台</h2>\n",
+    "  <p class=\"empty\">还没有消息。直接提问，或点击下方快捷指令开始本地推理；也可在左侧随时切换视觉质检、语音工作台与模型中心。</p>\n",
+    "  <div class=\"starter-grid\">\n",
+    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"用三句话介绍 nncoss 统一神经网络框架的设计理念。\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">了解框架定位</span><span class=\"starter-sub\">CPU / Vulkan GPU / WASM 同构设计</span></button></form>\n",
+    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"写一段惯用的 Rust 代码：用迭代器计算数组均值与方差。\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">生成 Rust 示例</span><span class=\"starter-sub\">测试代码排版与本地推理速度</span></button></form>\n",
+    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"解释一下板栗质检里不可逆坏果锁存状态机为什么重要。\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">板栗质检原理</span><span class=\"starter-sub\">结合视觉工作台的锁存与 Re-ID 机制</span></button></form>\n",
+    "    <form method=\"post\" action=\"/chat\"><input type=\"hidden\" name=\"prompt\" value=\"帮我列一份 3 条清单：如何在单机 16GB 内存高效运行 Q4 量化大模型。\"><button type=\"submit\" class=\"starter-card\"><span class=\"starter-title\">本地量化调优</span><span class=\"starter-sub\">内存占用、KV Cache 与 GPU 卸载建议</span></button></form>\n",
+    "  </div>\n",
+    "</section>\n",
+);
 
 pub fn notice(text: &str) -> String {
     format!("<p class=\"notice\">{}</p>\n", escape_html(text))

@@ -2160,6 +2160,11 @@ fn push_rgb_tensor(img: &RgbImage, out: &mut Vec<f32>) {
 }
 
 /// 生成纯 Rust 端到端闭环验收序列（6 帧连续运动 + 翻面变坏 + 翻回好面 + 1 张跨图 Re-ID 复检图）。
+/// 构造内置 6 帧板栗质检演示序列（大果好→坏不可逆锁存 + 小果全程好果）与跨图 Re-ID 复检图像。
+pub fn demo_sequence() -> (Vec<RgbImage>, RgbImage) {
+    build_verify_frames()
+}
+
 pub(crate) fn build_verify_frames() -> (Vec<RgbImage>, RgbImage) {
     let mut rng = Rng::new(2026);
     let tint_a = [118.0, 56.0, 30.0];

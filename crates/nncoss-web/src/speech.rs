@@ -83,14 +83,28 @@ impl Speech {
 
     /// 回答的 WAV（16 位 PCM）：缓存中有就直接用，否则合成（同一时间只合成一段）。
     pub fn wav(&self, reply: &str) -> Result<Arc<Vec<u8>>, String> {
-        let key = self.key(reply);
+        self.synthesize_with(reply, &self.voice)
+            .map(|(wav, _, _)| wav)
+    }
+
+    /// 按指定说话人与语言合成语音，返回 `(WAV 字节, 音频时长秒, 实时率 RTF)`。
+    pub fn synthesize_with(
+        &self,
+        input: &str,
+        voice: &Voice,
+    ) -> Result<(Arc<Vec<u8>>, f64, f64), String> {
+        let speakable = text::speakable(input);
+        if text::sentences(&speakable).is_empty() {
+            return Err("输入中没有可供朗读的有效文字".into());
+        }
+        let key = digest(&[&voice.speaker, &voice.language, input]);
         if let Some(wav) = self.cached(key) {
-            return Ok(wav);
+            return Ok((wav, 0.0, 0.0));
         }
         let mut model = lock(&self.model);
         // 等锁的时候别的请求可能已经合成了同一段。
         if let Some(wav) = self.cached(key) {
-            return Ok(wav);
+            return Ok((wav, 0.0, 0.0));
         }
         if model.is_none() {
             let device = Device::open_with(&self.device)?;
@@ -98,19 +112,21 @@ impl Speech {
         }
         let model = model.as_ref().expect("刚刚加载");
         let speech = model.synthesize_sentences(
-            &text::speakable(reply),
-            &self.voice,
+            &speakable,
+            voice,
             &model.default_sampling(),
             &AtomicBool::new(false),
             |_| true,
         )?;
+        let duration = speech.duration().as_secs_f64();
+        let rtf = speech.real_time_factor();
         let wav = Arc::new(wav_bytes(&speech.samples, speech.sample_rate));
         let mut cache = lock(&self.cache);
         if cache.len() == CACHE {
             cache.pop_front();
         }
         cache.push_back((key, Arc::clone(&wav)));
-        Ok(wav)
+        Ok((wav, duration, rtf))
     }
 
     fn cached(&self, key: u64) -> Option<Arc<Vec<u8>>> {

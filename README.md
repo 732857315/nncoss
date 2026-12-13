@@ -53,7 +53,7 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w7
 target/release/nncoss chat --prompt "用一句话介绍 WebAssembly"   # 回答一次
 target/release/nncoss chat                                       # 交互对话
 target/release/nncoss tui                                        # 全屏终端界面
-target/release/nncoss web                                        # 浏览器界面
+target/release/nncoss web                                        # 统一多模态浏览器工作台（对话 / 视觉质检 / 语音 / 模型中心，单端口）
 target/release/nncoss models                                     # 列出本地的模型
 target/release/nncoss tts --play "你好"                          # 文本转语音（先下载语音模型，见下文）
 target/release/nncoss asr 录音.m4a                                # 语音识别（先下载识别模型，见下文）
@@ -77,7 +77,7 @@ python3 tools/check_wasm.py run \
 target/release/nncoss-web
 ```
 
-随后打开 `http://127.0.0.1:8765/`。school-r1 模型、其他已发布模型及其训练数据集的下载方法见[模型说明](docs/models.md#已发布模型与数据集)；需要从头下载基座权重、导出或校准时，也在该文中给出。当前没有浏览器 JavaScript WASM 宿主，WASM 推理通过 Python `wasmtime` 辅助宿主执行。
+随后打开 `http://127.0.0.1:8765/`（单端口统一工作台：`/` 智能对话、`/vision` 视觉质检、`/audio` 语音工作台、`/models` 模型中心，100% 纯 Rust + HTML5 + CSS3，零 JavaScript）。school-r1 模型、其他已发布模型及其训练数据集的下载方法见[模型说明](docs/models.md#已发布模型与数据集)；需要从头下载基座权重、导出或校准时，也在该文中给出。当前没有浏览器 JavaScript WASM 宿主，WASM 推理通过 Python `wasmtime` 辅助宿主执行。
 
 ## 项目定位
 

@@ -17,7 +17,9 @@ path = "src/main.rs"
 nncoss-asr = { path = "../nncoss-asr" }
 nncoss-audio = { path = "../nncoss-audio" }
 nncoss-chat = { path = "../nncoss-chat" }
+nncoss-core = { path = "../nncoss-core" }
 nncoss-knowledge = { path = "../nncoss-knowledge" }
 nncoss-nn = { path = "../nncoss-nn" }
 nncoss-tts = { path = "../nncoss-tts" }
+nncoss-vision = { path = "../nncoss-vision" }
 serde_json = "1"

@@ -1035,9 +1035,11 @@ dependencies = [
  "nncoss-asr",
  "nncoss-audio",
  "nncoss-chat",
+ "nncoss-core",
  "nncoss-knowledge",
  "nncoss-nn",
  "nncoss-tts",
+ "nncoss-vision",
  "serde_json",
 ]
 

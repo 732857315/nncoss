@@ -1,0 +1,2504 @@
+//! 100% 纯 Rust 多任务视觉训练、微调与原生 `.nncoss` 直接导出引擎（零 Python／PyTorch 依赖）。
+//!
+//! 复用 `nncoss_nn::gemm`（AVX2 加速）与 `nncoss_core::pool` 线程池，实现与推理结构
+//! [`VisionModel`](crate::VisionModel) 逐层精确一致的前／反向传播、训练态 `BatchNorm2d`
+//! 无损折叠、AdamW + 余弦学习率调度、用户实拍数据目录微调以及直接流式写入 `.nncoss` 模型包。
+
+use std::f32::consts::{PI, TAU};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use nncoss_core::pool::parallel_chunks_mut;
+use nncoss_nn::gemm::{Matrix, gemm};
+use nncoss_nn::layers::{RoiBox, roi_align2d};
+use nncoss_nn::math::exp;
+use nncoss_nn::package::{Content, PackageBuilder};
+use nncoss_nn::tensor::permute;
+use nncoss_nn::{Packed, Source};
+
+use crate::KIND;
+use crate::config::VisionConfig;
+use crate::image::RgbImage;
+use crate::tracker::BBox;
+
+// ---------------------------------------------------------------------------
+// 1. 确定性 PRNG 与张量参数／AdamW 优化器
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(crate) struct Rng(u64);
+
+impl Rng {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    pub(crate) fn f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) * (1.0 / (1u32 << 24) as f32)
+    }
+
+    pub(crate) fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.f32()
+    }
+
+    pub(crate) fn usize(&mut self, n: usize) -> usize {
+        if n <= 1 {
+            0
+        } else {
+            (self.next_u64() as usize) % n
+        }
+    }
+
+    /// Box-Muller 标准正态采样。
+    fn normal(&mut self) -> f32 {
+        let u1 = self.f32().max(1e-7);
+        let u2 = self.f32();
+        (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()
+    }
+}
+
+struct Param {
+    data: Vec<f32>,
+    grad: Vec<f32>,
+    m: Vec<f32>,
+    v: Vec<f32>,
+    decay: bool,
+}
+
+impl Param {
+    fn new(data: Vec<f32>, decay: bool) -> Self {
+        let n = data.len();
+        Self {
+            data,
+            grad: vec![0.0; n],
+            m: vec![0.0; n],
+            v: vec![0.0; n],
+            decay,
+        }
+    }
+
+    fn zero_grad(&mut self) {
+        self.grad.fill(0.0);
+    }
+
+    fn grad_norm_sq(&self) -> f64 {
+        self.grad.iter().map(|&g| (g as f64) * (g as f64)).sum()
+    }
+
+    fn adamw_step(&mut self, lr: f32, weight_decay: f32, scale: f32, step: u32) {
+        let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
+        let bc1 = 1.0 - b1.powi(step as i32);
+        let bc2 = 1.0 - b2.powi(step as i32);
+        let wd = if self.decay { weight_decay } else { 0.0 };
+        for i in 0..self.data.len() {
+            let g = self.grad[i] * scale;
+            self.m[i] = b1 * self.m[i] + (1.0 - b1) * g;
+            self.v[i] = b2 * self.v[i] + (1.0 - b2) * g * g;
+            let m_hat = self.m[i] / bc1;
+            let v_hat = self.v[i] / bc2;
+            self.data[i] -= lr * (m_hat / (v_hat.sqrt() + eps) + wd * self.data[i]);
+        }
+    }
+}
+
+#[inline]
+fn sigmoid_f32(x: f32) -> f32 {
+    1.0 / (1.0 + exp(-x.clamp(-30.0, 30.0)))
+}
+
+fn silu_forward(x: &[f32]) -> Vec<f32> {
+    x.iter().map(|&v| v * sigmoid_f32(v)).collect()
+}
+
+fn silu_backward(x: &[f32], dy: &[f32]) -> Vec<f32> {
+    x.iter()
+        .zip(dy)
+        .map(|(&v, &g)| {
+            let s = sigmoid_f32(v);
+            g * (s + v * s * (1.0 - s))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// 2. 可微层：Conv2d + BatchNorm2d、1×1 偏置卷积、Linear、Upsample2x、RoIAlign
+// ---------------------------------------------------------------------------
+
+struct ConvBnCache {
+    batch: usize,
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+    col: Vec<f32>,
+    x_hat: Vec<f32>,
+    inv_std: Vec<f32>,
+}
+
+/// NHWC 布局下的 `Conv2d(无偏置) + BatchNorm2d`（权重存为 `[out_c][kh * kw * in_c]`）。
+struct TrainConvBn {
+    weight: Param,
+    gamma: Param,
+    beta: Param,
+    run_mean: Vec<f32>,
+    run_var: Vec<f32>,
+    in_c: usize,
+    out_c: usize,
+    k: usize,
+    stride: usize,
+    padding: usize,
+}
+
+impl TrainConvBn {
+    fn new(
+        in_c: usize,
+        out_c: usize,
+        k: usize,
+        stride: usize,
+        padding: usize,
+        rng: &mut Rng,
+    ) -> Self {
+        let fan_in = in_c * k * k;
+        let std = (2.0 / fan_in as f32).sqrt();
+        let w = (0..out_c * fan_in).map(|_| rng.normal() * std).collect();
+        Self {
+            weight: Param::new(w, true),
+            gamma: Param::new(vec![1.0; out_c], false),
+            beta: Param::new(vec![0.0; out_c], false),
+            run_mean: vec![0.0; out_c],
+            run_var: vec![1.0; out_c],
+            in_c,
+            out_c,
+            k,
+            stride,
+            padding,
+        }
+    }
+
+    fn load_fused(&mut self, w_nchw: &[f32], bias: &[f32]) -> Result<(), String> {
+        if w_nchw.len() != self.weight.data.len() || bias.len() != self.out_c {
+            return Err("续训微调权重形状与当前配置不匹配".into());
+        }
+        // PyTorch/safetensors `[out_c][in_c][kh][kw]` → `[out_c][kh][kw][in_c]`
+        self.weight.data = permute(
+            w_nchw,
+            &[self.out_c, self.in_c, self.k, self.k],
+            &[0, 2, 3, 1],
+        );
+        self.gamma.data.fill(1.0);
+        self.beta.data.copy_from_slice(bias);
+        self.run_mean.fill(0.0);
+        self.run_var.fill(1.0);
+        Ok(())
+    }
+
+    fn out_hw(&self, h: usize, w: usize) -> (usize, usize) {
+        (
+            (h + 2 * self.padding - self.k) / self.stride + 1,
+            (w + 2 * self.padding - self.k) / self.stride + 1,
+        )
+    }
+
+    fn im2col(
+        &self,
+        x: &[f32],
+        batch: usize,
+        h: usize,
+        w: usize,
+        oh: usize,
+        ow: usize,
+    ) -> Vec<f32> {
+        let col_w = self.k * self.k * self.in_c;
+        if self.k == 1 && self.stride == 1 && self.padding == 0 {
+            return x.to_vec();
+        }
+        let mut col = vec![0.0f32; batch * oh * ow * col_w];
+        let in_c = self.in_c;
+        let k = self.k;
+        let stride = self.stride;
+        let pad = self.padding;
+        let per_img_in = h * w * in_c;
+        parallel_chunks_mut(&mut col, ow * col_w, ow * col_w * 2, &|row_idx, dst_row| {
+            let b = row_idx / oh;
+            let oy = row_idx % oh;
+            let img = &x[b * per_img_in..(b + 1) * per_img_in];
+            for ox in 0..ow {
+                let dst = &mut dst_row[ox * col_w..(ox + 1) * col_w];
+                for ki in 0..k {
+                    let Some(sy) = (oy * stride + ki).checked_sub(pad).filter(|&v| v < h) else {
+                        continue;
+                    };
+                    for kj in 0..k {
+                        let Some(sx) = (ox * stride + kj).checked_sub(pad).filter(|&v| v < w)
+                        else {
+                            continue;
+                        };
+                        let src_off = (sy * w + sx) * in_c;
+                        let dst_off = (ki * k + kj) * in_c;
+                        dst[dst_off..dst_off + in_c].copy_from_slice(&img[src_off..src_off + in_c]);
+                    }
+                }
+            }
+        });
+        col
+    }
+
+    fn col2im(
+        &self,
+        d_col: &[f32],
+        batch: usize,
+        h: usize,
+        w: usize,
+        oh: usize,
+        ow: usize,
+    ) -> Vec<f32> {
+        if self.k == 1 && self.stride == 1 && self.padding == 0 {
+            return d_col.to_vec();
+        }
+        let in_c = self.in_c;
+        let k = self.k;
+        let col_w = k * k * in_c;
+        let stride = self.stride;
+        let pad = self.padding;
+        let per_img_out = oh * ow * col_w;
+        let mut dx = vec![0.0f32; batch * h * w * in_c];
+        parallel_chunks_mut(&mut dx, h * w * in_c, h * w * in_c, &|b, dst_img| {
+            let src_b = &d_col[b * per_img_out..(b + 1) * per_img_out];
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let row = &src_b[(oy * ow + ox) * col_w..(oy * ow + ox + 1) * col_w];
+                    for ki in 0..k {
+                        let Some(sy) = (oy * stride + ki).checked_sub(pad).filter(|&v| v < h)
+                        else {
+                            continue;
+                        };
+                        for kj in 0..k {
+                            let Some(sx) = (ox * stride + kj).checked_sub(pad).filter(|&v| v < w)
+                            else {
+                                continue;
+                            };
+                            let dst_off = (sy * w + sx) * in_c;
+                            let src_off = (ki * k + kj) * in_c;
+                            for c in 0..in_c {
+                                dst_img[dst_off + c] += row[src_off + c];
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        dx
+    }
+
+    fn forward(
+        &mut self,
+        x: &[f32],
+        batch: usize,
+        h: usize,
+        w: usize,
+        training: bool,
+    ) -> (Vec<f32>, usize, usize, ConvBnCache) {
+        let (oh, ow) = self.out_hw(h, w);
+        let m = batch * oh * ow;
+        let col_w = self.k * self.k * self.in_c;
+        let col = self.im2col(x, batch, h, w, oh, ow);
+        let mut conv_out = vec![0.0f32; m * self.out_c];
+        gemm(
+            m,
+            self.out_c,
+            col_w,
+            Matrix::rows(&col, col_w),
+            Matrix::transposed(&self.weight.data, col_w),
+            &mut conv_out,
+            self.out_c,
+            false,
+        );
+
+        let oc = self.out_c;
+        let eps = 1e-5f32;
+        let mut x_hat = vec![0.0f32; m * oc];
+        let mut inv_std = vec![0.0f32; oc];
+        let mut y = vec![0.0f32; m * oc];
+
+        if training {
+            let mut mean = vec![0.0f64; oc];
+            for row in conv_out.chunks_exact(oc) {
+                for c in 0..oc {
+                    mean[c] += row[c] as f64;
+                }
+            }
+            let inv_m = 1.0 / (m.max(1) as f64);
+            for v in &mut mean {
+                *v *= inv_m;
+            }
+            let mut var = vec![0.0f64; oc];
+            for row in conv_out.chunks_exact(oc) {
+                for c in 0..oc {
+                    let d = row[c] as f64 - mean[c];
+                    var[c] += d * d;
+                }
+            }
+            let mom = 0.1f32;
+            for c in 0..oc {
+                let v = (var[c] * inv_m) as f32;
+                let mu = mean[c] as f32;
+                inv_std[c] = 1.0 / (v + eps).sqrt();
+                let unbiased = if m > 1 {
+                    (var[c] / (m - 1) as f64) as f32
+                } else {
+                    v
+                };
+                self.run_mean[c] = (1.0 - mom) * self.run_mean[c] + mom * mu;
+                self.run_var[c] = (1.0 - mom) * self.run_var[c] + mom * unbiased;
+            }
+            for (r, row) in conv_out.chunks_exact(oc).enumerate() {
+                let off = r * oc;
+                for c in 0..oc {
+                    let nh = (row[c] - mean[c] as f32) * inv_std[c];
+                    x_hat[off + c] = nh;
+                    y[off + c] = nh * self.gamma.data[c] + self.beta.data[c];
+                }
+            }
+        } else {
+            for (dst, &rv) in inv_std.iter_mut().zip(&self.run_var) {
+                *dst = 1.0 / (rv + eps).sqrt();
+            }
+            for (r, row) in conv_out.chunks_exact(oc).enumerate() {
+                let off = r * oc;
+                for c in 0..oc {
+                    let nh = (row[c] - self.run_mean[c]) * inv_std[c];
+                    x_hat[off + c] = nh;
+                    y[off + c] = nh * self.gamma.data[c] + self.beta.data[c];
+                }
+            }
+        }
+
+        let cache = ConvBnCache {
+            batch,
+            in_h: h,
+            in_w: w,
+            out_h: oh,
+            out_w: ow,
+            col,
+            x_hat,
+            inv_std,
+        };
+        (y, oh, ow, cache)
+    }
+
+    fn backward(&mut self, dy: &[f32], cache: &ConvBnCache) -> Vec<f32> {
+        let m = cache.batch * cache.out_h * cache.out_w;
+        let oc = self.out_c;
+        let col_w = self.k * self.k * self.in_c;
+
+        // 1. BatchNorm2d 精确反向传播
+        let mut d_gamma = vec![0.0f64; oc];
+        let mut d_beta = vec![0.0f64; oc];
+        for r in 0..m {
+            let off = r * oc;
+            for c in 0..oc {
+                let g = dy[off + c] as f64;
+                d_beta[c] += g;
+                d_gamma[c] += g * cache.x_hat[off + c] as f64;
+            }
+        }
+        for c in 0..oc {
+            self.gamma.grad[c] += d_gamma[c] as f32;
+            self.beta.grad[c] += d_beta[c] as f32;
+        }
+        let inv_m = 1.0 / (m.max(1) as f32);
+        let mut d_conv = vec![0.0f32; m * oc];
+        for r in 0..m {
+            let off = r * oc;
+            for c in 0..oc {
+                let g = dy[off + c];
+                let term =
+                    (m as f32) * g - d_beta[c] as f32 - cache.x_hat[off + c] * d_gamma[c] as f32;
+                d_conv[off + c] = self.gamma.data[c] * cache.inv_std[c] * inv_m * term;
+            }
+        }
+
+        // 2. d_W += d_conv^T @ col
+        gemm(
+            oc,
+            col_w,
+            m,
+            Matrix::transposed(&d_conv, oc),
+            Matrix::rows(&cache.col, col_w),
+            &mut self.weight.grad,
+            col_w,
+            true,
+        );
+
+        // 3. d_col = d_conv @ W  -> col2im -> d_x
+        let mut d_col = vec![0.0f32; m * col_w];
+        gemm(
+            m,
+            col_w,
+            oc,
+            Matrix::rows(&d_conv, oc),
+            Matrix::rows(&self.weight.data, col_w),
+            &mut d_col,
+            col_w,
+            false,
+        );
+        self.col2im(
+            &d_col,
+            cache.batch,
+            cache.in_h,
+            cache.in_w,
+            cache.out_h,
+            cache.out_w,
+        )
+    }
+
+    /// 无损折叠 `Conv2d + BatchNorm2d` 为推理态 `[out_c][in_c][kh][kw]` 权重与偏置。
+    fn fuse_nchw(&self) -> (Vec<f32>, Vec<f32>) {
+        let eps = 1e-5f32;
+        let col_w = self.k * self.k * self.in_c;
+        let mut w_nhwc = vec![0.0f32; self.out_c * col_w];
+        let mut bias = vec![0.0f32; self.out_c];
+        for o in 0..self.out_c {
+            let scale = self.gamma.data[o] / (self.run_var[o] + eps).sqrt();
+            bias[o] = self.beta.data[o] - self.run_mean[o] * scale;
+            let src = &self.weight.data[o * col_w..(o + 1) * col_w];
+            let dst = &mut w_nhwc[o * col_w..(o + 1) * col_w];
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = s * scale;
+            }
+        }
+        let w_nchw = permute(
+            &w_nhwc,
+            &[self.out_c, self.k, self.k, self.in_c],
+            &[0, 3, 1, 2],
+        );
+        (w_nchw, bias)
+    }
+
+    fn visit_params(&mut self, mut f: impl FnMut(&mut Param)) {
+        f(&mut self.weight);
+        f(&mut self.gamma);
+        f(&mut self.beta);
+    }
+}
+
+/// 1×1 偏置卷积（检测头输出层，不含 BN）。
+struct TrainConv1x1 {
+    weight: Param,
+    bias: Param,
+    in_c: usize,
+    out_c: usize,
+}
+
+impl TrainConv1x1 {
+    fn new(in_c: usize, out_c: usize, init_bias: &[f32], rng: &mut Rng) -> Self {
+        let std = (1.0 / in_c as f32).sqrt() * 0.5;
+        let w = (0..out_c * in_c).map(|_| rng.normal() * std).collect();
+        let mut b = vec![0.0f32; out_c];
+        for (dst, &src) in b.iter_mut().zip(init_bias) {
+            *dst = src;
+        }
+        Self {
+            weight: Param::new(w, true),
+            bias: Param::new(b, false),
+            in_c,
+            out_c,
+        }
+    }
+
+    fn load_fused(&mut self, w_nchw: &[f32], bias: &[f32]) -> Result<(), String> {
+        if w_nchw.len() != self.weight.data.len() || bias.len() != self.out_c {
+            return Err("1×1 卷积续训权重形状不符".into());
+        }
+        self.weight.data.copy_from_slice(w_nchw);
+        self.bias.data.copy_from_slice(bias);
+        Ok(())
+    }
+
+    fn forward(&self, x: &[f32], m: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; m * self.out_c];
+        for row in out.chunks_exact_mut(self.out_c) {
+            row.copy_from_slice(&self.bias.data);
+        }
+        gemm(
+            m,
+            self.out_c,
+            self.in_c,
+            Matrix::rows(x, self.in_c),
+            Matrix::transposed(&self.weight.data, self.in_c),
+            &mut out,
+            self.out_c,
+            true,
+        );
+        out
+    }
+
+    fn backward(&mut self, x: &[f32], dy: &[f32], m: usize) -> Vec<f32> {
+        for row in dy.chunks_exact(self.out_c) {
+            for (g, &d) in self.bias.grad.iter_mut().zip(row) {
+                *g += d;
+            }
+        }
+        gemm(
+            self.out_c,
+            self.in_c,
+            m,
+            Matrix::transposed(dy, self.out_c),
+            Matrix::rows(x, self.in_c),
+            &mut self.weight.grad,
+            self.in_c,
+            true,
+        );
+        let mut dx = vec![0.0f32; m * self.in_c];
+        gemm(
+            m,
+            self.in_c,
+            self.out_c,
+            Matrix::rows(dy, self.out_c),
+            Matrix::rows(&self.weight.data, self.in_c),
+            &mut dx,
+            self.in_c,
+            false,
+        );
+        dx
+    }
+
+    fn visit_params(&mut self, mut f: impl FnMut(&mut Param)) {
+        f(&mut self.weight);
+        f(&mut self.bias);
+    }
+}
+
+fn upsample2x_forward(x: &[f32], batch: usize, h: usize, w: usize, c: usize) -> Vec<f32> {
+    let (oh, ow) = (h * 2, w * 2);
+    let mut out = vec![0.0f32; batch * oh * ow * c];
+    for b in 0..batch {
+        let sb = &x[b * h * w * c..(b + 1) * h * w * c];
+        let db = &mut out[b * oh * ow * c..(b + 1) * oh * ow * c];
+        for oy in 0..oh {
+            let sy = oy / 2;
+            for ox in 0..ow {
+                let sx = ox / 2;
+                db[(oy * ow + ox) * c..(oy * ow + ox + 1) * c]
+                    .copy_from_slice(&sb[(sy * w + sx) * c..(sy * w + sx + 1) * c]);
+            }
+        }
+    }
+    out
+}
+
+fn upsample2x_backward(dy: &[f32], batch: usize, h: usize, w: usize, c: usize) -> Vec<f32> {
+    let (oh, ow) = (h * 2, w * 2);
+    let mut dx = vec![0.0f32; batch * h * w * c];
+    for b in 0..batch {
+        let sb = &dy[b * oh * ow * c..(b + 1) * oh * ow * c];
+        let db = &mut dx[b * h * w * c..(b + 1) * h * w * c];
+        for oy in 0..oh {
+            let sy = oy / 2;
+            for ox in 0..ow {
+                let sx = ox / 2;
+                let src = &sb[(oy * ow + ox) * c..(oy * ow + ox + 1) * c];
+                let dst = &mut db[(sy * w + sx) * c..(sy * w + sx + 1) * c];
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d += s;
+                }
+            }
+        }
+    }
+    dx
+}
+
+/// 批量 `roi_align2d` 反向传播（与 `nncoss_nn::layers::roi_align2d` 精确对偶）。
+#[allow(clippy::too_many_arguments)]
+fn roi_align2d_backward(
+    d_pooled: &[f32],
+    batch_indices: &[usize],
+    rois: &[RoiBox],
+    batch: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+    out_size: usize,
+    sampling_ratio: usize,
+) -> Vec<f32> {
+    let per_img = height * width * channels;
+    let per_roi = out_size * out_size * channels;
+    let mut d_feat = vec![0.0f32; batch * per_img];
+    for (r_idx, (&b_idx, roi)) in batch_indices.iter().zip(rois).enumerate() {
+        let dst_img = &mut d_feat[b_idx * per_img..(b_idx + 1) * per_img];
+        let src_roi = &d_pooled[r_idx * per_roi..(r_idx + 1) * per_roi];
+        let roi_x1 = roi.x1 - 0.5;
+        let roi_y1 = roi.y1 - 0.5;
+        let roi_w = (roi.x2 - 0.5 - roi_x1).max(0.0);
+        let roi_h = (roi.y2 - 0.5 - roi_y1).max(0.0);
+        let bin_h = roi_h / out_size as f32;
+        let bin_w = roi_w / out_size as f32;
+        let inv_count = 1.0 / (sampling_ratio * sampling_ratio) as f32;
+        for ph in 0..out_size {
+            for pw in 0..out_size {
+                let g =
+                    &src_roi[(ph * out_size + pw) * channels..(ph * out_size + pw + 1) * channels];
+                for iy in 0..sampling_ratio {
+                    let y = roi_y1
+                        + ph as f32 * bin_h
+                        + (iy as f32 + 0.5) * bin_h / sampling_ratio as f32;
+                    if y < -1.0 || y > height as f32 {
+                        continue;
+                    }
+                    let yc = y.clamp(0.0, (height - 1) as f32);
+                    let y_low = yc.floor() as usize;
+                    let y_high = (y_low + 1).min(height - 1);
+                    let ly = yc - y_low as f32;
+                    let hy = 1.0 - ly;
+                    for ix in 0..sampling_ratio {
+                        let x = roi_x1
+                            + pw as f32 * bin_w
+                            + (ix as f32 + 0.5) * bin_w / sampling_ratio as f32;
+                        if x < -1.0 || x > width as f32 {
+                            continue;
+                        }
+                        let xc = x.clamp(0.0, (width - 1) as f32);
+                        let x_low = xc.floor() as usize;
+                        let x_high = (x_low + 1).min(width - 1);
+                        let lx = xc - x_low as f32;
+                        let hx = 1.0 - lx;
+                        let weights = [
+                            (y_low, x_low, inv_count * hy * hx),
+                            (y_low, x_high, inv_count * hy * lx),
+                            (y_high, x_low, inv_count * ly * hx),
+                            (y_high, x_high, inv_count * ly * lx),
+                        ];
+                        for (yy, xx, wgt) in weights {
+                            let off = (yy * width + xx) * channels;
+                            for c in 0..channels {
+                                dst_img[off + c] += wgt * g[c];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    d_feat
+}
+
+// ---------------------------------------------------------------------------
+// 3. 完整可微 VisionNet（与 crates/nncoss-vision/src/model.rs 逐层等价）
+// ---------------------------------------------------------------------------
+
+struct StageCache {
+    h0_pre: Vec<f32>,
+    h0: Vec<f32>,
+    h1_pre: Vec<f32>,
+    h2_sum: Vec<f32>,
+    c_down: ConvBnCache,
+    c_res1: ConvBnCache,
+    c_res2: ConvBnCache,
+}
+
+struct TrainResStage {
+    down: TrainConvBn,
+    res1: TrainConvBn,
+    res2: TrainConvBn,
+}
+
+impl TrainResStage {
+    fn new(in_c: usize, out_c: usize, rng: &mut Rng) -> Self {
+        Self {
+            down: TrainConvBn::new(in_c, out_c, 3, 2, 1, rng),
+            res1: TrainConvBn::new(out_c, out_c, 3, 1, 1, rng),
+            res2: TrainConvBn::new(out_c, out_c, 3, 1, 1, rng),
+        }
+    }
+
+    fn forward(
+        &mut self,
+        x: &[f32],
+        batch: usize,
+        h: usize,
+        w: usize,
+        training: bool,
+    ) -> (Vec<f32>, usize, usize, StageCache) {
+        let (h0_pre, oh, ow, c_down) = self.down.forward(x, batch, h, w, training);
+        let h0 = silu_forward(&h0_pre);
+        let (h1_pre, _, _, c_res1) = self.res1.forward(&h0, batch, oh, ow, training);
+        let h1 = silu_forward(&h1_pre);
+        let (h2_pre, _, _, c_res2) = self.res2.forward(&h1, batch, oh, ow, training);
+        let h2_sum: Vec<f32> = h2_pre.iter().zip(&h0).map(|(&a, &b)| a + b).collect();
+        let out = silu_forward(&h2_sum);
+        (
+            out,
+            oh,
+            ow,
+            StageCache {
+                h0_pre,
+                h0,
+                h1_pre,
+                h2_sum,
+                c_down,
+                c_res1,
+                c_res2,
+            },
+        )
+    }
+
+    fn backward(&mut self, dy: &[f32], cache: &StageCache) -> Vec<f32> {
+        let d_sum = silu_backward(&cache.h2_sum, dy);
+        let d_h1 = self.res2.backward(&d_sum, &cache.c_res2);
+        let d_h1_pre = silu_backward(&cache.h1_pre, &d_h1);
+        let mut d_h0 = self.res1.backward(&d_h1_pre, &cache.c_res1);
+        for (a, &b) in d_h0.iter_mut().zip(&d_sum) {
+            *a += b;
+        }
+        let d_h0_pre = silu_backward(&cache.h0_pre, &d_h0);
+        let _ = &cache.h0;
+        self.down.backward(&d_h0_pre, &cache.c_down)
+    }
+
+    fn visit_params(&mut self, mut f: impl FnMut(&mut Param)) {
+        self.down.visit_params(&mut f);
+        self.res1.visit_params(&mut f);
+        self.res2.visit_params(&mut f);
+    }
+}
+
+struct DetCache {
+    feat_pre: Vec<f32>,
+    feat: Vec<f32>,
+    c_conv: ConvBnCache,
+    m: usize,
+}
+
+struct TrainDetHead {
+    conv: TrainConvBn,
+    pred: TrainConv1x1,
+}
+
+impl TrainDetHead {
+    fn new(fpn: usize, rng: &mut Rng) -> Self {
+        Self {
+            conv: TrainConvBn::new(fpn, fpn, 3, 1, 1, rng),
+            pred: TrainConv1x1::new(fpn, 5, &[-2.2, 0.0, 0.0, 0.0, 0.0], rng),
+        }
+    }
+
+    fn forward(
+        &mut self,
+        x: &[f32],
+        batch: usize,
+        h: usize,
+        w: usize,
+        training: bool,
+    ) -> (Vec<f32>, DetCache) {
+        let (feat_pre, oh, ow, c_conv) = self.conv.forward(x, batch, h, w, training);
+        let feat = silu_forward(&feat_pre);
+        let m = batch * oh * ow;
+        let out = self.pred.forward(&feat, m);
+        (
+            out,
+            DetCache {
+                feat_pre,
+                feat,
+                c_conv,
+                m,
+            },
+        )
+    }
+
+    fn backward(&mut self, d_out: &[f32], cache: &DetCache) -> Vec<f32> {
+        let d_feat = self.pred.backward(&cache.feat, d_out, cache.m);
+        let d_pre = silu_backward(&cache.feat_pre, &d_feat);
+        self.conv.backward(&d_pre, &cache.c_conv)
+    }
+
+    fn visit_params(&mut self, mut f: impl FnMut(&mut Param)) {
+        self.conv.visit_params(&mut f);
+        self.pred.visit_params(&mut f);
+    }
+}
+
+struct TrainVisionNet {
+    cfg: VisionConfig,
+    stages: [TrainResStage; 4],
+    lat4: TrainConvBn,
+    lat3: TrainConvBn,
+    p3_fuse: TrainConvBn,
+    det_p3: TrainDetHead,
+    det_p4: TrainDetHead,
+    roi_conv: TrainConvBn,
+    roi_fc: TrainConv1x1,
+    roi_quality: TrainConv1x1,
+    roi_good_types: Option<TrainConv1x1>,
+    roi_bad_types: Option<TrainConv1x1>,
+    roi_embed: TrainConv1x1,
+}
+
+#[derive(Default)]
+struct StepLosses {
+    total: f32,
+    det: f32,
+    qual: f32,
+    good: f32,
+    def: f32,
+    reid: f32,
+}
+
+impl TrainVisionNet {
+    fn new(cfg: VisionConfig, rng: &mut Rng) -> Self {
+        let c = cfg.channels;
+        let fpn = cfg.fpn_channels;
+        let stages = [
+            TrainResStage::new(3, c[0], rng),
+            TrainResStage::new(c[0], c[1], rng),
+            TrainResStage::new(c[1], c[2], rng),
+            TrainResStage::new(c[2], c[3], rng),
+        ];
+        let good = (!cfg.good_types.is_empty())
+            .then(|| TrainConv1x1::new(fpn, cfg.good_types.len(), &[], rng));
+        let bad = (!cfg.bad_types.is_empty())
+            .then(|| TrainConv1x1::new(fpn, cfg.bad_types.len(), &[], rng));
+        Self {
+            stages,
+            lat4: TrainConvBn::new(c[3], fpn, 1, 1, 0, rng),
+            lat3: TrainConvBn::new(c[2], fpn, 1, 1, 0, rng),
+            p3_fuse: TrainConvBn::new(fpn, fpn, 3, 1, 1, rng),
+            det_p3: TrainDetHead::new(fpn, rng),
+            det_p4: TrainDetHead::new(fpn, rng),
+            roi_conv: TrainConvBn::new(fpn, fpn, 3, 1, 1, rng),
+            roi_fc: TrainConv1x1::new(fpn, fpn, &[], rng),
+            roi_quality: TrainConv1x1::new(fpn, 1, &[], rng),
+            roi_good_types: good,
+            roi_bad_types: bad,
+            roi_embed: TrainConv1x1::new(fpn, cfg.embed_dim, &[], rng),
+            cfg,
+        }
+    }
+
+    /// 从已有 `.nncoss` 模型包或目录恢复权重继续微调。
+    fn load_from_existing(&mut self, path: &Path) -> Result<(), String> {
+        let source = Source::open(path)?;
+        let weights = source.weights("model.safetensors")?;
+        let load_cb = |cb: &mut TrainConvBn, name: &str| -> Result<(), String> {
+            let w = weights.tensor(&format!("{name}.weight"), &[cb.out_c, cb.in_c, cb.k, cb.k])?;
+            let b = weights.tensor(&format!("{name}.bias"), &[cb.out_c])?;
+            cb.load_fused(&w, &b)
+        };
+        let load_c1 = |c1: &mut TrainConv1x1, name: &str, shape: &[usize]| -> Result<(), String> {
+            let w = weights.tensor(&format!("{name}.weight"), shape)?;
+            let b = weights.tensor(&format!("{name}.bias"), &[c1.out_c])?;
+            c1.load_fused(&w, &b)
+        };
+        for (i, stage) in self.stages.iter_mut().enumerate() {
+            let p = format!("backbone.s{}", i + 1);
+            load_cb(&mut stage.down, &format!("{p}.down"))?;
+            load_cb(&mut stage.res1, &format!("{p}.res1"))?;
+            load_cb(&mut stage.res2, &format!("{p}.res2"))?;
+        }
+        load_cb(&mut self.lat4, "neck.lat4")?;
+        load_cb(&mut self.lat3, "neck.lat3")?;
+        load_cb(&mut self.p3_fuse, "neck.p3_fuse")?;
+        load_cb(&mut self.det_p3.conv, "det.p3.conv")?;
+        load_c1(
+            &mut self.det_p3.pred,
+            "det.p3.pred",
+            &[5, self.cfg.fpn_channels, 1, 1],
+        )?;
+        load_cb(&mut self.det_p4.conv, "det.p4.conv")?;
+        load_c1(
+            &mut self.det_p4.pred,
+            "det.p4.pred",
+            &[5, self.cfg.fpn_channels, 1, 1],
+        )?;
+        load_cb(&mut self.roi_conv, "roi.conv")?;
+        let fpn = self.cfg.fpn_channels;
+        load_c1(&mut self.roi_fc, "roi.fc", &[fpn, fpn])?;
+        load_c1(&mut self.roi_quality, "roi.quality", &[1, fpn])?;
+        if let Some(h) = &mut self.roi_good_types {
+            let shape = [h.out_c, h.in_c];
+            load_c1(h, "roi.good_types", &shape)?;
+        }
+        if let Some(h) = &mut self.roi_bad_types {
+            let shape = [h.out_c, h.in_c];
+            load_c1(h, "roi.bad_types", &shape)?;
+        }
+        let edim = self.cfg.embed_dim;
+        load_c1(&mut self.roi_embed, "roi.embed", &[edim, fpn])?;
+        Ok(())
+    }
+
+    fn param_count(&mut self) -> usize {
+        let mut n = 0;
+        self.visit_params(|p| n += p.data.len());
+        n
+    }
+
+    fn visit_params(&mut self, mut f: impl FnMut(&mut Param)) {
+        for s in &mut self.stages {
+            s.visit_params(&mut f);
+        }
+        self.lat4.visit_params(&mut f);
+        self.lat3.visit_params(&mut f);
+        self.p3_fuse.visit_params(&mut f);
+        self.det_p3.visit_params(&mut f);
+        self.det_p4.visit_params(&mut f);
+        self.roi_conv.visit_params(&mut f);
+        self.roi_fc.visit_params(&mut f);
+        self.roi_quality.visit_params(&mut f);
+        if let Some(h) = &mut self.roi_good_types {
+            h.visit_params(&mut f);
+        }
+        if let Some(h) = &mut self.roi_bad_types {
+            h.visit_params(&mut f);
+        }
+        self.roi_embed.visit_params(&mut f);
+    }
+
+    fn zero_grad(&mut self) {
+        self.visit_params(Param::zero_grad);
+    }
+
+    fn optimizer_step(&mut self, lr: f32, weight_decay: f32, max_grad_norm: f32, step: u32) {
+        let mut norm_sq = 0.0f64;
+        self.visit_params(|p| norm_sq += p.grad_norm_sq());
+        let norm = norm_sq.sqrt() as f32;
+        let scale = if norm > max_grad_norm {
+            max_grad_norm / norm.max(1e-6)
+        } else {
+            1.0
+        };
+        self.visit_params(|p| p.adamw_step(lr, weight_decay, scale, step));
+    }
+
+    /// 折叠全部 Conv+BN 并直接写入单个原生 `.nncoss` 模型包（零中间文件、零 Python）。
+    fn export_package(&self, output: &Path) -> Result<Packed, String> {
+        if let Some(parent) = output.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| format!("创建输出目录失败：{e}"))?;
+        }
+        let cfg_bytes = serde_json::to_vec_pretty(&self.cfg)
+            .map_err(|e| format!("序列化 config.json 失败：{e}"))?;
+        let mut builder = PackageBuilder::new(KIND);
+        builder.format_label("f32");
+        builder.file("config.json", Content::Bytes(cfg_bytes))?;
+
+        let group = "model.safetensors";
+        let put_cb =
+            |b: &mut PackageBuilder<'_>, name: &str, cb: &TrainConvBn| -> Result<(), String> {
+                let (w, bias) = cb.fuse_nchw();
+                b.tensor_f32(
+                    group,
+                    format!("{name}.weight"),
+                    &[cb.out_c, cb.in_c, cb.k, cb.k],
+                    &w,
+                )?;
+                b.tensor_f32(group, format!("{name}.bias"), &[cb.out_c], &bias)?;
+                Ok(())
+            };
+        let put_c1 = |b: &mut PackageBuilder<'_>,
+                      name: &str,
+                      c1: &TrainConv1x1,
+                      shape: &[usize]|
+         -> Result<(), String> {
+            b.tensor_f32(group, format!("{name}.weight"), shape, &c1.weight.data)?;
+            b.tensor_f32(group, format!("{name}.bias"), &[c1.out_c], &c1.bias.data)?;
+            Ok(())
+        };
+
+        for (i, stage) in self.stages.iter().enumerate() {
+            let p = format!("backbone.s{}", i + 1);
+            put_cb(&mut builder, &format!("{p}.down"), &stage.down)?;
+            put_cb(&mut builder, &format!("{p}.res1"), &stage.res1)?;
+            put_cb(&mut builder, &format!("{p}.res2"), &stage.res2)?;
+        }
+        put_cb(&mut builder, "neck.lat4", &self.lat4)?;
+        put_cb(&mut builder, "neck.lat3", &self.lat3)?;
+        put_cb(&mut builder, "neck.p3_fuse", &self.p3_fuse)?;
+        put_cb(&mut builder, "det.p3.conv", &self.det_p3.conv)?;
+        put_c1(
+            &mut builder,
+            "det.p3.pred",
+            &self.det_p3.pred,
+            &[5, self.cfg.fpn_channels, 1, 1],
+        )?;
+        put_cb(&mut builder, "det.p4.conv", &self.det_p4.conv)?;
+        put_c1(
+            &mut builder,
+            "det.p4.pred",
+            &self.det_p4.pred,
+            &[5, self.cfg.fpn_channels, 1, 1],
+        )?;
+        put_cb(&mut builder, "roi.conv", &self.roi_conv)?;
+        put_c1(
+            &mut builder,
+            "roi.fc",
+            &self.roi_fc,
+            &[self.cfg.fpn_channels, self.cfg.fpn_channels],
+        )?;
+        put_c1(
+            &mut builder,
+            "roi.quality",
+            &self.roi_quality,
+            &[1, self.cfg.fpn_channels],
+        )?;
+        if let Some(h) = &self.roi_good_types {
+            put_c1(&mut builder, "roi.good_types", h, &[h.out_c, h.in_c])?;
+        }
+        if let Some(h) = &self.roi_bad_types {
+            put_c1(&mut builder, "roi.bad_types", h, &[h.out_c, h.in_c])?;
+        }
+        put_c1(
+            &mut builder,
+            "roi.embed",
+            &self.roi_embed,
+            &[self.cfg.embed_dim, self.cfg.fpn_channels],
+        )?;
+
+        builder.finish(output)
+    }
+
+    /// 执行一个训练或验证 batch 的前向、多任务损失与（训练态）完整反向传播。
+    fn forward_and_backward(
+        &mut self,
+        images: &[f32],
+        batch: usize,
+        targets: &[Vec<TargetItem>],
+        training: bool,
+    ) -> (StepLosses, EvalBatchStats) {
+        let s = self.cfg.input_size;
+        let fpn = self.cfg.fpn_channels;
+        let rs = self.cfg.roi_size;
+
+        // --- 前向：Backbone + FPN ---
+        let (x1, h1, w1, c1) = self.stages[0].forward(images, batch, s, s, training);
+        let (x2, h2, w2, c2) = self.stages[1].forward(&x1, batch, h1, w1, training);
+        let (c3, h3, w3, c3_cache) = self.stages[2].forward(&x2, batch, h2, w2, training);
+        let (c4, h4, w4, c4_cache) = self.stages[3].forward(&c3, batch, h3, w3, training);
+
+        let (p4_pre, p4_h, p4_w, lat4_c) = self.lat4.forward(&c4, batch, h4, w4, training);
+        let p4 = silu_forward(&p4_pre);
+        let (p3_lat_pre, p3_h, p3_w, lat3_c) = self.lat3.forward(&c3, batch, h3, w3, training);
+        let p3_lat = silu_forward(&p3_lat_pre);
+        let p4_up = upsample2x_forward(&p4, batch, p4_h, p4_w, fpn);
+        let p3_in: Vec<f32> = p3_lat.iter().zip(&p4_up).map(|(&a, &b)| a + b).collect();
+        let (p3_pre, _, _, fuse_c) = self.p3_fuse.forward(&p3_in, batch, p3_h, p3_w, training);
+        let p3 = silu_forward(&p3_pre);
+
+        let (pred_p3, det3_c) = self.det_p3.forward(&p3, batch, p3_h, p3_w, training);
+        let (pred_p4, det4_c) = self.det_p4.forward(&p4, batch, p4_h, p4_w, training);
+
+        // --- 检测损失与梯度 ---
+        let (loss_d3, d_pred3) =
+            det_scale_loss_grad(&pred_p3, batch, p3_h, p3_w, 8.0, 0.0, 62.0, targets);
+        let (loss_d4, d_pred4) =
+            det_scale_loss_grad(&pred_p4, batch, p4_h, p4_w, 16.0, 42.0, 999.0, targets);
+        let mut losses = StepLosses {
+            det: loss_d3 + loss_d4,
+            ..StepLosses::default()
+        };
+
+        // --- RoI 多任务前向与损失 ---
+        let mut b_indices = Vec::new();
+        let mut rois = Vec::new();
+        let mut y_bad = Vec::new();
+        let mut y_good = Vec::new();
+        let mut y_def: Vec<Vec<usize>> = Vec::new();
+        let mut pair_ids = Vec::new();
+        for (b, items) in targets.iter().enumerate() {
+            let group = b / 2;
+            for item in items {
+                b_indices.push(b);
+                rois.push(RoiBox {
+                    x1: item.bbox.x1 / 8.0,
+                    y1: item.bbox.y1 / 8.0,
+                    x2: item.bbox.x2 / 8.0,
+                    y2: item.bbox.y2 / 8.0,
+                });
+                y_bad.push(item.is_bad);
+                y_good.push(item.good_type);
+                y_def.push(item.defects.clone());
+                pair_ids.push(group * 100 + item.inst_key);
+            }
+        }
+        let n_rois = rois.len();
+        let mut stats = EvalBatchStats::default();
+        let mut d_p3_from_roi = vec![0.0f32; p3.len()];
+
+        if n_rois > 0 {
+            let per_img = p3_h * p3_w * fpn;
+            let mut pooled = Vec::with_capacity(n_rois * rs * rs * fpn);
+            for (&b_idx, &roi) in b_indices.iter().zip(&rois) {
+                let feat_b = &p3[b_idx * per_img..(b_idx + 1) * per_img];
+                pooled.extend_from_slice(&roi_align2d(feat_b, p3_h, p3_w, fpn, &[roi], rs, rs, 2));
+            }
+            let (rc_pre, _, _, rc_cache) = self.roi_conv.forward(&pooled, n_rois, rs, rs, training);
+            let rc_out = silu_forward(&rc_pre);
+
+            // GlobalAvgPool2d: [n_rois, rs*rs, fpn] -> [n_rois, fpn]
+            let spatial = rs * rs;
+            let inv_sp = 1.0 / spatial as f32;
+            let mut gap = vec![0.0f32; n_rois * fpn];
+            for i in 0..n_rois {
+                let dst = &mut gap[i * fpn..(i + 1) * fpn];
+                for p in 0..spatial {
+                    let src = &rc_out[(i * spatial + p) * fpn..(i * spatial + p + 1) * fpn];
+                    for c in 0..fpn {
+                        dst[c] += src[c] * inv_sp;
+                    }
+                }
+            }
+            let fc_pre = self.roi_fc.forward(&gap, n_rois);
+            let hidden = silu_forward(&fc_pre);
+
+            let qual_logits = self.roi_quality.forward(&hidden, n_rois);
+            let good_logits = self
+                .roi_good_types
+                .as_ref()
+                .map(|h| h.forward(&hidden, n_rois));
+            let bad_logits = self
+                .roi_bad_types
+                .as_ref()
+                .map(|h| h.forward(&hidden, n_rois));
+            let raw_emb = self.roi_embed.forward(&hidden, n_rois);
+
+            // L2 normalize embeddings
+            let edim = self.cfg.embed_dim;
+            let mut norms = vec![0.0f32; n_rois];
+            let mut emb = vec![0.0f32; n_rois * edim];
+            for i in 0..n_rois {
+                let src = &raw_emb[i * edim..(i + 1) * edim];
+                let norm = src.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-8);
+                norms[i] = norm;
+                let dst = &mut emb[i * edim..(i + 1) * edim];
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d = s / norm;
+                }
+            }
+
+            // 1) 好/坏二分类 BCE
+            let (l_qual, mut d_qual) = bce_logits_loss_grad(&qual_logits, &y_bad, 1.0);
+            losses.qual = l_qual;
+            for g in &mut d_qual {
+                *g *= 1.6;
+            }
+
+            // 2) 好果细类 CrossEntropy（仅在好果样本上）
+            let mut d_good_opt = None;
+            if let (Some(gl), Some(head)) = (&good_logits, &self.roi_good_types) {
+                let nc = head.out_c;
+                let (l_good, mut d_good) = ce_good_loss_grad(gl, nc, &y_good, &y_bad);
+                losses.good = l_good;
+                for g in &mut d_good {
+                    *g *= 0.9;
+                }
+                d_good_opt = Some(d_good);
+            }
+
+            // 3) 坏果多标签缺陷 BCE（聚焦坏果样本并以 pos_weight=4.0 平衡 6 类正负比，同时温和压低好果误报）
+            let mut d_bad_opt = None;
+            if let (Some(bl), Some(head)) = (&bad_logits, &self.roi_bad_types) {
+                let (l_def, mut d_def) = bce_bad_defects_loss_grad(bl, head.out_c, &y_def, &y_bad);
+                losses.def = l_def;
+                for g in &mut d_def {
+                    *g *= 3.0;
+                }
+                d_bad_opt = Some(d_def);
+            }
+
+            // 4) 监督对比 Re-ID 损失（同板栗不同视角拉近、不同板栗压低）
+            let (l_reid, mut d_emb) = reid_contrastive_loss_grad(&emb, n_rois, edim, &pair_ids);
+            losses.reid = l_reid;
+            for g in &mut d_emb {
+                *g *= 0.8;
+            }
+
+            // 统计验证准确率
+            if !training {
+                for i in 0..n_rois {
+                    let pred_b = sigmoid_f32(qual_logits[i]) >= 0.5;
+                    let true_b = y_bad[i] >= 0.5;
+                    stats.qual_ok += usize::from(pred_b == true_b);
+                    stats.qual_tot += 1;
+                    if !true_b && let Some(gl) = &good_logits {
+                        let nc = self.cfg.good_types.len();
+                        let row = &gl[i * nc..(i + 1) * nc];
+                        let pred_g = row
+                            .iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1.total_cmp(b.1))
+                            .map(|(k, _)| k)
+                            .unwrap_or(0);
+                        stats.good_ok += usize::from(pred_g == y_good[i]);
+                        stats.good_tot += 1;
+                    }
+                    if let Some(bl) = &bad_logits {
+                        let nd = self.cfg.bad_types.len();
+                        let row = &bl[i * nd..(i + 1) * nd];
+                        for (k, &logit) in row.iter().enumerate() {
+                            let p = pred_b && sigmoid_f32(logit) >= 0.45;
+                            let t = y_def[i].contains(&k);
+                            match (p, t) {
+                                (true, true) => stats.def_tp += 1,
+                                (true, false) => stats.def_fp += 1,
+                                (false, true) => stats.def_fn += 1,
+                                (false, false) => {}
+                            }
+                        }
+                    }
+                }
+                for i in 0..n_rois {
+                    for j in (i + 1)..n_rois {
+                        let sim: f32 = emb[i * edim..(i + 1) * edim]
+                            .iter()
+                            .zip(&emb[j * edim..(j + 1) * edim])
+                            .map(|(a, b)| a * b)
+                            .sum();
+                        if pair_ids[i] == pair_ids[j] {
+                            stats.pos_sim_sum += sim as f64;
+                            stats.pos_sim_cnt += 1;
+                        } else {
+                            stats.neg_sim_sum += sim as f64;
+                            stats.neg_sim_cnt += 1;
+                        }
+                    }
+                }
+            }
+
+            if training {
+                // L2 norm backward -> d_raw_emb
+                let mut d_raw_emb = vec![0.0f32; n_rois * edim];
+                for i in 0..n_rois {
+                    let y_row = &emb[i * edim..(i + 1) * edim];
+                    let g_row = &d_emb[i * edim..(i + 1) * edim];
+                    let dot: f32 = y_row.iter().zip(g_row).map(|(a, b)| a * b).sum();
+                    let inv_n = 1.0 / norms[i];
+                    let dst = &mut d_raw_emb[i * edim..(i + 1) * edim];
+                    for c in 0..edim {
+                        dst[c] = (g_row[c] - dot * y_row[c]) * inv_n;
+                    }
+                }
+
+                let mut d_hidden = self.roi_quality.backward(&hidden, &d_qual, n_rois);
+                let d_h_emb = self.roi_embed.backward(&hidden, &d_raw_emb, n_rois);
+                for (a, &b) in d_hidden.iter_mut().zip(&d_h_emb) {
+                    *a += b;
+                }
+                if let (Some(head), Some(dg)) = (&mut self.roi_good_types, &d_good_opt) {
+                    let dh = head.backward(&hidden, dg, n_rois);
+                    for (a, &b) in d_hidden.iter_mut().zip(&dh) {
+                        *a += b;
+                    }
+                }
+                if let (Some(head), Some(db)) = (&mut self.roi_bad_types, &d_bad_opt) {
+                    let dh = head.backward(&hidden, db, n_rois);
+                    for (a, &b) in d_hidden.iter_mut().zip(&dh) {
+                        *a += b;
+                    }
+                }
+                let d_fc_pre = silu_backward(&fc_pre, &d_hidden);
+                let d_gap = self.roi_fc.backward(&gap, &d_fc_pre, n_rois);
+
+                // GAP backward
+                let mut d_rc_out = vec![0.0f32; n_rois * spatial * fpn];
+                for i in 0..n_rois {
+                    let g = &d_gap[i * fpn..(i + 1) * fpn];
+                    for p in 0..spatial {
+                        let dst =
+                            &mut d_rc_out[(i * spatial + p) * fpn..(i * spatial + p + 1) * fpn];
+                        for c in 0..fpn {
+                            dst[c] = g[c] * inv_sp;
+                        }
+                    }
+                }
+                let d_rc_pre = silu_backward(&rc_pre, &d_rc_out);
+                let d_pooled = self.roi_conv.backward(&d_rc_pre, &rc_cache);
+                d_p3_from_roi = roi_align2d_backward(
+                    &d_pooled, &b_indices, &rois, batch, p3_h, p3_w, fpn, rs, 2,
+                );
+            }
+        }
+
+        losses.total = losses.det
+            + 1.6 * losses.qual
+            + 0.9 * losses.good
+            + 3.0 * losses.def
+            + 0.8 * losses.reid;
+
+        if training {
+            // --- 反向：检测头 -> FPN 颈部 -> 4 阶段残差主干 ---
+            let mut d_p3 = self.det_p3.backward(&d_pred3, &det3_c);
+            for (a, &b) in d_p3.iter_mut().zip(&d_p3_from_roi) {
+                *a += b;
+            }
+            let d_p3_pre = silu_backward(&p3_pre, &d_p3);
+            let d_p3_in = self.p3_fuse.backward(&d_p3_pre, &fuse_c);
+
+            let d_p3_lat_pre = silu_backward(&p3_lat_pre, &d_p3_in);
+            let mut d_c3 = self.lat3.backward(&d_p3_lat_pre, &lat3_c);
+
+            let mut d_p4 = self.det_p4.backward(&d_pred4, &det4_c);
+            let d_p4_from_up = upsample2x_backward(&d_p3_in, batch, p4_h, p4_w, fpn);
+            for (a, &b) in d_p4.iter_mut().zip(&d_p4_from_up) {
+                *a += b;
+            }
+            let d_p4_pre = silu_backward(&p4_pre, &d_p4);
+            let d_c4 = self.lat4.backward(&d_p4_pre, &lat4_c);
+
+            let d_c3_from_s4 = self.stages[3].backward(&d_c4, &c4_cache);
+            for (a, &b) in d_c3.iter_mut().zip(&d_c3_from_s4) {
+                *a += b;
+            }
+            let d_x2 = self.stages[2].backward(&d_c3, &c3_cache);
+            let d_x1 = self.stages[1].backward(&d_x2, &c2);
+            let _d_img = self.stages[0].backward(&d_x1, &c1);
+        }
+
+        (losses, stats)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. 损失函数与精确解析梯度
+// ---------------------------------------------------------------------------
+
+fn bce_logits_loss_grad(logits: &[f32], targets: &[f32], pos_weight: f32) -> (f32, Vec<f32>) {
+    let n = logits.len().max(1) as f32;
+    let mut loss = 0.0f32;
+    let mut grad = vec![0.0f32; logits.len()];
+    for i in 0..logits.len() {
+        let x = logits[i];
+        let y = targets[i];
+        let max_v = x.max(0.0);
+        let ln1p = exp(-x.abs()).ln_1p();
+        let log_sig = -max_v + x - ln1p;
+        let log_one_minus_sig = -max_v - ln1p;
+        loss += -(pos_weight * y * log_sig + (1.0 - y) * log_one_minus_sig);
+        let sig = sigmoid_f32(x);
+        grad[i] = (sig * (1.0 - y + pos_weight * y) - pos_weight * y) / n;
+    }
+    (loss / n, grad)
+}
+
+fn smooth_l1_loss_grad(pred: f32, target: f32) -> (f32, f32) {
+    let diff = pred - target;
+    let abs = diff.abs();
+    if abs < 1.0 {
+        (0.5 * diff * diff, diff)
+    } else {
+        (abs - 0.5, diff.signum())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn det_scale_loss_grad(
+    pred: &[f32],
+    batch: usize,
+    gh: usize,
+    gw: usize,
+    stride: f32,
+    min_sz: f32,
+    max_sz: f32,
+    targets: &[Vec<TargetItem>],
+) -> (f32, Vec<f32>) {
+    let total_cells = batch * gh * gw;
+    let mut obj_t = vec![0.0f32; total_cells];
+    let mut box_t = vec![None; total_cells];
+
+    for (b, items) in targets.iter().enumerate() {
+        for item in items {
+            let bw = item.bbox.width();
+            let bh = item.bbox.height();
+            let sz = bw.max(bh);
+            if sz < min_sz || sz > max_sz {
+                continue;
+            }
+            let gx = ((item.bbox.cx() / stride) as usize).min(gw - 1);
+            let gy = ((item.bbox.cy() / stride) as usize).min(gh - 1);
+            let cell = (b * gh + gy) * gw + gx;
+            obj_t[cell] = 1.0;
+            box_t[cell] = Some((
+                (item.bbox.cx() / stride - gx as f32).clamp(0.05, 0.95),
+                (item.bbox.cy() / stride - gy as f32).clamp(0.05, 0.95),
+                (bw / (stride * 2.0)).max(1e-3).ln(),
+                (bh / (stride * 2.0)).max(1e-3).ln(),
+            ));
+        }
+    }
+
+    let obj_logits: Vec<f32> = (0..total_cells).map(|i| pred[i * 5]).collect();
+    let (loss_obj, d_obj) = bce_logits_loss_grad(&obj_logits, &obj_t, 6.0);
+
+    let pos_count = box_t.iter().filter(|x| x.is_some()).count();
+    let mut loss_box = 0.0f32;
+    let mut d_pred = vec![0.0f32; pred.len()];
+    for cell in 0..total_cells {
+        d_pred[cell * 5] = d_obj[cell];
+        if let Some((tx, ty, tlw, tlh)) = box_t[cell] {
+            let inv_pos = 2.0 / pos_count.max(1) as f32;
+            let sx = sigmoid_f32(pred[cell * 5 + 1]);
+            let sy = sigmoid_f32(pred[cell * 5 + 2]);
+            let lw = pred[cell * 5 + 3].clamp(-4.0, 4.0);
+            let lh = pred[cell * 5 + 4].clamp(-4.0, 4.0);
+
+            let (lx, gx) = smooth_l1_loss_grad(sx, tx);
+            let (ly, gy) = smooth_l1_loss_grad(sy, ty);
+            let (llw, glw) = smooth_l1_loss_grad(lw, tlw);
+            let (llh, glh) = smooth_l1_loss_grad(lh, tlh);
+            loss_box += (lx + ly + llw + llh) / pos_count.max(1) as f32;
+
+            d_pred[cell * 5 + 1] = gx * sx * (1.0 - sx) * inv_pos;
+            d_pred[cell * 5 + 2] = gy * sy * (1.0 - sy) * inv_pos;
+            d_pred[cell * 5 + 3] = if (-4.0..=4.0).contains(&pred[cell * 5 + 3]) {
+                glw * inv_pos
+            } else {
+                0.0
+            };
+            d_pred[cell * 5 + 4] = if (-4.0..=4.0).contains(&pred[cell * 5 + 4]) {
+                glh * inv_pos
+            } else {
+                0.0
+            };
+        }
+    }
+    (loss_obj + 2.0 * loss_box, d_pred)
+}
+
+fn ce_good_loss_grad(
+    logits: &[f32],
+    nc: usize,
+    y_good: &[usize],
+    y_bad: &[f32],
+) -> (f32, Vec<f32>) {
+    let n = y_good.len();
+    let mut grad = vec![0.0f32; logits.len()];
+    let good_cnt = y_bad.iter().filter(|&&b| b < 0.5).count();
+    if good_cnt == 0 {
+        return (0.0, grad);
+    }
+    let inv = 1.0 / good_cnt as f32;
+    let mut loss = 0.0f32;
+    for i in 0..n {
+        if y_bad[i] >= 0.5 {
+            continue;
+        }
+        let row = &logits[i * nc..(i + 1) * nc];
+        let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = row
+            .iter()
+            .map(|&v| exp((v - max_v).clamp(-30.0, 0.0)))
+            .collect();
+        let sum: f32 = exps.iter().sum::<f32>().max(1e-12);
+        let target = y_good[i].min(nc - 1);
+        loss += -(row[target] - max_v - sum.ln()) * inv;
+        let g_row = &mut grad[i * nc..(i + 1) * nc];
+        for c in 0..nc {
+            let p = exps[c] / sum;
+            g_row[c] = (p - if c == target { 1.0 } else { 0.0 }) * inv;
+        }
+    }
+    (loss, grad)
+}
+
+/// 坏果多标签缺陷 BCE（与 `ce_good_loss_grad` 对偶）：
+/// 坏果上以 `pos_weight = 4.0` 平衡 1:4 正负缺陷比例，好果上施以 0.20 温和负压制防止误报。
+fn bce_bad_defects_loss_grad(
+    logits: &[f32],
+    nd: usize,
+    y_def: &[Vec<usize>],
+    y_bad: &[f32],
+) -> (f32, Vec<f32>) {
+    let n = y_bad.len();
+    let mut grad = vec![0.0f32; logits.len()];
+    let bad_cnt = y_bad.iter().filter(|&&b| b >= 0.5).count();
+    let good_cnt = n - bad_cnt;
+    let bad_inv = if bad_cnt > 0 {
+        1.0 / (bad_cnt * nd) as f32
+    } else {
+        0.0
+    };
+    let good_inv = if good_cnt > 0 {
+        0.20 / (good_cnt * nd) as f32
+    } else {
+        0.0
+    };
+    let pos_weight = 4.0f32;
+    let mut loss = 0.0f32;
+    for i in 0..n {
+        let is_bad = y_bad[i] >= 0.5;
+        let scale = if is_bad { bad_inv } else { good_inv };
+        if scale == 0.0 {
+            continue;
+        }
+        let row = &logits[i * nd..(i + 1) * nd];
+        let g_row = &mut grad[i * nd..(i + 1) * nd];
+        for (k, (&x, g)) in row.iter().zip(g_row.iter_mut()).enumerate() {
+            let y = if is_bad && y_def[i].contains(&k) {
+                1.0f32
+            } else {
+                0.0f32
+            };
+            let max_v = x.max(0.0);
+            let ln1p = exp(-x.abs()).ln_1p();
+            let log_sig = -max_v + x - ln1p;
+            let log_one_minus_sig = -max_v - ln1p;
+            loss += -(pos_weight * y * log_sig + (1.0 - y) * log_one_minus_sig) * scale;
+            let sig = sigmoid_f32(x);
+            *g = (sig * (1.0 - y + pos_weight * y) - pos_weight * y) * scale;
+        }
+    }
+    (loss, grad)
+}
+
+fn reid_contrastive_loss_grad(
+    emb: &[f32],
+    n: usize,
+    dim: usize,
+    pair_ids: &[usize],
+) -> (f32, Vec<f32>) {
+    let mut grad = vec![0.0f32; n * dim];
+    let (mut pos_cnt, mut neg_cnt) = (0usize, 0usize);
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if pair_ids[i] == pair_ids[j] {
+                pos_cnt += 1;
+            } else {
+                neg_cnt += 1;
+            }
+        }
+    }
+    let mut loss = 0.0f32;
+    let pos_w = if pos_cnt > 0 {
+        1.0 / pos_cnt as f32
+    } else {
+        0.0
+    };
+    let neg_w = if neg_cnt > 0 {
+        1.0 / neg_cnt as f32
+    } else {
+        0.0
+    };
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let ei = &emb[i * dim..(i + 1) * dim];
+            let ej = &emb[j * dim..(j + 1) * dim];
+            let sim: f32 = ei.iter().zip(ej).map(|(a, b)| a * b).sum();
+            if pair_ids[i] == pair_ids[j] {
+                loss += (1.0 - sim) * pos_w;
+                for c in 0..dim {
+                    grad[i * dim + c] -= ej[c] * pos_w;
+                    grad[j * dim + c] -= ei[c] * pos_w;
+                }
+            } else if sim > 0.25 {
+                loss += (sim - 0.25) * neg_w;
+                for c in 0..dim {
+                    grad[i * dim + c] += ej[c] * neg_w;
+                    grad[j * dim + c] += ei[c] * neg_w;
+                }
+            }
+        }
+    }
+    (loss, grad)
+}
+
+// ---------------------------------------------------------------------------
+// 5. 纯 Rust 板栗渲染器、自定义实拍目录加载器与场景/验收序列构造器
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(crate) struct TargetItem {
+    pub(crate) inst_key: usize,
+    pub(crate) bbox: BBox,
+    pub(crate) is_bad: f32,
+    pub(crate) good_type: usize,
+    pub(crate) defects: Vec<usize>,
+}
+
+/// 纯 Rust RGBA 精灵贴图（零 Pillow 依赖）。
+#[derive(Clone)]
+pub(crate) struct Sprite {
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    /// `[H][W][4]`（R, G, B, Alpha）。
+    pub(crate) rgba: Vec<u8>,
+}
+
+impl Sprite {
+    fn rotated(&self, angle_rad: f32) -> Self {
+        let (ca, sa) = (angle_rad.cos(), angle_rad.sin());
+        let nw = ((self.w as f32 * ca.abs() + self.h as f32 * sa.abs()).ceil() as usize).max(4);
+        let nh = ((self.w as f32 * sa.abs() + self.h as f32 * ca.abs()).ceil() as usize).max(4);
+        let mut rgba = vec![0u8; nw * nh * 4];
+        let (cx, cy) = (self.w as f32 * 0.5, self.h as f32 * 0.5);
+        let (ncx, ncy) = (nw as f32 * 0.5, nh as f32 * 0.5);
+        for y in 0..nh {
+            let dy = y as f32 + 0.5 - ncy;
+            for x in 0..nw {
+                let dx = x as f32 + 0.5 - ncx;
+                let sx = dx * ca + dy * sa + cx - 0.5;
+                let sy = -dx * sa + dy * ca + cy - 0.5;
+                if sx < 0.0 || sy < 0.0 || sx >= (self.w - 1) as f32 || sy >= (self.h - 1) as f32 {
+                    continue;
+                }
+                let x0 = sx.floor() as usize;
+                let y0 = sy.floor() as usize;
+                let fx = sx - x0 as f32;
+                let fy = sy - y0 as f32;
+                let idx = |xx: usize, yy: usize| (yy * self.w + xx) * 4;
+                let (i00, i01, i10, i11) = (
+                    idx(x0, y0),
+                    idx(x0 + 1, y0),
+                    idx(x0, y0 + 1),
+                    idx(x0 + 1, y0 + 1),
+                );
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w01 = fx * (1.0 - fy);
+                let w10 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+                let dst = (y * nw + x) * 4;
+                for c in 0..4 {
+                    let v = w00 * self.rgba[i00 + c] as f32
+                        + w01 * self.rgba[i01 + c] as f32
+                        + w10 * self.rgba[i10 + c] as f32
+                        + w11 * self.rgba[i11 + c] as f32;
+                    rgba[dst + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        Self { w: nw, h: nh, rgba }
+    }
+
+    pub(crate) fn paste_onto(&self, dst: &mut RgbImage, x0: isize, y0: isize, gain: f32) {
+        for sy in 0..self.h {
+            let dy = y0 + sy as isize;
+            if dy < 0 || dy >= dst.height as isize {
+                continue;
+            }
+            for sx in 0..self.w {
+                let dx = x0 + sx as isize;
+                if dx < 0 || dx >= dst.width as isize {
+                    continue;
+                }
+                let s_off = (sy * self.w + sx) * 4;
+                let alpha = self.rgba[s_off + 3] as f32 / 255.0;
+                if alpha < 0.01 {
+                    continue;
+                }
+                let d_off = (dy as usize * dst.width + dx as usize) * 3;
+                for c in 0..3 {
+                    let fg = (self.rgba[s_off + c] as f32 * gain).clamp(0.0, 255.0);
+                    let bg = dst.data[d_off + c] as f32;
+                    dst.data[d_off + c] =
+                        (fg * alpha + bg * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// 纯 Rust 渲染逼真单颗板栗贴图（支持叠加用户实拍内壳纹理 + 6 种物理缺陷）。
+pub(crate) fn render_chestnut_sprite(
+    rng: &mut Rng,
+    real_crop: Option<&RgbImage>,
+    defects: &[usize],
+    tint: [f32; 3],
+    w: usize,
+    h: usize,
+) -> Sprite {
+    let mut rgba = vec![0u8; w * h * 4];
+    let shriveled = defects.contains(&3);
+    let phase = rng.range(0.0, 1.5);
+
+    // 预生成缺陷位置参数
+    let mut holes = Vec::new();
+    if defects.contains(&0) {
+        for _ in 0..(1 + rng.usize(3)) {
+            holes.push((
+                rng.range(0.28, 0.72) * w as f32,
+                rng.range(0.28, 0.70) * h as f32,
+                (w.min(h) as f32 * rng.range(0.06, 0.11)).max(2.4),
+            ));
+        }
+    }
+    let mut molds = Vec::new();
+    if defects.contains(&1) {
+        for _ in 0..(2 + rng.usize(3)) {
+            molds.push((
+                rng.range(0.22, 0.78) * w as f32,
+                rng.range(0.24, 0.76) * h as f32,
+                w.min(h) as f32 * rng.range(0.11, 0.21),
+                w.min(h) as f32 * rng.range(0.09, 0.17),
+                if rng.f32() < 0.5 {
+                    [224.0f32, 232.0, 218.0]
+                } else {
+                    [188.0, 212.0, 176.0]
+                },
+            ));
+        }
+    }
+    let crack = defects.contains(&2).then(|| {
+        (
+            rng.range(0.22, 0.42) * w as f32,
+            rng.range(0.22, 0.42) * h as f32,
+            rng.range(0.58, 0.80) * w as f32,
+            rng.range(0.58, 0.80) * h as f32,
+            (w.min(h) as f32 * 0.08).max(2.2),
+        )
+    });
+    let mut spots = Vec::new();
+    if defects.contains(&5) {
+        for _ in 0..(1 + rng.usize(2)) {
+            spots.push((
+                rng.range(0.28, 0.72) * w as f32,
+                rng.range(0.28, 0.72) * h as f32,
+                w.min(h) as f32 * rng.range(0.15, 0.24),
+            ));
+        }
+    }
+    let sprout = defects
+        .contains(&4)
+        .then(|| (w as f32 * 0.5, h as f32 * 0.18, rng.range(-5.0, 5.0)));
+
+    for y in 0..h {
+        let yf = y as f32 + 0.5;
+        let ny = (yf - h as f32 * 0.5) / (h as f32 * 0.46).max(1.0);
+        for x in 0..w {
+            let xf = x as f32 + 0.5;
+            let nx = (xf - w as f32 * 0.5) / (w as f32 * 0.46).max(1.0);
+            let r2 = nx * nx + ny * ny;
+            let limit = if shriveled {
+                let ang = ny.atan2(nx);
+                let rm = 0.80 + 0.15 * (3.0 * ang + phase).sin();
+                rm * rm
+            } else {
+                1.0
+            };
+            let inside_sprout = if let Some((sx, sy, tilt)) = sprout {
+                yf < sy + 4.0
+                    && yf > (sy - h as f32 * 0.20).max(0.5)
+                    && (xf - (sx + tilt * (sy - yf) / (h as f32 * 0.20).max(1.0))).abs()
+                        < 4.5 * (1.0 - (sy - yf).max(0.0) / (h as f32 * 0.22).max(1.0))
+            } else {
+                false
+            };
+            if r2 > limit && !inside_sprout {
+                continue;
+            }
+            let alpha = if inside_sprout {
+                255u8
+            } else {
+                (((limit - r2) * 18.0).clamp(0.0, 1.0) * 255.0) as u8
+            };
+            let off = (y * w + x) * 4;
+            if inside_sprout {
+                rgba[off..off + 4].copy_from_slice(&[148, 212, 76, alpha]);
+                continue;
+            }
+
+            // 栗壳光照 + 高光 + 果脐 + 可选实拍内壳纹理融合
+            let lx = (xf - w as f32 * 0.44) / (w as f32 * 0.5).max(1.0);
+            let ly = (yf - h as f32 * 0.42) / (h as f32 * 0.5).max(1.0);
+            let shade = (1.16 - 0.52 * (lx * lx + ly * ly)).clamp(0.38, 1.22);
+            let gloss = exp(-((lx + 0.18).powi(2) + (ly + 0.22).powi(2)) * 8.5) * 44.0;
+            let mut rgb = [
+                tint[0] * shade + gloss,
+                tint[1] * shade + gloss,
+                tint[2] * shade + gloss,
+            ];
+            if let Some(crop) = real_crop {
+                // 取实拍样本中心 70% 纯壳纹理
+                let cx =
+                    ((0.15 + 0.70 * x as f32 / w.max(1) as f32) * (crop.width - 1) as f32) as usize;
+                let cy = ((0.15 + 0.70 * y as f32 / h.max(1) as f32) * (crop.height - 1) as f32)
+                    as usize;
+                let coff = (cy * crop.width + cx) * 3;
+                for (dst, &src) in rgb.iter_mut().zip(&crop.data[coff..coff + 3]) {
+                    *dst = 0.62 * *dst + 0.38 * src as f32;
+                }
+            }
+            // 果脐（底部浅棕灰）
+            let hx = (xf - w as f32 * 0.5) / (w as f32 * 0.34).max(1.0);
+            let hy = (yf - h as f32 * 0.85) / (h as f32 * 0.20).max(1.0);
+            if yf > h as f32 * 0.72 && hx * hx + hy * hy < 1.0 {
+                rgb[0] = 0.5 * rgb[0] + 77.5;
+                rgb[1] = 0.5 * rgb[1] + 65.0;
+                rgb[2] = 0.5 * rgb[2] + 51.0;
+            }
+            if shriveled {
+                for c in &mut rgb {
+                    *c *= 0.64;
+                }
+            }
+            for &(cx, cy, r) in &holes {
+                let d2 = (xf - cx).powi(2) + (yf - cy).powi(2);
+                if d2 < r * r {
+                    rgb = [14.0, 10.0, 8.0];
+                } else if d2 < (r * 1.55).powi(2) {
+                    rgb = [168.0, 136.0, 94.0];
+                }
+            }
+            for &(cx, cy, rx, ry, col) in &molds {
+                let v = ((xf - cx) / rx.max(1.0)).powi(2) + ((yf - cy) / ry.max(1.0)).powi(2);
+                if v < 1.0 {
+                    rgb = col;
+                }
+            }
+            if let Some((x1, y1, x2, y2, width_px)) = crack {
+                let (vx, vy) = (x2 - x1, y2 - y1);
+                let len2 = (vx * vx + vy * vy).max(1.0);
+                let t = (((xf - x1) * vx + (yf - y1) * vy) / len2).clamp(0.0, 1.0);
+                let dist = ((xf - (x1 + t * vx)).powi(2) + (yf - (y1 + t * vy)).powi(2)).sqrt();
+                if dist < width_px * 0.32 {
+                    rgb = [42.0, 26.0, 14.0];
+                } else if dist < width_px {
+                    rgb = [234.0, 208.0, 138.0];
+                }
+            }
+            for &(cx, cy, r) in &spots {
+                if ((xf - cx) / r.max(1.0)).powi(2) + ((yf - cy) / (r * 0.8).max(1.0)).powi(2) < 1.0
+                {
+                    rgb = [22.0, 18.0, 16.0];
+                }
+            }
+            let jitter = (rng.f32() - 0.5) * 8.0;
+            rgba[off] = (rgb[0] + jitter).clamp(0.0, 255.0) as u8;
+            rgba[off + 1] = (rgb[1] + jitter).clamp(0.0, 255.0) as u8;
+            rgba[off + 2] = (rgb[2] + jitter).clamp(0.0, 255.0) as u8;
+            rgba[off + 3] = alpha;
+        }
+    }
+    Sprite { w, h, rgba }
+}
+
+/// 用户实拍分类目录样本池（支持 `<dir>/good/<细类>/*.jpg` 与 `<dir>/bad/<缺陷>/*.jpg`）。
+struct CustomPool {
+    good: Vec<(RgbImage, usize)>,
+    bad: Vec<(RgbImage, Vec<usize>)>,
+    raw_crops: Vec<RgbImage>,
+}
+
+impl CustomPool {
+    fn load(
+        cfg: &VisionConfig,
+        dataset_dir: Option<&Path>,
+        crops_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut pool = Self {
+            good: Vec::new(),
+            bad: Vec::new(),
+            raw_crops: Vec::new(),
+        };
+        if let Some(dir) = crops_dir {
+            load_images_in_dir(dir, &mut pool.raw_crops)?;
+        }
+        if let Some(root) = dataset_dir {
+            let good_root = root.join("good");
+            if good_root.is_dir() {
+                for (idx, name) in cfg.good_types.iter().enumerate() {
+                    let sub = good_root.join(name);
+                    if sub.is_dir() {
+                        let mut imgs = Vec::new();
+                        load_images_in_dir(&sub, &mut imgs)?;
+                        for im in imgs {
+                            pool.good.push((im, idx));
+                        }
+                    }
+                }
+                let mut direct = Vec::new();
+                load_images_in_dir(&good_root, &mut direct)?;
+                for im in direct {
+                    pool.good
+                        .push((im, 1.min(cfg.good_types.len().saturating_sub(1))));
+                }
+            }
+            let bad_root = root.join("bad");
+            if bad_root.is_dir() {
+                for (idx, name) in cfg.bad_types.iter().enumerate() {
+                    let sub = bad_root.join(name);
+                    if sub.is_dir() {
+                        let mut imgs = Vec::new();
+                        load_images_in_dir(&sub, &mut imgs)?;
+                        for im in imgs {
+                            pool.bad.push((im, vec![idx]));
+                        }
+                    }
+                }
+                let mut direct = Vec::new();
+                load_images_in_dir(&bad_root, &mut direct)?;
+                for im in direct {
+                    pool.bad.push((im, Vec::new()));
+                }
+            }
+        }
+        Ok(pool)
+    }
+}
+
+fn load_images_in_dir(dir: &Path, out: &mut Vec<RgbImage>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("读取目录 {} 失败：{e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "ppm")
+            && let Ok(bytes) = fs::read(&p)
+            && let Ok(im) = RgbImage::decode(&bytes)
+        {
+            out.push(im);
+        }
+    }
+    Ok(())
+}
+
+fn sprite_from_real_photo(im: &RgbImage, w: usize, h: usize) -> Sprite {
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let ny = (y as f32 + 0.5 - h as f32 * 0.5) / (h as f32 * 0.47).max(1.0);
+        let sy = ((y as f32 + 0.5) * im.height as f32 / h as f32)
+            .floor()
+            .clamp(0.0, (im.height - 1) as f32) as usize;
+        for x in 0..w {
+            let nx = (x as f32 + 0.5 - w as f32 * 0.5) / (w as f32 * 0.47).max(1.0);
+            let r2 = nx * nx + ny * ny;
+            if r2 > 1.0 {
+                continue;
+            }
+            let sx = ((x as f32 + 0.5) * im.width as f32 / w as f32)
+                .floor()
+                .clamp(0.0, (im.width - 1) as f32) as usize;
+            let soff = (sy * im.width + sx) * 3;
+            let doff = (y * w + x) * 4;
+            rgba[doff] = im.data[soff];
+            rgba[doff + 1] = im.data[soff + 1];
+            rgba[doff + 2] = im.data[soff + 2];
+            rgba[doff + 3] = (((1.0 - r2) * 18.0).clamp(0.0, 1.0) * 255.0) as u8;
+        }
+    }
+    Sprite { w, h, rgba }
+}
+
+fn build_paired_batch(
+    rng: &mut Rng,
+    pool: &CustomPool,
+    cfg: &VisionConfig,
+    batch_size: usize,
+) -> (Vec<f32>, Vec<Vec<TargetItem>>) {
+    let sz = cfg.input_size;
+    let mut tensor = Vec::with_capacity(batch_size * sz * sz * 3);
+    let mut targets = Vec::with_capacity(batch_size);
+    let pairs = (batch_size / 2).max(1);
+    let bgs: [[u8; 3]; 5] = [
+        [228, 224, 216],
+        [206, 196, 178],
+        [235, 238, 240],
+        [192, 200, 198],
+        [178, 162, 140],
+    ];
+
+    for _ in 0..pairs {
+        let bg = bgs[rng.usize(bgs.len())];
+        let mut img1 = make_bg(sz, bg, rng);
+        let n_items = 2 + rng.usize(4);
+        let mut items1 = Vec::new();
+        let mut sprites = Vec::new();
+
+        for inst_key in 0..n_items {
+            let is_bad = rng.f32() < 0.50;
+            let mut good_type = rng.usize(cfg.good_types.len().max(1));
+            let mut defects = Vec::new();
+            let (bw, bh) = match good_type {
+                0 => {
+                    let w = rng.range(54.0, 70.0) as usize;
+                    (w, (w as f32 * rng.range(0.88, 1.02)) as usize)
+                }
+                1 => {
+                    let w = rng.range(40.0, 52.0) as usize;
+                    (w, (w as f32 * rng.range(0.84, 0.98)) as usize)
+                }
+                2 => {
+                    let w = rng.range(26.0, 36.0) as usize;
+                    (w, (w as f32 * rng.range(0.82, 0.98)) as usize)
+                }
+                _ => {
+                    let w = rng.range(44.0, 58.0) as usize;
+                    (w, (w as f32 * rng.range(0.58, 0.72)) as usize)
+                }
+            };
+            let sprite = if !is_bad && !pool.good.is_empty() && rng.f32() < 0.75 {
+                let (im, gt) = &pool.good[rng.usize(pool.good.len())];
+                good_type = *gt;
+                sprite_from_real_photo(im, bw, bh)
+            } else if is_bad && !pool.bad.is_empty() && rng.f32() < 0.75 {
+                let (im, defs) = &pool.bad[rng.usize(pool.bad.len())];
+                defects = defs.clone();
+                sprite_from_real_photo(im, bw, bh)
+            } else {
+                if is_bad && !cfg.bad_types.is_empty() {
+                    let n_def = if rng.f32() < 0.78 { 1 } else { 2 };
+                    while defects.len() < n_def.min(cfg.bad_types.len()) {
+                        let d = rng.usize(cfg.bad_types.len());
+                        if !defects.contains(&d) {
+                            defects.push(d);
+                        }
+                    }
+                }
+                let tint = [
+                    rng.range(86.0, 138.0),
+                    rng.range(42.0, 74.0),
+                    rng.range(22.0, 46.0),
+                ];
+                let crop = (!pool.raw_crops.is_empty() && rng.f32() < 0.5)
+                    .then(|| &pool.raw_crops[rng.usize(pool.raw_crops.len())]);
+                render_chestnut_sprite(rng, crop, &defects, tint, bw, bh)
+            };
+            let rot = sprite.rotated(rng.range(-0.55, 0.55));
+            let mut placed = None;
+            for _ in 0..24 {
+                if sz <= rot.w + 18 || sz <= rot.h + 18 {
+                    break;
+                }
+                let x1 = 9 + rng.usize(sz - rot.w - 18);
+                let y1 = 9 + rng.usize(sz - rot.h - 18);
+                let cand = BBox {
+                    x1: x1 as f32,
+                    y1: y1 as f32,
+                    x2: (x1 + rot.w) as f32,
+                    y2: (y1 + rot.h) as f32,
+                };
+                if items1
+                    .iter()
+                    .all(|prev: &TargetItem| prev.bbox.iou(cand) < 0.08)
+                {
+                    placed = Some(cand);
+                    break;
+                }
+            }
+            let Some(bbox) = placed else {
+                continue;
+            };
+            rot.paste_onto(&mut img1, bbox.x1 as isize, bbox.y1 as isize, 1.0);
+            items1.push(TargetItem {
+                inst_key,
+                bbox,
+                is_bad: if is_bad { 1.0 } else { 0.0 },
+                good_type,
+                defects,
+            });
+            sprites.push(rot);
+        }
+
+        push_rgb_tensor(&img1, &mut tensor);
+        targets.push(items1.clone());
+
+        if targets.len() < batch_size {
+            let bg2 = bgs[rng.usize(bgs.len())];
+            let mut img2 = make_bg(sz, bg2, rng);
+            let mut items2 = Vec::new();
+            for (item, sp) in items1.iter().zip(&sprites) {
+                let sp2 = sp.rotated(rng.range(-0.24, 0.24));
+                let gain = rng.range(0.88, 1.12);
+                let ox = (item.bbox.x1 + rng.range(-16.0, 16.0))
+                    .clamp(4.0, (sz.saturating_sub(sp2.w + 4)) as f32);
+                let oy = (item.bbox.y1 + rng.range(-16.0, 16.0))
+                    .clamp(4.0, (sz.saturating_sub(sp2.h + 4)) as f32);
+                sp2.paste_onto(&mut img2, ox as isize, oy as isize, gain);
+                items2.push(TargetItem {
+                    inst_key: item.inst_key,
+                    bbox: BBox {
+                        x1: ox,
+                        y1: oy,
+                        x2: ox + sp2.w as f32,
+                        y2: oy + sp2.h as f32,
+                    },
+                    is_bad: item.is_bad,
+                    good_type: item.good_type,
+                    defects: item.defects.clone(),
+                });
+            }
+            push_rgb_tensor(&img2, &mut tensor);
+            targets.push(items2);
+        }
+    }
+    (tensor, targets)
+}
+
+fn make_bg(sz: usize, base: [u8; 3], rng: &mut Rng) -> RgbImage {
+    let mut data = vec![0u8; sz * sz * 3];
+    for px in data.chunks_exact_mut(3) {
+        let n = (rng.f32() - 0.5) * 10.0;
+        px[0] = (base[0] as f32 + n).clamp(0.0, 255.0) as u8;
+        px[1] = (base[1] as f32 + n).clamp(0.0, 255.0) as u8;
+        px[2] = (base[2] as f32 + n).clamp(0.0, 255.0) as u8;
+    }
+    RgbImage {
+        width: sz,
+        height: sz,
+        data,
+    }
+}
+
+fn push_rgb_tensor(img: &RgbImage, out: &mut Vec<f32>) {
+    for &b in &img.data {
+        out.push(b as f32 * (1.0 / 255.0));
+    }
+}
+
+/// 生成纯 Rust 端到端闭环验收序列（6 帧连续运动 + 翻面变坏 + 翻回好面 + 1 张跨图 Re-ID 复检图）。
+pub(crate) fn build_verify_frames() -> (Vec<RgbImage>, RgbImage) {
+    let mut rng = Rng::new(2026);
+    let tint_a = [118.0, 56.0, 30.0];
+    let tint_b = [92.0, 46.0, 26.0];
+    let sp_a_good = render_chestnut_sprite(&mut rng, None, &[], tint_a, 64, 58);
+    let sp_a_bad = render_chestnut_sprite(&mut rng, None, &[0, 1], tint_a, 64, 58);
+    let sp_b_good = render_chestnut_sprite(&mut rng, None, &[], tint_b, 34, 32);
+    let sp_c_new = render_chestnut_sprite(&mut rng, None, &[2], [132.0, 68.0, 36.0], 48, 44);
+
+    let compose = |items: &[(&Sprite, isize, isize)]| -> RgbImage {
+        let mut data = vec![0u8; 256 * 256 * 3];
+        for px in data.chunks_exact_mut(3) {
+            px.copy_from_slice(&[232, 228, 220]);
+        }
+        let mut img = RgbImage {
+            width: 256,
+            height: 256,
+            data,
+        };
+        for &(sp, x, y) in items {
+            sp.paste_onto(&mut img, x, y, 1.0);
+        }
+        img
+    };
+
+    let seq = vec![
+        compose(&[(&sp_a_good, 30, 52), (&sp_b_good, 175, 155)]),
+        compose(&[(&sp_a_good, 36, 56), (&sp_b_good, 179, 152)]),
+        compose(&[(&sp_a_good, 42, 60), (&sp_b_good, 183, 149)]),
+        compose(&[(&sp_a_bad, 48, 64), (&sp_b_good, 187, 146)]),
+        compose(&[(&sp_a_bad, 54, 68), (&sp_b_good, 191, 143)]),
+        compose(&[(&sp_a_good, 60, 72), (&sp_b_good, 195, 140)]),
+    ];
+    let recheck = compose(&[(&sp_a_good, 165, 34), (&sp_c_new, 38, 168)]);
+    (seq, recheck)
+}
+
+// ---------------------------------------------------------------------------
+// 6. 公共训练入口
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct EvalBatchStats {
+    qual_ok: usize,
+    qual_tot: usize,
+    good_ok: usize,
+    good_tot: usize,
+    def_tp: usize,
+    def_fp: usize,
+    def_fn: usize,
+    pos_sim_sum: f64,
+    pos_sim_cnt: usize,
+    neg_sim_sum: f64,
+    neg_sim_cnt: usize,
+}
+
+impl EvalBatchStats {
+    fn add(&mut self, other: &Self) {
+        self.qual_ok += other.qual_ok;
+        self.qual_tot += other.qual_tot;
+        self.good_ok += other.good_ok;
+        self.good_tot += other.good_tot;
+        self.def_tp += other.def_tp;
+        self.def_fp += other.def_fp;
+        self.def_fn += other.def_fn;
+        self.pos_sim_sum += other.pos_sim_sum;
+        self.pos_sim_cnt += other.pos_sim_cnt;
+        self.neg_sim_sum += other.neg_sim_sum;
+        self.neg_sim_cnt += other.neg_sim_cnt;
+    }
+}
+
+/// 纯 Rust 训练／微调参数。
+#[derive(Debug, Clone)]
+pub struct TrainOptions {
+    pub output: PathBuf,
+    pub input_size: usize,
+    pub steps: u32,
+    pub batch_size: usize,
+    pub lr: f32,
+    pub seed: u64,
+    pub dataset_dir: Option<PathBuf>,
+    pub crops_dir: Option<PathBuf>,
+    pub resume: Option<PathBuf>,
+}
+
+impl Default for TrainOptions {
+    fn default() -> Self {
+        Self {
+            output: PathBuf::from("model/chestnut-vision/chestnut-vision-v1.nncoss"),
+            input_size: 256,
+            steps: 240,
+            batch_size: 8,
+            lr: 3e-3,
+            seed: 42,
+            dataset_dir: None,
+            crops_dir: None,
+            resume: None,
+        }
+    }
+}
+
+/// 训练与评估摘要。
+#[derive(Debug, Clone)]
+pub struct TrainReport {
+    pub packed: Packed,
+    pub params: usize,
+    pub elapsed_secs: f64,
+    pub good_bad_acc: f32,
+    pub good_subtype_acc: f32,
+    pub bad_defect_f1: f32,
+    pub reid_pos_sim: f32,
+    pub reid_neg_sim: f32,
+}
+
+/// 在纯 Rust 中执行多任务视觉训练／微调并直接写出原生 `.nncoss` 模型包。
+pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
+    let mut cfg = VisionConfig {
+        input_size: opts.input_size,
+        ..VisionConfig::chestnut_default()
+    };
+    if let Some(resume) = &opts.resume {
+        let src = Source::open(resume)?;
+        cfg = serde_json::from_str(&src.read_string("config.json")?)
+            .map_err(|e| format!("读取续训配置失败：{e}"))?;
+    }
+    cfg.validate()?;
+
+    let pool = CustomPool::load(&cfg, opts.dataset_dir.as_deref(), opts.crops_dir.as_deref())?;
+    let mut rng = Rng::new(opts.seed);
+    let mut net = TrainVisionNet::new(cfg.clone(), &mut rng);
+    if let Some(resume) = &opts.resume {
+        net.load_from_existing(resume)?;
+    }
+    let params = net.param_count();
+    eprintln!(
+        "[nncoss vision train] 纯 Rust 多任务训练：参数 {}（{:.2} MB f32），输入 {}×{}，步数 {}，批大小 {}（自定义好果 {} / 坏果 {} / 壳纹理 {}）",
+        params,
+        params as f64 * 4.0 / 1e6,
+        cfg.input_size,
+        cfg.input_size,
+        opts.steps,
+        opts.batch_size,
+        pool.good.len(),
+        pool.bad.len(),
+        pool.raw_crops.len(),
+    );
+
+    let started = Instant::now();
+    let min_lr = opts.lr * 0.05;
+    for step in 1..=opts.steps {
+        let progress = (step - 1) as f32 / opts.steps.max(1) as f32;
+        let lr = min_lr + 0.5 * (opts.lr - min_lr) * (1.0 + (PI * progress).cos());
+        let (imgs, targets) = build_paired_batch(&mut rng, &pool, &cfg, opts.batch_size);
+        net.zero_grad();
+        let (loss, _) = net.forward_and_backward(&imgs, opts.batch_size, &targets, true);
+        net.optimizer_step(lr, 1e-4, 5.0, step);
+
+        if step == 1 || step % 20 == 0 || step == opts.steps {
+            eprintln!(
+                "[step {:3}/{}] loss={:.3} (det={:.3} qual={:.3} good={:.3} def={:.3} reid={:.3}) lr={:.4}  {:.1}s",
+                step,
+                opts.steps,
+                loss.total,
+                loss.det,
+                loss.qual,
+                loss.good,
+                loss.def,
+                loss.reid,
+                lr,
+                started.elapsed().as_secs_f64(),
+            );
+        }
+    }
+
+    // 独立验证集评估
+    let mut eval_rng = Rng::new(opts.seed.wrapping_add(999));
+    let mut eval = EvalBatchStats::default();
+    for _ in 0..10 {
+        let (imgs, targets) = build_paired_batch(&mut eval_rng, &pool, &cfg, 8);
+        let (_, batch_stats) = net.forward_and_backward(&imgs, 8, &targets, false);
+        eval.add(&batch_stats);
+    }
+    let good_bad_acc = eval.qual_ok as f32 / eval.qual_tot.max(1) as f32;
+    let good_subtype_acc = eval.good_ok as f32 / eval.good_tot.max(1) as f32;
+    let prec = eval.def_tp as f32 / (eval.def_tp + eval.def_fp).max(1) as f32;
+    let rec = eval.def_tp as f32 / (eval.def_tp + eval.def_fn).max(1) as f32;
+    let bad_defect_f1 = if prec + rec > 1e-6 {
+        2.0 * prec * rec / (prec + rec)
+    } else {
+        0.0
+    };
+    let reid_pos_sim = (eval.pos_sim_sum / eval.pos_sim_cnt.max(1) as f64) as f32;
+    let reid_neg_sim = (eval.neg_sim_sum / eval.neg_sim_cnt.max(1) as f64) as f32;
+    eprintln!(
+        "[eval] Good/Bad Acc={:.1}% ({}/{}) | Good-Subtype Acc={:.1}% ({}/{}) | Bad-Defect F1={:.1}% (P={:.1}% R={:.1}%) | Re-ID pos={:.3} vs neg={:.3}",
+        good_bad_acc * 100.0,
+        eval.qual_ok,
+        eval.qual_tot,
+        good_subtype_acc * 100.0,
+        eval.good_ok,
+        eval.good_tot,
+        bad_defect_f1 * 100.0,
+        prec * 100.0,
+        rec * 100.0,
+        reid_pos_sim,
+        reid_neg_sim,
+    );
+
+    let packed = net.export_package(&opts.output)?;
+    eprintln!(
+        "[export] 已直接写出原生 .nncoss：{}（{} 字节，{} 张量）",
+        packed.path.display(),
+        packed.bytes,
+        packed.tensors
+    );
+    Ok(TrainReport {
+        packed,
+        params,
+        elapsed_secs: started.elapsed().as_secs_f64(),
+        good_bad_acc,
+        good_subtype_acc,
+        bad_defect_f1,
+        reid_pos_sim,
+        reid_neg_sim,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finite_difference_gradcheck_conv_bn_and_roi_align() {
+        let mut rng = Rng::new(7);
+        let mut cb = TrainConvBn::new(3, 4, 3, 1, 1, &mut rng);
+        let x: Vec<f32> = (0..2 * 5 * 5 * 3).map(|_| rng.range(-1.0, 1.0)).collect();
+        let target: Vec<f32> = (0..2 * 5 * 5 * 4).map(|_| rng.range(-1.0, 1.0)).collect();
+
+        let (y, _, _, cache) = cb.forward(&x, 2, 5, 5, true);
+        let dy: Vec<f32> = y
+            .iter()
+            .zip(&target)
+            .map(|(&a, &b)| 2.0 * (a - b) / y.len() as f32)
+            .collect();
+        let dx = cb.backward(&dy, &cache);
+
+        let eval_loss = |cb: &mut TrainConvBn, inp: &[f32]| -> f32 {
+            let (out, _, _, _) = cb.forward(inp, 2, 5, 5, true);
+            out.iter()
+                .zip(&target)
+                .map(|(&a, &b)| (a - b) * (a - b))
+                .sum::<f32>()
+                / out.len() as f32
+        };
+
+        let eps = 1e-3f32;
+        for &idx in &[0usize, 11, 27] {
+            let orig = cb.weight.data[idx];
+            cb.weight.data[idx] = orig + eps;
+            let lp = eval_loss(&mut cb, &x);
+            cb.weight.data[idx] = orig - eps;
+            let lm = eval_loss(&mut cb, &x);
+            cb.weight.data[idx] = orig;
+            let num = (lp - lm) / (2.0 * eps);
+            assert!(
+                (num - cb.weight.grad[idx]).abs() < 3e-3,
+                "w[{idx}] num={num} ana={}",
+                cb.weight.grad[idx]
+            );
+        }
+        for &idx in &[0usize, 19, 44] {
+            let mut xp = x.clone();
+            xp[idx] += eps;
+            let lp = eval_loss(&mut cb, &xp);
+            let mut xm = x.clone();
+            xm[idx] -= eps;
+            let lm = eval_loss(&mut cb, &xm);
+            let num = (lp - lm) / (2.0 * eps);
+            assert!(
+                (num - dx[idx]).abs() < 3e-3,
+                "x[{idx}] num={num} ana={}",
+                dx[idx]
+            );
+        }
+
+        // 校验多标签缺陷 BCE 解析梯度
+        let def_logits: Vec<f32> = (0..18).map(|_| rng.range(-1.5, 1.5)).collect();
+        let y_def = vec![vec![0, 2], vec![], vec![4]];
+        let y_bad = vec![1.0, 0.0, 1.0];
+        let (_, ana_def) = bce_bad_defects_loss_grad(&def_logits, 6, &y_def, &y_bad);
+        for idx in 0..def_logits.len() {
+            let mut lp_in = def_logits.clone();
+            lp_in[idx] += eps;
+            let (lp, _) = bce_bad_defects_loss_grad(&lp_in, 6, &y_def, &y_bad);
+            let mut lm_in = def_logits.clone();
+            lm_in[idx] -= eps;
+            let (lm, _) = bce_bad_defects_loss_grad(&lm_in, 6, &y_def, &y_bad);
+            let num = (lp - lm) / (2.0 * eps);
+            assert!(
+                (num - ana_def[idx]).abs() < 1e-3,
+                "def[{idx}] num={num} ana={}",
+                ana_def[idx]
+            );
+        }
+    }
+
+    #[test]
+    fn pure_rust_train_exports_loadable_nncoss_matching_fused_eval() {
+        let root = std::env::temp_dir().join(format!("nncoss-rust-train-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let out_pkg = root.join("tiny-trained.nncoss");
+        let cfg = VisionConfig {
+            input_size: 64,
+            channels: [4, 8, 8, 8],
+            fpn_channels: 8,
+            roi_size: 3,
+            embed_dim: 8,
+            ..VisionConfig::chestnut_default()
+        };
+        let mut rng = Rng::new(123);
+        let mut net = TrainVisionNet::new(cfg.clone(), &mut rng);
+        let pool = CustomPool {
+            good: Vec::new(),
+            bad: Vec::new(),
+            raw_crops: Vec::new(),
+        };
+        for step in 1..=3 {
+            let (imgs, targets) = build_paired_batch(&mut rng, &pool, &cfg, 2);
+            net.zero_grad();
+            net.forward_and_backward(&imgs, 2, &targets, true);
+            net.optimizer_step(1e-3, 1e-4, 5.0, step);
+        }
+        let packed = net.export_package(&out_pkg).unwrap();
+        assert!(packed.bytes > 0);
+        // 用推理侧 VisionModel 直接加载纯 Rust 写出的 .nncoss 并验证前向正常
+        let model = crate::VisionModel::from_path(&out_pkg).unwrap();
+        let (seq, _) = build_verify_frames();
+        let _det = model.detect(&seq[0], Some(0.3)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+}

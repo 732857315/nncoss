@@ -57,7 +57,7 @@ target/release/nncoss web                                        # 浏览器界�
 target/release/nncoss models                                     # 列出本地的模型
 target/release/nncoss tts --play "你好"                          # 文本转语音（先下载语音模型，见下文）
 target/release/nncoss asr 录音.m4a                                # 语音识别（先下载识别模型，见下文）
-target/release/nncoss vision --image 板栗.jpg --mm-per-px 0.15    # 实时视觉质检、追踪锁定与体积重量估算
+target/release/nncoss vision --image 板栗.jpg --mm-per-px 0.15    # 实时视觉质检、追踪锁定与体积重量估算（亦支持 train / verify / --camera / --mjpeg-url / --dir）
 target/release/nncoss pack model/Qwen3-ASR-0.6B                  # 把模型目录或 GGUF 转成 nncoss 模型包
 target/release/nncoss run --model 模型.nncoss '{"prompt": "你好"}'  # 任意模型包的统一接口，见下文
 ```
@@ -1216,14 +1216,16 @@ nncoss migrate resnet50.safetensors --model resnet50 \
 nncoss/
 ├── Cargo.toml              # workspace
 ├── crates/
-│   ├── nncoss-llm/         # f32／INT8／Q4 decoder-only 推理原型，WASM（SIMD128）与原生，C ABI
-│   ├── nncoss-cli/         # 统一命令 nncoss：chat、tui、web、train、tts、asr、run、pack、models
+│   ├── nncoss-core/        # 零依赖公共底座：数学、线程池、存储、采样、GGUF 解析与量化点积核
+│   ├── nncoss-llm/         # 统一因果语言模型引擎（f32／INT8／Q4／GGUF K-Quant／Qwen4-MoE），WASM（SIMD128）与原生，C ABI
+│   ├── nncoss-cli/         # 统一命令 nncoss：chat、tui、web、train、tts、asr、vision、run、pack、models
 │   ├── nncoss-runtime/     # 统一运行接口：种类 → 加载函数的注册表，nncoss run、原生动态／静态库 C ABI 与 WASM 模块
-│   ├── nncoss-nn/          # 通用部件：模型来源与模型包、权重读取、各种层、聊天模板、设备抽象、任务接口、HF 解码器、分词器、矩阵乘
+│   ├── nncoss-nn/          # 通用部件：模型来源与模型包、权重读取、1D/2D 通用层、聊天模板、设备抽象、任务接口、分词器、矩阵乘
 │   ├── nncoss-audio/       # 音频部件：WAV、重采样、梅尔频谱、播放
-│   ├── nncoss-train/       # 训练：从头训练、全参数微调、LoRA 与断点续训（CPU，Rust 实现的前向与反向）
+│   ├── nncoss-train/       # 语言模型训练：从头训练、全参数微调、LoRA 与断点续训（CPU，纯 Rust）
 │   ├── nncoss-tts/         # 文本转语音：Qwen3-TTS 的 talker、多码本预测器与声码器（CPU／GPU／WASM）
 │   ├── nncoss-asr/         # 语音识别：Qwen3-ASR 的音频编码器与文本解码器（CPU／GPU／WASM）
+│   ├── nncoss-vision/      # 实时视觉质检：多任务检测／分类／Re-ID、不可逆坏果锁存、体积重量估算、纯 Rust 训练与流式监控（CPU／GPU／WASM）
 │   ├── nncoss-chat/        # 命令行、终端界面、对话引擎、模型工作台与工具（CPU／GPU，流式输出）
 │   ├── nncoss-web/         # 本地浏览器对话界面（零 JS），原生后端
 │   ├── nncoss-knowledge/   # 外部知识库、BM25F/RRF 检索与笔记（CPU／GPU），命令行 nncoss-know

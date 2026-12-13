@@ -71,7 +71,7 @@ nncoss run --model model/chestnut-vision/chestnut-vision-v1.nncoss --input 板�
 
 ## 对拍
 
-`tools/check_wasm_models.py` 用 wasmtime 运行 WASM 模块、实现 `nncoss_host.read`，与原生的 `nncoss run` 跑同一个模型包、同一个请求：对话模型比较生成的 token，语音识别比较语言与文本，语音合成比较每句的码与波形（最大逐点差不超过 1e-3，实际逐位相同）。加上 `--gpu` 时原生再以 `--device gpu` 运行一次，用同样的方法与原生 CPU 比较。
+`tools/check_wasm_models.py` 用 wasmtime 运行 WASM 模块、实现 `nncoss_host.read`，与原生的 `nncoss run` 跑同一个模型包、同一个请求：对话模型比较生成的 token，语音识别比较语言与文本，语音合成比较每句的码与波形（最大逐点差不超过 1e-3，实际逐位相同），视觉质检（`--model <vision.nncoss>`）比较检测框、不可逆质量锁存状态与坏果概率。加上 `--gpu` 时原生再以 `--device gpu` 运行一次，用同样的方法与原生 CPU 比较。
 
 ```sh
 python3 tools/check_wasm_models.py --tiny          # 随机权重的小 Qwen3（f32 与 INT8），CI 用

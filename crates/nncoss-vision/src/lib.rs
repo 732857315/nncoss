@@ -18,6 +18,8 @@ pub mod image;
 pub mod model;
 mod task;
 pub mod tracker;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod train;
 
 use std::path::{Path, PathBuf};
 
@@ -34,6 +36,8 @@ pub use tracker::{
     InspectionArchive, InspectionTracker, MatchSource, MultiViewGallery, QualityVerdict,
     TrackedObject,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use train::{TrainOptions, TrainReport, train_vision};
 
 /// 模型包清单中记录的种类。
 pub const KIND: &str = "vision";

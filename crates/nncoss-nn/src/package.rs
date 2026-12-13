@@ -937,6 +937,7 @@ impl Recorder {
                 .into_iter()
                 .filter_map(|(key, outside)| outside.then_some(key))
                 .collect(),
+            inline_tensors: BTreeMap::new(),
             absorbed,
             decoders: decoders
                 .into_iter()
@@ -1025,6 +1026,8 @@ struct Plan<'a> {
     files: BTreeMap<String, Content<'a>>,
     /// (组, 张量名)：从模型目录的权重中原样复制的张量。
     tensors: BTreeSet<(String, String)>,
+    /// (组, 张量名) → 内存／流式提供的标准浮点张量（供纯 Rust 训练直接导出 `.nncoss`）。
+    inline_tensors: BTreeMap<(String, String), (Dtype, Vec<usize>, Content<'a>)>,
     /// 只在解码器中用到、不另存的张量个数。
     absorbed: usize,
     /// (组, 前缀) → 解码器。
@@ -1083,6 +1086,7 @@ pub fn assemble<'a>(
         format_label: None,
         files: BTreeMap::new(),
         tensors: BTreeSet::new(),
+        inline_tensors: BTreeMap::new(),
         absorbed: 0,
         decoders: BTreeMap::new(),
         quant_tensors: BTreeMap::new(),
@@ -1113,6 +1117,7 @@ impl<'a> PackageBuilder<'a> {
                 format_label: None,
                 files: BTreeMap::new(),
                 tensors: BTreeSet::new(),
+                inline_tensors: BTreeMap::new(),
                 absorbed: 0,
                 decoders: BTreeMap::new(),
                 quant_tensors: BTreeMap::new(),
@@ -1134,6 +1139,38 @@ impl<'a> PackageBuilder<'a> {
         let name = name.into();
         check_name(&name)?;
         self.plan.files.insert(name, content);
+        Ok(self)
+    }
+
+    /// 直接写入一个 `f32` 张量（供纯 Rust 训练器零中间文件导出原生 `.nncoss`）。
+    pub fn tensor_f32(
+        &mut self,
+        group: impl Into<String>,
+        name: impl Into<String>,
+        shape: &[usize],
+        data: &[f32],
+    ) -> Result<&mut Self, String> {
+        let group = group.into();
+        check_name(&group)?;
+        let expected: usize = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or("f32 张量形状溢出")?;
+        if data.len() != expected {
+            return Err(format!(
+                "f32 张量元素数 {} 与形状 {:?} 不符",
+                data.len(),
+                shape
+            ));
+        }
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for &v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.plan.inline_tensors.insert(
+            (group, name.into()),
+            (Dtype::F32, shape.to_vec(), Content::Bytes(bytes)),
+        );
         Ok(self)
     }
 
@@ -1266,7 +1303,10 @@ fn write(
         path: output.to_path_buf(),
         bytes: 0,
         files: plan.files.len(),
-        tensors: plan.tensors.len() + plan.quant_tensors.len() + plan.expert_pages.len(),
+        tensors: plan.tensors.len()
+            + plan.inline_tensors.len()
+            + plan.quant_tensors.len()
+            + plan.expert_pages.len(),
         tensor_bytes: 0,
         decoders: plan.decoders.len(),
         decoder_bytes: 0,
@@ -1291,6 +1331,16 @@ fn write(
         );
         summary.tensor_bytes += info.bytes as u64;
         items.push((at, Item::Tensor(key, name)));
+    }
+    for ((key, name), (dtype, shape, content)) in plan.inline_tensors {
+        let length = content.length()?;
+        let at = place(length, ALIGN);
+        groups.entry(key).or_default().tensors.insert(
+            name,
+            json!({"dtype": dtype.name(), "length": length, "offset": at, "shape": shape}),
+        );
+        summary.tensor_bytes += length;
+        items.push((at, Item::Content(content)));
     }
     for ((key, prefix), content) in plan.decoders {
         let format = content

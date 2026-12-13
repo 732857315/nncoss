@@ -319,3 +319,140 @@ fn q8_matvec_rejects_unsupported_shapes() {
     assert!(Q8Matvec::new(&gpu, 4, 100, &[0; 400], &[0.0; 4]).is_err());
     assert!(Q8Matvec::new(&gpu, 4, 2048, &[0; 8192], &[0.0; 128]).is_err());
 }
+
+#[test]
+fn hybrid_runners_match_cpu_bit_exact() {
+    let Some(gpu) = gpu() else { return };
+    let (rows, cols) = (195usize, 128usize);
+    let raw: Vec<f32> = (0..rows * cols)
+        .map(|i| (((i * 37 + 13) % 97) as f32 - 48.0) * 0.02)
+        .collect();
+    let x: Vec<f32> = (0..cols)
+        .map(|i| (((i * 23 + 7) % 53) as f32 - 26.0) * 0.04)
+        .collect();
+    let bias: Vec<f32> = (0..rows).map(|i| (i % 11) as f32 * 0.05 - 0.25).collect();
+
+    // 1. Q4 行切片异步运行器
+    let q4 = match nncoss_core::Weight::quantize_q4(&raw, rows, cols).unwrap() {
+        nncoss_core::Weight::Q4(m) => m,
+        _ => unreachable!(),
+    };
+    let cpu_q4 = nncoss_core::q4::linear(
+        &nncoss_core::Weight::Q4(q4.clone()),
+        rows,
+        cols,
+        &x,
+        Some(&bias),
+    );
+    let runner_q4 = nn::GpuMatvecRunner::from_q4_rows(&gpu, &q4, 64..rows, Some(&bias)).unwrap();
+    let mut gpu_q4 = vec![0.0_f32; rows - 64];
+    runner_q4
+        .launch_async(&x)
+        .unwrap()
+        .collect(&mut gpu_q4)
+        .unwrap();
+    for (i, (&c, &g)) in cpu_q4[64..].iter().zip(&gpu_q4).enumerate() {
+        if gpu.bit_exact() {
+            assert_eq!(c.to_bits(), g.to_bits(), "Q4 runner[{i}]: cpu={c} gpu={g}");
+        } else {
+            assert!((c - g).abs() <= 1e-4, "Q4 runner[{i}]: cpu={c} gpu={g}");
+        }
+    }
+
+    // 2. Q8(32) 与 Q8(64) 行切片异步运行器
+    for block in [32usize, 64] {
+        let q8 = match nncoss_core::Weight::quantize_q8(&raw, rows, cols, block).unwrap() {
+            nncoss_core::Weight::Q8(m) => m,
+            _ => unreachable!(),
+        };
+        let cpu_q8 = nncoss_core::q4::linear(
+            &nncoss_core::Weight::Q8(q8.clone()),
+            rows,
+            cols,
+            &x,
+            Some(&bias),
+        );
+        let runner_q8 =
+            nn::GpuMatvecRunner::from_q8_rows(&gpu, &q8, 64..rows, Some(&bias)).unwrap();
+        let mut gpu_q8 = vec![0.0_f32; rows - 64];
+        runner_q8
+            .launch_async(&x)
+            .unwrap()
+            .collect(&mut gpu_q8)
+            .unwrap();
+        for (i, (&c, &g)) in cpu_q8[64..].iter().zip(&gpu_q8).enumerate() {
+            if gpu.bit_exact() {
+                assert_eq!(
+                    c.to_bits(),
+                    g.to_bits(),
+                    "Q8({block}) runner[{i}]: cpu={c} gpu={g}"
+                );
+            } else {
+                assert!(
+                    (c - g).abs() <= 1e-4,
+                    "Q8({block}) runner[{i}]: cpu={c} gpu={g}"
+                );
+            }
+        }
+    }
+
+    // 3. GpuSwiGluRunner(Q8(32)) 端到端异步 MLP
+    let (h, inter) = (128usize, 64usize);
+    let gate_up_raw: Vec<f32> = (0..2 * inter * h)
+        .map(|i| (((i * 29 + 5) % 83) as f32 - 41.0) * 0.02)
+        .collect();
+    let down_raw: Vec<f32> = (0..h * inter)
+        .map(|i| (((i * 41 + 9) % 79) as f32 - 39.0) * 0.02)
+        .collect();
+    let gate_q8 =
+        match nncoss_core::Weight::quantize_q8(&gate_up_raw[..inter * h], inter, h, 32).unwrap() {
+            nncoss_core::Weight::Q8(m) => m,
+            _ => unreachable!(),
+        };
+    let up_q8 =
+        match nncoss_core::Weight::quantize_q8(&gate_up_raw[inter * h..], inter, h, 32).unwrap() {
+            nncoss_core::Weight::Q8(m) => m,
+            _ => unreachable!(),
+        };
+    let gu_q8 = match nncoss_core::Weight::quantize_q8(&gate_up_raw, 2 * inter, h, 32).unwrap() {
+        nncoss_core::Weight::Q8(m) => m,
+        _ => unreachable!(),
+    };
+    let dn_q8 = match nncoss_core::Weight::quantize_q8(&down_raw, h, inter, 32).unwrap() {
+        nncoss_core::Weight::Q8(m) => m,
+        _ => unreachable!(),
+    };
+    let gate_cpu = nncoss_core::q4::linear(&nncoss_core::Weight::Q8(gate_q8), inter, h, &x, None);
+    let up_cpu = nncoss_core::q4::linear(&nncoss_core::Weight::Q8(up_q8), inter, h, &x, None);
+    let mut mid = gate_cpu;
+    for (g, &u) in mid.iter_mut().zip(&up_cpu) {
+        *g = (*g / (1.0 + cpu_exp(-*g))) * u;
+    }
+    let expected = nncoss_core::q4::linear(
+        &nncoss_core::Weight::Q8(dn_q8.clone()),
+        h,
+        inter,
+        &mid,
+        None,
+    );
+
+    let (gu_codes, gu_desc) = gu_q8.row_major();
+    let (dn_codes, dn_desc) = dn_q8.row_major();
+    let swiglu = nn::GpuSwiGluRunner::from_q8_raw(
+        &gpu, &gu_codes, &gu_desc, &dn_codes, &dn_desc, h, inter, 32,
+    )
+    .unwrap();
+    let mut actual = vec![0.0_f32; h];
+    swiglu
+        .launch_async(&x)
+        .unwrap()
+        .collect(&mut actual)
+        .unwrap();
+    for (i, (&c, &g)) in expected.iter().zip(&actual).enumerate() {
+        if gpu.bit_exact() {
+            assert_eq!(c.to_bits(), g.to_bits(), "SwiGLU[{i}]: cpu={c} gpu={g}");
+        } else {
+            assert!((c - g).abs() <= 1e-4, "SwiGLU[{i}]: cpu={c} gpu={g}");
+        }
+    }
+}

@@ -16,17 +16,20 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(nncoss_gpu)]
-pub use nncoss_gpu::nn::{Context, DeviceArray, QuantWeight};
+pub use nncoss_gpu::nn::{
+    Context, DeviceArray, GpuMatvecRunner, GpuSwiGluRunner, PendingGpu, QuantWeight,
+};
 
 use crate::tensor;
 use nncoss_core::Weight;
 
-/// 设备的种类：加载选项与命令行中的 `cpu`、`gpu`。
+/// 设备的种类：加载选项与命令行中的 `cpu`、`gpu`、`hybrid`（CPU + GPU 协同）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum DeviceKind {
     #[default]
     Cpu,
     Gpu,
+    Hybrid,
 }
 
 impl DeviceKind {
@@ -34,7 +37,8 @@ impl DeviceKind {
         match name {
             "cpu" => Ok(Self::Cpu),
             "gpu" => Ok(Self::Gpu),
-            other => Err(format!("未知的设备 {other}（可用：cpu、gpu）")),
+            "hybrid" => Ok(Self::Hybrid),
+            other => Err(format!("未知的设备 {other}（可用：cpu、gpu、hybrid）")),
         }
     }
 
@@ -42,6 +46,7 @@ impl DeviceKind {
         match self {
             Self::Cpu => "cpu",
             Self::Gpu => "gpu",
+            Self::Hybrid => "hybrid",
         }
     }
 }
@@ -119,6 +124,13 @@ impl DeviceOptions {
             ..Self::default()
         }
     }
+
+    pub fn hybrid() -> Self {
+        Self {
+            kind: DeviceKind::Hybrid,
+            ..Self::default()
+        }
+    }
 }
 
 /// 检查解码器配置是否在 GPU 内核支持范围内（不打开设备，供模型列表与切换前核对）。
@@ -140,6 +152,9 @@ pub enum Device {
     Cpu,
     #[cfg(nncoss_gpu)]
     Gpu(Arc<Context>),
+    /// CPU + GPU 协同设备：小算子与路由专家常驻 CPU，同时将共享专家、独立投影与大矩阵行切分异步派发至 GPU 并行执行。
+    #[cfg(nncoss_gpu)]
+    Hybrid(Arc<Context>),
 }
 
 impl fmt::Debug for Device {
@@ -167,6 +182,7 @@ impl Device {
         match options.kind {
             DeviceKind::Cpu => Ok(Self::Cpu),
             DeviceKind::Gpu => Self::gpu_with(options.preference, options.precision),
+            DeviceKind::Hybrid => Self::hybrid_with(options.preference, options.precision),
         }
     }
 
@@ -175,30 +191,29 @@ impl Device {
         Self::gpu_with(GpuPreference::Discrete, GpuPrecision::Exact)
     }
 
+    /// CPU + GPU 协同设备（默认优先独立显卡，精确舍入模式）。
+    pub fn hybrid() -> Result<Self, String> {
+        Self::hybrid_with(GpuPreference::Discrete, GpuPrecision::Exact)
+    }
+
+    /// 按偏好与精度模式打开 CPU + GPU 协同设备。
+    pub fn hybrid_with(preference: GpuPreference, precision: GpuPrecision) -> Result<Self, String> {
+        #[cfg(nncoss_gpu)]
+        {
+            Self::open_gpu_context(preference, precision).map(Self::Hybrid)
+        }
+        #[cfg(not(nncoss_gpu))]
+        {
+            let _ = (preference, precision);
+            Err("这个平台（WASM）没有 GPU，无法启用 CPU+GPU 协同模式".into())
+        }
+    }
+
     /// 按偏好与精度模式打开进程共用的 GPU。
     pub fn gpu_with(preference: GpuPreference, precision: GpuPrecision) -> Result<Self, String> {
         #[cfg(nncoss_gpu)]
         {
-            let map = GPUS.get_or_init(|| Mutex::new(HashMap::new()));
-            let mut guard = map.lock().unwrap_or_else(|error| error.into_inner());
-            let entry = guard.entry((preference, precision)).or_insert_with(|| {
-                let pref = match preference {
-                    GpuPreference::Discrete => nncoss_gpu::Preference::Discrete,
-                    GpuPreference::Integrated => nncoss_gpu::Preference::Integrated,
-                };
-                let prec = match precision {
-                    GpuPrecision::Exact => nncoss_gpu::Precision::Exact,
-                    GpuPrecision::Approximate => nncoss_gpu::Precision::Approximate,
-                };
-                nncoss_gpu::Gpu::with_precision(pref, prec)
-                    .map(Context::new)
-                    .map_err(|error| {
-                        format!(
-                            "没有可用的 GPU：{error}（macOS 上经 MoltenVK 运行，环境变量见 docs/gpu.md）"
-                        )
-                    })
-            });
-            entry.clone().map(Self::Gpu)
+            Self::open_gpu_context(preference, precision).map(Self::Gpu)
         }
         #[cfg(not(nncoss_gpu))]
         {
@@ -207,11 +222,40 @@ impl Device {
         }
     }
 
+    #[cfg(nncoss_gpu)]
+    fn open_gpu_context(
+        preference: GpuPreference,
+        precision: GpuPrecision,
+    ) -> Result<Arc<Context>, String> {
+        let map = GPUS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|error| error.into_inner());
+        let entry = guard.entry((preference, precision)).or_insert_with(|| {
+            let pref = match preference {
+                GpuPreference::Discrete => nncoss_gpu::Preference::Discrete,
+                GpuPreference::Integrated => nncoss_gpu::Preference::Integrated,
+            };
+            let prec = match precision {
+                GpuPrecision::Exact => nncoss_gpu::Precision::Exact,
+                GpuPrecision::Approximate => nncoss_gpu::Precision::Approximate,
+            };
+            nncoss_gpu::Gpu::with_precision(pref, prec)
+                .map(Context::new)
+                .map_err(|error| {
+                    format!(
+                        "没有可用的 GPU：{error}（macOS 上经 MoltenVK 运行，环境变量见 docs/gpu.md）"
+                    )
+                })
+        });
+        entry.clone()
+    }
+
     pub fn kind(&self) -> DeviceKind {
         match self {
             Self::Cpu => DeviceKind::Cpu,
             #[cfg(nncoss_gpu)]
             Self::Gpu(_) => DeviceKind::Gpu,
+            #[cfg(nncoss_gpu)]
+            Self::Hybrid(_) => DeviceKind::Hybrid,
         }
     }
 
@@ -220,11 +264,11 @@ impl Device {
         match self {
             Self::Cpu => true,
             #[cfg(nncoss_gpu)]
-            Self::Gpu(context) => context.gpu().bit_exact(),
+            Self::Gpu(context) | Self::Hybrid(context) => context.gpu().bit_exact(),
         }
     }
 
-    /// 显示用的名字：`CPU` 或 `GPU（设备名）`（近似模式附标注）。
+    /// 显示用的名字：`CPU`、`GPU（设备名）` 或 `CPU + GPU（设备名）`（近似模式附标注）。
     pub fn name(&self) -> String {
         match self {
             Self::Cpu => "CPU".into(),
@@ -236,6 +280,14 @@ impl Device {
                     format!("GPU（{}，近似）", context.gpu().name())
                 }
             }
+            #[cfg(nncoss_gpu)]
+            Self::Hybrid(context) => {
+                if context.gpu().bit_exact() {
+                    format!("CPU + GPU（{}）", context.gpu().name())
+                } else {
+                    format!("CPU + GPU（{}，近似）", context.gpu().name())
+                }
+            }
         }
     }
 
@@ -243,10 +295,34 @@ impl Device {
         self.kind() == DeviceKind::Gpu
     }
 
-    /// 把主机的数据放到这个设备上。
+    pub fn is_hybrid(&self) -> bool {
+        self.kind() == DeviceKind::Hybrid
+    }
+
+    /// 若当前为 `Device::Gpu` 或 `Device::Hybrid`，返回其底层 Vulkan 上下文。
+    #[cfg(nncoss_gpu)]
+    pub fn gpu_context(&self) -> Option<&Arc<Context>> {
+        match self {
+            Self::Cpu => None,
+            Self::Gpu(context) | Self::Hybrid(context) => Some(context),
+        }
+    }
+
+    /// 若当前为 CPU + GPU 协同设备，返回其协同 GPU 上下文。
+    #[cfg(nncoss_gpu)]
+    pub fn hybrid_gpu(&self) -> Option<&Arc<Context>> {
+        match self {
+            Self::Hybrid(context) => Some(context),
+            _ => None,
+        }
+    }
+
+    /// 把主机的数据放到这个设备上（协同模式保持在主机内存中，仅对大投影按需异步派发 GPU）。
     pub fn array(&self, data: Vec<f32>) -> Result<Array, String> {
         match self {
             Self::Cpu => Ok(Array::Host(data)),
+            #[cfg(nncoss_gpu)]
+            Self::Hybrid(_) => Ok(Array::Host(data)),
             #[cfg(nncoss_gpu)]
             Self::Gpu(context) => context.upload(&data).map(Array::Gpu).map_err(gpu_error),
         }
@@ -314,6 +390,8 @@ impl Array {
     pub fn on(&self, device: &Device) -> Result<Array, String> {
         match device {
             Device::Cpu => self.to_vec().map(Self::Host),
+            #[cfg(nncoss_gpu)]
+            Device::Hybrid(_) => self.to_vec().map(Self::Host),
             #[cfg(nncoss_gpu)]
             Device::Gpu(context) => self.on_gpu(context).map(Self::Gpu),
         }
@@ -544,6 +622,8 @@ impl Param {
         match device {
             Device::Cpu => Ok(Array::Host(self.data[..len].to_vec())),
             #[cfg(nncoss_gpu)]
+            Device::Hybrid(_) => Ok(Array::Host(self.data[..len].to_vec())),
+            #[cfg(nncoss_gpu)]
             Device::Gpu(context) => Ok(Array::Gpu(self.on(context)?.truncate(len))),
         }
     }
@@ -676,8 +756,107 @@ impl WeightParam {
                 .upload_q4(matrix)
                 .map(GpuWeight::Quant)
                 .map_err(gpu_error),
-            Weight::Gguf(_) => Ok(GpuWeight::HostFallback),
+            Weight::Gguf(_) => {
+                // 原生 GGUF 块量化（Q4_K/Q5_K/Q6_K 等）：在大中型投影上实时无损转 Q8(32) 并建立
+                // 预录制 `MATVEC_LOADED32` 运行器，避免逐层回退 CPU 带来的上百次 PCIe 同步往返。
+                if self.rows.saturating_mul(self.columns) >= 262_144
+                    && let Some(runner) = build_matvec_runner(
+                        self.weight.as_ref(),
+                        0..self.rows,
+                        self.columns,
+                        None,
+                        context,
+                    )?
+                {
+                    Ok(GpuWeight::Q8Matvec(runner))
+                } else {
+                    Ok(GpuWeight::HostFallback)
+                }
+            }
         })
+    }
+}
+
+/// 将任意 [`Weight`] 的行区间 `rows` 并行无损量化为行主序 INT8（块长 32）：`(codes, descales)`。
+#[cfg(nncoss_gpu)]
+pub(crate) fn quantize_weight_rows_q8_32(
+    weight: &Weight,
+    rows: std::ops::Range<usize>,
+    columns: usize,
+) -> (Vec<i8>, Vec<f32>) {
+    const BLOCK: usize = 32;
+    let count = rows.len();
+    let blocks = columns.div_ceil(BLOCK);
+    let width = blocks * BLOCK;
+    let mut codes = vec![0i8; count * width];
+    let mut descales = vec![0.0f32; count * blocks];
+    let codes_ptr = nncoss_core::pool::SharedPtr(codes.as_mut_ptr());
+    let desc_ptr = nncoss_core::pool::SharedPtr(descales.as_mut_ptr());
+    let base = rows.start;
+    let run_chunk = |range: std::ops::Range<usize>| {
+        let mut row_buf = vec![0.0_f32; columns];
+        for local_row in range {
+            weight.row_into(base + local_row, &mut row_buf);
+            // SAFETY: 各 local_row 独占各自输出区间。
+            let dst_codes = unsafe {
+                std::slice::from_raw_parts_mut(codes_ptr.get().add(local_row * width), width)
+            };
+            let dst_desc = unsafe {
+                std::slice::from_raw_parts_mut(desc_ptr.get().add(local_row * blocks), blocks)
+            };
+            for (b, desc_slot) in dst_desc.iter_mut().enumerate() {
+                let start = b * BLOCK;
+                let end = (start + BLOCK).min(columns);
+                let slice = &row_buf[start..end];
+                let mut peak = 0.0_f32;
+                for &v in slice {
+                    let a = v.abs();
+                    if a > peak {
+                        peak = a;
+                    }
+                }
+                let inv = if peak > 0.0 { 127.0 / peak } else { 0.0 };
+                *desc_slot = peak / 127.0;
+                for (i, &v) in slice.iter().enumerate() {
+                    dst_codes[start + i] = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+        }
+    };
+    if count.saturating_mul(columns) >= 65_536 && count >= 16 {
+        nncoss_core::pool::parallel_units(count, columns, &run_chunk);
+    } else {
+        run_chunk(0..count);
+    }
+    (codes, descales)
+}
+
+/// 为任意 [`Weight`] 的行区间构造预录制单 token 异步 [`GpuMatvecRunner`]（不支持的维度返回 `Ok(None)`）。
+#[cfg(nncoss_gpu)]
+pub(crate) fn build_matvec_runner(
+    weight: &Weight,
+    rows: std::ops::Range<usize>,
+    columns: usize,
+    bias: Option<&[f32]>,
+    context: &Arc<Context>,
+) -> Result<Option<Arc<GpuMatvecRunner>>, String> {
+    if rows.is_empty() || columns == 0 || columns > 6144 {
+        return Ok(None);
+    }
+    let gpu = context.gpu();
+    let runner = match weight {
+        Weight::Q4(matrix) => GpuMatvecRunner::from_q4_rows(gpu, matrix, rows, bias),
+        Weight::Q8(matrix) => GpuMatvecRunner::from_q8_rows(gpu, matrix, rows, bias),
+        Weight::Gguf(_) | Weight::F32(_) | Weight::BF16(_) => {
+            let count = rows.len();
+            let (codes, descales) = quantize_weight_rows_q8_32(weight, rows.clone(), columns);
+            let slice_bias = bias.map(|b| &b[rows]);
+            GpuMatvecRunner::from_q8_raw(gpu, &codes, &descales, count, columns, 32, slice_bias)
+        }
+    };
+    match runner {
+        Ok(r) => Ok(Some(Arc::new(r))),
+        Err(_) => Ok(None),
     }
 }
 
@@ -686,6 +865,7 @@ impl WeightParam {
 pub(crate) enum GpuWeight {
     F32(DeviceArray),
     Quant(QuantWeight),
+    Q8Matvec(Arc<GpuMatvecRunner>),
     HostFallback,
 }
 

@@ -4,6 +4,8 @@
 //! （小模型与测试），也无缝支持后续按需从磁盘／GGUF 量化块读取并带 LRU 缓存的 35B 级大模型。
 
 use std::collections::HashMap;
+#[cfg(nncoss_gpu)]
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 
 use nncoss_core::Weight;
@@ -12,7 +14,9 @@ use nncoss_core::pool::{SharedPtr, parallel_for, parallel_map};
 use nncoss_core::q4::{Activation as QuantActivation, Linear as QuantJob, linear_many};
 
 use super::{Activation, Linear, LinearPrecision, Mlp};
-use crate::device::Array;
+use crate::device::{Array, Device};
+#[cfg(nncoss_gpu)]
+use crate::device::{Context, GpuSwiGluRunner, gpu_error, quantize_weight_rows_q8_32};
 use crate::gemm::{Matrix, gemm_serial};
 use crate::math::{exp, sigmoid, silu};
 use crate::package::{ExpertPagesEntry, Package, QuantEncoding};
@@ -39,6 +43,12 @@ pub trait ExpertBank: Send + Sync {
     ) -> Result<bool, String> {
         let _ = (selected, x, out);
         Ok(false)
+    }
+
+    /// 统计当前选中专家中不在内存缓存里的冷专家数量（O(1) 元数据查询，供 CPU+GPU 自适应协同决策）。
+    fn count_cache_misses(&self, selected: &[(usize, f32)]) -> Option<usize> {
+        let _ = selected;
+        None
     }
 }
 
@@ -766,6 +776,14 @@ impl PagedExpertCache {
         }
     }
 
+    fn count_misses(&self, layer_id: usize, selected: &[(usize, f32)]) -> usize {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        selected
+            .iter()
+            .filter(|&&(expert, _)| !guard.entries.contains_key(&(layer_id, expert)))
+            .count()
+    }
+
     fn get(&self, key: (usize, usize)) -> Option<Arc<CachedExpertWeights>> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.clock = guard.clock.wrapping_add(1);
@@ -1158,6 +1176,10 @@ impl ExpertBank for PagedQuantExperts {
         self.intermediate_size
     }
 
+    fn count_cache_misses(&self, selected: &[(usize, f32)]) -> Option<usize> {
+        Some(self.cache.count_misses(self.layer_id, selected))
+    }
+
     fn forward_expert(&self, expert: usize, x: &[f32], out: &mut [f32]) -> Result<(), String> {
         let h = self.hidden_size;
         let i_dim = self.intermediate_size;
@@ -1335,6 +1357,10 @@ impl ExpertBank for InMemoryExperts {
         self.intermediate_size
     }
 
+    fn count_cache_misses(&self, _selected: &[(usize, f32)]) -> Option<usize> {
+        Some(0)
+    }
+
     fn forward_expert(&self, expert: usize, x: &[f32], out: &mut [f32]) -> Result<(), String> {
         let h = self.hidden_size;
         let i_dim = self.intermediate_size;
@@ -1390,6 +1416,18 @@ impl ExpertBank for InMemoryExperts {
     }
 }
 
+#[derive(Default)]
+struct SharedGpuCache {
+    #[cfg(nncoss_gpu)]
+    runner: OnceLock<(usize, Option<Arc<GpuSwiGluRunner>>)>,
+}
+
+impl Clone for SharedGpuCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// 稀疏专家混合层（对应 `Qwen4MoeTextSparseMoeBlock`）。
 #[derive(Clone)]
 pub struct SparseMoe {
@@ -1398,6 +1436,8 @@ pub struct SparseMoe {
     gate: Linear,
     experts: Arc<dyn ExpertBank>,
     shared_expert: Option<(Mlp, Linear)>,
+    #[cfg_attr(not(nncoss_gpu), allow(dead_code))]
+    shared_gpu: SharedGpuCache,
 }
 
 impl SparseMoe {
@@ -1435,6 +1475,7 @@ impl SparseMoe {
             gate,
             experts,
             shared_expert,
+            shared_gpu: SharedGpuCache::default(),
         })
     }
 
@@ -1485,20 +1526,161 @@ impl SparseMoe {
         self.experts.hidden_size()
     }
 
+    #[cfg(nncoss_gpu)]
+    fn shared_gpu_runner(&self, gpu: &Arc<Context>) -> Option<&Arc<GpuSwiGluRunner>> {
+        let key = Arc::as_ptr(gpu) as usize;
+        if let Some((cached, runner)) = self.shared_gpu.runner.get() {
+            return (*cached == key).then_some(runner.as_ref()).flatten();
+        }
+        let built = self.shared_expert.as_ref().and_then(|(mlp, _)| {
+            let Mlp::Gated {
+                gate,
+                up,
+                down,
+                activation: Activation::Silu,
+            } = mlp
+            else {
+                return None;
+            };
+            if gate.bias().is_some() || up.bias().is_some() || down.bias().is_some() {
+                return None;
+            }
+            let h = gate.inputs();
+            let inter = gate.outputs();
+            if h > 6144 || inter > 6144 {
+                return None;
+            }
+            let (mut gu_codes, mut gu_desc) =
+                quantize_weight_rows_q8_32(gate.weight(), 0..inter, h);
+            let (up_codes, up_desc) = quantize_weight_rows_q8_32(up.weight(), 0..inter, h);
+            gu_codes.extend_from_slice(&up_codes);
+            gu_desc.extend_from_slice(&up_desc);
+            let (dn_codes, dn_desc) = quantize_weight_rows_q8_32(down.weight(), 0..h, inter);
+            GpuSwiGluRunner::from_q8_raw(
+                gpu.gpu(),
+                &gu_codes,
+                &gu_desc,
+                &dn_codes,
+                &dn_desc,
+                h,
+                inter,
+                32,
+            )
+            .ok()
+            .map(Arc::new)
+        });
+        let _ = self.shared_gpu.runner.set((key, built));
+        self.shared_gpu
+            .runner
+            .get()
+            .and_then(|(k, r)| (*k == key).then_some(r.as_ref()))
+            .flatten()
+    }
+
     pub fn run(&self, hidden: &Array) -> Result<Array, String> {
+        self.run_on(hidden, &hidden.device())
+    }
+
+    /// 在指定设备上运行 MoE 层：在 `Device::Gpu` 或 `Device::Hybrid` 单 token 解码时，
+    /// 异步派发整层 `shared_expert`（SwiGLU MLP）至 GPU 并行执行，同时 6 核 CPU 满载计算路由专家，
+    /// 彻底隐藏共享专家延迟。
+    pub fn run_on(&self, hidden: &Array, target_device: &Device) -> Result<Array, String> {
         let h = self.experts.hidden_size();
         if hidden.len() % h != 0 {
             return Err("SparseMoe 输入长度不能整除 hidden_size".into());
         }
         let seq_len = hidden.len() / h;
         if seq_len == 0 {
-            return hidden.device().array(Vec::new());
+            return target_device.array(Vec::new());
         }
         let device = hidden.device();
         let num_experts = self.experts.num_experts();
 
-        // 1. 路由打分：softmax -> top_k -> 可选重归一化
-        let router_logits = self.gate.run(hidden)?.into_vec()?;
+        // 单 token GPU / CPU+GPU 缓存感知异步重叠快路径：
+        // - Device::Gpu：始终把整层 shared_expert 派发至 GPU 并与 8 路路由专家并行；
+        // - Device::Hybrid：先极速完成 F32 router + shared_gate 并 O(1) 探测冷专家 miss 数，
+        //   仅在 miss >= 阈值（CPU 磁盘 I/O > 2 ms，完全盖过 GPU 提交延迟）时异步派发 GPU，
+        //   热命中层直接留 CPU 避免 GPU 同步等待！
+        #[cfg(nncoss_gpu)]
+        if seq_len == 1
+            && let Some(gpu) = target_device.gpu_context()
+            && let Some((ref shared_mlp, ref shared_gate)) = self.shared_expert
+        {
+            let x_owned;
+            let x_slice: &[f32] = match hidden {
+                Array::Host(v) => v.as_slice(),
+                Array::Gpu(_) => {
+                    x_owned = hidden.to_vec()?;
+                    x_owned.as_slice()
+                }
+            };
+            let (router_logits, sg_logits) = Linear::forward_pair(&self.gate, shared_gate, x_slice);
+            let g = sigmoid(sg_logits[0]);
+            let selected = select_topk_experts(
+                &router_logits[..num_experts],
+                self.top_k,
+                self.norm_topk_prob,
+            );
+            let use_gpu_shared = if target_device.is_gpu() {
+                true
+            } else {
+                let min_misses = hybrid_shared_min_misses();
+                self.experts
+                    .count_cache_misses(&selected)
+                    .is_some_and(|misses| misses >= min_misses)
+            };
+            let pending_shared =
+                if use_gpu_shared && let Some(shared_runner) = self.shared_gpu_runner(gpu) {
+                    Some(shared_runner.launch_async(x_slice).map_err(gpu_error)?)
+                } else {
+                    None
+                };
+            let mut output = vec![0.0_f32; h];
+            if !self
+                .experts
+                .forward_decode_weighted(&selected, x_slice, &mut output)?
+            {
+                let mut tmp = vec![0.0_f32; h];
+                for &(expert_idx, weight) in &selected {
+                    self.experts.forward_expert(expert_idx, x_slice, &mut tmp)?;
+                    for c in 0..h {
+                        output[c] += tmp[c] * weight;
+                    }
+                }
+            }
+            let shared_out = if let Some(pending) = pending_shared {
+                let mut buf = vec![0.0_f32; h];
+                pending.collect(&mut buf).map_err(gpu_error)?;
+                buf
+            } else {
+                shared_mlp.forward(x_slice)
+            };
+            for (dst, &src) in output.iter_mut().zip(&shared_out) {
+                *dst += g * src;
+            }
+            return device.array(output);
+        }
+
+        // 单 token CPU 解码融合快路径：将 router + shared(gate, up, gate_inp) 合并为 1 次输入量化与 1 次池派发。
+        let mut precomputed_shared: Option<(Vec<f32>, Vec<f32>, f32)> = None;
+        let router_logits = if seq_len == 1
+            && let Array::Host(x_host) = hidden
+            && let Some((
+                Mlp::Gated {
+                    gate: sh_gate,
+                    up: sh_up,
+                    ..
+                },
+                shared_gate,
+            )) = &self.shared_expert
+        {
+            let (r_logits, sh_g, sh_u, sg_logits) =
+                Linear::forward_quad(&self.gate, sh_gate, sh_up, shared_gate, x_host);
+            precomputed_shared = Some((sh_g, sh_u, sigmoid(sg_logits[0])));
+            r_logits
+        } else {
+            self.gate.run(hidden)?.into_vec()?
+        };
         let mut output = vec![0.0f32; seq_len * h];
 
         if seq_len == 1 {
@@ -1584,7 +1766,24 @@ impl SparseMoe {
         }
 
         // 3. 共享专家 + sigmoid(shared_expert_gate)
-        if let Some((ref shared_mlp, ref shared_gate)) = self.shared_expert {
+        if let Some((mut sh_g, sh_u, g)) = precomputed_shared {
+            if let Some((
+                Mlp::Gated {
+                    down, activation, ..
+                },
+                _,
+            )) = &self.shared_expert
+            {
+                activation.apply(&mut sh_g);
+                for (gv, uv) in sh_g.iter_mut().zip(&sh_u) {
+                    *gv *= *uv;
+                }
+                let shared_out = down.forward(&sh_g);
+                for (dst, src) in output.iter_mut().zip(&shared_out) {
+                    *dst += g * *src;
+                }
+            }
+        } else if let Some((ref shared_mlp, ref shared_gate)) = self.shared_expert {
             let shared_out = shared_mlp.run(hidden)?.into_vec()?;
             let gate_logits = shared_gate.run(hidden)?.into_vec()?;
             for t in 0..seq_len {
@@ -1601,20 +1800,44 @@ impl SparseMoe {
     }
 }
 
+#[cfg(nncoss_gpu)]
+fn hybrid_shared_min_misses() -> usize {
+    static THRESHOLD: OnceLock<usize> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        std::env::var("NNCOSS_HYBRID_SHARED_MIN_MISSES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(usize::MAX)
+    })
+}
+
 fn select_topk_experts(logits: &[f32], top_k: usize, norm_topk_prob: bool) -> Vec<(usize, f32)> {
+    let n = logits.len();
     let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut probs: Vec<(f32, usize)> = logits
-        .iter()
-        .enumerate()
-        .map(|(idx, &v)| (exp(v - max_l), idx))
-        .collect();
-    let denom: f32 = probs.iter().map(|(p, _)| *p).sum();
+    let mut stack = [(0.0_f32, 0usize); 512];
+    let mut heap = Vec::new();
+    let probs: &mut [(f32, usize)] = if n <= stack.len() {
+        &mut stack[..n]
+    } else {
+        heap.resize(n, (0.0_f32, 0usize));
+        &mut heap[..n]
+    };
+    let mut denom = 0.0_f32;
+    for (idx, (&v, slot)) in logits.iter().zip(probs.iter_mut()).enumerate() {
+        let p = exp(v - max_l);
+        denom += p;
+        *slot = (p, idx);
+    }
     let inv_denom = 1.0 / denom;
-    for (p, _) in &mut probs {
+    for (p, _) in probs.iter_mut() {
         *p *= inv_denom;
     }
-    probs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let cmp = |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+    if top_k < n {
+        probs.select_nth_unstable_by(top_k, cmp);
+    }
     let top = &mut probs[..top_k];
+    top.sort_by(cmp);
     if norm_topk_prob {
         let sum: f32 = top.iter().map(|(p, _)| *p).sum();
         if sum > 0.0 {

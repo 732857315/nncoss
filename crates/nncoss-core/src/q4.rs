@@ -15,7 +15,7 @@ const CHUNKS_PER_THREAD: usize = 4;
 #[cfg(target_arch = "x86_64")]
 const PREFETCH_BYTES: usize = 4096;
 const PARALLEL_WEIGHTS: usize = 65_536;
-const MAX_JOBS: usize = 3;
+const MAX_JOBS: usize = 6;
 
 #[derive(Debug, Clone)]
 pub enum Weight {
@@ -972,7 +972,7 @@ pub fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [L
         .div_ceil(crate::pool::threads() * CHUNKS_PER_THREAD)
         .max(1)
         .next_multiple_of(8);
-    let mut plans: [Option<Plan<'_>>; MAX_JOBS] = [None, None, None];
+    let mut plans: [Option<Plan<'_>>; MAX_JOBS] = [const { None }; MAX_JOBS];
     let mut tasks = 0;
     let mut weights = 0_usize;
     for (plan, job) in plans.iter_mut().zip(jobs.iter_mut()) {
@@ -1066,6 +1066,53 @@ pub fn linear_into(weight: &Weight, input: &[f32], output: &mut [f32]) {
             output,
         }],
     );
+}
+
+/// 单 token 行区间并行量化矩阵乘向量：计算 `rows` 对应输出写入 `output[..rows.len()]`，
+/// 供 CPU + GPU 协同按行切分复用，结果与整矩阵 [`linear_into`] 逐位一致。
+pub fn linear_rows_1tok(
+    weight: &Weight,
+    input: &[f32],
+    rows: Range<usize>,
+    bias: Option<&[f32]>,
+    output: &mut [f32],
+) {
+    let count = rows.len();
+    assert_eq!(output.len(), count);
+    if count == 0 {
+        return;
+    }
+    let columns = input.len();
+    let mut activation = Activation::default();
+    match weight {
+        Weight::Q4(_) => activation.quantize(input),
+        Weight::Q8(matrix) => activation.int8.quantize(input, matrix.block()),
+        Weight::Gguf(matrix) if matrix.uses_q8k() => activation.gguf.quantize(input),
+        _ => {}
+    }
+    let total_weights = count.saturating_mul(columns);
+    if total_weights < PARALLEL_WEIGHTS {
+        weight.compute_rows_1tok(input, &activation, rows, bias, output);
+        return;
+    }
+    let chunk = count
+        .div_ceil(crate::pool::threads() * CHUNKS_PER_THREAD)
+        .max(1)
+        .next_multiple_of(8);
+    let tasks = count.div_ceil(chunk);
+    let out_ptr = SharedPtr(output.as_mut_ptr());
+    let base = rows.start;
+    let end_limit = rows.end;
+    let activation = &activation;
+    parallel_for(tasks, &|task| {
+        let local_start = task * chunk;
+        let row_start = base + local_start;
+        let row_end = (row_start + chunk).min(end_limit);
+        let len = row_end - row_start;
+        // SAFETY: 各 task 写入互不重叠的 `output[local_start..local_start + len]`。
+        let slice = unsafe { std::slice::from_raw_parts_mut(out_ptr.get().add(local_start), len) };
+        weight.compute_rows_1tok(input, activation, row_start..row_end, bias, slice);
+    });
 }
 
 /// 通用多 token / 单 token 量化线性变换：`input` 为 `[tokens][columns]`，返回 `[tokens][rows]`。
@@ -1391,5 +1438,39 @@ mod tests {
         assert!(Q4Matrix::new(1, 32, bytes).is_err());
         assert_eq!(matrix_bytes(2, 33), Some(2 * (4 + 2 * 17)));
         assert_eq!(matrix_bytes(usize::MAX, 64), None);
+    }
+
+    #[test]
+    fn linear_rows_1tok_matches_full_linear_bit_for_bit() {
+        let (rows, columns) = (195, 128);
+        let (raw, q4) = matrix(rows, columns, 77);
+        let input: Vec<f32> = (0..columns)
+            .map(|i| ((i * 19) % 41) as f32 * 0.05 - 1.0)
+            .collect();
+        let bias: Vec<f32> = (0..rows).map(|i| (i % 13) as f32 * 0.03 - 0.2).collect();
+        let weights = [
+            ("f32", Weight::F32(raw.clone())),
+            ("bf16", Weight::from_f32_as_bf16(&raw)),
+            ("q4", Weight::Q4(q4)),
+            (
+                "q8_32",
+                Weight::quantize_q8(&raw, rows, columns, 32).unwrap(),
+            ),
+            (
+                "q8_64",
+                Weight::quantize_q8(&raw, rows, columns, 64).unwrap(),
+            ),
+        ];
+        for (name, weight) in weights {
+            let full = linear(&weight, rows, columns, &input, Some(&bias));
+            let mut split = vec![0.0_f32; rows];
+            linear_rows_1tok(&weight, &input, 0..64, Some(&bias), &mut split[..64]);
+            linear_rows_1tok(&weight, &input, 64..rows, Some(&bias), &mut split[64..]);
+            assert_eq!(
+                full.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                split.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{name} 分段与整矩阵应逐位一致"
+            );
+        }
     }
 }

@@ -46,6 +46,8 @@ pub use nncoss_core::{
     Error, KvPrecision, Result, RopeMode, Sampler, SamplingConfig, WritePrecision,
 };
 pub use package_io::{PackPrecision, inspect_quant_package, load_quant_package_decoder, pack_gguf};
+#[cfg(nncoss_gpu)]
+pub use session::HybridDense;
 pub use session::Session;
 pub use sparse::InputSparsity;
 pub use task::{

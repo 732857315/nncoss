@@ -37,7 +37,7 @@ impl Tool for ListModels {
             .workbench
             .models()
             .iter()
-            .filter(|model| device == Device::Cpu || model.runs_on_gpu())
+            .filter(|model| device != Device::Gpu || model.runs_on_gpu())
             .map(|model| format!("{}: {}", model.name, model.summary()))
             .collect();
         if lines.is_empty() {
@@ -60,7 +60,7 @@ impl AskModel {
             models: workbench
                 .models()
                 .iter()
-                .filter(|model| device == Device::Cpu || model.runs_on_gpu())
+                .filter(|model| device != Device::Gpu || model.runs_on_gpu())
                 .map(|model| (model.name.clone(), model.summary()))
                 .collect(),
         }

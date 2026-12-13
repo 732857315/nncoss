@@ -10,7 +10,17 @@
 //! 通过 `nncoss_nn::Array` 与量化感知 [`Linear`]（`F32` / `BF16` / `Q8` / `Q4`），同一份前向
 //! 代码天然在 CPU、GPU（Vulkan/MoltenVK）与 WASM 上运行。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+fn profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NNCOSS_PROFILE")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
 
 use nncoss_core::Gguf;
 use nncoss_nn::config::{Value, f32_of, usize_of};
@@ -735,6 +745,10 @@ impl ModularSession {
         self.device.is_gpu()
     }
 
+    pub fn is_hybrid(&self) -> bool {
+        self.device.is_hybrid()
+    }
+
     pub fn position(&self) -> usize {
         self.position
     }
@@ -848,65 +862,160 @@ impl ModularSession {
         let cfg = &self.model.config;
         let h = cfg.hidden_size;
 
-        // 初始隐藏状态：多流复制 hc_count 份，否则保持 [T][H]
+        let prof = profile_enabled();
+        let t_all = if prof { Some(Instant::now()) } else { None };
+        let stats_before = if prof {
+            self.model.expert_cache_stats()
+        } else {
+            None
+        };
+        let (mut ns_ple, mut ns_seq, mut ns_dn, mut ns_qsa, mut ns_ffn, mut ns_final, mut ns_head) =
+            (0u128, 0u128, 0u128, 0u128, 0u128, 0u128, 0u128);
+
+        // 初始隐藏状态：多流复制 hc_count 份，否则保持 [T][H]。
+        // 分页 MoE 大模型（35B+ 专家驻留磁盘/主机）在 `--gpu` 下保留轻量的残差流在主机内存，
+        // 避免每层 HyperConnection（cols=8192）触发上百次 8 KiB PCIe 往返，同时把全部重型稠密
+        // 投影（DeltaNet/QSA/SharedExpert/LM Head）直接派发到 GPU 预录制运行器。
         let initial = if cfg.hc_count > 1 {
             HyperConnection::expand_streams(embeds, cfg.hc_count, h)
         } else {
             embeds.to_vec()
         };
-        let mut hidden: Array = self.device.array(initial)?;
+        let host_stream_on_gpu = self.device.is_gpu() && self.model.expert_cache.is_some();
+        let mut hidden: Array = if host_stream_on_gpu {
+            Array::Host(initial)
+        } else {
+            self.device.array(initial)?
+        };
 
         for (layer, state) in self.model.layers.iter().zip(self.layer_states.iter_mut()) {
             // 1. 可选 PLE 注入
             if let (Some(ple), Some(ple_state)) = (&layer.ple, state.ple.as_mut()) {
+                let t0 = if prof { Some(Instant::now()) } else { None };
                 let ids = token_ids.ok_or_else(|| "PLE 层需要 token id".to_string())?;
                 let delta = ple.run(&hidden, ids, ple_state)?;
                 hidden = hidden.add(&delta)?;
+                if let Some(t0) = t0 {
+                    ns_ple += t0.elapsed().as_nanos();
+                }
             }
 
             // 2. 序列混合子层（DeltaNet / QSA）+ 残差
+            let t_seq0 = if prof { Some(Instant::now()) } else { None };
+            let is_dn = matches!(layer.seq_mixer, SeqMixer::DeltaNet(_));
             hidden = run_sublayer(&layer.seq_residual, hidden, |sub_in| {
-                match (&layer.seq_mixer, &mut state.seq) {
+                let t_mix = if prof { Some(Instant::now()) } else { None };
+                let out = match (&layer.seq_mixer, &mut state.seq) {
                     (SeqMixer::DeltaNet(dn), SeqState::DeltaNet(dn_state)) => {
-                        dn.run(&sub_in, dn_state)
+                        dn.run_on(&sub_in, dn_state, &self.device)
                     }
                     (SeqMixer::Qsa(qsa), SeqState::Qsa(qsa_cache)) => {
-                        qsa.run(&sub_in, &self.model.rope, qsa_cache)
+                        qsa.run_on(&sub_in, &self.model.rope, qsa_cache, &self.device)
                     }
                     _ => unreachable!("层类型与状态类型始终匹配"),
+                };
+                if let Some(t_mix) = t_mix {
+                    if is_dn {
+                        ns_dn += t_mix.elapsed().as_nanos();
+                    } else {
+                        ns_qsa += t_mix.elapsed().as_nanos();
+                    }
                 }
+                out
             })?;
+            if let Some(t_seq0) = t_seq0 {
+                ns_seq += t_seq0.elapsed().as_nanos();
+            }
 
             // 3. 前馈子层（SparseMoE / Dense MLP）+ 残差
+            let t_ffn0 = if prof { Some(Instant::now()) } else { None };
             hidden = run_sublayer(&layer.ffn_residual, hidden, |sub_in| match &layer.ffn {
-                Ffn::SparseMoe(moe) => moe.run(&sub_in),
+                Ffn::SparseMoe(moe) => moe.run_on(&sub_in, &self.device),
                 Ffn::Dense(mlp) => mlp.run(&sub_in),
             })?;
+            if let Some(t_ffn0) = t_ffn0 {
+                ns_ffn += t_ffn0.elapsed().as_nanos();
+            }
         }
 
         // 4. 最终汇聚（HyperConnection mixer 或标准 RmsNorm）
+        let t_fin0 = if prof { Some(Instant::now()) } else { None };
         let final_hidden = match &self.model.final_mixer {
             FinalMixer::Hyper(hc) => hc.mix(&hidden)?.0,
             FinalMixer::Norm(norm) => norm.run(hidden)?,
         };
+        if let Some(t_fin0) = t_fin0 {
+            ns_final += t_fin0.elapsed().as_nanos();
+        }
 
         let last_offset = (seq_len - 1) * h;
         let last_slice = final_hidden.slice(last_offset, h)?;
         self.last_hidden = last_slice.to_vec()?;
         self.position += seq_len;
 
-        if all_logits {
+        let t_head0 = if prof { Some(Instant::now()) } else { None };
+        let result = if all_logits {
             let logits = self.model.lm_head.run(&final_hidden)?.into_vec()?;
             let vocab = cfg.vocab_size;
             self.last_logits = logits[(seq_len - 1) * vocab..].to_vec();
             Ok(logits)
         } else if self.compute_logits {
-            self.last_logits = self.model.lm_head.run(&last_slice)?.into_vec()?;
+            #[cfg(nncoss_gpu)]
+            if let Some(gpu) = self.device.hybrid_gpu() {
+                self.last_logits =
+                    self.model
+                        .lm_head
+                        .forward_hybrid_split(&self.last_hidden, gpu, 0.28)?;
+            } else if host_stream_on_gpu && let Some(gpu) = self.device.gpu_context() {
+                self.last_logits = self
+                    .model
+                    .lm_head
+                    .forward_on_gpu_from_host(&self.last_hidden, gpu)?;
+            } else {
+                self.last_logits = self.model.lm_head.run(&last_slice)?.into_vec()?;
+            }
+            #[cfg(not(nncoss_gpu))]
+            {
+                let _ = host_stream_on_gpu;
+                self.last_logits = self.model.lm_head.run(&last_slice)?.into_vec()?;
+            }
             Ok(Vec::new())
         } else {
             self.last_logits.clear();
             Ok(Vec::new())
+        };
+        if let Some(t_head0) = t_head0 {
+            ns_head += t_head0.elapsed().as_nanos();
         }
+        if let Some(t_all) = t_all {
+            let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+            let hc_seq_ms = ns_seq.saturating_sub(ns_dn + ns_qsa) as f64 / 1e6;
+            let cache_str = match (stats_before, self.model.expert_cache_stats()) {
+                (Some(b), Some(a)) => format!(
+                    " cache(+hit={},+miss={},+evict={},entries={})",
+                    a.hits.saturating_sub(b.hits),
+                    a.misses.saturating_sub(b.misses),
+                    a.evictions.saturating_sub(b.evictions),
+                    a.entries
+                ),
+                _ => String::new(),
+            };
+            eprintln!(
+                "[nncoss-profile] pos={} seq={} total={:.2}ms | ple={:.2} hc_seq={:.2} dn={:.2} qsa={:.2} ffn+hc={:.2} final={:.2} head={:.2}{}",
+                self.position,
+                seq_len,
+                total_ms,
+                ns_ple as f64 / 1e6,
+                hc_seq_ms,
+                ns_dn as f64 / 1e6,
+                ns_qsa as f64 / 1e6,
+                ns_ffn as f64 / 1e6,
+                ns_final as f64 / 1e6,
+                ns_head as f64 / 1e6,
+                cache_str,
+            );
+        }
+        result
     }
 }
 

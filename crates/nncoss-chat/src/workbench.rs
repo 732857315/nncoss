@@ -276,7 +276,7 @@ impl Workbench {
         // 按设备上限淘汰最久未用且当前无人持有的空闲引擎，避免 CPU 内存或 GPU 显存无限增长。
         let budget = match device {
             Device::Cpu => CACHED_CPU,
-            Device::Gpu => CACHED_GPU,
+            Device::Gpu | Device::Hybrid => CACHED_GPU,
         };
         while self.idle_engines(device) > budget {
             if let Some(index) = self

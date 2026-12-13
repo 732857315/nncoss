@@ -23,7 +23,7 @@ const USAGE: &str = "用法：
                      对每条作答记录追问最终选项，输出 A–D 的概率（单选题；记录须以作答回复结束，即 --no-learn）
 
 选项：
-  --device <cpu|gpu>     在哪里计算，默认 cpu；--gpu 等同 --device gpu
+  --device <cpu|gpu|hybrid> 在哪里计算，默认 cpu；--gpu / --hybrid 为快捷方式
   --approximate          GPU 允许近似浮点舍入（硬件不支持逐位精确时使用）
   --gpu-preference <d|i> GPU 偏好：discrete（独立显卡，默认）或 integrated（集成显卡）
   --source <子串>        search 时只保留来源包含该子串的段落（如 化学、物理）
@@ -113,6 +113,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--source" => options.source = Some(value(&mut args, &arg)?),
             "--device" => options.device.kind = DeviceKind::parse(&value(&mut args, &arg)?)?,
             "--gpu" => options.device.kind = DeviceKind::Gpu,
+            "--hybrid" => options.device.kind = DeviceKind::Hybrid,
             "--approximate" => options.device.precision = GpuPrecision::Approximate,
             "--gpu-preference" => {
                 options.device.preference = GpuPreference::parse(&value(&mut args, &arg)?)?

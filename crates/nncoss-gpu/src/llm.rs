@@ -143,7 +143,7 @@ impl RowMajor {
 }
 
 /// 每组的行数：2 的幂，不超过 128，使每组的项数（行数 × 块数）尽量不少于 1024。
-fn rows_per_group(blocks: usize) -> usize {
+pub(crate) fn rows_per_group(blocks: usize) -> usize {
     let mut rows = 1;
     while rows * blocks < 1024 && rows < 128 {
         rows *= 2;
@@ -152,36 +152,70 @@ fn rows_per_group(blocks: usize) -> usize {
 }
 
 /// 改排成分块布局（与内核 `tiled_int8_word` 相同），行数补齐到每组行数的倍数，补齐的行为零。
-fn tile_int8(matrix: &RowMajor, block: usize, group_rows: usize) -> (Vec<u8>, Vec<f32>) {
-    let blocks = matrix.blocks(block);
+pub(crate) fn tile_int8_raw(
+    codes: &[i8],
+    descales: &[f32],
+    rows: usize,
+    width: usize,
+    block: usize,
+    group_rows: usize,
+) -> (Vec<u8>, Vec<f32>) {
+    let blocks = width / block;
     let vectors = block / 16;
     let items = group_rows * blocks;
     let chunks = items.div_ceil(MATVEC);
-    let groups = matrix.rows.div_ceil(group_rows);
+    let groups = rows.div_ceil(group_rows);
     let mut tiled = vec![0u8; groups * chunks * MATVEC * block];
     let mut tiled_descales = vec![0.0f32; groups * items];
-    for group in 0..groups {
-        for item in 0..items {
+    let tiled_ptr = nncoss_core::pool::SharedPtr(tiled.as_mut_ptr());
+    let desc_ptr = nncoss_core::pool::SharedPtr(tiled_descales.as_mut_ptr());
+    let group_bytes = chunks * MATVEC * block;
+    let run_group = |group: usize| {
+        // SAFETY: 每个 group 独占 tiled[group * group_bytes ..] 与 tiled_descales[group * items ..]。
+        let dst_codes = unsafe {
+            std::slice::from_raw_parts_mut(tiled_ptr.get().add(group * group_bytes), group_bytes)
+        };
+        let dst_desc =
+            unsafe { std::slice::from_raw_parts_mut(desc_ptr.get().add(group * items), items) };
+        for (item, desc_slot) in dst_desc.iter_mut().enumerate() {
             let (block_index, slot) = (item / group_rows, item % group_rows);
             let row = group * group_rows + slot;
-            if row >= matrix.rows {
+            if row >= rows {
                 continue;
             }
-            tiled_descales[group * items + item] = matrix.descales[row * blocks + block_index];
+            *desc_slot = descales[row * blocks + block_index];
             let (chunk, lane) = (item / MATVEC, item % MATVEC);
             for part in 0..vectors {
-                let unit = ((group * chunks + chunk) * vectors + part) * MATVEC + lane;
-                let source = row * matrix.width + block_index * block + part * 16;
-                for (target, code) in tiled[unit * 16..unit * 16 + 16]
+                let unit = (chunk * vectors + part) * MATVEC + lane;
+                let source = row * width + block_index * block + part * 16;
+                for (target, code) in dst_codes[unit * 16..unit * 16 + 16]
                     .iter_mut()
-                    .zip(&matrix.codes[source..source + 16])
+                    .zip(&codes[source..source + 16])
                 {
                     *target = *code as u8;
                 }
             }
         }
+    };
+    if groups >= 4 && rows * width >= 65_536 {
+        nncoss_core::pool::parallel_for(groups, &run_group);
+    } else {
+        for group in 0..groups {
+            run_group(group);
+        }
     }
     (tiled, tiled_descales)
+}
+
+fn tile_int8(matrix: &RowMajor, block: usize, group_rows: usize) -> (Vec<u8>, Vec<f32>) {
+    tile_int8_raw(
+        &matrix.codes,
+        &matrix.descales,
+        matrix.rows,
+        matrix.width,
+        block,
+        group_rows,
+    )
 }
 
 fn upload_matrix(
@@ -197,9 +231,10 @@ fn upload_matrix(
         return Err(unsupported(format!("{name} 的列数 {}", matrix.width)));
     }
     let (tiled, descales) = tile_int8(matrix, block, group_rows);
+    let (codes, descales) = gpu.upload_pair(&tiled, bytes_of(&descales))?;
     Ok(Matrix {
-        codes: gpu.upload(&tiled)?,
-        descales: gpu.upload(bytes_of(&descales))?,
+        codes,
+        descales,
         outputs,
         rows: matrix.rows.div_ceil(group_rows) * group_rows,
         row_shift: group_rows.trailing_zeros(),
@@ -262,9 +297,10 @@ impl RowsMatrix {
             matrix.width,
             block,
         );
+        let (codes, descales) = gpu.upload_pair(&codes, bytes_of(&descales))?;
         Ok(Self {
-            codes: gpu.upload(&codes)?,
-            descales: gpu.upload(bytes_of(&descales))?,
+            codes,
+            descales,
             rows: matrix.rows,
             blocks,
         })
@@ -337,25 +373,49 @@ fn upload_q4(
     let mut nibbles = vec![0x88u8; items * Q4_BLOCK_ROWS * 16];
     let mut codes = vec![0u8; (items * Q4_BLOCK_ROWS).next_multiple_of(4)];
     let mut scales = vec![0.0f32; padded];
-    for (row, source) in rows.iter().enumerate() {
-        let Some((tensor, index)) = source else {
-            continue;
-        };
-        let (block, slot) = (row / Q4_BLOCK_ROWS, row % Q4_BLOCK_ROWS);
-        let (row_codes, row_nibbles) = (tensor.row_codes(*index), tensor.row_nibbles(*index));
-        for group in 0..groups {
-            let item = block * groups + group;
-            let target = (item * Q4_BLOCK_ROWS + slot) * 16;
-            nibbles[target..target + 16].copy_from_slice(&row_nibbles[group * 16..group * 16 + 16]);
-            codes[item * Q4_BLOCK_ROWS + slot] = row_codes[group];
+    let n_blocks = padded / Q4_BLOCK_ROWS;
+    let nib_ptr = nncoss_core::pool::SharedPtr(nibbles.as_mut_ptr());
+    let code_ptr = nncoss_core::pool::SharedPtr(codes.as_mut_ptr());
+    let scale_ptr = nncoss_core::pool::SharedPtr(scales.as_mut_ptr());
+    let run_block = |block: usize| {
+        let base_row = block * Q4_BLOCK_ROWS;
+        let end_row = (base_row + Q4_BLOCK_ROWS).min(rows.len());
+        for (slot, entry) in rows[base_row..end_row].iter().enumerate() {
+            let Some((tensor, index)) = *entry else {
+                continue;
+            };
+            let row = base_row + slot;
+            let (row_codes, row_nibbles) = (tensor.row_codes(index), tensor.row_nibbles(index));
+            for group in 0..groups {
+                let item = block * groups + group;
+                let target = (item * Q4_BLOCK_ROWS + slot) * 16;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        row_nibbles[group * 16..].as_ptr(),
+                        nib_ptr.get().add(target),
+                        16,
+                    );
+                    *code_ptr.get().add(item * Q4_BLOCK_ROWS + slot) = row_codes[group];
+                }
+            }
+            unsafe {
+                *scale_ptr.get().add(row) = tensor.row_scale(index);
+            }
         }
-        scales[row] = tensor.row_scale(*index);
+    };
+    if n_blocks >= 4 && rows.len() * groups >= 2048 {
+        nncoss_core::pool::parallel_for(n_blocks, &run_block);
+    } else {
+        for block in 0..n_blocks {
+            run_block(block);
+        }
     }
     let scale_offset = codes.len() / 4;
     codes.extend_from_slice(bytes_of(&scales));
+    let (nibbles, meta) = gpu.upload_pair(&nibbles, &codes)?;
     Ok(Q4Weights {
-        nibbles: gpu.upload(&nibbles)?,
-        meta: gpu.upload(&codes)?,
+        nibbles,
+        meta,
         scale_offset,
         outputs,
         rows: padded,

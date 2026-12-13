@@ -27,7 +27,7 @@ pub const USAGE: &str = "\
                           下的 TTS 模型包，其次是名字含 TTS 的目录（优先 CustomVoice）
   --precision <int8|f32>  talker 与多码本预测器的存储方式，默认 int8，模型包按包中的
                           （f32 只用于对拍）
-  --device <cpu|gpu>      在哪里计算，默认 cpu；--gpu 等同 --device gpu
+  --device <cpu|gpu|hybrid> 在哪里计算，默认 cpu；--gpu / --hybrid 为快捷方式
   --approximate           GPU 允许近似浮点舍入（硬件不支持逐位精确时使用）
   --gpu-preference <d|i>  GPU 偏好：discrete（独立显卡，默认）或 integrated（集成显卡）
   --speaker <名字>        预置说话人，默认 vivian（不区分大小写）
@@ -121,6 +121,7 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
             "--precision" => args.precision = Some(parse_precision(&value()?)?),
             "--device" => args.device.kind = DeviceKind::parse(&value()?)?,
             "--gpu" => args.device.kind = DeviceKind::Gpu,
+            "--hybrid" => args.device.kind = DeviceKind::Hybrid,
             "--approximate" => args.device.precision = GpuPrecision::Approximate,
             "--gpu-preference" => args.device.preference = GpuPreference::parse(&value()?)?,
             "--speaker" => args.voice.speaker = value()?,

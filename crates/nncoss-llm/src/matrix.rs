@@ -42,6 +42,11 @@ impl Matrix {
                 INT8_BLOCK,
                 encode(values, rows, columns, INT8_BLOCK),
             )?),
+            WritePrecision::Q4 => Weight::Q4(crate::q4::Q4Matrix::new(
+                rows,
+                columns,
+                crate::q4::encode_least_squares(values, rows, columns)?,
+            )?),
         };
         Ok(Self {
             weight,

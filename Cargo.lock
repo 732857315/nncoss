@@ -902,6 +902,7 @@ version = "0.1.0"
 dependencies = [
  "nncoss-asr",
  "nncoss-chat",
+ "nncoss-core",
  "nncoss-llm",
  "nncoss-nn",
  "nncoss-runtime",
@@ -944,6 +945,10 @@ version = "0.1.0"
 [[package]]
 name = "nncoss-gpuc"
 version = "0.1.0"
+dependencies = [
+ "nncoss-core",
+ "serde_json",
+]
 
 [[package]]
 name = "nncoss-knowledge"

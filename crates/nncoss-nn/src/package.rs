@@ -56,21 +56,23 @@ pub fn precision_name(precision: WritePrecision) -> &'static str {
     match precision {
         WritePrecision::F32 => "f32",
         WritePrecision::Int8 => "int8",
+        WritePrecision::Q4 => "q4",
     }
 }
 
-/// 由名字（int8、f32）得到精度。
+/// 由名字（q4、int8、f32）得到精度。
 pub fn precision_from(name: &str) -> Option<WritePrecision> {
     match name {
         "f32" => Some(WritePrecision::F32),
         "int8" => Some(WritePrecision::Int8),
+        "q4" => Some(WritePrecision::Q4),
         _ => None,
     }
 }
 
-/// 命令行参数中的精度（int8、f32），名字不对时报错。
+/// 命令行参数中的精度（q4、int8、f32），名字不对时报错。
 pub fn parse_precision(name: &str) -> Result<WritePrecision, String> {
-    precision_from(name).ok_or_else(|| format!("精度只能是 int8 或 f32，不是“{name}”"))
+    precision_from(name).ok_or_else(|| format!("精度只能是 q4、int8 或 f32，不是“{name}”"))
 }
 
 /// 解码器的格式名（清单中的 `precision`）：q4、int8 或 f32，取自 `.nncossllm` 的头部。

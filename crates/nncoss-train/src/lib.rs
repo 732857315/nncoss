@@ -14,6 +14,7 @@
 pub mod checkpoint;
 pub mod cli;
 pub mod data;
+pub mod distill;
 pub use nncoss_nn::gemm;
 pub mod network;
 pub mod optim;

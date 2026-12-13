@@ -86,18 +86,39 @@ impl PackPrecision {
 
 /// 将单文件或多分片 GGUF 流式打包为原生 `.nncoss` 模型包。
 pub fn pack_gguf(input: &Path, output: &Path, precision: PackPrecision) -> Result<Packed, String> {
+    pack_gguf_with_options(input, output, precision, None, None)
+}
+
+/// 将单文件或多分片 GGUF 打包为原生 `.nncoss`（支持显式 `--tokenizer` 与 `--max-context` 覆盖）。
+pub fn pack_gguf_with_options(
+    input: &Path,
+    output: &Path,
+    precision: PackPrecision,
+    tokenizer_override: Option<&Path>,
+    max_context_override: Option<usize>,
+) -> Result<Packed, String> {
     let gguf = Arc::new(Gguf::open(input)?);
     let arch = gguf
         .architecture()
         .ok_or_else(|| format!("GGUF {} 缺少 general.architecture 元数据", input.display()))?
         .to_string();
-    let tokenizer_bytes = gguf_tokenizer_json(&gguf)?;
+    let tokenizer_bytes = if let Some(tok_path) = tokenizer_override {
+        std::fs::read(tok_path)
+            .map_err(|e| format!("读取分词器 {} 失败：{e}", tok_path.display()))?
+    } else {
+        gguf_tokenizer_json(&gguf)?
+    };
 
     match arch.as_str() {
         "qwen4exp" | "qwen4moe" => pack_qwen4_gguf(gguf, &arch, tokenizer_bytes, output, precision),
-        "llama" | "qwen2" | "qwen3" | "mistral" => {
-            pack_dense_gguf(gguf, &arch, tokenizer_bytes, output, precision)
-        }
+        "llama" | "qwen2" | "qwen3" | "mistral" => pack_dense_gguf(
+            gguf,
+            &arch,
+            tokenizer_bytes,
+            output,
+            precision,
+            max_context_override,
+        ),
         other => Err(format!(
             "GGUF {} 的架构 {other} 暂不支持打包（支持：qwen4exp、qwen4moe、llama、qwen2、qwen3、mistral）",
             input.display()
@@ -116,7 +137,9 @@ fn encode_f32_matrix(
     enc: QuantEncoding,
 ) -> Result<Vec<u8>, String> {
     match enc {
-        QuantEncoding::Q4 => Ok(nncoss_core::q4::encode(values, rows, cols)),
+        QuantEncoding::Q4 => {
+            nncoss_core::q4::encode_least_squares(values, rows, cols).map_err(|e| e.to_string())
+        }
         QuantEncoding::Q8_32 => Ok(nncoss_core::q8::encode(values, rows, cols, 32)),
         QuantEncoding::Q8_64 => Ok(nncoss_core::q8::encode(values, rows, cols, 64)),
         QuantEncoding::Ggml(GgmlType::F32) => {
@@ -1097,22 +1120,263 @@ fn add_moe_expert_pages<'a>(
 // 3. 标准稠密 GGUF（llama / qwen2 / qwen3 / mistral）打包
 // ============================================================================
 
+fn read_gguf_raw(gguf: &Gguf, name: &str) -> Result<Vec<u8>, String> {
+    let info = gguf.tensor_info(name)?;
+    let mut buf = Vec::with_capacity(info.byte_size);
+    gguf.copy_tensor_bytes(name, &mut buf)?;
+    Ok(buf)
+}
+
+/// 把 GGUF `Q8_0` 张量无损转换为 nncoss INT8（块长 32）：f16 系数无损展开为 f32，int8 码逐字节保留。
+fn gguf_q8_0_to_nncoss_int8(
+    gguf: &Gguf,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<u8>, String> {
+    let info = gguf.tensor_info(name)?;
+    if info.ty != GgmlType::Q8_0 {
+        return Err(format!("{name} 类型为 {}，不是 Q8_0", info.ty.name()));
+    }
+    let blocks = cols.div_ceil(32);
+    let expected = rows * blocks * 34;
+    let raw = read_gguf_raw(gguf, name)?;
+    if raw.len() != expected {
+        return Err(format!("{name} 字节数 {} != {expected}", raw.len()));
+    }
+    let mut descales = Vec::with_capacity(rows * blocks * 4);
+    let mut codes = Vec::with_capacity(rows * blocks * 32);
+    for blk in raw.chunks_exact(34) {
+        let f16_bits = u16::from_le_bytes([blk[0], blk[1]]);
+        let scale = nncoss_core::math::f16_to_f32(f16_bits);
+        if !scale.is_finite() {
+            return Err(format!("{name}: Q8_0 系数含非有限值"));
+        }
+        descales.extend_from_slice(&scale.to_le_bytes());
+        let q = &blk[2..34];
+        if q.contains(&0x80) {
+            return Err(format!("{name}: Q8_0 码含 -128，超出 [-127, 127]"));
+        }
+        codes.extend_from_slice(q);
+    }
+    descales.extend_from_slice(&codes);
+    Ok(descales)
+}
+
+/// 当稠密 GGUF 的全部投影矩阵都是 `Q8_0` 且请求 `--precision int8` 时，无损逐码直转为 `.nncossllm` INT8-32。
+fn try_pack_lossless_q8_0_gguf(
+    gguf: &Gguf,
+    arch: &str,
+    tokenizer_bytes: &[u8],
+    output: &Path,
+    max_context_override: Option<usize>,
+) -> Result<Option<Packed>, String> {
+    let mut cfg = parse_dense_config(gguf, arch)?;
+    if let Some(mc) = max_context_override {
+        cfg.max_context = mc;
+    }
+    let projs = [
+        "attn_q",
+        "attn_k",
+        "attn_v",
+        "attn_output",
+        "ffn_gate",
+        "ffn_up",
+        "ffn_down",
+    ];
+    for layer in 0..cfg.layer_count {
+        for p in projs {
+            let name = format!("blk.{layer}.{p}.weight");
+            if gguf.tensor_info(&name).map(|i| i.ty) != Ok(GgmlType::Q8_0) {
+                return Ok(None);
+            }
+        }
+    }
+    let emb_ty = gguf.tensor_info("token_embd.weight")?.ty;
+    let out_exists = gguf.contains("output.weight");
+    let tied = if !out_exists {
+        true
+    } else {
+        let out_ty = gguf.tensor_info("output.weight")?.ty;
+        out_ty == emb_ty
+            && read_gguf_raw(gguf, "output.weight")? == read_gguf_raw(gguf, "token_embd.weight")?
+    };
+    let int8_embeddings = emb_ty == GgmlType::Q8_0
+        && (tied || gguf.tensor_info("output.weight")?.ty == GgmlType::Q8_0);
+
+    let flags: u32 = if tied { 1 } else { 0 }
+        | if cfg.qkv_bias { 2 } else { 0 }
+        | if cfg.qk_norm { 4 } else { 0 }
+        | 32
+        | 64
+        | if int8_embeddings { 128 } else { 0 };
+    let mut decoder = Vec::new();
+    decoder.extend_from_slice(b"NNCSLLM\0");
+    for v in [
+        1_u32,
+        1,
+        cfg.vocab_size as u32,
+        cfg.hidden_size as u32,
+        cfg.intermediate_size as u32,
+        cfg.layer_count as u32,
+        cfg.head_count as u32,
+        cfg.kv_head_count as u32,
+        cfg.head_dim as u32,
+        cfg.max_context as u32,
+        flags,
+        cfg.rope_mode as u32,
+    ] {
+        decoder.extend_from_slice(&v.to_le_bytes());
+    }
+    decoder.extend_from_slice(&cfg.norm_eps.to_le_bytes());
+    decoder.extend_from_slice(&cfg.rope_theta.to_le_bytes());
+
+    let write_vec = |buf: &mut Vec<u8>, name: &str| -> Result<(), String> {
+        for v in gguf.read_tensor_f32(name)? {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        Ok(())
+    };
+    let write_mat =
+        |buf: &mut Vec<u8>, name: &str, r: usize, c: usize, q8: bool| -> Result<(), String> {
+            if q8 {
+                buf.extend_from_slice(&gguf_q8_0_to_nncoss_int8(gguf, name, r, c)?);
+            } else {
+                for v in gguf.read_matrix(name)?.into_f32() {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            Ok(())
+        };
+
+    let (h, inner, q_dim, kv_dim) = (
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        cfg.q_dim(),
+        cfg.kv_dim(),
+    );
+    write_mat(
+        &mut decoder,
+        "token_embd.weight",
+        cfg.vocab_size,
+        h,
+        int8_embeddings,
+    )?;
+    for i in 0..cfg.layer_count {
+        let blk = format!("blk.{i}");
+        write_vec(&mut decoder, &format!("{blk}.attn_norm.weight"))?;
+        write_mat(
+            &mut decoder,
+            &format!("{blk}.attn_q.weight"),
+            q_dim,
+            h,
+            true,
+        )?;
+        write_mat(
+            &mut decoder,
+            &format!("{blk}.attn_k.weight"),
+            kv_dim,
+            h,
+            true,
+        )?;
+        write_mat(
+            &mut decoder,
+            &format!("{blk}.attn_v.weight"),
+            kv_dim,
+            h,
+            true,
+        )?;
+        if cfg.qkv_bias {
+            write_vec(&mut decoder, &format!("{blk}.attn_q.bias"))?;
+            write_vec(&mut decoder, &format!("{blk}.attn_k.bias"))?;
+            write_vec(&mut decoder, &format!("{blk}.attn_v.bias"))?;
+        }
+        if cfg.qk_norm {
+            write_vec(&mut decoder, &format!("{blk}.attn_q_norm.weight"))?;
+            write_vec(&mut decoder, &format!("{blk}.attn_k_norm.weight"))?;
+        }
+        write_mat(
+            &mut decoder,
+            &format!("{blk}.attn_output.weight"),
+            h,
+            q_dim,
+            true,
+        )?;
+        write_vec(&mut decoder, &format!("{blk}.ffn_norm.weight"))?;
+        write_mat(
+            &mut decoder,
+            &format!("{blk}.ffn_gate.weight"),
+            inner,
+            h,
+            true,
+        )?;
+        write_mat(
+            &mut decoder,
+            &format!("{blk}.ffn_up.weight"),
+            inner,
+            h,
+            true,
+        )?;
+        write_mat(
+            &mut decoder,
+            &format!("{blk}.ffn_down.weight"),
+            h,
+            inner,
+            true,
+        )?;
+    }
+    write_vec(&mut decoder, "output_norm.weight")?;
+    if !tied {
+        write_mat(
+            &mut decoder,
+            "output.weight",
+            cfg.vocab_size,
+            h,
+            int8_embeddings,
+        )?;
+    }
+
+    let mut builder = PackageBuilder::new(KIND);
+    builder.file(TOKENIZER, Content::Bytes(tokenizer_bytes.to_vec()))?;
+    builder.decoder(WEIGHTS, DECODER, Content::Bytes(decoder))?;
+    Ok(Some(builder.finish(output)?))
+}
+
 fn pack_dense_gguf(
     gguf: Arc<Gguf>,
     arch: &str,
     tokenizer_bytes: Vec<u8>,
     output: &Path,
     precision: PackPrecision,
+    max_context_override: Option<usize>,
 ) -> Result<Packed, String> {
-    if matches!(precision, PackPrecision::Int8 | PackPrecision::F32) {
+    if matches!(precision, PackPrecision::Int8)
+        && let Some(packed) = try_pack_lossless_q8_0_gguf(
+            &gguf,
+            arch,
+            &tokenizer_bytes,
+            output,
+            max_context_override,
+        )?
+    {
+        return Ok(packed);
+    }
+    if matches!(
+        precision,
+        PackPrecision::Int8 | PackPrecision::F32 | PackPrecision::Q4
+    ) {
         let model = load_dense_gguf(&gguf, arch)?;
-        let write_prec = if matches!(precision, PackPrecision::F32) {
-            WritePrecision::F32
-        } else {
-            WritePrecision::Int8
+        let write_prec = match precision {
+            PackPrecision::F32 => WritePrecision::F32,
+            PackPrecision::Int8 => WritePrecision::Int8,
+            PackPrecision::Q4 => WritePrecision::Q4,
+            PackPrecision::Native => unreachable!(),
         };
         let mut cfg = model.config().clone();
-        cfg.quantized = false;
+        if let Some(mc) = max_context_override {
+            cfg.max_context = mc;
+        }
+        cfg.quantized = matches!(write_prec, WritePrecision::Q4);
         cfg.int8 = matches!(write_prec, WritePrecision::Int8);
         cfg.int8_block = if cfg.int8 { 32 } else { 0 };
         cfg.int8_embeddings = cfg.int8;

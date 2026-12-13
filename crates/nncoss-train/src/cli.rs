@@ -22,6 +22,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 pub const USAGE: &str = "\
 用法: nncoss train --data <文件> (--model <模型> | --init <大小>) [选项]
+      nncoss train distill --teacher <f32模型> --student <Q4模型> --data <文本...> --out <输出.nncoss> [选项]
 
 在 CPU 上训练模型，写出对话模型的模型包 .nncoss（解码器、分词器与训练记录 train.json 在同一个
 文件里；放在 model/ 下时 nncoss models 与对话中的 /model 可以直接用）。
@@ -300,6 +301,9 @@ fn resolve_init_shape(args: &Args, preset: &str) -> Result<Shape, String> {
 }
 
 pub fn main(arguments: Vec<String>) -> ExitCode {
+    if arguments.first().map(String::as_str) == Some("distill") {
+        return crate::distill::main(arguments.into_iter().skip(1).collect());
+    }
     let args = match parse(arguments) {
         Ok(Some(args)) => args,
         Ok(None) => {
@@ -836,6 +840,7 @@ fn run(args: Args) -> Result<(), String> {
         match precision {
             WritePrecision::F32 => "f32",
             WritePrecision::Int8 => "INT8",
+            WritePrecision::Q4 => "Q4",
         }
     );
     println!("{}", out.display());

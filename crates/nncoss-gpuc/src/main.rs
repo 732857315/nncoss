@@ -1,13 +1,14 @@
 //! 命令行：
 //!
+//! - `nncoss-gpuc build [--check | 内核名…]`：编译全部或指定 SPIR-V 内核并校验／更新 `manifest.json`；
 //! - `nncoss-gpuc kernel <rustc 的 .ll> <内核名> <每组线程数> <输出.ll>`：opt 之前的改写；
 //! - `nncoss-gpuc shared <opt 之后的 .ll> <输出.ll>`：opt 之后改写共享内存访问；
 //! - `nncoss-gpuc merges <llc 输出的 .spv> <输出.spv>`：把合并指令移到分支之前。
 //!
 //! `nncoss_gpuc::forbid_contraction` 给浮点乘、加、减加上 NoContraction，`nncoss_gpuc::correct_rounding` 把
 //! 除法与开方换成正确舍入的实现；两者都由 nncoss-gpu 在运行时按设备决定是否使用（见 docs/gpu.md）。
-//!
-//! 完整流程见 tools/build_gpu_kernels.py。
+
+mod build;
 
 use std::process::ExitCode;
 
@@ -18,6 +19,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         std::fs::write(path, text).map_err(|error| format!("写入 {path}：{error}"))
     };
     match arguments {
+        [command, rest @ ..] if command == "build" => build::run(rest),
         [command, input, kernel, threads, output] if command == "kernel" => {
             let threads = threads.parse().map_err(|_| format!("每组线程数无效：{threads}"))?;
             write(output, nncoss_gpuc::lower_kernel(&read(input)?, kernel, threads)?)
@@ -37,7 +39,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
                 .collect();
             std::fs::write(output, fixed).map_err(|error| format!("写入 {output}：{error}"))
         }
-        _ => Err("用法：nncoss-gpuc kernel <输入.ll> <内核名> <每组线程数> <输出.ll>\n      nncoss-gpuc shared <输入.ll> <输出.ll>\n      nncoss-gpuc merges <输入.spv> <输出.spv>".into()),
+        _ => Err("用法：nncoss-gpuc build [--check | 内核名…]\n      nncoss-gpuc kernel <输入.ll> <内核名> <每组线程数> <输出.ll>\n      nncoss-gpuc shared <输入.ll> <输出.ll>\n      nncoss-gpuc merges <输入.spv> <输出.spv>".into()),
     }
 }
 

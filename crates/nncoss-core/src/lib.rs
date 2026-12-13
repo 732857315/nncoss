@@ -21,6 +21,7 @@ pub mod pool;
 pub mod q4;
 pub mod q8;
 pub mod sampler;
+pub mod sha256;
 pub mod storage;
 
 pub use error::{Error, Result};

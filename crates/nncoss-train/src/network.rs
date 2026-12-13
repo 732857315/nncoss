@@ -295,6 +295,111 @@ pub fn logits(params: &Params, lora: Option<&Lora>, batch: &Batch, rope: &Rope) 
     logits
 }
 
+/// KL 散度蒸馏前向 + 反向：`KL(softmax(teacher_logits) ‖ softmax(student_logits))`，
+/// 复用全量反向传播把精确梯度累加到 `grads`，返回平均 KL（nat）。
+pub fn run_kl_distill(
+    params: &Params,
+    batch: &Batch,
+    rope: &Rope,
+    teacher_logits: &[f32],
+    grads: &mut Params,
+) -> f64 {
+    let config = &params.config;
+    let positions = batch.positions();
+    let rows = batch.rows();
+    let (hidden, vocab) = (config.hidden_size, config.vocab_size);
+    assert_eq!(teacher_logits.len(), rows * vocab);
+
+    let mut x = embed(params, &batch.tokens);
+    let mut caches = Vec::with_capacity(config.layer_count);
+    for layer in &params.layers {
+        let (next, cache) = layer_forward(config, layer, None, &x, batch, &positions, rope, true);
+        caches.push(cache.expect("训练态每层都有缓存"));
+        x = next;
+    }
+    let mut h = vec![0.0; rows * hidden];
+    let mut inv = vec![0.0; rows];
+    rms_forward(&x, &params.final_norm, config.norm_eps, &mut h, &mut inv);
+
+    let mut s_logits = vec![0.0; rows * vocab];
+    gemm::forward(&h, params.head(), rows, hidden, vocab, &mut s_logits, false);
+
+    let inv_rows = 1.0 / rows.max(1) as f32;
+    let kl_sum: f64 = s_logits
+        .par_chunks_exact_mut(vocab)
+        .zip(teacher_logits.par_chunks_exact(vocab))
+        .map(|(s_row, t_row)| {
+            let t_max = t_row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let t_sum: f64 = t_row.iter().map(|&v| f64::from(v - t_max).exp()).sum();
+            let t_log_z = t_sum.ln() + f64::from(t_max);
+
+            let s_max = s_row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let s_sum: f64 = s_row.iter().map(|&v| f64::from(v - s_max).exp()).sum();
+            let s_log_z = s_sum.ln() + f64::from(s_max);
+
+            let mut row_kl = 0.0_f64;
+            for (sv, &tv) in s_row.iter_mut().zip(t_row) {
+                let log_p = f64::from(tv) - t_log_z;
+                let log_q = f64::from(*sv) - s_log_z;
+                let p = log_p.exp();
+                let q = log_q.exp();
+                row_kl += p * (log_p - log_q);
+                *sv = ((q - p) as f32) * inv_rows;
+            }
+            row_kl
+        })
+        .sum();
+
+    let mut dh = vec![0.0; rows * hidden];
+    gemm::backward_input(
+        &s_logits,
+        params.head(),
+        rows,
+        vocab,
+        hidden,
+        &mut dh,
+        false,
+    );
+    let head_grad = match &mut grads.lm_head {
+        Some(head) => head.as_mut_slice(),
+        None => grads.embedding.as_mut_slice(),
+    };
+    gemm::backward_weight(&s_logits, &h, rows, vocab, hidden, head_grad, true);
+
+    let mut dx = vec![0.0; rows * hidden];
+    rms_backward(
+        &x,
+        &inv,
+        &params.final_norm,
+        &dh,
+        &mut dx,
+        false,
+        Some(grads.final_norm.as_mut_slice()),
+    );
+    for index in (0..config.layer_count).rev() {
+        let cache = caches.pop().expect("每层一份");
+        dx = layer_backward(
+            config,
+            &params.layers[index],
+            None,
+            &cache,
+            batch,
+            &positions,
+            rope,
+            &dx,
+            Some(&mut grads.layers[index]),
+            None,
+        );
+    }
+    for (row, token) in batch.tokens.iter().enumerate() {
+        let target = &mut grads.embedding[*token as usize * hidden..(*token as usize + 1) * hidden];
+        for (slot, value) in target.iter_mut().zip(&dx[row * hidden..(row + 1) * hidden]) {
+            *slot += value;
+        }
+    }
+    kl_sum / rows.max(1) as f64
+}
+
 fn embed(params: &Params, tokens: &[u32]) -> Vec<f32> {
     let hidden = params.config.hidden_size;
     let mut x = vec![0.0; tokens.len() * hidden];

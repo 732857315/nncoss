@@ -1,7 +1,7 @@
 //! 在 Vulkan 上运行 `nncoss-gpu-kernels` 编译出的 SPIR-V 内核。
 //!
-//! 内核用普通 Rust 编写，经 rustc、`nncoss-gpuc` 与 LLVM 的 SPIR-V 后端编译（见 docs/gpu.md 与
-//! tools/build_gpu_kernels.py），生成的 SPIR-V 嵌在本 crate 里。Vulkan 在运行时动态加载，
+//! 内核用普通 Rust 编写，经 rustc、`nncoss-gpuc build` 与 LLVM 的 SPIR-V 后端编译（见 docs/gpu.md），
+//! 生成的 SPIR-V 嵌在本 crate 里。Vulkan 在运行时动态加载，
 //! 没有 Vulkan 的机器上 [`Gpu::new`] 返回错误，其余代码照常编译。macOS 上经 MoltenVK 运行。
 //!
 //! - [`GpuModel`]／[`GpuSession`]：在 GPU 上运行 INT8、Q4 与 f32 模型的 prefill 与 decode，逐位复现

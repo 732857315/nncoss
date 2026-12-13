@@ -429,6 +429,7 @@ impl ModularModel {
         let linear_precision = match precision {
             Some(WritePrecision::F32) => LinearPrecision::F32,
             Some(WritePrecision::Int8) => LinearPrecision::Q8(32),
+            Some(WritePrecision::Q4) => LinearPrecision::Q4,
             None if config.native_bf16 => LinearPrecision::Bf16,
             None => LinearPrecision::F32,
         };

@@ -14,8 +14,8 @@
 ## 方法
 
 - **同一份权重**：每组对比里各框架运行的权重逐位相同。nncoss 用的三个模型已发布到 Hugging Face，现在是模型包（`.nncoss`），其中的解码器与测量时的 `.nncossllm` 文件逐字节相同，下载命令见[模型说明](models.md#已发布模型与数据集)。Qwen3-0.6B 的 Q8_0 GGUF 已从 Hugging Face 移除，生成命令与 SHA-256 见[模型说明](models.md#q8_0-模型与-llamacppncnn-moe-runtime-同一份权重对比用)。
-  - **Q8_0 组**：llama.cpp 与 ncnn-MoE-Runtime 直接读 GGUF，nncoss 读由 `tools/gguf_to_nncoss.py` 原样转换的文件。
-  - **INT8 组**：ncnn_llm 读 ncnn 模型库的 `qwen3_0.6b_int8`，nncoss 读由 `tools/ncnn_int8_to_nncoss.py` 原样转换的文件。
+  - **Q8_0 组**：llama.cpp 与 ncnn-MoE-Runtime 直接读 GGUF，nncoss 读无损转换后的包（现由纯 Rust `nncoss pack --precision int8` 完成；历史测量使用已归档脚本）。
+  - **INT8 组**：ncnn_llm 读 ncnn 模型库的 `qwen3_0.6b_int8`，nncoss 读逐码导入的包（现由纯 Rust `nncoss pack` 直接导入 ncnn 目录；历史测量使用已归档脚本）。
 - **各用自带的基准**：
   - **llama.cpp**（8e23278，CPU 构建）：`llama-bench -p 256 -n 64 -d 0,256 -r 3`。prefill 取空上下文的 pp256，decode 取深度 256 的 tg64。
   - **nncoss**（0c03a94）：`bench --tokens <256 个 token> --decode 64 --greedy --iterations 3`。
@@ -265,7 +265,7 @@ nncoss 基准程序的最终链接，用 rustc 给出的同一条链接命令交
 
 **WASM**：wasmtime 50.0.1。
 - 两个版本各自编译 `nncoss_llm.wasm`（新版大 1,180 字节，多了以嵌入为输入等接口）。
-- 由同一个宿主脚本 `tools/check_real_llm.py --targets wasm` 按 1 MiB 分块写入同一份解码器，prompt 16 个 token，贪心 decode 8 个，新旧交替 2 对。
+- 由宿主脚本（现整合至 `tools/check_wasm.py`，原生分块核验已迁入纯 Rust `nncoss verify chunked`）按 1 MiB 分块写入同一份解码器，prompt 16 个 token，贪心 decode 8 个，新旧交替 2 对。
 - 指令数与周期数是整个宿主进程的计数，包括 wasmtime 编译模块。
 
 | 模型 | 分块加载（s） | prefill（s） | decode（s） | 指令数 新/旧 | 周期数 新/旧 |
@@ -335,7 +335,7 @@ nncoss 基准程序的最终链接，用 rustc 给出的同一条链接命令交
 
 ## 统一接口的 WASM 与原生对拍
 
-2026-12-06 在 i7-9750H（macOS 15.8.1）与 Radeon Pro 555X（MoltenVK 1.4.2）上，用 `tools/check_wasm_models.py --gpu`（[统一运行接口](runtime.md)）对同一个模型包、同一个请求比较三个目标：WASM 模块（wasmtime 50.0.1）、原生 CPU 与原生 GPU（`nncoss run --device gpu`）。测量期间 `CPU_Speed_Limit` 为 100，都是 release 构建。
+2026-12-06 在 i7-9750H（macOS 15.8.1）与 Radeon Pro 555X（MoltenVK 1.4.2）上，用 `tools/check_wasm.py models --gpu`（原 `check_wasm_models.py`，[统一运行接口](runtime.md)）对同一个模型包、同一个请求比较三个目标：WASM 模块（wasmtime 50.0.1）、原生 CPU 与原生 GPU（`nncoss run --device gpu`）。测量期间 `CPU_Speed_Limit` 为 100，都是 release 构建。
 
 请求：
 - **对话** Qwen3-0.6B Q4：`{"prompt": "The capital of France is", "max_tokens": 24}`，贪心。

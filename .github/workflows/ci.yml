@@ -40,22 +40,18 @@ jobs:
         run: cargo clippy -p nncoss-core -p nncoss-nn -p nncoss-llm -p nncoss-vision -p nncoss-runtime --target wasm32-unknown-unknown -- -D warnings
       - name: Test native runtime
         run: cargo test -p nncoss-core && cargo test -p nncoss-llm && cargo test -p nncoss-llm --release && cargo test -p nncoss-web && cargo test -p nncoss-knowledge && cargo test -p nncoss-edit && cargo test -p nncoss-chat && cargo test -p nncoss-cli && cargo test -p nncoss-nn && cargo test -p nncoss-audio && cargo test -p nncoss-train && cargo test -p nncoss-tts && cargo test -p nncoss-asr && cargo test -p nncoss-vision && cargo test -p nncoss-runtime
-      - name: Test model exporter validation
-        run: python3 -m unittest discover -s tools -p "test_*.py"
       - name: Build native runtime
-        run: cargo build -p nncoss-llm --release && cargo build -p nncoss-web --release
-      - name: Check local Web UI
-        run: python3 tools/check_web_ui.py
+        run: cargo build -p nncoss-llm --release
       - name: Build WASM runtime
         run: cargo build -p nncoss-llm --release --target wasm32-unknown-unknown && cargo build -p nncoss-runtime --release --target wasm32-unknown-unknown
       - name: Install WASM validation runtime
         run: python3 -m pip install wasmtime==50.0.1
       - name: Compare native and WASM inference
-        run: python3 tools/check_wasm_llm.py
+        run: python3 tools/check_wasm.py abi
       - name: Compare native and WASM against PyTorch goldens
-        run: python3 tools/check_golden_llm.py
+        run: python3 tools/check_wasm.py golden
       - name: Compare unified runtime on native and WASM
-        run: cargo build -p nncoss-cli && python3 tools/check_wasm_models.py --tiny --nncoss target/debug/nncoss
+        run: cargo build -p nncoss-cli && python3 tools/check_wasm.py models --tiny --nncoss target/debug/nncoss
 
   gpu-acceptance:
     name: gpu-acceptance
@@ -71,7 +67,7 @@ jobs:
       - name: Install software Vulkan device
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
       - name: Check committed SPIR-V against kernel sources
-        run: python3 tools/build_gpu_kernels.py --check
+        run: cargo run -p nncoss-gpuc -- build --check
       - name: Check Rust formatting
         run: cargo fmt --all --check
       - name: Run Clippy

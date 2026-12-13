@@ -266,7 +266,14 @@ mod tests {
         assert!(parse(arguments(&["--help"])).unwrap().is_none());
         assert!(parse(arguments(&[])).is_err());
         assert!(parse(arguments(&["--chunk-seconds", "0", "a.wav"])).is_err());
-        assert!(parse(arguments(&["--precision", "q4", "a.wav"])).is_err());
+        assert!(parse(arguments(&["--precision", "q2", "a.wav"])).is_err());
+        assert_eq!(
+            parse(arguments(&["--precision", "q4", "a.wav"]))
+                .unwrap()
+                .unwrap()
+                .precision,
+            Some(WritePrecision::Q4)
+        );
         assert!(parse(arguments(&["--list"])).unwrap().unwrap().list);
         assert_eq!(DEFAULT_CHUNK_SECONDS, Options::default().chunk_seconds);
         let gpu_args = parse(arguments(&[

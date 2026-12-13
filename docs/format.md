@@ -4,7 +4,7 @@
 
 nncoss 的所有模型都用模型包：对话模型（种类 `llm`，`nncoss chat`、`tui`、`web`、`train`、`nncoss-know` 与 `nncoss-edit`）、语音识别（`asr`）与文本转语音（`tts`）。解码器在包中按 nncoss-llm 的编码存放（f32、INT8 或 Q4，以前单独作为 `.nncossllm` 文件发布）；这种编码只是包的一部分，不再作为模型文件单独使用。
 
-格式与生成代码都在通用库 `nncoss-nn`（`crates/nncoss-nn/src/package.rs` 与 `source.rs`），不为单个模型特化；对话模型的加载、打包与组装统一放在 `nncoss-llm`（`crates/nncoss-llm/src/task.rs` 与 `gguf.rs`），其余模型 crate 只提供一个调用 `nncoss_nn::pack` 的 `pack` 函数。`Source` 同时支持 Hugging Face 目录、`.nncoss` 模型包以及原生纯 Rust 读取的单文件／多分片 `.gguf`（如 `*-00001-of-0000N.gguf`）。辅助脚本用 `tools/nncoss_package.py` 读写对话模型包，写出的文件与 Rust 的逐字节相同。
+格式与生成代码都在通用库 `nncoss-nn`（`crates/nncoss-nn/src/package.rs` 与 `source.rs`），不为单个模型特化；对话模型的加载、打包与组装统一放在 `nncoss-llm`（`crates/nncoss-llm/src/task.rs`、`gguf.rs` 与 `package_io.rs`），其余模型 crate 只提供一个调用 `nncoss_nn::pack` 的 `pack` 函数。`Source` 同时支持 Hugging Face 目录、`.nncoss` 模型包以及原生纯 Rust 读取的单文件／多分片 `.gguf`（如 `*-00001-of-0000N.gguf`）；单文件或多分片 GGUF 亦可通过 `nncoss pack` 低内存流式打包为原生 `.nncoss` 模型包。辅助脚本用 `tools/nncoss_package.py` 读写对话模型包，写出的文件与 Rust 的逐字节相同。
 
 ## 用法
 
@@ -13,15 +13,17 @@ cargo build --release -p nncoss-cli
 target/release/nncoss pack model/Qwen3-0.6B                           # → model/Qwen3-0.6B-int8.nncoss
 target/release/nncoss pack model/Qwen3-ASR-0.6B                       # → model/Qwen3-ASR-0.6B-int8.nncoss
 target/release/nncoss pack model/Qwen3-TTS-12Hz-0.6B-CustomVoice      # → model/Qwen3-TTS-12Hz-0.6B-CustomVoice-int8.nncoss
+target/release/nncoss pack model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.gguf  # → 同目录同名 .nncoss（流式打包）
 target/release/nncoss pack 旧模型.nncossllm --tokenizer tokenizer.json  # → 旧模型.nncoss
 target/release/nncoss models                                          # 列出模型
 target/release/nncoss asr --model model/Qwen3-ASR-0.6B-int8.nncoss 录音.wav
 ```
 
 - 由 Hugging Face 目录生成时，`nncoss pack` 按 `config.json` 的 `model_type` 选择模型：`qwen3`、`qwen2`、`llama`、`mistral`、`qwen4_moe`／`qwen4_moe_text`、`qwen3_asr` 或 `qwen3_tts`。默认输出与目录同级的 `<目录名>-<精度>.nncoss`；`--precision f32` 写出 f32 的解码器，只用于对拍。标准稠密模型在包中存为预编码解码器，混合／MoE 架构（如 Qwen4-MoE）保留原始张量并统一标记为 `kind = "llm"`。
+- 由单文件／多分片 `.gguf`（或仅含 GGUF 的目录）生成时，`nncoss pack` 以流式分块（32 GiB 模型峰值内存约 169 MiB）打包为原生 `.nncoss`：预序列化 `tokenizer.json` 与归一化 `config.json` 进 `files`，稠密量化矩阵写入 `quant_tensors`，MoE 层的 `gate`/`up`/`down` 3D 专家重排为 **4 KiB 页对齐的连续单专家页**（`expert_pages`），并自动跳过末尾 MTP 草稿层。默认 `--precision native` 无损保留 GGML 分块编码（推理 logits 与源 GGUF 逐位一致），亦支持 `--precision q4`、`int8` 或 `f32`；默认输出同目录同名 `.nncoss`。
 - 由单独的解码器文件（以前的 `.nncossllm`，f32、INT8 或 Q4）生成时，解码器原样复制，与 `--tokenizer`（默认同目录的 `tokenizer.json`）一起装成对话模型的包，默认输出同名的 `.nncoss`。Q4 与 Python 导出的模型（`tools/export_llm.py` 等）直接写出模型包，不需要这一步；它只用来转换以前的文件。
 - 输出已存在时需要 `--force`。
-- `--model` 可以给模型包，也可以给目录。`model/` 下的模型包会被自动找到，优先于同一模型的目录；同一模型有多个包时优先 INT8。
+- `--model` 可以给模型包、目录或 `.gguf`。`model/` 下的模型包会被自动找到，优先于同一模型的目录与同目录同名 `.gguf`（`nncoss models` 中原生 `.nncoss` 保留主名，同目录同名 `.gguf` 自动加 `.gguf` 后缀消歧）；同一模型有多个包时优先 INT8。
 
 在 Rust 中：
 
@@ -120,7 +122,10 @@ llm::assemble(
 - `weights`：按原来的 safetensors 文件名分组，例如 `model.safetensors`、`speech_tokenizer/model.safetensors`。分片的模型以未分片的名字作为组名。
   - `tensors`：张量名、`dtype`（`F32`、`F16`、`BF16`）、`shape` 与数据位置，数据与 safetensors 中的原始字节相同。
   - `decoders`：键是解码器在权重中的前缀，例如 `thinker.model`；`precision` 是解码器的格式 `f32`、`int8` 或 `q4`（取自解码器的头部），数据是 nncoss-llm 编码的完整解码器。
-- 键按字母顺序写出。同一个目录以同样的精度生成，得到的文件逐字节相同。
+  - `quant_tensors`（可选，v1 向后兼容扩展）：存放流式打包后的量化矩阵或大嵌入表（`encoding` 可为原生 `nncoss_q4`/`nncoss_q8_32`/`nncoss_q8_64` 或 GGML 块编码 `ggml:q4_k`/`ggml:q6_k`/`ggml:f32` 等、`rows`、`cols`、`offset`、`length`）；独立词嵌入与 20B 级 PLE 表在运行时直接按行 `pread`，零常驻内存。
+  - `expert_pages`（可选，v1 向后兼容扩展）：存放 MoE 层按专家重排的 4 KiB（`EXPERT_PAGE_ALIGN`）对齐连续整页（`num_experts`、`hidden`、`intermediate`、`page_bytes` 及 `gate`/`up`/`down` 各自编码与字节数）。冷专家缺失时单次 `pread` 读入零拷贝 `GgmlSlab` 并经回收池复用预映射物理页，消除多张量随机寻道与大页缺页开销。
+- `format_label`（可选）：由量化／MoE 模型包清单直接声明可读格式名（如 `nncoss-q4_k`），不含此字段的旧包仍按 `decoders` 头部推断。
+- 键按字母顺序写出。同一个目录或 GGUF 以同样的精度生成，得到的文件逐字节相同。
 
 ## 加载时的检查
 
@@ -138,15 +143,17 @@ llm::assemble(
 
 i7-9750H，12 线程，INT8。
 
-| 模型 | 目录 | 模型包 | 加载（目录 → 包） | 峰值内存（目录 → 包） |
+| 模型 | 源文件 | 模型包 | 加载（源 → 包） | 峰值内存（源 → 包） |
 |---|---|---|---|---|
 | Qwen3-ASR-0.6B | 1.88 GB | 1.05 GB | 6.4 s → 2.5 s | 2.10 GB → 1.62 GB（识别 8.8 s 录音） |
 | Qwen3-TTS-12Hz-0.6B-CustomVoice | 2.50 GB | 1.79 GB | 6.0 s → 2.7 s | 1.56 GB → 1.53 GB（合成 60 帧） |
+| Qwen4-35B-A3B-Q4_K_S（MoE，256 专家） | 32.31 GiB（GGUF） | 31.86 GiB（`.nncoss`） | 1.96 s → 1.52 s（热缓存） | 5.71–5.74 GiB（GGUF 4G）→ 3.76 GiB（默认 2G 包） |
 
-在以下几项上，用模型包得到的输出与用目录逐字节相同：
+在以下几项上，用模型包得到的输出与用源目录／源 GGUF 逐字节相同：
 
 - ASR：梅尔特征、编码器输出、提示、每步 logits 与生成的 token；
-- TTS：分词结果、声码器波形、INT8 采样生成的码与 WAV。
+- TTS：分词结果、声码器波形、INT8 采样生成的码与 WAV；
+- Qwen4-35B-A3B-Q4_K_S：英／中／Rust 代码 3 组共 248 个贪心生成 token 与源 GGUF 逐 token 完全一致，流式打包 32.31 GiB GGUF 耗时 74.5 s、峰值 RSS 仅 169 MiB。
 
 两个包的 SHA-256 记在 [models.md](models.md)。
 

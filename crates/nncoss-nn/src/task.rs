@@ -91,7 +91,7 @@ impl Options {
         }
     }
 
-    /// 由 JSON 读选项：`{"precision": "int8"|"f32", "device": "cpu"|"gpu", "gpu_precision": "exact"|"approximate",
+    /// 由 JSON 读选项：`{"precision": "int8"|"f32", "device": "cpu"|"gpu"|"hybrid", "gpu_precision": "exact"|"approximate",
     /// "gpu_preference": "discrete"|"integrated", "approximate": true|false}`，字段都可以省略。
     pub fn from_json(value: &Value) -> Result<Self, String> {
         let mut options = Self::default();

@@ -18,7 +18,7 @@ const USAGE: &str = "\
   --model <路径>          nncoss 模型包（.nncoss），或 Hugging Face 目录（要给 --kind）
   --kind <种类>           模型的种类：llm、asr、tts
   --precision <int8|f32>  由 Hugging Face 目录加载时解码器的精度
-  --device <cpu|gpu>      在哪里计算，默认 cpu；--gpu 等同 --device gpu
+  --device <cpu|gpu|hybrid> 在哪里计算，默认 cpu；--gpu / --hybrid 为快捷方式
   --approximate           GPU 允许近似浮点舍入（硬件不支持逐位精确时使用）
   --gpu-preference <d|i>  GPU 偏好：discrete（独立显卡，默认）或 integrated（集成显卡）
   --info                  显示模型的说明（请求的字段、输入与输出）后退出
@@ -72,6 +72,10 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
             "--gpu" => {
                 args.options
                     .insert("device".into(), Value::String("gpu".into()));
+            }
+            "--hybrid" => {
+                args.options
+                    .insert("device".into(), Value::String("hybrid".into()));
             }
             "--approximate" => {
                 args.options.insert("approximate".into(), Value::Bool(true));

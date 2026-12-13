@@ -154,46 +154,63 @@ impl HyperConnection {
         // 1. 分组零中心 RMSNorm
         let normed = self.hc_norm.run(hyper_input.clone())?;
 
-        // 2. 低秩混合权重：sigmoid(up(silu(down(normed) / hc_count)))
-        let down = self.input_mix_weight_down.run(&normed)?;
+        // 2. 低秩混合投影与注回权重共享 normed：融合为一次线程池分发与激活量化
+        let (down, injection) = match &self.block_inject_weight {
+            None => (self.input_mix_weight_down.run(&normed)?, None),
+            Some(proj) => {
+                let (down, inj_arr) = Linear::run_pair(&self.input_mix_weight_down, proj, &normed)?;
+                let mut logits = inj_arr.into_vec()?;
+                for value in &mut logits {
+                    *value = 2.0 * sigmoid(*value * inv_hc);
+                }
+                (down, Some(logits))
+            }
+        };
+
         let mut down_host = down.into_vec()?;
-        parallel_chunks_mut(&mut down_host, 4096, 4096, &|_, chunk| {
-            for v in chunk {
+        if down_host.len() >= 4096 {
+            parallel_chunks_mut(&mut down_host, 4096, 4096, &|_, chunk| {
+                for v in chunk {
+                    *v = silu(*v * inv_hc);
+                }
+            });
+        } else {
+            for v in &mut down_host {
                 *v = silu(*v * inv_hc);
             }
-        });
+        }
         let down_act = device.array(down_host)?;
         let up = self.input_mix_weight_up.run(&down_act)?;
 
         let up_host = up.into_vec()?;
-        let normed_host = normed.to_vec()?;
+        let normed_host = normed.into_vec()?;
         let h = self.hidden_size;
         let hc = self.hc_count;
         let mut mixed = vec![0.0f32; seq_len * h];
-        parallel_chunks_mut(&mut mixed, h, hc_hidden, &|t, dst| {
-            let base = t * hc_hidden;
+        if seq_len == 1 {
             for s in 0..hc {
-                let offset = base + s * h;
+                let offset = s * h;
                 for c in 0..h {
-                    dst[c] += sigmoid(up_host[offset + c]) * normed_host[offset + c];
+                    mixed[c] += sigmoid(up_host[offset + c]) * normed_host[offset + c];
                 }
             }
-            for value in dst.iter_mut() {
+            for value in &mut mixed {
                 *value *= inv_hc;
             }
-        });
-
-        // 3. 注回权重：2 * sigmoid(block_inject_weight(normed) / hc_count)
-        let injection = match &self.block_inject_weight {
-            None => None,
-            Some(proj) => {
-                let mut logits = proj.run(&normed)?.into_vec()?;
-                for value in &mut logits {
-                    *value = 2.0 * sigmoid(*value * inv_hc);
+        } else {
+            parallel_chunks_mut(&mut mixed, h, hc_hidden, &|t, dst| {
+                let base = t * hc_hidden;
+                for s in 0..hc {
+                    let offset = base + s * h;
+                    for c in 0..h {
+                        dst[c] += sigmoid(up_host[offset + c]) * normed_host[offset + c];
+                    }
                 }
-                Some(logits)
-            }
-        };
+                for value in dst.iter_mut() {
+                    *value *= inv_hc;
+                }
+            });
+        }
 
         Ok((device.array(mixed)?, injection))
     }
@@ -216,17 +233,27 @@ impl HyperConnection {
         let device = hyper_input.device();
         let mut out = hyper_input.to_vec()?;
         let sub = sublayer_out.to_vec()?;
-        parallel_chunks_mut(&mut out, hc_hidden, hc_hidden, &|t, streams| {
-            let sub_row = &sub[t * h..(t + 1) * h];
-            let inj_row = &injection_weights[t * hc..(t + 1) * hc];
+        if seq_len == 1 {
             for s in 0..hc {
-                let scale = inj_row[s];
-                let dst = &mut streams[s * h..(s + 1) * h];
+                let scale = injection_weights[s];
+                let dst = &mut out[s * h..(s + 1) * h];
                 for c in 0..h {
-                    dst[c] += sub_row[c] * scale;
+                    dst[c] += sub[c] * scale;
                 }
             }
-        });
+        } else {
+            parallel_chunks_mut(&mut out, hc_hidden, hc_hidden, &|t, streams| {
+                let sub_row = &sub[t * h..(t + 1) * h];
+                let inj_row = &injection_weights[t * hc..(t + 1) * hc];
+                for s in 0..hc {
+                    let scale = inj_row[s];
+                    let dst = &mut streams[s * h..(s + 1) * h];
+                    for c in 0..h {
+                        dst[c] += sub_row[c] * scale;
+                    }
+                }
+            });
+        }
         device.array(out)
     }
 }

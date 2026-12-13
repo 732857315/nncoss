@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::gguf::GgufMatrix;
+use crate::gguf::{GgufMatrix, Q8KActivation, Q8KBlock};
 use crate::math::Bf16;
 use crate::pool::{SharedPtr, parallel_for};
 use crate::q8::{Activation8, Q8Matrix};
@@ -15,7 +15,7 @@ const CHUNKS_PER_THREAD: usize = 4;
 #[cfg(target_arch = "x86_64")]
 const PREFETCH_BYTES: usize = 4096;
 const PARALLEL_WEIGHTS: usize = 65_536;
-const MAX_JOBS: usize = 3;
+const MAX_JOBS: usize = 6;
 
 #[derive(Debug, Clone)]
 pub enum Weight {
@@ -114,6 +114,76 @@ impl Weight {
     /// 便捷转换：把行主序 f32 矩阵无损缩减为 BF16（带宽减半）。
     pub fn from_f32_as_bf16(values: &[f32]) -> Self {
         Self::BF16(values.iter().copied().map(Bf16::from_f32).collect())
+    }
+
+    /// 用预先量化的单 token 激活计算行区间 `rows` 的点积并写入 `output`（零内部线程池分发与堆分配）。
+    pub fn compute_rows_1tok(
+        &self,
+        input: &[f32],
+        activation: &Activation,
+        rows: Range<usize>,
+        bias: Option<&[f32]>,
+        output: &mut [f32],
+    ) {
+        let len = rows.len();
+        assert_eq!(output.len(), len);
+        if len == 0 {
+            return;
+        }
+        let columns = input.len();
+        match self {
+            Self::F32(values) => unsafe {
+                crate::linear::linear_rows(
+                    values,
+                    columns,
+                    input,
+                    rows,
+                    bias,
+                    output.as_mut_ptr(),
+                    len,
+                );
+            },
+            Self::BF16(values) => unsafe {
+                crate::linear::linear_rows_bf16(
+                    values,
+                    columns,
+                    input,
+                    rows,
+                    bias,
+                    output.as_mut_ptr(),
+                    len,
+                );
+            },
+            Self::Q4(matrix) => unsafe {
+                matrix.compute_rows(
+                    std::slice::from_ref(activation),
+                    rows,
+                    bias,
+                    output.as_mut_ptr(),
+                    len,
+                );
+            },
+            Self::Q8(matrix) => unsafe {
+                matrix.compute_rows(
+                    std::slice::from_ref(activation),
+                    rows,
+                    bias,
+                    output.as_mut_ptr(),
+                    len,
+                );
+            },
+            Self::Gguf(matrix) if matrix.uses_q8k() => unsafe {
+                matrix.compute_rows_q8k_single(
+                    &activation.gguf.blocks[..columns / 256],
+                    rows,
+                    bias,
+                    output.as_mut_ptr(),
+                );
+            },
+            Self::Gguf(matrix) => unsafe {
+                matrix.compute_rows(input, rows, bias, output.as_mut_ptr(), len);
+            },
+        }
     }
 }
 
@@ -623,6 +693,14 @@ pub struct Activation {
     scales: Vec<f32>,
     /// INT8 权重使用的 64 元素分块激活，只在有 INT8 矩阵时量化。
     pub int8: Activation8,
+    /// GGUF `Q4_K` / `Q5_K` / `Q6_K` 权重使用的 256 元素 `Q8_K` 整型激活，仅在需要时量化。
+    pub gguf: Q8KActivation,
+}
+
+impl AsRef<[Q8KBlock]> for Activation {
+    fn as_ref(&self) -> &[Q8KBlock] {
+        &self.gguf.blocks
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -855,6 +933,9 @@ pub fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [L
     let quantize_q4 = jobs
         .iter()
         .any(|job| matches!(job.weight, Weight::Q4(_)) && !job.output.is_empty());
+    let quantize_q8k = jobs.iter().any(|job| {
+        matches!(job.weight, Weight::Gguf(matrix) if matrix.uses_q8k()) && !job.output.is_empty()
+    });
     let int8_block = jobs.iter().find_map(|job| match job.weight {
         Weight::Q8(matrix) if !job.output.is_empty() => Some(matrix.block()),
         _ => None,
@@ -866,7 +947,7 @@ pub fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [L
             _ => true,
         }));
     }
-    if quantize_q4 || int8_block.is_some() {
+    if quantize_q4 || int8_block.is_some() || quantize_q8k {
         // 各 token 的激活量化互不相干；prefill 时分给线程池，避免其他线程空等这一段。
         let shared = SharedPtr(activations.as_mut_ptr());
         crate::pool::parallel_units(tokens, columns, &|range| {
@@ -879,6 +960,9 @@ pub fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [L
                 if let Some(block) = int8_block {
                     activation.int8.quantize(input, block);
                 }
+                if quantize_q8k {
+                    activation.gguf.quantize(input);
+                }
             }
         });
     }
@@ -888,7 +972,7 @@ pub fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [L
         .div_ceil(crate::pool::threads() * CHUNKS_PER_THREAD)
         .max(1)
         .next_multiple_of(8);
-    let mut plans: [Option<Plan<'_>>; MAX_JOBS] = [None, None, None];
+    let mut plans: [Option<Plan<'_>>; MAX_JOBS] = [const { None }; MAX_JOBS];
     let mut tasks = 0;
     let mut weights = 0_usize;
     for (plan, job) in plans.iter_mut().zip(jobs.iter_mut()) {
@@ -955,6 +1039,9 @@ pub fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [L
                     plan.rows,
                 )
             },
+            Weight::Gguf(matrix) if matrix.uses_q8k() => unsafe {
+                matrix.compute_rows_q8k(activations, start..end, plan.bias, output, plan.rows)
+            },
             Weight::Gguf(matrix) => unsafe {
                 matrix.compute_rows(inputs, start..end, plan.bias, output, plan.rows)
             },
@@ -979,6 +1066,53 @@ pub fn linear_into(weight: &Weight, input: &[f32], output: &mut [f32]) {
             output,
         }],
     );
+}
+
+/// 单 token 行区间并行量化矩阵乘向量：计算 `rows` 对应输出写入 `output[..rows.len()]`，
+/// 供 CPU + GPU 协同按行切分复用，结果与整矩阵 [`linear_into`] 逐位一致。
+pub fn linear_rows_1tok(
+    weight: &Weight,
+    input: &[f32],
+    rows: Range<usize>,
+    bias: Option<&[f32]>,
+    output: &mut [f32],
+) {
+    let count = rows.len();
+    assert_eq!(output.len(), count);
+    if count == 0 {
+        return;
+    }
+    let columns = input.len();
+    let mut activation = Activation::default();
+    match weight {
+        Weight::Q4(_) => activation.quantize(input),
+        Weight::Q8(matrix) => activation.int8.quantize(input, matrix.block()),
+        Weight::Gguf(matrix) if matrix.uses_q8k() => activation.gguf.quantize(input),
+        _ => {}
+    }
+    let total_weights = count.saturating_mul(columns);
+    if total_weights < PARALLEL_WEIGHTS {
+        weight.compute_rows_1tok(input, &activation, rows, bias, output);
+        return;
+    }
+    let chunk = count
+        .div_ceil(crate::pool::threads() * CHUNKS_PER_THREAD)
+        .max(1)
+        .next_multiple_of(8);
+    let tasks = count.div_ceil(chunk);
+    let out_ptr = SharedPtr(output.as_mut_ptr());
+    let base = rows.start;
+    let end_limit = rows.end;
+    let activation = &activation;
+    parallel_for(tasks, &|task| {
+        let local_start = task * chunk;
+        let row_start = base + local_start;
+        let row_end = (row_start + chunk).min(end_limit);
+        let len = row_end - row_start;
+        // SAFETY: 各 task 写入互不重叠的 `output[local_start..local_start + len]`。
+        let slice = unsafe { std::slice::from_raw_parts_mut(out_ptr.get().add(local_start), len) };
+        weight.compute_rows_1tok(input, activation, row_start..row_end, bias, slice);
+    });
 }
 
 /// 通用多 token / 单 token 量化线性变换：`input` 为 `[tokens][columns]`，返回 `[tokens][rows]`。
@@ -1304,5 +1438,39 @@ mod tests {
         assert!(Q4Matrix::new(1, 32, bytes).is_err());
         assert_eq!(matrix_bytes(2, 33), Some(2 * (4 + 2 * 17)));
         assert_eq!(matrix_bytes(usize::MAX, 64), None);
+    }
+
+    #[test]
+    fn linear_rows_1tok_matches_full_linear_bit_for_bit() {
+        let (rows, columns) = (195, 128);
+        let (raw, q4) = matrix(rows, columns, 77);
+        let input: Vec<f32> = (0..columns)
+            .map(|i| ((i * 19) % 41) as f32 * 0.05 - 1.0)
+            .collect();
+        let bias: Vec<f32> = (0..rows).map(|i| (i % 13) as f32 * 0.03 - 0.2).collect();
+        let weights = [
+            ("f32", Weight::F32(raw.clone())),
+            ("bf16", Weight::from_f32_as_bf16(&raw)),
+            ("q4", Weight::Q4(q4)),
+            (
+                "q8_32",
+                Weight::quantize_q8(&raw, rows, columns, 32).unwrap(),
+            ),
+            (
+                "q8_64",
+                Weight::quantize_q8(&raw, rows, columns, 64).unwrap(),
+            ),
+        ];
+        for (name, weight) in weights {
+            let full = linear(&weight, rows, columns, &input, Some(&bias));
+            let mut split = vec![0.0_f32; rows];
+            linear_rows_1tok(&weight, &input, 0..64, Some(&bias), &mut split[..64]);
+            linear_rows_1tok(&weight, &input, 64..rows, Some(&bias), &mut split[64..]);
+            assert_eq!(
+                full.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                split.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{name} 分段与整矩阵应逐位一致"
+            );
+        }
     }
 }

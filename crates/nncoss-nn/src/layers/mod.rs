@@ -34,8 +34,8 @@ pub use moe::{
 };
 pub use norm::{GroupedRmsNorm, LayerNorm, Norm, NormKind, RmsNorm, RmsNormGated};
 pub use ple::{
-    GgufNgramTable, InMemoryNgramTable, NgramPle, NgramTable, PleConfig, PleState,
-    WeightsNgramTable, build_layer_multipliers, find_nth_prime_after, splitmix64,
+    GgufNgramTable, InMemoryNgramTable, NgramPle, NgramTable, PackageNgramTable, PleConfig,
+    PleState, WeightsNgramTable, build_layer_multipliers, find_nth_prime_after, splitmix64,
 };
 pub use position::sinusoids;
 pub use qsa::{PartialRope, QsaAttention, QsaCache, QsaConfig, QsaIndexer};

@@ -5,12 +5,21 @@
 //! - `BF16`／`Q8`／`Q4` 在 CPU／WASM 上走 `nncoss-core` 的 AVX2／WASM-SIMD128 量化核，
 //!   在 GPU 上复用预编译 `BF16_MATVEC`／`GEMM64`/`GEMM32`／`GEMM_Q4`（与 CPU 逐位一致）。
 
-use nncoss_core::q4::{Activation as QuantActivation, Linear as QuantJob, linear_many};
+use std::ops::Range;
+#[cfg(nncoss_gpu)]
+use std::sync::{Arc, OnceLock};
+
+use nncoss_core::q4::{
+    Activation as QuantActivation, Linear as QuantJob, linear_many, linear_rows_1tok,
+};
 use nncoss_core::{Bf16, Weight};
 
 use crate::device::{Array, Param, WeightParam};
 #[cfg(nncoss_gpu)]
-use crate::device::{DeviceArray, GpuWeight, gpu_error, optional_on};
+use crate::device::{
+    Context, DeviceArray, GpuMatvecRunner, GpuWeight, PendingGpu, build_matvec_runner, gpu_error,
+    optional_on,
+};
 use crate::gemm::{Matrix, gemm, gemm_serial};
 use crate::weights::Scope;
 
@@ -24,12 +33,50 @@ pub enum LinearPrecision {
     Q4,
 }
 
+#[cfg(nncoss_gpu)]
+type ChunkedRunners = Vec<(usize, usize, Arc<GpuMatvecRunner>)>;
+
+#[cfg(nncoss_gpu)]
+#[derive(Default)]
+struct HybridLinearState {
+    full: OnceLock<(usize, Option<Arc<GpuMatvecRunner>>)>,
+    full_chunks: OnceLock<(usize, ChunkedRunners)>,
+    split: OnceLock<(usize, usize, Option<Arc<GpuMatvecRunner>>)>,
+}
+
+#[derive(Default)]
+struct HybridLinearCache {
+    #[cfg(nncoss_gpu)]
+    state: OnceLock<Box<HybridLinearState>>,
+}
+
+#[cfg(nncoss_gpu)]
+impl HybridLinearCache {
+    fn state(&self) -> &HybridLinearState {
+        self.state.get_or_init(Box::default)
+    }
+}
+
+impl Clone for HybridLinearCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for HybridLinearCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HybridLinearCache")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Linear {
     weight: WeightParam,
     bias: Option<Param>,
     inputs: usize,
     outputs: usize,
+    #[cfg_attr(not(nncoss_gpu), allow(dead_code))]
+    hybrid: HybridLinearCache,
 }
 
 impl Linear {
@@ -58,6 +105,7 @@ impl Linear {
             bias: bias.map(Param::from),
             inputs,
             outputs,
+            hybrid: HybridLinearCache::default(),
         })
     }
 
@@ -152,6 +200,7 @@ impl Linear {
             bias: self.bias.clone(),
             inputs: self.inputs,
             outputs: self.outputs,
+            hybrid: HybridLinearCache::default(),
         }
     }
 
@@ -237,6 +286,7 @@ impl Linear {
             }
         };
         self.weight = WeightParam::new(weight, self.outputs, self.inputs)?;
+        self.hybrid = HybridLinearCache::default();
         Ok(())
     }
 
@@ -254,6 +304,392 @@ impl Linear {
             Array::Host(x) => Ok(Array::Host(self.forward(x))),
             #[cfg(nncoss_gpu)]
             Array::Gpu(x) => self.gpu(x).map(Array::Gpu),
+        }
+    }
+
+    /// 融合两个共享同一输入 `x` 的线性层：在主机端只做一次激活量化与一次线程池分发。
+    pub fn forward_pair(a: &Self, b: &Self, x: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        debug_assert_eq!(a.inputs, b.inputs);
+        let rows = x.len() / a.inputs;
+        if rows == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        if can_fuse_host(&[a, b], rows) {
+            let mut out_a = vec![0.0_f32; rows * a.outputs];
+            let mut out_b = vec![0.0_f32; rows * b.outputs];
+            let mut activations: Vec<QuantActivation> =
+                (0..rows).map(|_| QuantActivation::default()).collect();
+            linear_many(
+                x,
+                &mut activations,
+                &mut [
+                    QuantJob {
+                        weight: a.weight.weight(),
+                        bias: a.bias.as_deref(),
+                        output: &mut out_a,
+                    },
+                    QuantJob {
+                        weight: b.weight.weight(),
+                        bias: b.bias.as_deref(),
+                        output: &mut out_b,
+                    },
+                ],
+            );
+            (out_a, out_b)
+        } else {
+            (a.forward(x), b.forward(x))
+        }
+    }
+
+    /// 融合三个共享同一输入 `x` 的线性层：在主机端只做一次激活量化与一次线程池分发。
+    pub fn forward_triple(
+        a: &Self,
+        b: &Self,
+        c: &Self,
+        x: &[f32],
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        debug_assert_eq!(a.inputs, b.inputs);
+        debug_assert_eq!(a.inputs, c.inputs);
+        let rows = x.len() / a.inputs;
+        if rows == 0 {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        if can_fuse_host(&[a, b, c], rows) {
+            let mut out_a = vec![0.0_f32; rows * a.outputs];
+            let mut out_b = vec![0.0_f32; rows * b.outputs];
+            let mut out_c = vec![0.0_f32; rows * c.outputs];
+            let mut activations: Vec<QuantActivation> =
+                (0..rows).map(|_| QuantActivation::default()).collect();
+            linear_many(
+                x,
+                &mut activations,
+                &mut [
+                    QuantJob {
+                        weight: a.weight.weight(),
+                        bias: a.bias.as_deref(),
+                        output: &mut out_a,
+                    },
+                    QuantJob {
+                        weight: b.weight.weight(),
+                        bias: b.bias.as_deref(),
+                        output: &mut out_b,
+                    },
+                    QuantJob {
+                        weight: c.weight.weight(),
+                        bias: c.bias.as_deref(),
+                        output: &mut out_c,
+                    },
+                ],
+            );
+            (out_a, out_b, out_c)
+        } else {
+            (a.forward(x), b.forward(x), c.forward(x))
+        }
+    }
+
+    /// 融合四个共享同一输入 `x` 的线性层：在主机端只做一次激活量化与一次线程池分发。
+    pub fn forward_quad(
+        a: &Self,
+        b: &Self,
+        c: &Self,
+        d: &Self,
+        x: &[f32],
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        debug_assert_eq!(a.inputs, b.inputs);
+        debug_assert_eq!(a.inputs, c.inputs);
+        debug_assert_eq!(a.inputs, d.inputs);
+        let rows = x.len() / a.inputs;
+        if rows == 0 {
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        }
+        if can_fuse_host(&[a, b, c, d], rows) {
+            let mut out_a = vec![0.0_f32; rows * a.outputs];
+            let mut out_b = vec![0.0_f32; rows * b.outputs];
+            let mut out_c = vec![0.0_f32; rows * c.outputs];
+            let mut out_d = vec![0.0_f32; rows * d.outputs];
+            let mut activations: Vec<QuantActivation> =
+                (0..rows).map(|_| QuantActivation::default()).collect();
+            linear_many(
+                x,
+                &mut activations,
+                &mut [
+                    QuantJob {
+                        weight: a.weight.weight(),
+                        bias: a.bias.as_deref(),
+                        output: &mut out_a,
+                    },
+                    QuantJob {
+                        weight: b.weight.weight(),
+                        bias: b.bias.as_deref(),
+                        output: &mut out_b,
+                    },
+                    QuantJob {
+                        weight: c.weight.weight(),
+                        bias: c.bias.as_deref(),
+                        output: &mut out_c,
+                    },
+                    QuantJob {
+                        weight: d.weight.weight(),
+                        bias: d.bias.as_deref(),
+                        output: &mut out_d,
+                    },
+                ],
+            );
+            (out_a, out_b, out_c, out_d)
+        } else {
+            (a.forward(x), b.forward(x), c.forward(x), d.forward(x))
+        }
+    }
+
+    /// 设备无关的两路融合投影（主机端走 [`forward_pair`](Self::forward_pair)，GPU 端按设备执行）。
+    pub fn run_pair(a: &Self, b: &Self, x: &Array) -> Result<(Array, Array), String> {
+        match x {
+            Array::Host(x) => {
+                let (ya, yb) = Self::forward_pair(a, b, x);
+                Ok((Array::Host(ya), Array::Host(yb)))
+            }
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => Ok((Array::Gpu(a.gpu(x)?), Array::Gpu(b.gpu(x)?))),
+        }
+    }
+
+    /// 设备无关的三路融合投影（主机端走 [`forward_triple`](Self::forward_triple)，GPU 端按设备执行）。
+    pub fn run_triple(
+        a: &Self,
+        b: &Self,
+        c: &Self,
+        x: &Array,
+    ) -> Result<(Array, Array, Array), String> {
+        match x {
+            Array::Host(x) => {
+                let (ya, yb, yc) = Self::forward_triple(a, b, c, x);
+                Ok((Array::Host(ya), Array::Host(yb), Array::Host(yc)))
+            }
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => Ok((
+                Array::Gpu(a.gpu(x)?),
+                Array::Gpu(b.gpu(x)?),
+                Array::Gpu(c.gpu(x)?),
+            )),
+        }
+    }
+
+    /// 设备无关的四路融合投影（主机端走 [`forward_quad`](Self::forward_quad)，GPU 端按设备执行）。
+    pub fn run_quad(
+        a: &Self,
+        b: &Self,
+        c: &Self,
+        d: &Self,
+        x: &Array,
+    ) -> Result<(Array, Array, Array, Array), String> {
+        match x {
+            Array::Host(x) => {
+                let (ya, yb, yc, yd) = Self::forward_quad(a, b, c, d, x);
+                Ok((
+                    Array::Host(ya),
+                    Array::Host(yb),
+                    Array::Host(yc),
+                    Array::Host(yd),
+                ))
+            }
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(x) => Ok((
+                Array::Gpu(a.gpu(x)?),
+                Array::Gpu(b.gpu(x)?),
+                Array::Gpu(c.gpu(x)?),
+                Array::Gpu(d.gpu(x)?),
+            )),
+        }
+    }
+
+    /// 单 token CPU 行区间并行投影：计算 `rows` 对应输出写入 `out[..rows.len()]`，与 [`forward`](Self::forward) 逐位一致。
+    pub fn forward_rows_cpu(&self, x: &[f32], rows: Range<usize>, out: &mut [f32]) {
+        debug_assert_eq!(x.len(), self.inputs);
+        linear_rows_1tok(self.weight.weight(), x, rows, self.bias.as_deref(), out);
+    }
+
+    /// 懒构造并缓存整矩阵预录制异步 GPU 运行器（零逐 token 分配），用于 CPU+GPU 协同异步重叠。
+    #[cfg(nncoss_gpu)]
+    pub fn full_gpu_runner(
+        &self,
+        gpu: &Arc<Context>,
+    ) -> Result<Option<&Arc<GpuMatvecRunner>>, String> {
+        let state = self.hybrid.state();
+        let key = Arc::as_ptr(gpu) as usize;
+        if let Some((cached, runner)) = state.full.get() {
+            if *cached == key {
+                return Ok(runner.as_ref());
+            }
+            return Ok(None);
+        }
+        let runner = build_matvec_runner(
+            self.weight.weight(),
+            0..self.outputs,
+            self.inputs,
+            self.bias.as_deref(),
+            gpu,
+        )?;
+        let _ = state.full.set((key, runner));
+        Ok(state
+            .full
+            .get()
+            .and_then(|(k, r)| (*k == key).then_some(r.as_ref()))
+            .flatten())
+    }
+
+    /// 非阻塞提交单 token 整矩阵 GPU 投影，返回 RAII [`PendingGpu`] 句柄（维度不支持时返回 `Ok(None)`）。
+    #[cfg(nncoss_gpu)]
+    pub fn launch_gpu_async(
+        &self,
+        x: &[f32],
+        gpu: &Arc<Context>,
+    ) -> Result<Option<PendingGpu<'_>>, String> {
+        let Some(runner) = self.full_gpu_runner(gpu)? else {
+            return Ok(None);
+        };
+        runner.launch_async(x).map(Some).map_err(gpu_error)
+    }
+
+    /// 懒构造并缓存按行切分的 GPU 运行器，返回 `(gpu_rows, runner)`（`gpu_rows` 对齐 64 行）。
+    #[cfg(nncoss_gpu)]
+    pub fn split_gpu_runner(
+        &self,
+        gpu: &Arc<Context>,
+        default_gpu_fraction: f32,
+    ) -> Result<Option<(usize, &Arc<GpuMatvecRunner>)>, String> {
+        let state = self.hybrid.state();
+        let key = Arc::as_ptr(gpu) as usize;
+        if let Some((cached, split, runner)) = state.split.get() {
+            if *cached == key {
+                return Ok(runner.as_ref().map(|r| (*split, r)));
+            }
+            return Ok(None);
+        }
+        let frac = hybrid_split_fraction(default_gpu_fraction);
+        let split = if frac <= 0.0 || self.outputs < 128 {
+            0
+        } else {
+            let raw = ((self.outputs as f32 * frac).round() as usize) & !63usize;
+            raw.clamp(64, self.outputs.saturating_sub(64) & !63usize)
+        };
+        let runner = if split >= 64 && split < self.outputs {
+            build_matvec_runner(
+                self.weight.weight(),
+                0..split,
+                self.inputs,
+                self.bias.as_deref(),
+                gpu,
+            )?
+        } else {
+            None
+        };
+        let _ = state.split.set((key, split, runner));
+        Ok(state
+            .split
+            .get()
+            .and_then(|(k, s, r)| (*k == key).then_some(r.as_ref().map(|r| (*s, r))))
+            .flatten())
+    }
+
+    /// 单 token CPU + GPU 按行切分并行投影：`[0..split]` 在 GPU 异步计算的同时，`[split..outputs]` 在多核 CPU 并行计算。
+    #[cfg(nncoss_gpu)]
+    pub fn forward_hybrid_split(
+        &self,
+        x: &[f32],
+        gpu: &Arc<Context>,
+        default_gpu_fraction: f32,
+    ) -> Result<Vec<f32>, String> {
+        if x.len() != self.inputs {
+            return Ok(self.forward(x));
+        }
+        let Some((split, runner)) = self.split_gpu_runner(gpu, default_gpu_fraction)? else {
+            return Ok(self.forward(x));
+        };
+        let pending = runner.launch_async(x).map_err(gpu_error)?;
+        let mut out = vec![0.0_f32; self.outputs];
+        self.forward_rows_cpu(x, split..self.outputs, &mut out[split..]);
+        pending.collect(&mut out[..split]).map_err(gpu_error)?;
+        Ok(out)
+    }
+
+    /// 供 `--gpu` 模式单 token 主机向量直接执行：若权重可放入预录制 GPU 运行器（超大词表自动两段切分
+    /// 以避开 Metal 单缓冲上限），则 100% 在 GPU 执行并返回主机结果，免去中间 GPU 往返。
+    #[cfg(nncoss_gpu)]
+    pub fn forward_on_gpu_from_host(
+        &self,
+        x_host: &[f32],
+        context: &Arc<Context>,
+    ) -> Result<Vec<f32>, String> {
+        debug_assert_eq!(x_host.len(), self.inputs);
+        if let Some(runner) = self.full_gpu_runner(context)? {
+            let mut out = vec![0.0_f32; self.outputs];
+            runner
+                .launch_async(x_host)
+                .map_err(gpu_error)?
+                .collect(&mut out)
+                .map_err(gpu_error)?;
+            return Ok(out);
+        }
+        // 超大词表（如 248,320×2048，单块 > 512 MiB 超过部分驱动单缓冲上限）：按行切成两段全部在 GPU 执行。
+        let key = Arc::as_ptr(context) as usize;
+        let chunks = self.hybrid.state().full_chunks.get_or_init(|| {
+            if self.outputs >= 131_072 && self.inputs <= 6144 {
+                let mid = (self.outputs / 2) & !63usize;
+                let first = build_matvec_runner(
+                    self.weight.weight(),
+                    0..mid,
+                    self.inputs,
+                    self.bias.as_deref(),
+                    context,
+                )
+                .ok()
+                .flatten();
+                let second = build_matvec_runner(
+                    self.weight.weight(),
+                    mid..self.outputs,
+                    self.inputs,
+                    self.bias.as_deref(),
+                    context,
+                )
+                .ok()
+                .flatten();
+                if let (Some(a), Some(b)) = (first, second) {
+                    return (key, vec![(0, mid, a), (mid, self.outputs, b)]);
+                }
+            }
+            (key, Vec::new())
+        });
+        if chunks.0 == key && !chunks.1.is_empty() {
+            let mut out = vec![0.0_f32; self.outputs];
+            for (start, end, runner) in &chunks.1 {
+                runner
+                    .launch_async(x_host)
+                    .map_err(gpu_error)?
+                    .collect(&mut out[*start..*end])
+                    .map_err(gpu_error)?;
+            }
+            return Ok(out);
+        }
+        match self.weight.on(context)? {
+            GpuWeight::Q8Matvec(runner) => {
+                let mut out = vec![0.0_f32; self.outputs];
+                runner
+                    .launch_async(x_host)
+                    .map_err(gpu_error)?
+                    .collect(&mut out)
+                    .map_err(gpu_error)?;
+                if let Some(bias) = self.bias.as_deref() {
+                    for (v, &b) in out.iter_mut().zip(bias) {
+                        *v += b;
+                    }
+                }
+                Ok(out)
+            }
+            GpuWeight::HostFallback => Ok(self.forward(x_host)),
+            _ => {
+                let x_gpu = context.upload(x_host).map_err(gpu_error)?;
+                self.gpu(&x_gpu)?.download().map_err(gpu_error)
+            }
         }
     }
 
@@ -284,8 +720,28 @@ impl Linear {
                 let output = self.forward(&host);
                 context.upload(&output).map_err(gpu_error)
             }
+            GpuWeight::Q8Matvec(runner) => {
+                let host = x.download().map_err(gpu_error)?;
+                let output = if rows == 1 {
+                    let mut out = vec![0.0_f32; self.outputs];
+                    runner
+                        .launch_async(&host)
+                        .map_err(gpu_error)?
+                        .collect(&mut out)
+                        .map_err(gpu_error)?;
+                    if let Some(b) = self.bias.as_deref() {
+                        for (v, &bv) in out.iter_mut().zip(b) {
+                            *v += bv;
+                        }
+                    }
+                    out
+                } else {
+                    self.forward(&host)
+                };
+                context.upload(&output).map_err(gpu_error)
+            }
             GpuWeight::HostFallback => {
-                // 原生 GGUF K-Quant/IQ4 尚无预编译 GPU 内核：在 CPU 直接按块计算并放回显存上下文。
+                // 小权重或超宽原生 GGUF 投影直接走 CPU 块量化核并放回显存上下文。
                 let host = x.download().map_err(gpu_error)?;
                 let output = self.forward(&host);
                 context.upload(&output).map_err(gpu_error)
@@ -334,6 +790,45 @@ impl Linear {
             }
         }
     }
+}
+
+#[cfg(nncoss_gpu)]
+fn hybrid_split_fraction(default_fraction: f32) -> f32 {
+    static OVERRIDE: OnceLock<Option<f32>> = OnceLock::new();
+    let parsed = *OVERRIDE.get_or_init(|| {
+        std::env::var("NNCOSS_HYBRID_SPLIT")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .map(|v| v.clamp(0.0, 0.95))
+    });
+    parsed.unwrap_or(default_fraction)
+}
+
+fn can_fuse_host(layers: &[&Linear], rows: usize) -> bool {
+    let Some(first) = layers.first() else {
+        return false;
+    };
+    let inputs = first.inputs;
+    let mut q8_block: Option<usize> = None;
+    for layer in layers {
+        if layer.inputs != inputs {
+            return false;
+        }
+        match layer.weight.weight() {
+            // 多 token prefill 时 F32 仍走 BLIS GEMM 更快；单 token decode 可直接融合。
+            Weight::F32(_) if rows > 1 => return false,
+            Weight::Q8(m) => {
+                if let Some(prev) = q8_block
+                    && prev != m.block()
+                {
+                    return false;
+                }
+                q8_block = Some(m.block());
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn parse_linear_shape(
@@ -422,6 +917,15 @@ mod tests {
 
         let q4 = f32_layer.quantize_q4().unwrap();
         assert_close(&q4.forward(&x), &reference, 0.45);
+
+        // 融合两路 / 三路投影应与独立调用逐位一致
+        let (pa, pb) = Linear::forward_pair(&q4, &bf16, &x);
+        assert_eq!(pa, q4.forward(&x));
+        assert_eq!(pb, bf16.forward(&x));
+        let (ta, tb, tc) = Linear::forward_triple(&q4, &q8_32, &bf16, &x);
+        assert_eq!(ta, q4.forward(&x));
+        assert_eq!(tb, q8_32.forward(&x));
+        assert_eq!(tc, bf16.forward(&x));
     }
 
     #[cfg(nncoss_gpu)]
@@ -454,6 +958,33 @@ mod tests {
                     assert_eq!(c.to_bits(), g.to_bits(), "{name}[{i}]: cpu={c} gpu={g}");
                 } else {
                     assert!((c - g).abs() <= tolerance, "{name}[{i}]: cpu={c} gpu={g}");
+                }
+            }
+        }
+
+        // CPU + GPU 协同按行切分（Q4 / Q8(32) / Q8(64)）应与 CPU 逐位一致。
+        let Ok(hybrid) = crate::device::Device::hybrid() else {
+            return;
+        };
+        let gpu_ctx = hybrid.hybrid_gpu().unwrap();
+        let (h_out, h_in) = (195, 128);
+        let hw = test_values(h_out * h_in, 41);
+        let hb = test_values(h_out, 42);
+        let hx = test_values(h_in, 43);
+        let h_base = Linear::new(hw, Some(hb), h_out, h_in).unwrap();
+        for (name, layer) in [
+            ("hybrid_q4", h_base.quantize_q4().unwrap()),
+            ("hybrid_q8_32", h_base.quantize_q8(32).unwrap()),
+            ("hybrid_q8_64", h_base.quantize_q8(64).unwrap()),
+        ] {
+            let cpu = layer.forward(&hx);
+            let hyb = layer.forward_hybrid_split(&hx, gpu_ctx, 0.50).unwrap();
+            assert_eq!(cpu.len(), hyb.len(), "{name}");
+            for (i, (&c, &g)) in cpu.iter().zip(&hyb).enumerate() {
+                if tolerance == 0.0 {
+                    assert_eq!(c.to_bits(), g.to_bits(), "{name}[{i}]: cpu={c} hyb={g}");
+                } else {
+                    assert!((c - g).abs() <= tolerance, "{name}[{i}]: cpu={c} hyb={g}");
                 }
             }
         }

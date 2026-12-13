@@ -8,19 +8,25 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use nncoss_llm as llm;
-use nncoss_nn::package::{EXTENSION, find_all, parse_precision, precision_name};
+use nncoss_llm::{self as llm, PackPrecision};
+use nncoss_nn::package::{EXTENSION, find_all, precision_name};
 use nncoss_nn::{Content, Package, Packed, Source, WritePrecision};
 
 const USAGE: &str = "\
-用法: nncoss pack [选项] <模型目录或解码器文件>
+用法: nncoss pack [选项] <模型目录、GGUF 或解码器文件>
 
 生成 nncoss 模型包（.nncoss）：一个文件装下模型运行所需的全部内容，nncoss 的所有模型都用它。
+
+由 GGUF（单文件、多分片 *-00001-of-0000N.gguf 或仅含 GGUF 的目录）生成：
+  低内存流式打包为原生 .nncoss，预构建 tokenizer.json，将 MoE 专家重排为 4 KiB 对齐连续整页
+  （单次 pread 读取冷专家）并跳过末尾草稿层；默认 --precision native 无损保留压缩块，也支持
+  --precision q4 / int8 / f32。
 
 由 Hugging Face 模型目录生成：装进模型加载时实际读过的配置、分词器与张量，解码器预先转换好
 （INT8 或 f32），加载时直接读入，不再转换与量化。按 config.json 的 model_type 支持：
   qwen3       Qwen3 对话模型（nncoss chat、tui、web、train）
   qwen2       Qwen2 对话模型
+  qwen4_moe   Qwen4-MoE 混合架构对话模型
   llama       Llama 对话模型
   mistral     Mistral 对话模型
   qwen3_asr   Qwen3-ASR（nncoss asr、对话与网页的语音输入）
@@ -30,12 +36,11 @@ const USAGE: &str = "\
 装成对话模型的包。
 
 选项:
-  --out <文件>            输出路径；目录默认与它同级的 <目录名>-<精度>.nncoss，解码器文件默认
-                          同名的 .nncoss
-  --precision <int8|f32>  由目录生成时解码器的存储方式，默认 int8（f32 只用于对拍）
-  --tokenizer <路径>      解码器文件的分词器（tokenizer.json），默认同目录的 tokenizer.json
-  --force                 输出文件已存在时覆盖
-  -h, --help              显示帮助";
+  --out <文件>                        输出路径；GGUF 默认同名 .nncoss，目录默认同级 <目录名>-<精度>.nncoss
+  --precision <native|q4|int8|f32>    存储精度：GGUF 默认 native，目录默认 int8（目录仅支持 int8/f32）
+  --tokenizer <路径>                  旧 .nncossllm 解码器的分词器，默认同目录 tokenizer.json
+  --force                             输出文件已存在时覆盖
+  -h, --help                          显示帮助";
 
 type Packer = fn(&Path, &Path, WritePrecision) -> Result<Packed, String>;
 
@@ -55,7 +60,7 @@ const PACKERS: &[(&str, &str, Packer)] = &[
 struct Args {
     input: PathBuf,
     out: Option<PathBuf>,
-    precision: WritePrecision,
+    precision: Option<PackPrecision>,
     tokenizer: Option<PathBuf>,
     force: bool,
 }
@@ -63,7 +68,7 @@ struct Args {
 fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
     let mut input = None;
     let mut out = None;
-    let mut precision = WritePrecision::Int8;
+    let mut precision = None;
     let mut tokenizer = None;
     let mut force = false;
     let mut arguments = arguments.into_iter();
@@ -76,17 +81,17 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
         match argument.as_str() {
             "-h" | "--help" => return Ok(None),
             "--out" => out = Some(PathBuf::from(value()?)),
-            "--precision" => precision = parse_precision(&value()?)?,
+            "--precision" => precision = Some(PackPrecision::parse(&value()?)?),
             "--tokenizer" => tokenizer = Some(PathBuf::from(value()?)),
             "--force" => force = true,
             other if other.starts_with("--") => {
                 return Err(format!("未知参数：{other}（--help 查看用法）"));
             }
-            _ if input.is_some() => return Err("只能给出一个模型目录或解码器文件".into()),
+            _ if input.is_some() => return Err("只能给出一个模型目录、GGUF 或解码器文件".into()),
             _ => input = Some(PathBuf::from(argument)),
         }
     }
-    let input = input.ok_or("请给出模型目录或解码器文件（--help 查看用法）")?;
+    let input = input.ok_or("请给出模型目录、GGUF 或解码器文件（--help 查看用法）")?;
     Ok(Some(Args {
         input,
         out,
@@ -96,12 +101,56 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
     }))
 }
 
-/// 默认的输出路径：目录为与它同级的 `<目录名>-<精度>.nncoss`，文件为同名的 `.nncoss`。
+fn is_gguf_input(path: &Path) -> bool {
+    if path.is_file() {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        {
+            return true;
+        }
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut head = [0u8; 4];
+        return std::io::Read::read_exact(&mut f, &mut head).is_ok() && &head == b"GGUF";
+    }
+    if path.is_dir() && !path.join("config.json").is_file() {
+        return llm::gguf::discover_gguf_shards(path).is_ok();
+    }
+    false
+}
+
+/// 默认的输出路径：GGUF 为同名 `.nncoss`（非 native 时加 `-<精度>`）；目录为 `<目录名>-<精度>.nncoss`。
 fn default_output(
     input: &Path,
     is_directory: bool,
-    precision: WritePrecision,
+    is_gguf: bool,
+    precision: PackPrecision,
 ) -> Result<PathBuf, String> {
+    if is_gguf {
+        let target =
+            if is_directory {
+                let name = input.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+                    format!("{} 没有目录名，请用 --out 指定输出", input.display())
+                })?;
+                let parent = input.parent().unwrap_or(Path::new("."));
+                if matches!(precision, PackPrecision::Native) {
+                    parent.join(format!("{name}.{EXTENSION}"))
+                } else {
+                    parent.join(format!("{name}-{}.{EXTENSION}", precision.name()))
+                }
+            } else if matches!(precision, PackPrecision::Native) {
+                input.with_extension(EXTENSION)
+            } else {
+                let stem = input.file_stem().and_then(|s| s.to_str()).ok_or_else(|| {
+                    format!("{} 没有文件名，请用 --out 指定输出", input.display())
+                })?;
+                input.with_file_name(format!("{stem}-{}.{EXTENSION}", precision.name()))
+            };
+        return Ok(target);
+    }
     if !is_directory {
         return Ok(input.with_extension(EXTENSION));
     }
@@ -110,11 +159,7 @@ fn default_output(
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("{} 没有目录名，请用 --out 指定输出", input.display()))?;
     let parent = input.parent().unwrap_or(Path::new("."));
-    Ok(parent.join(format!("{name}-{}.{EXTENSION}", precision_name(precision))))
-}
-
-fn megabytes(bytes: u64) -> String {
-    format!("{:.1} MB", bytes as f64 / 1e6)
+    Ok(parent.join(format!("{name}-{}.{EXTENSION}", precision.name())))
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -202,10 +247,19 @@ pub fn table(root: &Path) -> String {
 
 fn run(args: Args) -> Result<(), String> {
     let input = args.input.as_path();
+    if !input.exists() {
+        return Err(format!("找不到 {}", input.display()));
+    }
+    let is_gguf = is_gguf_input(input);
     let is_directory = input.is_dir();
+    let effective_precision = args.precision.unwrap_or(if is_gguf {
+        PackPrecision::Native
+    } else {
+        PackPrecision::Int8
+    });
     let output = match &args.out {
         Some(path) => path.clone(),
-        None => default_output(input, is_directory, args.precision)?,
+        None => default_output(input, is_directory, is_gguf, effective_precision)?,
     };
     if output.exists() && !args.force {
         return Err(format!(
@@ -214,7 +268,25 @@ fn run(args: Args) -> Result<(), String> {
         ));
     }
     let started = Instant::now();
-    let packed = if is_directory {
+    let packed = if is_gguf {
+        eprintln!(
+            "正在流式把 GGUF {} 打包为原生 {}（{}）……",
+            input.display(),
+            output.display(),
+            effective_precision.name()
+        );
+        llm::pack_gguf(input, &output, effective_precision)?
+    } else if is_directory {
+        let write_precision = match effective_precision {
+            PackPrecision::Int8 => WritePrecision::Int8,
+            PackPrecision::F32 => WritePrecision::F32,
+            other => {
+                return Err(format!(
+                    "由 Hugging Face 目录生成时不支持 --precision {}（仅支持 int8 或 f32）",
+                    other.name()
+                ));
+            }
+        };
         let model_type = Source::open(input)?.json("config.json")?["model_type"]
             .as_str()
             .unwrap_or("")
@@ -233,9 +305,9 @@ fn run(args: Args) -> Result<(), String> {
             "正在把 {}（{name}）转换成 {}（{}）……",
             input.display(),
             output.display(),
-            precision_name(args.precision)
+            precision_name(write_precision)
         );
-        pack(input, &output, args.precision)?
+        pack(input, &output, write_precision)?
     } else if input.is_file() {
         let tokenizer = args
             .tokenizer
@@ -265,16 +337,16 @@ fn run(args: Args) -> Result<(), String> {
     println!(
         "已写出 {}：{}，用时 {:.1} s",
         packed.path.display(),
-        megabytes(packed.bytes),
+        format_bytes(packed.bytes),
         started.elapsed().as_secs_f64()
     );
     println!(
-        "  文件 {} 个；张量 {} 个，{}；解码器 {} 个，{}；只在解码器中用到、不另存的张量 {} 个",
+        "  文件 {} 个；张量／专家页 {} 项，{}；解码器 {} 个，{}；只在解码器中用到、不另存的张量 {} 个",
         packed.files,
         packed.tensors,
-        megabytes(packed.tensor_bytes),
+        format_bytes(packed.tensor_bytes),
         packed.decoders,
-        megabytes(packed.decoder_bytes),
+        format_bytes(packed.decoder_bytes),
         packed.absorbed
     );
     Ok(())
@@ -313,14 +385,34 @@ mod tests {
         let args = parse(arguments(&["model/Qwen3-ASR-0.6B"]))
             .unwrap()
             .unwrap();
-        assert_eq!(args.precision, WritePrecision::Int8);
+        assert_eq!(args.precision, None);
         assert_eq!(
-            default_output(&args.input, true, args.precision).unwrap(),
+            default_output(&args.input, true, false, PackPrecision::Int8).unwrap(),
             Path::new("model/Qwen3-ASR-0.6B-int8.nncoss")
         );
         assert_eq!(
-            default_output(Path::new("model/a/b.nncossllm"), false, args.precision).unwrap(),
+            default_output(
+                Path::new("model/a/b.nncossllm"),
+                false,
+                false,
+                PackPrecision::Int8
+            )
+            .unwrap(),
             Path::new("model/a/b.nncoss")
+        );
+        assert_eq!(
+            default_output(
+                Path::new("model/q4.gguf"),
+                false,
+                true,
+                PackPrecision::Native
+            )
+            .unwrap(),
+            Path::new("model/q4.nncoss")
+        );
+        assert_eq!(
+            default_output(Path::new("model/q4.gguf"), false, true, PackPrecision::Q4).unwrap(),
+            Path::new("model/q4-q4.nncoss")
         );
         let args = parse(arguments(&[
             "--precision",
@@ -332,12 +424,15 @@ mod tests {
         ]))
         .unwrap()
         .unwrap();
-        assert_eq!((args.precision, args.force), (WritePrecision::F32, true));
+        assert_eq!(
+            (args.precision, args.force),
+            (Some(PackPrecision::F32), true)
+        );
         assert_eq!(args.out.as_deref(), Some(Path::new("a.nncoss")));
         assert!(parse(arguments(&["--help"])).unwrap().is_none());
         assert!(parse(arguments(&[])).is_err());
         assert!(parse(arguments(&["a", "b"])).is_err());
-        assert!(parse(arguments(&["--precision", "q4", "m"])).is_err());
+        assert!(parse(arguments(&["--precision", "bogus", "m"])).is_err());
     }
 
     #[test]
@@ -356,7 +451,7 @@ mod tests {
         let error = run(Args {
             input: directory,
             out: None,
-            precision: WritePrecision::Int8,
+            precision: Some(PackPrecision::Int8),
             tokenizer: None,
             force: false,
         })

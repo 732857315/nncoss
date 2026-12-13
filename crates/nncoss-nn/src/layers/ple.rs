@@ -5,15 +5,17 @@
 //! 零常驻内存直接经 [`NgramTable`] 从磁盘／分片 safetensors／GGUF 查表），再经流门控与膨胀深度
 //! 因果卷积注回每条 Hyper-Connection 残差流。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nncoss_core::Gguf;
+use nncoss_core::pool::parallel_map;
 
 use super::{
     Activation, CausalConvState, CausalDepthwiseConv1d, GroupedRmsNorm, Linear, LinearPrecision,
 };
 use crate::device::Array;
 use crate::math::sigmoid;
+use crate::package::Package;
 use crate::weights::{Scope, Weights};
 
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -81,6 +83,19 @@ pub fn find_nth_prime_after(start: usize, count: usize) -> usize {
 pub trait NgramTable: Send + Sync {
     fn row_dim(&self) -> usize;
     fn read_row(&self, row: usize) -> Result<Vec<f32>, String>;
+
+    /// 批量读取多行并连续写入 `dst`（长度 `rows.len() * row_dim()`）；磁盘后端可并发与缓存加速。
+    fn read_rows_into(&self, rows: &[usize], dst: &mut [f32]) -> Result<(), String> {
+        let dim = self.row_dim();
+        if dst.len() != rows.len() * dim {
+            return Err("NgramTable::read_rows_into 目标缓冲长度不符".into());
+        }
+        for (idx, &row) in rows.iter().enumerate() {
+            let vals = self.read_row(row)?;
+            dst[idx * dim..(idx + 1) * dim].copy_from_slice(&vals);
+        }
+        Ok(())
+    }
 }
 
 /// 常驻内存 N-gram 表（小模型与单元测试用）。
@@ -251,6 +266,138 @@ impl NgramTable for GgufNgramTable {
             }
         }
         Ok(out)
+    }
+}
+
+/// `PackageNgramTable` 内置的热行缓存槽位数（直接映射，16,384 × 512 B ≈ 8 MiB 上限）。
+const PLE_ROW_CACHE_SLOTS: usize = 16_384;
+
+/// 零大表常驻内存的 `.nncoss` 模型包 N-gram 查表：冷行经并发 `pread` 读取并带轻量 8 MiB 热行缓存。
+pub struct PackageNgramTable {
+    package: Arc<Package>,
+    group: String,
+    tensor_name: String,
+    total_rows: usize,
+    dim: usize,
+    scale: f32,
+    cache: Mutex<Vec<(usize, Vec<f32>)>>,
+}
+
+impl PackageNgramTable {
+    pub fn open(
+        package: Arc<Package>,
+        group: &str,
+        tensor_name: &str,
+        scale: f32,
+    ) -> Result<Self, String> {
+        let (total_rows, dim) = {
+            let entry = package.quant_tensor(group, tensor_name).ok_or_else(|| {
+                format!(
+                    "{} 中缺少量化 PLE 表 {group}:{tensor_name}",
+                    package.path().display()
+                )
+            })?;
+            (entry.rows, entry.cols)
+        };
+        if total_rows == 0 || dim == 0 {
+            return Err(format!("模型包 PLE 表 {tensor_name} 维度不能为 0"));
+        }
+        Ok(Self {
+            package,
+            group: group.to_string(),
+            tensor_name: tensor_name.to_string(),
+            total_rows,
+            dim,
+            scale,
+            cache: Mutex::new(vec![(usize::MAX, Vec::new()); PLE_ROW_CACHE_SLOTS]),
+        })
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    fn read_row_uncached(&self, row: usize) -> Result<Vec<f32>, String> {
+        let mut out = vec![0.0_f32; self.dim];
+        self.package
+            .read_quant_row_f32(&self.group, &self.tensor_name, row, &mut out)?;
+        if self.scale != 1.0 {
+            for v in &mut out {
+                *v *= self.scale;
+            }
+        }
+        Ok(out)
+    }
+
+    fn slot_of(row: usize) -> usize {
+        // 简单混合避免连续偏移映射到同一槽位
+        ((row.wrapping_mul(0x9E37_79B9)) >> 8) & (PLE_ROW_CACHE_SLOTS - 1)
+    }
+}
+
+impl NgramTable for PackageNgramTable {
+    fn row_dim(&self) -> usize {
+        self.dim
+    }
+
+    fn read_row(&self, row: usize) -> Result<Vec<f32>, String> {
+        let slot = Self::slot_of(row);
+        {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard[slot].0 == row {
+                return Ok(guard[slot].1.clone());
+            }
+        }
+        let fetched = self.read_row_uncached(row)?;
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard[slot] = (row, fetched.clone());
+        }
+        Ok(fetched)
+    }
+
+    fn read_rows_into(&self, rows: &[usize], dst: &mut [f32]) -> Result<(), String> {
+        let dim = self.dim;
+        if dst.len() != rows.len() * dim {
+            return Err("PackageNgramTable::read_rows_into 目标缓冲长度不符".into());
+        }
+        let mut misses: Vec<(usize, usize)> = Vec::new();
+        {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, &row) in rows.iter().enumerate() {
+                let slot = Self::slot_of(row);
+                if guard[slot].0 == row {
+                    dst[idx * dim..(idx + 1) * dim].copy_from_slice(&guard[slot].1);
+                } else {
+                    misses.push((idx, row));
+                }
+            }
+        }
+        if misses.is_empty() {
+            return Ok(());
+        }
+        let fetched: Vec<Result<Vec<f32>, String>> = if misses.len() >= 4 {
+            parallel_map(misses.len(), 32_768, &|i| {
+                self.read_row_uncached(misses[i].1)
+            })
+        } else {
+            misses
+                .iter()
+                .map(|&(_, row)| self.read_row_uncached(row))
+                .collect()
+        };
+        let mut fetched_ok = Vec::with_capacity(misses.len());
+        for ((idx, row), item) in misses.into_iter().zip(fetched) {
+            let vals = item?;
+            dst[idx * dim..(idx + 1) * dim].copy_from_slice(&vals);
+            fetched_ok.push((row, vals));
+        }
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        for (row, vals) in fetched_ok {
+            let slot = Self::slot_of(row);
+            guard[slot] = (row, vals);
+        }
+        Ok(())
     }
 }
 
@@ -521,12 +668,10 @@ impl NgramPle {
             .collect();
 
         let ngram_heads = ctx_len * cfg.heads_per_ngram;
-        let head_dim = cfg.ple_embed_dim / ngram_heads;
-        let mut embeddings = vec![0.0f32; seq_len * cfg.ple_embed_dim];
+        let mut row_indices = Vec::with_capacity(seq_len * ngram_heads);
 
         for t in 0..seq_len {
             let h_pos = ctx_len + t;
-            let dst_token = &mut embeddings[t * cfg.ple_embed_dim..(t + 1) * cfg.ple_embed_dim];
             for ngram in 2..=cfg.ngram_size {
                 let start_head = (ngram - 2) * cfg.heads_per_ngram;
                 let mut mixed =
@@ -541,19 +686,19 @@ impl NgramPle {
                     let head = start_head + local_h;
                     let vocab = self.head_vocab_sizes[head] as i64;
                     let row_idx = mixed.rem_euclid(vocab) as usize + self.head_offsets[head];
-                    let row = self.table.read_row(row_idx)?;
-                    dst_token[head * head_dim..(head + 1) * head_dim].copy_from_slice(&row);
+                    row_indices.push(row_idx);
                 }
             }
         }
+        let mut embeddings = vec![0.0f32; seq_len * cfg.ple_embed_dim];
+        self.table.read_rows_into(&row_indices, &mut embeddings)?;
 
-        // 3. 投影、归一化与逐流门控注入
+        // 3. 共享输入融合投影（key_proj + value_proj 一次量化与一次线程池分发）、归一化与逐流门控注入
         let emb_arr = device.array(embeddings)?;
-        let key_normed = self
-            .norm_key
-            .run(self.key_proj.run(&emb_arr)?)?
-            .into_vec()?;
-        let value = self.value_proj.run(&emb_arr)?.into_vec()?;
+        let (key_proj_out, value_arr) =
+            Linear::run_pair(&self.key_proj, &self.value_proj, &emb_arr)?;
+        let key_normed = self.norm_key.run(key_proj_out)?.into_vec()?;
+        let value = value_arr.into_vec()?;
         let query_normed = self.norm_query.run(hidden_states.clone())?.into_vec()?;
 
         let h = cfg.hidden_size;

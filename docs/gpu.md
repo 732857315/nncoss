@@ -13,8 +13,8 @@ nncoss-nn 的各种层（线性、归一化、激活、注意力、一维与二�
 | [`crates/nncoss-gpu-kernels`](../crates/nncoss-gpu-kernels) | 内核源码（`no_std` Rust）：`gpu` 模块（缓冲区、共享内存、线程编号、屏障、数学与子组函数）、`math`（与 CPU 逐位相同的 exp、silu、erf、tanh、sin、f16 转换等）、`llm`（decode）、`prefill`（INT8 模型的多个 token）、`q4`（Q4 模型的矩阵乘向量、矩阵乘、激活量化与嵌入）、`dense`（f32 权重的矩阵乘向量与矩阵乘）、`nn`（nncoss-nn 各种层） |
 | [`crates/nncoss-gpuc`](../crates/nncoss-gpuc) | 把 rustc 生成的 wasm32 LLVM IR 改写成 SPIR-V 后端能接受的形式，并修正后端生成的 SPIR-V |
 | [`tools/build_gpu_kernels.py`](../tools/build_gpu_kernels.py) | 串起整条编译流程，生成 `crates/nncoss-gpu/kernels/*.spv` 与哈希清单 |
-| [`crates/nncoss-gpu`](../crates/nncoss-gpu) | Vulkan 运行时（[ash](https://crates.io/crates/ash) 0.38）：设备、显存、预先录制的命令缓冲、`GpuModel`／`GpuSession`；`nn::Context`（各种层的运算，并直接复用预编译 BF16／INT8／Q4 量化线性核）；单独的 `Q8Matvec` 测速 |
-| `nncoss_nn::{Device, Array, Param, WeightParam}` | 模型代码用的设备抽象：激活在主机或显存中，各层的 `run` 在激活所在的设备上计算，`WeightParam` 统一承载 F32／BF16／Q8／Q4／GGUF 权重并按需懒上传 GPU |
+| [`crates/nncoss-gpu`](../crates/nncoss-gpu) | Vulkan 运行时（[ash](https://crates.io/crates/ash) 0.38）：设备、显存、预先录制的命令缓冲（支持同步与非阻塞 `submit_async`/`wait`）、`GpuModel`／`GpuSession`；`nn::Context`（各种层的运算，并复用预编译 BF16／INT8／Q4 量化线性核与零分配异步 `GpuMatvecRunner`/`GpuSwiGluRunner`）；单独的 `Q8Matvec` 测速 |
+| `nncoss_nn::{Device, Array, Param, WeightParam}` | 模型代码用的设备抽象（`cpu`、`gpu` 与 `hybrid` CPU+GPU 协同）：激活在主机或显存中，各层的 `run` 在激活所在的设备上计算，`WeightParam` 统一承载 F32／BF16／Q8／Q4／GGUF 权重并按需懒上传 GPU |
 | `nncoss_llm::{Decoder, DecoderSession, export}` | 统一因果语言模型解码器会话（稠密快路径走 `GpuSession`，混合／MoE 架构经 `nncoss-nn` 通用层执行）及只读权重导出视图 |
 | `nncoss_llm::synthetic`（feature `synthetic`） | 测试用的合成模型（f32、INT8 与 Q4），nncoss-gpu 的测试用它与 CPU 对拍 |
 

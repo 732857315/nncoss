@@ -901,6 +901,42 @@ impl Gpu {
         Ok(target)
     }
 
+    /// 经单次暂存区与单次队列提交成对上传两块权重缓冲（如 codes+descales 或 nibbles+meta），减半上传往返。
+    pub fn upload_pair(&self, a: &[u8], b: &[u8]) -> Result<(Buffer, Buffer)> {
+        let target_a = self.buffer(a.len())?;
+        let target_b = self.buffer(b.len())?;
+        let off_b = a.len().next_multiple_of(16);
+        let total = off_b + b.len();
+        let staging = self.host_buffer(total)?;
+        if !a.is_empty() {
+            staging.write(0, a);
+        }
+        if !b.is_empty() {
+            staging.write(off_b, b);
+        }
+        self.submit(|command| unsafe {
+            if !a.is_empty() {
+                self.device.device.cmd_copy_buffer(
+                    command,
+                    staging.buffer,
+                    target_a.buffer,
+                    &[vk::BufferCopy::default().size(a.len() as u64)],
+                );
+            }
+            if !b.is_empty() {
+                self.device.device.cmd_copy_buffer(
+                    command,
+                    staging.buffer,
+                    target_b.buffer,
+                    &[vk::BufferCopy::default()
+                        .src_offset(off_b as u64)
+                        .size(b.len() as u64)],
+                );
+            }
+        })?;
+        Ok((target_a, target_b))
+    }
+
     /// 经暂存区把显存中的数据读回主机。
     pub fn download(&self, source: &Buffer) -> Result<Vec<u8>> {
         let staging = self.readback_buffer(source.bytes)?;
@@ -1134,20 +1170,35 @@ impl Gpu {
         }
     }
 
-    /// 提交录制好的命令并等它完成，返回从提交到完成的秒数。
-    pub fn run(&self, recording: &Recording) -> Result<f64> {
+    /// 非阻塞提交录制好的命令缓冲，供调用方在 GPU 执行期间并行推进 CPU 计算，随后调用 [`Gpu::wait`]。
+    pub fn submit_async(&self, recording: &Recording) -> Result<()> {
         unsafe {
             let device = &self.device.device;
             device
                 .reset_fences(&[recording.fence])
                 .map_err(|e| error("重置栅栏", e))?;
-            let started = Instant::now();
             self.device
                 .submit(recording.command, recording.fence)
-                .and_then(|_| device.wait_for_fences(&[recording.fence], true, u64::MAX))
-                .map_err(|e| error("提交并等待", e))?;
-            Ok(started.elapsed().as_secs_f64())
+                .map_err(|e| error("提交命令", e))
         }
+    }
+
+    /// 等待先前经 [`Gpu::submit_async`] 提交的命令缓冲执行完毕。
+    pub fn wait(&self, recording: &Recording) -> Result<()> {
+        unsafe {
+            self.device
+                .device
+                .wait_for_fences(&[recording.fence], true, u64::MAX)
+                .map_err(|e| error("等待栅栏", e))
+        }
+    }
+
+    /// 提交录制好的命令并等它完成，返回从提交到完成的秒数。
+    pub fn run(&self, recording: &Recording) -> Result<f64> {
+        let started = Instant::now();
+        self.submit_async(recording)?;
+        self.wait(recording)?;
+        Ok(started.elapsed().as_secs_f64())
     }
 
     /// 一次性调度：用 `buffers` 作为绑定 0..n 调度 `groups` 个工作组，重复 `repeat` 次，

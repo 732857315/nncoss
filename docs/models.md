@@ -14,6 +14,7 @@
 | [w732857315/nncoss-Qwen3-0.6B-school](https://huggingface.co/w732857315/nncoss-Qwen3-0.6B-school) | school-r1 的 Q4 模型包，以及 f32 safetensors、配置与分词器 |
 | [w732857315/nncoss-Qwen3-ASR-0.6B](https://huggingface.co/w732857315/nncoss-Qwen3-ASR-0.6B) | Qwen3-ASR-0.6B 的模型包，文本解码器为 INT8（见[语音识别模型](#语音识别模型)） |
 | [w732857315/nncoss-Qwen3-TTS-12Hz-0.6B-CustomVoice](https://huggingface.co/w732857315/nncoss-Qwen3-TTS-12Hz-0.6B-CustomVoice) | Qwen3-TTS-12Hz-0.6B-CustomVoice 的模型包，talker 与预测器为 INT8（见[语音合成模型](#语音合成模型)） |
+| [w732857315/nncoss-Qwen4-35B-A3B-Uncen](https://huggingface.co/w732857315/nncoss-Qwen4-35B-A3B-Uncen) | Qwen4-35B-A3B-Uncen 原生 `.nncoss` 模型包（`Q4_K_S`，40 层 4 KiB 页对齐连续专家页，34.21 GB，见[Qwen4-MoE](#qwen4-moe-原生-nncoss-与-gguf本地大参数量实测)） |
 | [w732857315/nncoss-qwen3-0.6b-school-r1-data](https://huggingface.co/datasets/w732857315/nncoss-qwen3-0.6b-school-r1-data) | 891 条实际训练样本、575 条原始保留轨迹，以及 1,161／427 条训练／留出题库 |
 | [w732857315/nncoss](https://huggingface.co/datasets/w732857315/nncoss)（数据集） | [速度对比](benchmarks.md)的 44 次运行结果（`results.csv`）、各框架基准程序的原始输出与所用提示 |
 | [w732857315/nncoss](https://huggingface.co/w732857315/nncoss)（模型仓库） | 不含权重，只汇总以上模型与数据集的链接 |
@@ -370,18 +371,26 @@ target/release/nncoss-edit apply --input model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss \
 |---|---|---|---|
 | `Qwen3-0.6B/qwen3-0.6b-q4-lora.nncoss` | 682,177,920 | `a91abd44ca025b0d3e4bc0df72ef69e4f36a01e2dc6bf84008264d31fb14caa9` | `7c68f52264092214c9895dfc411e6a2be8293cf12166deb0acc99f09a380e0d2` |
 
-## Qwen4-MoE 原生 GGUF（本地大参数量实测）
+## Qwen4-MoE 原生 `.nncoss` 与 GGUF（本地大参数量实测）
 
-`nncoss` 通过纯 Rust 分片 GGUF 读取器直接加载 `qwen4exp`／`qwen4moe` 架构模型，无须额外转换为 `.nncoss` 或外部 `tokenizer.json`；独立 `token_embd.weight` 与 `per_layer_token_embd.weight`（PLE N-gram 表）零常驻内存按行直读，3D 专家经跨层共享有界 LRU 缓存（默认 2 GiB，可通过 `NNCOSS_EXPERT_CACHE_MB` 调整）按需分页，使 35B-A3B（56.8B 总参）可在 16 GiB 内存主机运行。
+`nncoss` 既可通过纯 Rust 分片 GGUF 读取器直接运行 `qwen4exp`／`qwen4moe` 架构模型，也推荐通过 `nncoss pack` 将其低内存流式打包为原生 `.nncoss` 模型包：包内预置序列化 `tokenizer.json` 与归一化 `config.json`、自动跳过末尾 MTP 草稿层，并将 MoE 3D 专家重排为 4 KiB 页对齐的单次 `pread` 连续专家页（`expert_pages`）；运行时配合跨层共享有界 LRU 与预映射页回收池（默认 2 GiB，可通过 `NNCOSS_EXPERT_CACHE_MB` 调整）以及零常驻内存按行直读的 `token_embd`／PLE 表，使 35B-A3B（55.5B 有效总参）在 16 GiB 内存主机以 3.76 GiB 峰值内存稳定运行。
 
-| 本地路径 | 来源 | 字节数 | 说明 |
+| 本地路径 | 来源／生成方式 | 字节数 | 说明 |
 |---|---|---:|---|
-| `model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.gguf` | ModelScope `zonqio/Qwen4-35B-A3B-Uncen-GGUF`（`Qwen4-35B-A3B-Q4_K_S.gguf`，Heretic 去审查全 256 专家版） | 34,694,258,848 | 40 主干层 + 1 MTP（自动跳过）、256 专家（top-8）、1M 上下文、248,320 词表，912 个张量（`Q4_K`/`Q5_K`/`Q6_K`/`Q5_0`/`BF16`/`F16`/`F32`） |
+| `model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.gguf` | ModelScope `zonqio/Qwen4-35B-A3B-Uncen-GGUF`（Heretic 去审查全 256 专家版） | 34,694,258,848 | 40 主干层 + 1 MTP（自动跳过）、256 专家（top-8）、1M 上下文、248,320 词表，912 个张量（`Q4_K`/`Q5_K`/`Q6_K`/`Q5_0`/`BF16`/`F16`/`F32`） |
+| `model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.nncoss` | [w732857315/nncoss-Qwen4-35B-A3B-Uncen](https://huggingface.co/w732857315/nncoss-Qwen4-35B-A3B-Uncen) 直接下载，或 `nncoss pack` 由源 GGUF 流式打包（74.5 s，峰值 RSS 169 MiB） | 34,205,730,112 | 原生 `.nncoss`（`nncoss-q4_k`），SHA-256 `d36e6df2391c35b82fb69fe1b8168bff412eae382ffce7274464651322f60d1d`，40 层 4 KiB 对齐连续专家页、预置 `tokenizer.json`、剔除 MTP 层，与源 GGUF 248/248 token 逐位一致 |
 
-直接运行（`model/` 下自动发现）：
+下载、打包与运行（同目录存在 `.nncoss` 时，`--model Qwen4-35B-A3B-Q4_K_S` 自动优先选择原生 `.nncoss`；亦支持 `--gpu` 与 `--hybrid` CPU+GPU 协同）：
 
 ```bash
-NNCOSS_EXPERT_CACHE_MB=4096 target/release/nncoss chat --model Qwen4-35B-A3B-Q4_K_S --prompt "用两句话介绍 WebAssembly 的核心优势。"
-NNCOSS_EXPERT_CACHE_MB=4096 target/release/nncoss run --model model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.gguf --stream \
-  '{"messages":[{"role":"user","content":"What is the capital of France? Answer in one sentence."}],"max_tokens":32,"temperature":0,"thinking":false}'
+python3 -c "from huggingface_hub import hf_hub_download; hf_hub_download('w732857315/nncoss-Qwen4-35B-A3B-Uncen', 'Qwen4-35B-A3B-Q4_K_S.nncoss', local_dir='model/Qwen4-35B-A3B-Uncen')"
+target/release/nncoss pack model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.gguf
+NNCOSS_THREADS=6 target/release/nncoss chat --model Qwen4-35B-A3B-Q4_K_S --prompt "请直接计算 27 * 38，只给出最终数字。"
+NNCOSS_THREADS=6 target/release/nncoss run --model model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.nncoss --stream \
+  --request '{"messages":[{"role":"user","content":"What is the capital of France? Answer in one sentence."}],"max_tokens":32,"temperature":0,"thinking":false}'
 ```
+
+i7-9750H（6 核 12 线程、16 GiB RAM）+ AMD Radeon Pro 555X（4 GiB VRAM）默认 2 GiB 缓存实测（原生 `.nncoss`）：
+- **CPU（6 线程）**：英文 32 tok decode **5.77 tok/s**（尾段 **5.97 tok/s**），中文 MoE 解释 96 tok decode **6.36 tok/s**（尾段 **6.58 tok/s**，峰值 RSS **3.76 GiB**、0 swap），Rust 128 tok decode **6.22 tok/s**（稳态 **6.32 tok/s**）；
+- **最佳 GPU（`--gpu`，AMD Radeon Pro 555X）**：稠密投影、共享专家与双段 LM Head 全量驻留独显，中文 96 tok 稳态 **2.80 tok/s**（尾段 **2.81 tok/s**，较旧版 0.68 tok/s 提速 4.1×）；
+- **CPU + GPU 协同（`--hybrid`，词表头按行双总线并行）**：英文 32 tok 稳态 **6.04 tok/s**、尾段 **6.48 tok/s**（`lm_head` 单步由 14.69 ms 降至 **11.20 ms**）；长生成受笔记本共用热管 TDP 制约约 **5.86–5.94 tok/s**。详细优化与稠密 `.nncoss` 对比见 [decisions.md](decisions.md)。

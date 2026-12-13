@@ -11,7 +11,9 @@ use nncoss_core::pool::parallel_chunks_mut;
 use super::{
     Activation, CausalConvState, CausalDepthwiseConv1d, Linear, LinearPrecision, RmsNormGated,
 };
-use crate::device::Array;
+#[cfg(nncoss_gpu)]
+use crate::device::gpu_error;
+use crate::device::{Array, Device};
 use crate::math::{exp, sigmoid, softplus};
 use crate::weights::Scope;
 
@@ -233,6 +235,20 @@ impl GatedDeltaNet {
 
     /// 前向计算：`hidden` 为 `[T][hidden_size]`，原地更新 `state`。
     pub fn run(&self, hidden: &Array, state: &mut DeltaNetState) -> Result<Array, String> {
+        self.run_on(hidden, state, &hidden.device())
+    }
+
+    /// 在指定设备上运行 GatedDeltaNet：
+    /// - `Device::Hybrid` 单 token 解码时，将独立的 `in_proj_z` 异步派发到 GPU，与 CPU 侧的
+    ///   `in_proj_qkv + b + a + conv1d + 32 头递推` 完全重叠，并对 `out_proj` 按行切分双总线并行；
+    /// - `Device::Gpu` 原生 GGUF 单 token 解码时，只做一次输入读回，把 `in_proj_qkv`/`in_proj_z`/`out_proj`
+    ///   全部放在预录制 GPU 运行器上执行，且 `in_proj_z` 同样与 CPU 递推重叠。
+    pub fn run_on(
+        &self,
+        hidden: &Array,
+        state: &mut DeltaNetState,
+        target_device: &Device,
+    ) -> Result<Array, String> {
         let cfg = self.config;
         if hidden.len() % cfg.hidden_size != 0 {
             return Err("GatedDeltaNet 输入长度不能整除 hidden_size".into());
@@ -245,15 +261,69 @@ impl GatedDeltaNet {
         }
         let seq_len = hidden.len() / cfg.hidden_size;
         if seq_len == 0 {
-            return hidden.device().array(Vec::new());
+            return target_device.array(Vec::new());
         }
         let device = hidden.device();
 
-        // 1. 线性投影（在输入所在设备上自动走 CPU/WASM/GPU GEMM）
-        let qkv_proj = self.in_proj_qkv.run(hidden)?;
-        let z = self.in_proj_z.run(hidden)?;
-        let b_host = self.in_proj_b.run(hidden)?.into_vec()?;
-        let a_host = self.in_proj_a.run(hidden)?.into_vec()?;
+        // 1. 输入投影：
+        // - Device::Gpu（含 GGUF/分页 MoE 主机残差流）：单次输入读回，in_proj_qkv/in_proj_z/out_proj 走预录制 GPU，
+        //   且 in_proj_z 异步与 CPU 递推重叠；
+        // - Device::Cpu 与 Device::Hybrid：单层 DeltaNet 仅 ~1.2 ms，保持 CPU 四路融合零提交开销。
+        #[cfg(nncoss_gpu)]
+        let mut pending_z: Option<crate::device::PendingGpu<'_>> = None;
+        #[cfg(nncoss_gpu)]
+        let mut use_gpu_out = false;
+        #[cfg_attr(not(nncoss_gpu), allow(unused_mut))]
+        let (qkv_proj, mut z_opt, b_host, a_host) = {
+            #[cfg(nncoss_gpu)]
+            if seq_len == 1
+                && target_device.is_gpu()
+                && let Some(context) = target_device.gpu_context()
+                && matches!(self.in_proj_qkv.weight(), nncoss_core::Weight::Gguf(_))
+            {
+                let x_owned;
+                let x_host: &[f32] = match hidden {
+                    Array::Host(v) => v.as_slice(),
+                    Array::Gpu(g) => {
+                        x_owned = g.download().map_err(gpu_error)?;
+                        x_owned.as_slice()
+                    }
+                };
+                let qkv = self.in_proj_qkv.forward_on_gpu_from_host(x_host, context)?;
+                // `in_proj_z` 异步派发到 GPU，与随后的 b/a、conv1d、32 头递推并行！
+                pending_z = self.in_proj_z.launch_gpu_async(x_host, context)?;
+                let (b, a) = Linear::forward_pair(&self.in_proj_b, &self.in_proj_a, x_host);
+                use_gpu_out = true;
+                let z = if pending_z.is_some() {
+                    None
+                } else {
+                    Some(Array::Host(
+                        self.in_proj_z.forward_on_gpu_from_host(x_host, context)?,
+                    ))
+                };
+                (Array::Host(qkv), z, b, a)
+            } else {
+                let (qkv_proj, z, b_arr, a_arr) = Linear::run_quad(
+                    &self.in_proj_qkv,
+                    &self.in_proj_z,
+                    &self.in_proj_b,
+                    &self.in_proj_a,
+                    hidden,
+                )?;
+                (qkv_proj, Some(z), b_arr.into_vec()?, a_arr.into_vec()?)
+            }
+            #[cfg(not(nncoss_gpu))]
+            {
+                let (qkv_proj, z, b_arr, a_arr) = Linear::run_quad(
+                    &self.in_proj_qkv,
+                    &self.in_proj_z,
+                    &self.in_proj_b,
+                    &self.in_proj_a,
+                    hidden,
+                )?;
+                (qkv_proj, Some(z), b_arr.into_vec()?, a_arr.into_vec()?)
+            }
+        };
 
         // 2. 因果深度卷积 + SiLU
         let conv_out = self
@@ -308,55 +378,180 @@ impl GatedDeltaNet {
                     let g_t = a_neg_exp * softplus(a_host[t * cfg.num_v_heads + v_head] + dt_b);
                     let decay_t = exp(g_t);
 
-                    // 1) 状态衰减：S *= exp(g_t)
-                    for value in s_mat.iter_mut() {
-                        *value *= decay_t;
-                    }
-                    // 2) 读取旧记忆：kv_mem = k_t^T S
-                    kv_mem.fill(0.0);
-                    for (i, &ki) in k_buf.iter().enumerate() {
-                        let s_row = &s_mat[i * dv..(i + 1) * dv];
-                        for (acc, &sv) in kv_mem.iter_mut().zip(s_row) {
-                            *acc += sv * ki;
-                        }
-                    }
-                    // 3) 写入增量：S += k_t ⊗ ((v_t - kv_mem) * beta_t)
-                    for (delta, &vt) in kv_mem.iter_mut().zip(v_t) {
-                        *delta = (vt - *delta) * beta_t;
-                    }
-                    for (i, &ki) in k_buf.iter().enumerate() {
-                        let s_row = &mut s_mat[i * dv..(i + 1) * dv];
-                        for (sv, &delta) in s_row.iter_mut().zip(&kv_mem) {
-                            *sv += ki * delta;
-                        }
-                    }
-                    // 4) 查询输出：out_t = q_t^T S
                     let dst = &mut head_out[t * dv..(t + 1) * dv];
-                    for (i, &qi) in q_buf.iter().enumerate() {
-                        let s_row = &s_mat[i * dv..(i + 1) * dv];
-                        for (out_v, &sv) in dst.iter_mut().zip(s_row) {
-                            *out_v += sv * qi;
-                        }
-                    }
+                    delta_step_update(
+                        s_mat,
+                        dk,
+                        dv,
+                        &q_buf,
+                        &k_buf,
+                        v_t,
+                        beta_t,
+                        decay_t,
+                        &mut kv_mem,
+                        dst,
+                    );
                 }
             },
         );
 
-        let mut core_out = vec![0.0f32; seq_len * value_dim];
-        for v_head in 0..cfg.num_v_heads {
-            let head_out = &head_outputs[v_head * seq_len * dv..(v_head + 1) * seq_len * dv];
-            for t in 0..seq_len {
-                let src = &head_out[t * dv..(t + 1) * dv];
-                let dst =
-                    &mut core_out[t * value_dim + v_head * dv..t * value_dim + (v_head + 1) * dv];
-                dst.copy_from_slice(src);
+        // seq_len == 1 时 head_outputs 布局已是 [1][num_v_heads * dv]，零复制直接传递。
+        let core_out = if seq_len == 1 {
+            head_outputs
+        } else {
+            let mut transposed = vec![0.0f32; seq_len * value_dim];
+            for v_head in 0..cfg.num_v_heads {
+                let head_out = &head_outputs[v_head * seq_len * dv..(v_head + 1) * seq_len * dv];
+                for t in 0..seq_len {
+                    let src = &head_out[t * dv..(t + 1) * dv];
+                    let dst = &mut transposed
+                        [t * value_dim + v_head * dv..t * value_dim + (v_head + 1) * dv];
+                    dst.copy_from_slice(src);
+                }
             }
-        }
+            transposed
+        };
 
         // 4. 门控 RMSNorm（按 head_v_dim 逐头归一化并乘以 act(z)）+ out_proj
+        #[cfg(nncoss_gpu)]
+        if let Some(pending) = pending_z.take() {
+            let mut z_host = vec![0.0_f32; value_dim];
+            pending.collect(&mut z_host).map_err(gpu_error)?;
+            z_opt = Some(Array::Host(z_host));
+        }
+        let z = z_opt.expect("DeltaNet z 投影结果已就绪");
+
+        #[cfg(nncoss_gpu)]
+        if use_gpu_out && let Some(context) = target_device.gpu_context() {
+            let normed = self.norm.run(&Array::Host(core_out), &z)?.into_vec()?;
+            let out = self.out_proj.forward_on_gpu_from_host(&normed, context)?;
+            return device.array(out);
+        }
+
         let core_arr = device.array(core_out)?;
         let normed = self.norm.run(&core_arr, &z)?;
         self.out_proj.run(&normed)
+    }
+}
+
+/// 单头 Gated Delta Rule 状态更新（只读 Pass 1 免脏行写回 + 0-ULP 逐位一致 AVX2 8 路向量化）：
+/// - Pass 1 只读扫过 64 KiB `s_mat`（装入 L2 缓存，省去 60 MiB DRAM 脏行写回）；
+/// - Pass 2 100% 命中 L2，一次写回更新后的 `s_mat` 并累积查询输出 `dst`。
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn delta_step_update(
+    s_mat: &mut [f32],
+    dk: usize,
+    dv: usize,
+    q_buf: &[f32],
+    k_buf: &[f32],
+    v_t: &[f32],
+    beta_t: f32,
+    decay_t: f32,
+    kv_mem: &mut [f32],
+    dst: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if dv >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: 运行时已检测 AVX2 支持，切片边界已在下方严格校验。
+        unsafe {
+            delta_step_update_avx2(
+                s_mat, dk, dv, q_buf, k_buf, v_t, beta_t, decay_t, kv_mem, dst,
+            );
+        }
+        return;
+    }
+    kv_mem.fill(0.0);
+    for (i, &ki) in k_buf.iter().take(dk).enumerate() {
+        let s_row = &s_mat[i * dv..(i + 1) * dv];
+        for (acc, &sv) in kv_mem.iter_mut().zip(s_row) {
+            *acc += (sv * decay_t) * ki;
+        }
+    }
+    for (delta, &vt) in kv_mem.iter_mut().zip(v_t) {
+        *delta = (vt - *delta) * beta_t;
+    }
+    for (i, (&ki, &qi)) in k_buf.iter().zip(q_buf.iter()).take(dk).enumerate() {
+        let s_row = &mut s_mat[i * dv..(i + 1) * dv];
+        for ((sv, &delta), out_v) in s_row.iter_mut().zip(kv_mem.iter()).zip(dst.iter_mut()) {
+            let updated = (*sv * decay_t) + ki * delta;
+            *sv = updated;
+            *out_v += updated * qi;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn delta_step_update_avx2(
+    s_mat: &mut [f32],
+    dk: usize,
+    dv: usize,
+    q_buf: &[f32],
+    k_buf: &[f32],
+    v_t: &[f32],
+    beta_t: f32,
+    decay_t: f32,
+    kv_mem: &mut [f32],
+    dst: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(
+        s_mat.len() >= dk * dv && kv_mem.len() >= dv && dst.len() >= dv && v_t.len() >= dv
+    );
+    kv_mem[..dv].fill(0.0);
+    let chunks = dv / 8;
+    let tail_start = chunks * 8;
+    let v_decay = _mm256_set1_ps(decay_t);
+
+    // Pass 1：只读 s_mat（不触发写回脏行），8 路精确 mul+add（与标量 0-ULP 逐位一致）
+    for i in 0..dk {
+        let ki = k_buf[i];
+        let v_ki = _mm256_set1_ps(ki);
+        let row_ptr = s_mat.as_ptr().wrapping_add(i * dv);
+        let acc_ptr = kv_mem.as_mut_ptr();
+        for c in 0..chunks {
+            let off = c * 8;
+            let sv = unsafe { _mm256_loadu_ps(row_ptr.add(off)) };
+            let acc = unsafe { _mm256_loadu_ps(acc_ptr.add(off)) };
+            let dec = _mm256_mul_ps(sv, v_decay);
+            let prod = _mm256_mul_ps(dec, v_ki);
+            unsafe { _mm256_storeu_ps(acc_ptr.add(off), _mm256_add_ps(acc, prod)) };
+        }
+        for j in tail_start..dv {
+            kv_mem[j] += (s_mat[i * dv + j] * decay_t) * ki;
+        }
+    }
+
+    for j in 0..dv {
+        kv_mem[j] = (v_t[j] - kv_mem[j]) * beta_t;
+    }
+
+    // Pass 2：s_mat 100% 命中 L2 缓存，单次写回更新并累加查询输出
+    for i in 0..dk {
+        let ki = k_buf[i];
+        let qi = q_buf[i];
+        let v_ki = _mm256_set1_ps(ki);
+        let v_qi = _mm256_set1_ps(qi);
+        let row_ptr = s_mat.as_mut_ptr().wrapping_add(i * dv);
+        let d_ptr = kv_mem.as_ptr();
+        let o_ptr = dst.as_mut_ptr();
+        for c in 0..chunks {
+            let off = c * 8;
+            let sv = unsafe { _mm256_loadu_ps(row_ptr.add(off)) };
+            let delta = unsafe { _mm256_loadu_ps(d_ptr.add(off)) };
+            let out_v = unsafe { _mm256_loadu_ps(o_ptr.add(off)) };
+            let updated = _mm256_add_ps(_mm256_mul_ps(sv, v_decay), _mm256_mul_ps(v_ki, delta));
+            unsafe { _mm256_storeu_ps(row_ptr.add(off), updated) };
+            let new_out = _mm256_add_ps(out_v, _mm256_mul_ps(updated, v_qi));
+            unsafe { _mm256_storeu_ps(o_ptr.add(off), new_out) };
+        }
+        for j in tail_start..dv {
+            let updated = (s_mat[i * dv + j] * decay_t) + ki * kv_mem[j];
+            s_mat[i * dv + j] = updated;
+            dst[j] += updated * qi;
+        }
     }
 }
 
@@ -588,6 +783,64 @@ mod tests {
             assert!(
                 (g - t).abs() <= 1e-5 * (1.0 + g.abs()),
                 "第 {i} 个元素 Grouped={g} vs Tiled={t}"
+            );
+        }
+    }
+
+    #[test]
+    fn delta_step_update_matches_scalar_bit_exact() {
+        for (dk, dv) in [(16usize, 19usize), (128, 128)] {
+            let s_init = test_values(dk * dv, 101);
+            let q = test_values(dk, 102);
+            let k = test_values(dk, 103);
+            let v = test_values(dv, 104);
+            let (beta, decay) = (0.37_f32, 0.89_f32);
+
+            let mut s_ref = s_init.clone();
+            let mut kv_ref = vec![0.0_f32; dv];
+            let mut dst_ref = vec![0.0_f32; dv];
+            for i in 0..dk {
+                for j in 0..dv {
+                    let dec = s_ref[i * dv + j] * decay;
+                    s_ref[i * dv + j] = dec;
+                    kv_ref[j] += dec * k[i];
+                }
+            }
+            for j in 0..dv {
+                kv_ref[j] = (v[j] - kv_ref[j]) * beta;
+            }
+            for i in 0..dk {
+                for j in 0..dv {
+                    let updated = s_ref[i * dv + j] + k[i] * kv_ref[j];
+                    s_ref[i * dv + j] = updated;
+                    dst_ref[j] += updated * q[i];
+                }
+            }
+
+            let mut s_fast = s_init;
+            let mut kv_fast = vec![0.0_f32; dv];
+            let mut dst_fast = vec![0.0_f32; dv];
+            delta_step_update(
+                &mut s_fast,
+                dk,
+                dv,
+                &q,
+                &k,
+                &v,
+                beta,
+                decay,
+                &mut kv_fast,
+                &mut dst_fast,
+            );
+            assert_eq!(
+                s_ref.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                s_fast.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "s_mat ({dk}x{dv}) 应 0-ULP 逐位一致"
+            );
+            assert_eq!(
+                dst_ref.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                dst_fast.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "dst ({dk}x{dv}) 应 0-ULP 逐位一致"
             );
         }
     }

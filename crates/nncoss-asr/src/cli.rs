@@ -23,7 +23,7 @@ pub const USAGE: &str = "\
   --model <路径>          nncoss 模型包（.nncoss）或 Hugging Face 格式的模型目录，默认
                           model/ 下的 ASR 模型包，其次是名字含 ASR 的目录
   --precision <int8|f32>  文本解码器的存储方式，默认 int8，模型包按包中的（f32 只用于对拍）
-  --device <cpu|gpu>      在哪里计算，默认 cpu；--gpu 等同 --device gpu
+  --device <cpu|gpu|hybrid> 在哪里计算，默认 cpu；--gpu / --hybrid 为快捷方式
   --approximate           GPU 允许近似浮点舍入（硬件不支持逐位精确时使用）
   --gpu-preference <d|i>  GPU 偏好：discrete（独立显卡，默认）或 integrated（集成显卡）
   --list                  列出可以指定的语言后退出
@@ -79,6 +79,7 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
             "--precision" => args.precision = Some(parse_precision(&value()?)?),
             "--device" => args.device.kind = DeviceKind::parse(&value()?)?,
             "--gpu" => args.device.kind = DeviceKind::Gpu,
+            "--hybrid" => args.device.kind = DeviceKind::Hybrid,
             "--approximate" => args.device.precision = GpuPrecision::Approximate,
             "--gpu-preference" => args.device.preference = GpuPreference::parse(&value()?)?,
             "--list" => args.list = true,

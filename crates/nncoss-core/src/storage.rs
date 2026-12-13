@@ -5,6 +5,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(all(unix, target_pointer_width = "64"))]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 #[cfg(not(unix))]
 use std::sync::Mutex;
@@ -100,6 +102,60 @@ impl Storage for FileStorage {
     fn name(&self) -> &Path {
         &self.path
     }
+
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    fn read_vec(&self, offset: u64, length: usize) -> Result<Vec<u8>, String> {
+        unsafe extern "C" {
+            fn pread(
+                fd: std::ffi::c_int,
+                buf: *mut std::ffi::c_void,
+                count: usize,
+                offset: i64,
+            ) -> isize;
+        }
+        check_range(&self.path, self.length, offset, length)?;
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| format!("{}：内存不足（{length} 字节）", self.path.display()))?;
+        if length == 0 {
+            return Ok(bytes);
+        }
+        // 直接向未初始化容量执行 POSIX pread，省去大页（如 1.9 MB MoE 专家）的冗余 bzero；
+        // 仅在验证读满全部 length 字节后才 set_len，保证任何错误路径都不暴露未初始化内存。
+        let fd = self.file.as_raw_fd();
+        let mut done = 0usize;
+        let base = bytes.as_mut_ptr();
+        while done < length {
+            let cur_off = i64::try_from(offset + done as u64)
+                .map_err(|_| format!("读取 {} 失败：偏移溢出", self.path.display()))?;
+            let chunk = (length - done).min(0x4000_0000);
+            let n = unsafe {
+                pread(
+                    fd,
+                    base.add(done).cast::<std::ffi::c_void>(),
+                    chunk,
+                    cur_off,
+                )
+            };
+            if n > 0 {
+                done += n as usize;
+            } else if n == 0 {
+                return Err(format!(
+                    "读取 {} 失败：提前遇到文件末尾（已读 {done}/{length}）",
+                    self.path.display()
+                ));
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("读取 {} 失败：{err}", self.path.display()));
+            }
+        }
+        unsafe { bytes.set_len(length) };
+        Ok(bytes)
+    }
 }
 
 /// 内存字节随机读存储。
@@ -146,5 +202,26 @@ mod tests {
         assert!(storage.read_vec(8, 3).is_err());
         assert!(storage.read_vec(u64::MAX, 1).is_err());
         assert_eq!(storage.read_vec(10, 0).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn file_storage_read_vec_matches_exact_bytes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("nncoss-storage-test-{}.bin", std::process::id()));
+        let payload: Vec<u8> = (0..4096usize)
+            .map(|i| ((i * 37 + 11) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path, &payload).unwrap();
+        let storage = FileStorage::open(&path).unwrap();
+        assert_eq!(storage.len(), payload.len() as u64);
+        assert_eq!(storage.read_vec(0, 0).unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            storage.read_vec(123, 2048).unwrap(),
+            payload[123..123 + 2048]
+        );
+        assert_eq!(storage.read_vec(0, payload.len()).unwrap(), payload);
+        assert!(storage.read_vec(4000, 100).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -12,6 +12,7 @@ pub const COMMON_OPTIONS: &str = "  --model <路径>         模型包（.nncoss
                          GPU 用 model/Qwen3-0.6B/qwen3-0.6b-ncnn-int8.nncoss，
                          不存在时都用 model/Qwen3-0.6B-f32.nncoss（下载与生成见 docs/models.md）
   --gpu                  在独立显卡上运行（INT8、Q4 与 f32 模型；macOS 上的环境变量见 docs/gpu.md）
+  --hybrid               CPU + GPU 协同运行（多核 CPU 与独立显卡双总线并行）
   --approximate          GPU 允许近似浮点舍入（硬件不支持逐位精确时使用）
   --gpu-preference <d|i> GPU 偏好：discrete（独立显卡，默认）或 integrated（集成显卡）
   --kv-precision <p>     CPU 上 KV Cache 精度：f32、f16 或 i8（不指定时按模型默认）
@@ -84,6 +85,7 @@ pub fn parse(arguments: Vec<String>, batch: bool) -> Result<Option<Args>, String
             "-h" | "--help" => return Ok(None),
             "--model" => model = Some(PathBuf::from(value()?)),
             "--gpu" => engine.device = Device::Gpu,
+            "--hybrid" => engine.device = Device::Hybrid,
             "--approximate" => engine.approximate = true,
             "--gpu-preference" => engine.gpu_preference = GpuPreference::parse(&value()?)?,
             "--kv-precision" => {

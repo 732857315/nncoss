@@ -42,6 +42,9 @@ pub use device::{
     supports_gpu,
 };
 pub use nncoss_core::WritePrecision;
-pub use package::{Content, Package, Packed, pack};
+pub use package::{
+    Content, ExpertPagesEntry, ExpertPagesSpec, Package, PackageBuilder, Packed, QuantEncoding,
+    QuantTensorEntry, pack,
+};
 pub use source::{MODEL_ROOT, Source, find_models, match_name, resolve_model};
 pub use weights::{Bf16Tensor, Scope, Tensor, Weights};

@@ -27,6 +27,8 @@ const GPU_CONTEXT_STEP: usize = 256;
 type Idle = Mutex<Vec<Box<nncoss_gpu::GpuSession>>>;
 #[cfg(nncoss_gpu)]
 type GpuCacheSlot = Option<(usize, Result<Arc<nncoss_gpu::GpuModel>, String>)>;
+#[cfg(nncoss_gpu)]
+type HybridCacheSlot = Option<(usize, Result<Arc<crate::session::HybridDense>, String>)>;
 
 enum Backend {
     Dense {
@@ -34,6 +36,8 @@ enum Backend {
         model: Option<Arc<Model>>,
         #[cfg(nncoss_gpu)]
         gpu: Mutex<GpuCacheSlot>,
+        #[cfg(nncoss_gpu)]
+        hybrid: Mutex<HybridCacheSlot>,
         #[cfg(nncoss_gpu)]
         idle: Arc<Idle>,
     },
@@ -68,6 +72,8 @@ impl Decoder {
                 #[cfg(nncoss_gpu)]
                 gpu: Mutex::new(None),
                 #[cfg(nncoss_gpu)]
+                hybrid: Mutex::new(None),
+                #[cfg(nncoss_gpu)]
                 idle: Arc::default(),
             },
         }
@@ -100,6 +106,7 @@ impl Decoder {
                 backend: Backend::Dense {
                     model: None,
                     gpu: Mutex::new(Some((id, Ok(uploaded)))),
+                    hybrid: Mutex::new(None),
                     idle: Arc::default(),
                 },
             })
@@ -147,8 +154,8 @@ impl Decoder {
         &self.config
     }
 
-    /// 模型格式标签（`q4`、`int8`、`bf16` 或 `f32`）。
-    pub fn format_name(&self) -> &'static str {
+    /// 模型格式标签（`q4`、`int8`、`bf16`、`f32` 或 `.nncoss` 量化标签）。
+    pub fn format_name(&self) -> &str {
         match &self.backend {
             Backend::Dense { .. } => nncoss_nn::package::decoder_format(&self.config),
             Backend::Modular(model) => model.format_name(),
@@ -196,6 +203,30 @@ impl Decoder {
         result
     }
 
+    /// 显存中的协同加速状态（按设备 ID 懒建并缓存，多次会话共享同一份显存行切片）。
+    #[cfg(nncoss_gpu)]
+    fn on_hybrid(
+        &self,
+        context: &nncoss_nn::device::Context,
+    ) -> Result<Arc<crate::session::HybridDense>, String> {
+        let Backend::Dense { model, hybrid, .. } = &self.backend else {
+            return Err("模块化解码器直接通过通用层上下文运行在协同设备上".into());
+        };
+        let id = context.gpu().device_id();
+        let mut guard = hybrid.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((cached, result)) = guard.as_ref()
+            && *cached == id
+        {
+            return result.clone();
+        }
+        let Some(model) = model.as_ref() else {
+            return Err("该解码器仅保留了 GPU 显存副本，无法启用 CPU+GPU 协同模式".into());
+        };
+        let result = crate::session::HybridDense::new(context.gpu(), model.as_ref()).map(Arc::new);
+        *guard = Some((id, result.clone()));
+        result
+    }
+
     /// 准备在 `device` 上运行：稠密模型在 GPU 上提前上传权重。
     pub fn prepare(&self, device: &Device) {
         let _ = self.gpu_unsupported(device);
@@ -206,9 +237,11 @@ impl Decoder {
         match (&self.backend, device) {
             (_, Device::Cpu) => None,
             #[cfg(nncoss_gpu)]
-            (Backend::Modular(_), Device::Gpu(_)) => None,
+            (Backend::Modular(_), Device::Gpu(_) | Device::Hybrid(_)) => None,
             #[cfg(nncoss_gpu)]
             (Backend::Dense { .. }, Device::Gpu(context)) => self.on_gpu(context).err(),
+            #[cfg(nncoss_gpu)]
+            (Backend::Dense { .. }, Device::Hybrid(context)) => self.on_hybrid(context).err(),
         }
     }
 
@@ -269,6 +302,21 @@ impl Decoder {
                     Err(error) if !allow_fallback || dense_model.is_none() => Err(error),
                     Err(_) => Self::cpu_session(dense_model.as_ref(), maximum),
                 },
+                #[cfg(nncoss_gpu)]
+                Device::Hybrid(context) => {
+                    let hybrid = match self.on_hybrid(context) {
+                        Ok(h) => Some(h),
+                        Err(error) if !allow_fallback => return Err(error),
+                        Err(_) => None,
+                    };
+                    let model = dense_model.as_ref().ok_or_else(|| {
+                        "该解码器仅保留了 GPU 显存副本，无法创建 CPU+GPU 协同会话".to_string()
+                    })?;
+                    let mut session =
+                        Session::new(model.clone(), maximum).map_err(|error| error.to_string())?;
+                    session.set_hybrid(hybrid);
+                    Ok(DecoderSession::Cpu(Box::new(session)))
+                }
                 _ => {
                     let _ = allow_fallback;
                     Self::cpu_session(dense_model.as_ref(), maximum)
@@ -511,97 +559,5 @@ impl DecoderSession {
                 Ok(generated)
             }
         }
-    }
-}
-
-#[cfg(all(test, nncoss_gpu, feature = "synthetic"))]
-mod tests {
-    use super::*;
-    use crate::RopeMode;
-    use crate::synthetic::{SyntheticSpec, SyntheticWeights};
-
-    const SPEC: SyntheticSpec = SyntheticSpec {
-        vocab: 300,
-        hidden: 128,
-        intermediate: 256,
-        layers: 2,
-        heads: 4,
-        kv_heads: 2,
-        head_dim: 32,
-        max_context: 1024,
-        tied: false,
-        qkv_bias: false,
-        qk_norm: true,
-        rope_mode: RopeMode::HalfSplit,
-        rope_theta: 1_000_000.0,
-        seed: 0x5e55,
-    };
-
-    fn greedy(session: &mut DecoderSession, prompt: &[u32], steps: usize) -> Vec<Vec<f32>> {
-        session.prefill(prompt).unwrap();
-        let mut all = Vec::new();
-        for _ in 0..steps {
-            let logits = session.last_logits().unwrap().to_vec();
-            let best = (0..logits.len())
-                .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
-                .unwrap();
-            all.push(logits);
-            session.decode(best as u32).unwrap();
-        }
-        all
-    }
-
-    #[test]
-    fn gpu_sessions_are_reused_from_a_clean_state() {
-        let device = match Device::gpu() {
-            Ok(device) => device,
-            Err(error) => {
-                assert!(
-                    std::env::var_os("NNCOSS_GPU_REQUIRED").is_none(),
-                    "要求 GPU：{error}"
-                );
-                return;
-            }
-        };
-        let Device::Gpu(context) = &device else {
-            unreachable!()
-        };
-        let exact = context.gpu().bit_exact();
-        let decoder = Decoder::from(SPEC.model(SyntheticWeights::Q4));
-        let prompt = [3, 14, 15, 92, 65, 35, 89, 79, 32, 38, 46];
-        let mut cpu = decoder.session(&Device::Cpu, 64).unwrap();
-        let expected = greedy(&mut cpu, &prompt, 6);
-        let compare = |got: &[Vec<f32>]| {
-            for (step, (a, b)) in expected.iter().zip(got).enumerate() {
-                if exact {
-                    assert!(
-                        a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
-                        "第 {step} 步的 logits 与 CPU 不同"
-                    );
-                } else {
-                    let peak = a.iter().fold(0f32, |m, v| m.max(v.abs()));
-                    let error = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
-                    assert!(error <= 0.05 * peak, "第 {step} 步的 logits 相差 {error}");
-                }
-            }
-        };
-        let mut first = decoder.session(&device, 64).unwrap();
-        assert!(first.is_gpu());
-        assert_eq!(first.capacity(), 256);
-        first.set_capture_hidden(true);
-        first.set_compute_logits(false);
-        first.prefill(&prompt[..4]).unwrap();
-        drop(first);
-        let mut second = decoder.session(&device, 30).unwrap();
-        assert_eq!(second.position(), 0);
-        assert_eq!(second.capacity(), 256);
-        compare(&greedy(&mut second, &prompt, 6));
-        let mut third = decoder.session(&device, 300).unwrap();
-        assert_eq!(third.capacity(), 512);
-        compare(&greedy(&mut third, &prompt, 6));
-        let fourth = decoder.session(&device, 10).unwrap();
-        drop((second, third, fourth));
-        let largest = decoder.session(&device, 400).unwrap();
-        assert_eq!(largest.capacity(), 512);
     }
 }

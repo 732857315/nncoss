@@ -19,6 +19,7 @@ mod matrix;
 mod model;
 pub mod modular;
 mod ops;
+pub mod package_io;
 mod session;
 mod sparse;
 #[cfg(feature = "synthetic")]
@@ -44,11 +45,15 @@ pub use modular::{ModularConfig, ModularModel, ModularSession, is_modular_config
 pub use nncoss_core::{
     Error, KvPrecision, Result, RopeMode, Sampler, SamplingConfig, WritePrecision,
 };
+pub use package_io::{PackPrecision, inspect_quant_package, load_quant_package_decoder, pack_gguf};
+#[cfg(nncoss_gpu)]
+pub use session::HybridDense;
 pub use session::Session;
 pub use sparse::InputSparsity;
 pub use task::{
-    DECODER, KIND, TOKENIZER, TextModel, WEIGHTS, assemble, decoder_bytes, inspect, load, load_any,
-    load_any_decoder, load_decoder, load_task, pack, replace_decoder, replace_decoder_with_extra,
+    DECODER, InspectSummary, KIND, TOKENIZER, TextModel, WEIGHTS, assemble, decoder_bytes, inspect,
+    inspect_summary, load, load_any, load_any_decoder, load_decoder, load_task, pack,
+    replace_decoder, replace_decoder_with_extra,
 };
 
 pub const ABI_VERSION: u32 = 1;

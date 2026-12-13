@@ -256,7 +256,7 @@ fn serve(
 ) {
     let limit = match options.device {
         Device::Cpu => 32,
-        Device::Gpu => 3,
+        Device::Gpu | Device::Hybrid => 3,
     };
     let mut workbench = Workbench::new(MODEL_ROOT, options.clone());
     let default = workbench.resolve(&options.model);
@@ -285,7 +285,7 @@ fn serve(
     let models = workbench
         .models()
         .iter()
-        .filter(|model| device == Device::Cpu || model.runs_on_gpu())
+        .filter(|model| device != Device::Gpu || model.runs_on_gpu())
         .map(|model| ModelChoice {
             name: model.name.clone(),
             path: model.path.display().to_string(),

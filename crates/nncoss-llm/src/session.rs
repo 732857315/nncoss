@@ -9,9 +9,120 @@ use crate::ops::{
     rms_norm_into, rope_frequencies, rope_table, swiglu,
 };
 use crate::pool::{SharedPtr, parallel_units};
+#[cfg(nncoss_gpu)]
+use crate::q4::linear_rows_1tok;
 use crate::q4::{Activation, Linear, linear_into, linear_many};
 use crate::sparse::{ColumnMatrix, InputSparsity, SparseInput, kept_channels};
 use crate::{Error, Result, SamplingConfig};
+
+/// 稠密解码器 CPU + GPU 协同加速状态（逐位复现 CPU 推理，零精度损失）：
+/// - 将超大词表 LM Head 按行切分：`[0..head_split]` 异步派发到 GPU 独显，同时多核 CPU 计算 `[head_split..vocab]`；
+/// - 可选（`NNCOSS_HYBRID_MLP=1`）把每层 `up_proj` 异步派发到 GPU，与 CPU `gate_proj` 并行重叠。
+#[cfg(nncoss_gpu)]
+pub struct HybridDense {
+    head_split: usize,
+    head_runner: Option<nncoss_gpu::nn::GpuMatvecRunner>,
+    up_runners: Vec<Option<nncoss_gpu::nn::GpuMatvecRunner>>,
+}
+
+#[cfg(nncoss_gpu)]
+impl std::fmt::Debug for HybridDense {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HybridDense")
+            .field("head_split", &self.head_split)
+            .field("has_head", &self.head_runner.is_some())
+            .field("up_layers", &self.up_runners.len())
+            .finish()
+    }
+}
+
+#[cfg(nncoss_gpu)]
+impl HybridDense {
+    pub fn new(gpu: &nncoss_gpu::Gpu, model: &Model) -> std::result::Result<Self, String> {
+        let vocab = model.config.vocab_size;
+        let hidden = model.config.hidden_size;
+        let head = model.head();
+        let head_bytes = match head {
+            nncoss_core::Weight::Q8(_) => vocab.saturating_mul(hidden),
+            nncoss_core::Weight::Q4(_) => vocab.saturating_mul(hidden) / 2,
+            _ => 0,
+        };
+        // 小于 64 MiB 的极小词表头（如 0.3B Q4 仅 43 MiB，CPU 仅 ~1.2 ms）不值得跨 PCIe 提交；
+        // ≥ 64 MiB（如 0.3B Q8_0 82 MiB、0.6B Q4 86 MiB、0.6B Q8_0 165 MiB）开启双总线切分。
+        let default_frac = if head_bytes < 64 * 1024 * 1024 {
+            0.0_f32
+        } else {
+            match head {
+                nncoss_core::Weight::Q8(_) => 0.48_f32,
+                nncoss_core::Weight::Q4(_) => 0.35_f32,
+                _ => 0.0_f32,
+            }
+        };
+        let frac = std::env::var("NNCOSS_HYBRID_SPLIT")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .map(|v| v.clamp(0.0, 0.95))
+            .unwrap_or(default_frac);
+        let split = if frac <= 0.0 || vocab < 128 {
+            0
+        } else {
+            let raw = ((vocab as f32 * frac).round() as usize) & !63usize;
+            raw.clamp(64, vocab.saturating_sub(64) & !63usize)
+        };
+        let head_runner = if split >= 64 && split < vocab {
+            match head {
+                nncoss_core::Weight::Q4(m) => {
+                    nncoss_gpu::nn::GpuMatvecRunner::from_q4_rows(gpu, m, 0..split, None).ok()
+                }
+                nncoss_core::Weight::Q8(m) => {
+                    nncoss_gpu::nn::GpuMatvecRunner::from_q8_rows(gpu, m, 0..split, None).ok()
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let enable_mlp = std::env::var("NNCOSS_HYBRID_MLP")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let up_runners = if enable_mlp {
+            let inter = model.config.intermediate_size;
+            model
+                .layers
+                .iter()
+                .map(|layer| match &layer.up_proj {
+                    nncoss_core::Weight::Q4(m) => {
+                        nncoss_gpu::nn::GpuMatvecRunner::from_q4_rows(gpu, m, 0..inter, None).ok()
+                    }
+                    nncoss_core::Weight::Q8(m) => {
+                        nncoss_gpu::nn::GpuMatvecRunner::from_q8_rows(gpu, m, 0..inter, None).ok()
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            head_split: if head_runner.is_some() { split } else { 0 },
+            head_runner,
+            up_runners,
+        })
+    }
+
+    fn compute_head(&self, weight: &nncoss_core::Weight, x: &[f32], out: &mut [f32]) -> bool {
+        let Some(runner) = self.head_runner.as_ref() else {
+            return false;
+        };
+        let split = self.head_split;
+        let vocab = out.len();
+        let Ok(pending) = runner.launch_async(x) else {
+            return false;
+        };
+        linear_rows_1tok(weight, x, split..vocab, None, &mut out[split..]);
+        pending.collect(&mut out[..split]).is_ok()
+    }
+}
 
 const PREFILL_BLOCK: usize = 32;
 const DRAFT_NGRAM: usize = 3;
@@ -107,6 +218,8 @@ pub struct Session {
     sparsity: InputSparsity,
     drafted: usize,
     accepted: usize,
+    #[cfg(nncoss_gpu)]
+    hybrid: Option<Arc<HybridDense>>,
     #[cfg(test)]
     fail_at_position: Option<usize>,
 }
@@ -149,9 +262,27 @@ impl Session {
             sparsity: InputSparsity::NONE,
             drafted: 0,
             accepted: 0,
+            #[cfg(nncoss_gpu)]
+            hybrid: None,
             #[cfg(test)]
             fail_at_position: None,
         })
+    }
+
+    #[cfg(nncoss_gpu)]
+    pub fn set_hybrid(&mut self, hybrid: Option<Arc<HybridDense>>) {
+        self.hybrid = hybrid;
+    }
+
+    pub fn is_hybrid(&self) -> bool {
+        #[cfg(nncoss_gpu)]
+        {
+            self.hybrid.is_some()
+        }
+        #[cfg(not(nncoss_gpu))]
+        {
+            false
+        }
     }
 
     pub fn model(&self) -> &Model {
@@ -511,11 +642,23 @@ impl Session {
             )
         });
         if !sparse {
-            linear_into(
-                self.model.head(),
-                &self.scratch.hidden[..hidden],
-                &mut self.logits,
-            );
+            #[cfg_attr(not(nncoss_gpu), allow(unused_mut))]
+            let mut hybrid_done = false;
+            #[cfg(nncoss_gpu)]
+            if let Some(hybrid) = self.hybrid.as_ref() {
+                hybrid_done = hybrid.compute_head(
+                    self.model.head(),
+                    &self.scratch.hidden[..hidden],
+                    &mut self.logits,
+                );
+            }
+            if !hybrid_done {
+                linear_into(
+                    self.model.head(),
+                    &self.scratch.hidden[..hidden],
+                    &mut self.logits,
+                );
+            }
         }
         self.has_logits = true;
     }
@@ -531,6 +674,8 @@ impl Session {
             history,
             sparsity,
             hidden_row,
+            #[cfg(nncoss_gpu)]
+            hybrid,
             ..
         } = self;
         let config = &model.config;
@@ -820,22 +965,46 @@ impl Session {
                         );
                     }
                 } else {
-                    linear_many(
-                        &scratch.normalized[..count * hidden],
-                        &mut scratch.activations[..count],
-                        &mut [
-                            Linear {
+                    #[cfg_attr(not(nncoss_gpu), allow(unused_mut))]
+                    let mut hybrid_mlp_done = false;
+                    #[cfg(nncoss_gpu)]
+                    if count == 1
+                        && let Some(hybrid_ctx) = hybrid.as_ref()
+                        && let Some(Some(up_runner)) = hybrid_ctx.up_runners.get(layer_index)
+                        && let Ok(pending_up) =
+                            up_runner.launch_async(&scratch.normalized[..hidden])
+                    {
+                        linear_many(
+                            &scratch.normalized[..hidden],
+                            &mut scratch.activations[..1],
+                            &mut [Linear {
                                 weight: &layer.gate_proj,
                                 bias: None,
                                 output: &mut scratch.gate[..inner],
-                            },
-                            Linear {
-                                weight: &layer.up_proj,
-                                bias: None,
-                                output: &mut scratch.up[..inner],
-                            },
-                        ],
-                    );
+                            }],
+                        );
+                        if pending_up.collect(&mut scratch.up[..inner]).is_ok() {
+                            hybrid_mlp_done = true;
+                        }
+                    }
+                    if !hybrid_mlp_done {
+                        linear_many(
+                            &scratch.normalized[..count * hidden],
+                            &mut scratch.activations[..count],
+                            &mut [
+                                Linear {
+                                    weight: &layer.gate_proj,
+                                    bias: None,
+                                    output: &mut scratch.gate[..inner],
+                                },
+                                Linear {
+                                    weight: &layer.up_proj,
+                                    bias: None,
+                                    output: &mut scratch.up[..inner],
+                                },
+                            ],
+                        );
+                    }
                 }
                 rows_in_parallel(
                     &mut scratch.gate[..inner],

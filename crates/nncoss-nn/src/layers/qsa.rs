@@ -10,7 +10,9 @@
 use nncoss_core::pool::{parallel_chunks_mut, parallel_map};
 
 use super::{Linear, LinearPrecision, RmsNorm};
-use crate::device::Array;
+#[cfg(nncoss_gpu)]
+use crate::device::gpu_error;
+use crate::device::{Array, Device};
 use crate::math::{exp, pow64, sigmoid, sin_cos64};
 use crate::weights::Scope;
 
@@ -214,15 +216,14 @@ impl QsaIndexer {
         Self::new(cfg, qk, q_norm, k_norm)
     }
 
-    /// 推进压缩块缓存，并为当前批次每个位置返回选中的物理 KV 位置列表。
-    fn select_positions(
+    /// 推进压缩块缓存，并为当前批次每个位置返回选中的物理 KV 位置列表（接受已投影的 `qk` 避免重复量化输入）。
+    fn select_positions_from_qk(
         &self,
-        hidden: &Array,
+        qk: &[f32],
         start_pos: usize,
         rope: &PartialRope,
         cache: &mut QsaCache,
-    ) -> Result<Vec<Vec<usize>>, String> {
-        let qk = self.index_qk_proj.run(hidden)?.into_vec()?;
+    ) -> Vec<Vec<usize>> {
         let d = self.head_dim;
         let q_dim = self.n_heads * d;
         let total_dim = q_dim + d;
@@ -313,7 +314,7 @@ impl QsaIndexer {
             selected
         });
 
-        Ok(selections)
+        selections
     }
 }
 
@@ -421,6 +422,19 @@ impl QsaAttention {
         rope: &PartialRope,
         cache: &mut QsaCache,
     ) -> Result<Array, String> {
+        self.run_on(hidden, rope, cache, &hidden.device())
+    }
+
+    /// 在指定设备上运行 QSA 注意力：CPU 端将 `q/k/v/indexer` 四路合并为一次量化派发；
+    /// `Device::Hybrid` 单 token 解码时对大矩阵 `q_proj` 与 `o_proj` 启用 CPU+GPU 按行并行切分；
+    /// `Device::Gpu` 原生 GGUF 单 token 解码时仅读回一次输入并走预录制 GPU 运行器。
+    pub fn run_on(
+        &self,
+        hidden: &Array,
+        rope: &PartialRope,
+        cache: &mut QsaCache,
+        target_device: &Device,
+    ) -> Result<Array, String> {
         let cfg = self.config;
         if hidden.len() % cfg.hidden_size != 0 {
             return Err("QsaAttention 输入长度不能整除 hidden_size".into());
@@ -434,15 +448,77 @@ impl QsaAttention {
         }
         let seq_len = hidden.len() / cfg.hidden_size;
         if seq_len == 0 {
-            return hidden.device().array(Vec::new());
+            return target_device.array(Vec::new());
         }
         let device = hidden.device();
         let start_pos = cache.len;
 
-        // 1. Q（含输出门控）、K、V 线性投影
-        let q_and_gate = self.q_proj.run(hidden)?.into_vec()?;
-        let mut k_new = self.k_proj.run(hidden)?.into_vec()?;
-        let v_new = self.v_proj.run(hidden)?.into_vec()?;
+        // 1. Q（含输出门控）、K、V 与 Indexer QK 四路融合线性投影
+        #[cfg(nncoss_gpu)]
+        let mut use_gpu_out = false;
+        let (q_and_gate, mut k_new, v_new, idx_qk) = {
+            #[cfg(nncoss_gpu)]
+            if seq_len == 1
+                && target_device.is_gpu()
+                && let Some(context) = target_device.gpu_context()
+                && matches!(self.q_proj.weight(), nncoss_core::Weight::Gguf(_))
+            {
+                let x_owned;
+                let x_host: &[f32] = match hidden {
+                    Array::Host(v) => v.as_slice(),
+                    Array::Gpu(g) => {
+                        x_owned = g.download().map_err(gpu_error)?;
+                        x_owned.as_slice()
+                    }
+                };
+                let pending_q = self.q_proj.launch_gpu_async(x_host, context)?;
+                let (k, v, iqk) = Linear::forward_triple(
+                    &self.k_proj,
+                    &self.v_proj,
+                    &self.indexer.index_qk_proj,
+                    x_host,
+                );
+                let q = if let Some(pending) = pending_q {
+                    let mut buf = vec![0.0_f32; self.q_proj.outputs()];
+                    pending.collect(&mut buf).map_err(gpu_error)?;
+                    buf
+                } else {
+                    self.q_proj.forward_on_gpu_from_host(x_host, context)?
+                };
+                use_gpu_out = true;
+                (q, k, v, iqk)
+            } else {
+                let (q_arr, k_arr, v_arr, iqk_arr) = Linear::run_quad(
+                    &self.q_proj,
+                    &self.k_proj,
+                    &self.v_proj,
+                    &self.indexer.index_qk_proj,
+                    hidden,
+                )?;
+                (
+                    q_arr.into_vec()?,
+                    k_arr.into_vec()?,
+                    v_arr.into_vec()?,
+                    iqk_arr.into_vec()?,
+                )
+            }
+            #[cfg(not(nncoss_gpu))]
+            {
+                let (q_arr, k_arr, v_arr, iqk_arr) = Linear::run_quad(
+                    &self.q_proj,
+                    &self.k_proj,
+                    &self.v_proj,
+                    &self.indexer.index_qk_proj,
+                    hidden,
+                )?;
+                (
+                    q_arr.into_vec()?,
+                    k_arr.into_vec()?,
+                    v_arr.into_vec()?,
+                    iqk_arr.into_vec()?,
+                )
+            }
+        };
 
         let d = cfg.head_dim;
         let q_dim = cfg.num_heads * d;
@@ -477,7 +553,7 @@ impl QsaAttention {
         cache.len += seq_len;
         let selected = self
             .indexer
-            .select_positions(hidden, start_pos, rope, cache)?;
+            .select_positions_from_qk(&idx_qk, start_pos, rope, cache);
 
         // 4. 在选中集合上做标准缩放点积 GQA 注意力，再乘以 sigmoid(gate)
         let scaling = 1.0 / (d as f32).sqrt();
@@ -525,6 +601,12 @@ impl QsaAttention {
                 }
             }
         });
+
+        #[cfg(nncoss_gpu)]
+        if use_gpu_out && let Some(context) = target_device.gpu_context() {
+            let out = self.o_proj.forward_on_gpu_from_host(&attn_out, context)?;
+            return device.array(out);
+        }
 
         let attn_arr = device.array(attn_out)?;
         self.o_proj.run(&attn_arr)

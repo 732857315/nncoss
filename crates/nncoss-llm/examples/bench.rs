@@ -146,6 +146,7 @@ struct Options {
     kv_compare: bool,
     sparsity: InputSparsity,
     sparsity_compare: Vec<InputSparsity>,
+    hybrid: bool,
 }
 
 fn parse_options() -> Result<Options, String> {
@@ -164,6 +165,7 @@ fn parse_options() -> Result<Options, String> {
     let mut kv_compare = false;
     let mut sparsity = InputSparsity::NONE;
     let mut sparsity_compare = Vec::new();
+    let mut hybrid = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} 需要参数"));
@@ -200,6 +202,7 @@ fn parse_options() -> Result<Options, String> {
                     .ok_or("--decode 需要正整数")?;
             }
             "--greedy" => greedy = true,
+            "--hybrid" => hybrid = true,
             "--kv" => {
                 kv = Some(match value()?.as_str() {
                     "f32" => KvPrecision::F32,
@@ -255,6 +258,7 @@ fn parse_options() -> Result<Options, String> {
         kv_compare,
         sparsity,
         sparsity_compare,
+        hybrid,
     })
 }
 
@@ -308,11 +312,27 @@ fn run_model(path: &str, options: &Options) -> Result<(), String> {
     if !options.sparsity_compare.is_empty() {
         return compare_sparsity(&model, &prompt, &options.sparsity_compare);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let hybrid_state = if options.hybrid {
+        let gpu = nncoss_gpu::Gpu::new(nncoss_gpu::Preference::Discrete)
+            .map_err(|e| format!("打开独立显卡失败：{e}"))?;
+        let t_up = Instant::now();
+        let state = Arc::new(nncoss_llm::HybridDense::new(&gpu, &model)?);
+        let up_ms = t_up.elapsed().as_secs_f64() * 1e3;
+        println!("hybrid_gpu: {}  hybrid_upload_ms: {up_ms:.2}", gpu.name());
+        Some(state)
+    } else {
+        None
+    };
     let mut prefill_ms = Vec::new();
     let mut decode_ms = Vec::new();
     let mut generated = Vec::new();
     for iteration in 0..=options.iterations {
         let mut session = Session::new(model.clone(), context).map_err(|e| e.to_string())?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref state) = hybrid_state {
+            session.set_hybrid(Some(Arc::clone(state)));
+        }
         if let Some(precision) = options.kv {
             session.set_kv_precision(precision);
         }

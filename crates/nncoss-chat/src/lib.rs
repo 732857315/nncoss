@@ -56,12 +56,14 @@ pub enum Device {
     Cpu,
     /// 独立显卡（Vulkan）；支持 INT8、Q4 与 f32 模型，见 docs/gpu.md。
     Gpu,
+    /// CPU + GPU 协同加速（多核 CPU 与独立显卡双总线并行）。
+    Hybrid,
 }
 
 /// 未指定模型时使用的文件。
 pub fn default_model(device: Device) -> PathBuf {
     let candidates: &[&str] = match device {
-        Device::Cpu => &[DEFAULT_Q4_MODEL, DEFAULT_F32_MODEL],
+        Device::Cpu | Device::Hybrid => &[DEFAULT_Q4_MODEL, DEFAULT_F32_MODEL],
         Device::Gpu => &[DEFAULT_INT8_MODEL, DEFAULT_F32_MODEL],
     };
     candidates
@@ -95,6 +97,7 @@ impl EngineOptions {
             kind: match self.device {
                 Device::Cpu => DeviceKind::Cpu,
                 Device::Gpu => DeviceKind::Gpu,
+                Device::Hybrid => DeviceKind::Hybrid,
             },
             precision: if self.approximate {
                 GpuPrecision::Approximate
@@ -255,12 +258,11 @@ impl Engine {
                         "{error}（GPU 支持 INT8、Q4、BF16 与 f32 模型，例如 {DEFAULT_INT8_MODEL}）"
                     )
                 })?;
-                let label = if nn_device.bit_exact() {
-                    format!("GPU（{}）", nn_device.name())
-                } else {
-                    format!("GPU（{}，近似）", nn_device.name())
-                };
-                (decoder, label)
+                (decoder, nn_device.name())
+            }
+            Device::Hybrid => {
+                decoder.prepare(&nn_device);
+                (decoder, nn_device.name())
             }
         };
         Ok(Self {
@@ -335,7 +337,7 @@ impl Engine {
 
     fn new_session(&self) -> Result<DecoderSession, ChatError> {
         let limit = match self.device {
-            Device::Cpu => 0,
+            Device::Cpu | Device::Hybrid => 0,
             Device::Gpu => self.gpu_context.min(self.config.max_context),
         };
         let mut session = self

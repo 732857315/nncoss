@@ -1473,6 +1473,8 @@ mod tests {
             path: format!("model/{name}.nncoss").into(),
             config: model.config().clone(),
             bytes: 1 << 20,
+            format_override: None,
+            total_parameters: None,
         }
     }
 

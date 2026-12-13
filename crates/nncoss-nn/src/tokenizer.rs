@@ -125,9 +125,9 @@ pub fn byte_level_bpe(source: &Source, pre: &PreTokenizer) -> Result<Tokenizer, 
         .map_err(|error| format!("建立分词器失败：{error}"))
 }
 
-/// 直接从 GGUF 内嵌元数据（`tokenizer.ggml.{model,tokens,merges,token_type}`）构造分词器，
-/// 无需外部 `tokenizer.json`。
-pub fn from_gguf(gguf: &Gguf) -> Result<Tokenizer, String> {
+/// 将 GGUF 内嵌元数据（`tokenizer.ggml.{model,tokens,merges,token_type}`）序列化为标准
+/// Hugging Face `tokenizer.json` 字节流（供 `nncoss pack` 预打包以消除运行期重复构建开销）。
+pub fn gguf_tokenizer_json(gguf: &Gguf) -> Result<Vec<u8>, String> {
     let model_kind = gguf
         .meta("tokenizer.ggml.model")
         .and_then(|v| v.as_str())
@@ -241,9 +241,19 @@ pub fn from_gguf(gguf: &Gguf) -> Result<Tokenizer, String> {
             })
         }
     };
-    definition
-        .to_string()
-        .parse()
+    serde_json::to_vec(&definition).map_err(|error| {
+        format!(
+            "序列化 GGUF {} 的分词器失败：{error}",
+            gguf.path().display()
+        )
+    })
+}
+
+/// 直接从 GGUF 内嵌元数据（`tokenizer.ggml.{model,tokens,merges,token_type}`）构造分词器，
+/// 无需外部 `tokenizer.json`。
+pub fn from_gguf(gguf: &Gguf) -> Result<Tokenizer, String> {
+    let bytes = gguf_tokenizer_json(gguf)?;
+    Tokenizer::from_bytes(bytes)
         .map_err(|error| format!("从 GGUF {} 组装分词器失败：{error}", gguf.path().display()))
 }
 

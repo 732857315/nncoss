@@ -1,0 +1,18 @@
+[package]
+name = "nncoss-vision"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "统一实时视觉质检与多目标追踪锁定引擎：基于 nncoss-nn 通用二维视觉层，支持目标检测、好坏与细分类、多视角 Re-ID 持续锁定、不可逆坏果锁存、三维椭球体积与理论重量估算（CPU／GPU／WASM）"
+
+[lib]
+name = "nncoss_vision"
+path = "src/lib.rs"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "pnm"] }
+nncoss-core = { path = "../nncoss-core" }
+nncoss-nn = { path = "../nncoss-nn" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

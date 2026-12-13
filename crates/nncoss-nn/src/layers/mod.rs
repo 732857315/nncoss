@@ -16,6 +16,7 @@ mod mlp;
 mod moe;
 mod norm;
 mod ple;
+mod pool;
 mod position;
 mod qsa;
 
@@ -36,6 +37,10 @@ pub use norm::{GroupedRmsNorm, LayerNorm, Norm, NormKind, RmsNorm, RmsNormGated}
 pub use ple::{
     GgufNgramTable, InMemoryNgramTable, NgramPle, NgramTable, PackageNgramTable, PleConfig,
     PleState, WeightsNgramTable, build_layer_multipliers, find_nth_prime_after, splitmix64,
+};
+pub use pool::{
+    AvgPool2d, GlobalAvgPool2d, MaxPool2d, RoiBox, Upsample2d, concat_channels, roi_align2d,
+    roi_align2d_array,
 };
 pub use position::sinusoids;
 pub use qsa::{PartialRope, QsaAttention, QsaCache, QsaConfig, QsaIndexer};

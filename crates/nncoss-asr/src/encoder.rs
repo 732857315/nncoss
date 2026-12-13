@@ -8,8 +8,6 @@
 //!    n_window_infer 帧（8 块、104 个位置）的窗口内进行。
 //! 4. LayerNorm → 线性 → GELU → 线性，输出文本解码器的宽度。
 
-use rayon::prelude::*;
-
 use nncoss_nn::layers::{
     Activation, Block, BlockConfig, BlockNames, Conv2d, LayerNorm, Linear, Mask, NormKind,
     sinusoids,
@@ -130,17 +128,16 @@ impl AudioEncoder {
         if chunk_positions(padded) > self.config.max_positions {
             return Err("梅尔块超出位置编码的长度".into());
         }
-        // CPU 上跨块并行加速；GPU 上复用单一计算队列，顺序提交避免队列锁竞争。
-        let embed = |&start: &usize| {
-            let length = chunk.min(frames - start);
-            let mel = &mel[start * mels..(start + length) * mels];
-            self.embed_chunk(mel, length, padded, device)
-        };
-        let pieces: Vec<Array> = if device.is_gpu() {
-            starts.iter().map(embed).collect::<Result<_, _>>()?
-        } else {
-            starts.par_iter().map(embed).collect::<Result<_, _>>()?
-        };
+        // 各块内部的卷积与矩阵乘已复用统一的 `nncoss_core::pool` 线程池，顺序遍历各块既避免
+        // 嵌套线程池争用，也在 GPU 上复用单一计算队列。
+        let pieces: Vec<Array> = starts
+            .iter()
+            .map(|&start| {
+                let length = chunk.min(frames - start);
+                let mel = &mel[start * mels..(start + length) * mels];
+                self.embed_chunk(mel, length, padded, device)
+            })
+            .collect::<Result<_, _>>()?;
         let mut state = Array::concat(&pieces)?;
         drop(pieces);
         let positions = state.len() / self.config.hidden;

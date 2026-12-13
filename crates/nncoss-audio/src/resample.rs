@@ -3,8 +3,7 @@
 //! 输出第 n 个采样点对应输入的时刻 n·from/to；采样率之比化成既约分数 M/L 后，小数部分只有
 //! L 种（相位），每种相位的滤波器系数预先算好（L 很大时逐点计算）。
 
-use rayon::prelude::*;
-
+use nncoss_core::pool::parallel_chunks_mut;
 use nncoss_nn::math::sin64;
 
 /// sinc 在每侧保留的过零点个数（以较低的采样率计）。
@@ -91,11 +90,13 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     });
     let half = filter.half_width as isize;
     let mut out = vec![0.0; length];
-    out.par_iter_mut().enumerate().for_each(|(index, value)| {
+    let table = &table;
+    let filter = &filter;
+    parallel_chunks_mut(&mut out, 1, 2048, &|index, value| {
         let position = index as u64 * step;
         let (base, phase) = ((position / phases) as isize, position % phases);
         let computed;
-        let taps = match &table {
+        let taps = match table {
             Some(table) => &table[phase as usize],
             None => {
                 computed = filter.taps(phase as f64 / phases as f64);
@@ -109,7 +110,7 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
                 sum += tap * samples[source as usize];
             }
         }
-        *value = sum;
+        value[0] = sum;
     });
     out
 }

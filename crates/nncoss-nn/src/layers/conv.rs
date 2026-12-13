@@ -583,12 +583,21 @@ impl ConvTranspose1d {
     }
 }
 
-/// 二维卷积（不分组）：激活为 `[H][W][C]`，权重取自 PyTorch 的 `[outputs][inputs][kh][kw]`，
-/// 其中 PyTorch 的第一个空间维对应这里的 H。
+#[derive(Debug, Clone)]
+enum Kind2d {
+    /// 权重 [outputs][kh][kw][inputs]：im2col 一行依次是 kh×kw 个邻域点的输入。
+    Dense(Param),
+    /// 每个通道单独卷积（groups = inputs = outputs），权重 [kh][kw][channels]。
+    Depthwise(Param),
+    /// 其他分组：每组一个普通二维卷积。
+    Grouped(Vec<Conv2d>),
+}
+
+/// 二维卷积（支持普通、深度可分离与任意分组）：激活为 `[H][W][C]`，权重取自 PyTorch 的
+/// `[outputs][inputs / groups][kh][kw]`，其中 PyTorch 的第一个空间维对应这里的 H。
 #[derive(Debug, Clone)]
 pub struct Conv2d {
-    /// [outputs][kh][kw][inputs]。
-    weight: Param,
+    kind: Kind2d,
     bias: Option<Param>,
     inputs: usize,
     outputs: usize,
@@ -606,19 +615,64 @@ impl Conv2d {
         outputs: usize,
         kernel: (usize, usize),
     ) -> Result<Self, String> {
-        if weight.len() != outputs * inputs * kernel.0 * kernel.1 || kernel.0 * kernel.1 == 0 {
+        Self::new_grouped(weight, bias, inputs, outputs, kernel, 1)
+    }
+
+    /// 带分组的二维卷积：权重按 PyTorch 布局 `[outputs][inputs / groups][kh][kw]`。
+    pub fn new_grouped(
+        weight: &[f32],
+        bias: Option<Vec<f32>>,
+        inputs: usize,
+        outputs: usize,
+        kernel: (usize, usize),
+        groups: usize,
+    ) -> Result<Self, String> {
+        if groups == 0 || inputs % groups != 0 || outputs % groups != 0 || kernel.0 * kernel.1 == 0
+        {
+            return Err(format!(
+                "二维卷积的分组 {groups} 不能整除通道数 {inputs}→{outputs}"
+            ));
+        }
+        let per_group = inputs / groups;
+        if weight.len() != outputs * per_group * kernel.0 * kernel.1 {
             return Err("二维卷积权重的长度与形状不符".into());
         }
         if bias.as_ref().is_some_and(|bias| bias.len() != outputs) {
             return Err("二维卷积偏置的长度与输出通道数不符".into());
         }
-        Ok(Self {
-            weight: permute(
-                weight,
-                &[outputs, inputs, kernel.0, kernel.1],
-                &[0, 2, 3, 1],
+        let kind = if groups == 1 {
+            Kind2d::Dense(
+                permute(
+                    weight,
+                    &[outputs, inputs, kernel.0, kernel.1],
+                    &[0, 2, 3, 1],
+                )
+                .into(),
             )
-            .into(),
+        } else if per_group == 1 && outputs == inputs {
+            Kind2d::Depthwise(permute(weight, &[outputs, kernel.0, kernel.1], &[1, 2, 0]).into())
+        } else {
+            let outputs_per_group = outputs / groups;
+            let size = outputs_per_group * per_group * kernel.0 * kernel.1;
+            let convs = (0..groups)
+                .map(|group| {
+                    let group_bias = bias.as_ref().map(|bias| {
+                        bias[group * outputs_per_group..(group + 1) * outputs_per_group].to_vec()
+                    });
+                    Self::new_grouped(
+                        &weight[group * size..(group + 1) * size],
+                        group_bias,
+                        per_group,
+                        outputs_per_group,
+                        kernel,
+                        1,
+                    )
+                })
+                .collect::<Result<_, _>>()?;
+            Kind2d::Grouped(convs)
+        };
+        Ok(Self {
+            kind,
             bias: bias.map(Param::from),
             inputs,
             outputs,
@@ -631,8 +685,13 @@ impl Conv2d {
 
     /// 读 `{name}.weight`（`[outputs][inputs][kh][kw]`）与可选的 `{name}.bias`。
     pub fn load(scope: &Scope, name: &str) -> Result<Self, String> {
+        Self::load_grouped(scope, name, 1)
+    }
+
+    /// 读带分组的 `{name}.weight`（`[outputs][inputs / groups][kh][kw]`）与可选的 `{name}.bias`。
+    pub fn load_grouped(scope: &Scope, name: &str, groups: usize) -> Result<Self, String> {
         let weight = scope.load(&format!("{name}.weight"))?;
-        let [outputs, inputs, kh, kw] = weight.shape[..] else {
+        let [outputs, per_group, kh, kw] = weight.shape[..] else {
             return Err(format!(
                 "{} 的形状 {:?} 不是二维卷积",
                 scope.name(name),
@@ -640,22 +699,40 @@ impl Conv2d {
             ));
         };
         let bias = read_bias(scope, name, outputs)?;
-        Self::new(&weight.data, bias, inputs, outputs, (kh, kw))
+        Self::new_grouped(
+            &weight.data,
+            bias,
+            per_group * groups,
+            outputs,
+            (kh, kw),
+            groups,
+        )
+    }
+
+    fn set_groups(&mut self, set: impl Fn(&mut Conv2d)) {
+        if let Kind2d::Grouped(convs) = &mut self.kind {
+            convs.iter_mut().for_each(set);
+        }
     }
 
     /// 步长、两侧补零的个数与膨胀，各为 (H 方向, W 方向)。
     pub fn stride(mut self, stride: (usize, usize)) -> Self {
-        self.stride = (stride.0.max(1), stride.1.max(1));
+        let stride = (stride.0.max(1), stride.1.max(1));
+        self.stride = stride;
+        self.set_groups(|conv| conv.stride = stride);
         self
     }
 
     pub fn padding(mut self, padding: (usize, usize)) -> Self {
         self.padding = padding;
+        self.set_groups(|conv| conv.padding = padding);
         self
     }
 
     pub fn dilation(mut self, dilation: (usize, usize)) -> Self {
-        self.dilation = (dilation.0.max(1), dilation.1.max(1));
+        let dilation = (dilation.0.max(1), dilation.1.max(1));
+        self.dilation = dilation;
+        self.set_groups(|conv| conv.dilation = dilation);
         self
     }
 
@@ -663,13 +740,23 @@ impl Conv2d {
     /// 这里按时间主序存成 [时间][频率][C]）。
     pub fn swap_axes(mut self) -> Self {
         let (kh, kw) = self.kernel;
-        self.weight = permute(
-            &self.weight,
-            &[self.outputs, kh, kw, self.inputs],
-            &[0, 2, 1, 3],
-        )
-        .into();
         let swap = |(a, b): (usize, usize)| (b, a);
+        match &mut self.kind {
+            Kind2d::Dense(weight) => {
+                *weight =
+                    permute(weight, &[self.outputs, kh, kw, self.inputs], &[0, 2, 1, 3]).into();
+            }
+            Kind2d::Depthwise(weight) => {
+                *weight = permute(weight, &[kh, kw, self.outputs], &[1, 0, 2]).into();
+            }
+            Kind2d::Grouped(convs) => {
+                let swapped = std::mem::take(convs)
+                    .into_iter()
+                    .map(Conv2d::swap_axes)
+                    .collect();
+                *convs = swapped;
+            }
+        }
         self.kernel = swap(self.kernel);
         self.stride = swap(self.stride);
         self.padding = swap(self.padding);
@@ -727,32 +814,41 @@ impl Conv2d {
                 Ok((Array::Host(out), h, w))
             }
             #[cfg(nncoss_gpu)]
-            Array::Gpu(x) => {
-                if x.len() != height * width * self.inputs {
+            Array::Gpu(gpu_x) => {
+                if gpu_x.len() != height * width * self.inputs {
                     return Err("二维卷积的输入尺寸不符".into());
                 }
-                let context = x.context();
                 let (out_height, out_width) = self.output_size(height, width);
-                let (kh, kw) = self.kernel;
-                let out = context
-                    .gemm(
-                        x,
-                        nncoss_gpu::nn::Input::Conv2d {
-                            height,
-                            width,
-                            out_width,
-                            inputs: self.inputs,
-                            kw,
-                            stride: self.stride,
-                            padding: self.padding,
-                            dilation: self.dilation,
-                        },
-                        &self.weight.on(context)?,
-                        optional_on(self.bias.as_ref(), context)?.as_ref(),
-                        (out_height * out_width, self.outputs, kh * kw * self.inputs),
-                    )
-                    .map_err(gpu_error)?;
-                Ok((Array::Gpu(out), out_height, out_width))
+                match &self.kind {
+                    Kind2d::Dense(weight) => {
+                        let context = gpu_x.context();
+                        let (kh, kw) = self.kernel;
+                        let out = context
+                            .gemm(
+                                gpu_x,
+                                nncoss_gpu::nn::Input::Conv2d {
+                                    height,
+                                    width,
+                                    out_width,
+                                    inputs: self.inputs,
+                                    kw,
+                                    stride: self.stride,
+                                    padding: self.padding,
+                                    dilation: self.dilation,
+                                },
+                                &weight.on(context)?,
+                                optional_on(self.bias.as_ref(), context)?.as_ref(),
+                                (out_height * out_width, self.outputs, kh * kw * self.inputs),
+                            )
+                            .map_err(gpu_error)?;
+                        Ok((Array::Gpu(out), out_height, out_width))
+                    }
+                    // 深度可分离与其他分组二维卷积暂未编写专用 GPU 内核：在 CPU 上计算并保持逐位一致。
+                    Kind2d::Depthwise(_) | Kind2d::Grouped(_) => {
+                        let out = x.map_on_host(|host| self.forward(host, height, width).0)?;
+                        Ok((out, out_height, out_width))
+                    }
+                }
             }
         }
     }
@@ -763,61 +859,135 @@ impl Conv2d {
         assert_eq!(x.len(), height * width * inputs, "二维卷积的输入尺寸不符");
         let (out_height, out_width) = self.output_size(height, width);
         let (kh, kw) = self.kernel;
-        let columns_width = kh * kw * inputs;
         let mut out = vec![0.0; out_height * out_width * outputs];
-        let rows = tile_rows(columns_width);
-        let accumulate = self.bias.is_some();
-        parallel_chunks_mut(
-            &mut out,
-            rows * outputs,
-            rows * outputs * columns_width,
-            &|tile, out| {
-                let first = tile * rows;
-                let count = out.len() / outputs;
-                if let Some(bias) = &self.bias {
-                    for row in out.chunks_exact_mut(outputs) {
-                        row.copy_from_slice(bias);
+        if out.is_empty() {
+            return (out, out_height, out_width);
+        }
+        match &self.kind {
+            Kind2d::Dense(weight) => {
+                let columns_width = kh * kw * inputs;
+                let direct_1x1 =
+                    kh == 1 && kw == 1 && self.stride == (1, 1) && self.padding == (0, 0);
+                let rows = tile_rows(columns_width);
+                let accumulate = self.bias.is_some();
+                parallel_chunks_mut(
+                    &mut out,
+                    rows * outputs,
+                    rows * outputs * columns_width,
+                    &|tile, out| {
+                        let first = tile * rows;
+                        let count = out.len() / outputs;
+                        if let Some(bias) = &self.bias {
+                            for row in out.chunks_exact_mut(outputs) {
+                                row.copy_from_slice(bias);
+                            }
+                        }
+                        if direct_1x1 {
+                            gemm_serial(
+                                count,
+                                outputs,
+                                inputs,
+                                Matrix::rows(&x[first * inputs..], inputs),
+                                Matrix::transposed(weight, inputs),
+                                out,
+                                outputs,
+                                accumulate,
+                            );
+                            return;
+                        }
+                        IM2COL.with(|cell| {
+                            let mut columns = cell.borrow_mut();
+                            columns.clear();
+                            columns.resize(count * columns_width, 0.0);
+                            for (row, target) in columns.chunks_exact_mut(columns_width).enumerate()
+                            {
+                                let (y, x_out) =
+                                    ((first + row) / out_width, (first + row) % out_width);
+                                for i in 0..kh {
+                                    let Some(source_y) = (y * self.stride.0 + i * self.dilation.0)
+                                        .checked_sub(self.padding.0)
+                                        .filter(|value| *value < height)
+                                    else {
+                                        continue;
+                                    };
+                                    for j in 0..kw {
+                                        let Some(source_x) = (x_out * self.stride.1
+                                            + j * self.dilation.1)
+                                            .checked_sub(self.padding.1)
+                                            .filter(|value| *value < width)
+                                        else {
+                                            continue;
+                                        };
+                                        let source = (source_y * width + source_x) * inputs;
+                                        target[(i * kw + j) * inputs..(i * kw + j + 1) * inputs]
+                                            .copy_from_slice(&x[source..source + inputs]);
+                                    }
+                                }
+                            }
+                            gemm_serial(
+                                count,
+                                outputs,
+                                columns_width,
+                                Matrix::rows(&columns, columns_width),
+                                Matrix::transposed(weight, columns_width),
+                                out,
+                                outputs,
+                                accumulate,
+                            );
+                        });
+                    },
+                );
+            }
+            Kind2d::Depthwise(weight) => {
+                parallel_chunks_mut(&mut out, outputs, kh * kw * outputs, &|pos, row| {
+                    let (y, x_out) = (pos / out_width, pos % out_width);
+                    match &self.bias {
+                        Some(bias) => row.copy_from_slice(bias),
+                        None => row.fill(0.0),
                     }
-                }
-                IM2COL.with(|cell| {
-                    let mut columns = cell.borrow_mut();
-                    columns.clear();
-                    columns.resize(count * columns_width, 0.0);
-                    for (row, target) in columns.chunks_exact_mut(columns_width).enumerate() {
-                        let (y, x_out) = ((first + row) / out_width, (first + row) % out_width);
-                        for i in 0..kh {
-                            let Some(source_y) = (y * self.stride.0 + i * self.dilation.0)
-                                .checked_sub(self.padding.0)
-                                .filter(|value| *value < height)
+                    for i in 0..kh {
+                        let Some(source_y) = (y * self.stride.0 + i * self.dilation.0)
+                            .checked_sub(self.padding.0)
+                            .filter(|value| *value < height)
+                        else {
+                            continue;
+                        };
+                        for j in 0..kw {
+                            let Some(source_x) = (x_out * self.stride.1 + j * self.dilation.1)
+                                .checked_sub(self.padding.1)
+                                .filter(|value| *value < width)
                             else {
                                 continue;
                             };
-                            for j in 0..kw {
-                                let Some(source_x) = (x_out * self.stride.1 + j * self.dilation.1)
-                                    .checked_sub(self.padding.1)
-                                    .filter(|value| *value < width)
-                                else {
-                                    continue;
-                                };
-                                let source = (source_y * width + source_x) * inputs;
-                                target[(i * kw + j) * inputs..(i * kw + j + 1) * inputs]
-                                    .copy_from_slice(&x[source..source + inputs]);
+                            let w = &weight[(i * kw + j) * outputs..(i * kw + j + 1) * outputs];
+                            let src = &x[(source_y * width + source_x) * outputs
+                                ..(source_y * width + source_x + 1) * outputs];
+                            for ((dst, &wv), &sv) in row.iter_mut().zip(w).zip(src) {
+                                *dst += wv * sv;
                             }
                         }
                     }
-                    gemm_serial(
-                        count,
-                        outputs,
-                        columns_width,
-                        Matrix::rows(&columns, columns_width),
-                        Matrix::transposed(&self.weight, columns_width),
-                        out,
-                        outputs,
-                        accumulate,
-                    );
                 });
-            },
-        );
+            }
+            Kind2d::Grouped(convs) => {
+                let per_group = inputs / convs.len();
+                for (group, conv) in convs.iter().enumerate() {
+                    let part: Vec<f32> = x
+                        .chunks_exact(inputs)
+                        .flat_map(|row| &row[group * per_group..(group + 1) * per_group])
+                        .copied()
+                        .collect();
+                    let (result, _, _) = conv.forward(&part, height, width);
+                    let width_out = conv.outputs;
+                    for (target, source) in out
+                        .chunks_exact_mut(outputs)
+                        .zip(result.chunks_exact(width_out))
+                    {
+                        target[group * width_out..(group + 1) * width_out].copy_from_slice(source);
+                    }
+                }
+            }
+        }
         (out, out_height, out_width)
     }
 }
@@ -997,5 +1167,61 @@ mod tests {
         assert_eq!((h, w), (out_width, out_height));
         let back = permute(&swapped, &[h, w, outputs], &[1, 0, 2]);
         assert_close(&back, &expected, 1e-5);
+    }
+
+    #[test]
+    fn conv2d_depthwise_and_grouped_match_definition() {
+        for (inputs, outputs, groups) in [(6, 6, 6), (6, 4, 2), (4, 8, 1)] {
+            let (kh, kw) = if groups == 1 { (1, 1) } else { (3, 3) };
+            let (height, width) = (7, 8);
+            let per_group = inputs / groups;
+            let outputs_per_group = outputs / groups;
+            let weight = test_values(outputs * per_group * kh * kw, 11 + groups as u32);
+            let bias = test_values(outputs, 17);
+            let padding = if kh == 1 { (0, 0) } else { (1, 1) };
+            let stride = if kh == 1 { (1, 1) } else { (2, 1) };
+            let conv = Conv2d::new_grouped(
+                &weight,
+                Some(bias.clone()),
+                inputs,
+                outputs,
+                (kh, kw),
+                groups,
+            )
+            .unwrap()
+            .stride(stride)
+            .padding(padding);
+            let x = test_values(height * width * inputs, 23);
+            let (out, oh, ow) = conv.forward(&x, height, width);
+            let mut expected = vec![0.0; oh * ow * outputs];
+            for y in 0..oh {
+                for z in 0..ow {
+                    for o in 0..outputs {
+                        let g = o / outputs_per_group;
+                        let mut sum = bias[o];
+                        for i in 0..kh {
+                            let sy = (y * stride.0 + i) as isize - padding.0 as isize;
+                            if sy < 0 || sy >= height as isize {
+                                continue;
+                            }
+                            for j in 0..kw {
+                                let sx = (z * stride.1 + j) as isize - padding.1 as isize;
+                                if sx < 0 || sx >= width as isize {
+                                    continue;
+                                }
+                                for c in 0..per_group {
+                                    sum += weight[((o * per_group + c) * kh + i) * kw + j]
+                                        * x[((sy as usize) * width + sx as usize) * inputs
+                                            + g * per_group
+                                            + c];
+                                }
+                            }
+                        }
+                        expected[(y * ow + z) * outputs + o] = sum;
+                    }
+                }
+            }
+            assert_close(&out, &expected, 1e-5);
+        }
     }
 }

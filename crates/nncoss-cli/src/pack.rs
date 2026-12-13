@@ -29,8 +29,9 @@ const USAGE: &str = "\
   qwen4_moe   Qwen4-MoE 混合架构对话模型
   llama       Llama 对话模型
   mistral     Mistral 对话模型
-  qwen3_asr   Qwen3-ASR（nncoss asr、对话与网页的语音输入）
-  qwen3_tts   Qwen3-TTS-12Hz CustomVoice（nncoss tts、对话与网页的朗读）
+  qwen3_asr     Qwen3-ASR（nncoss asr、对话与网页的语音输入）
+  qwen3_tts     Qwen3-TTS-12Hz CustomVoice（nncoss tts、对话与网页的朗读）
+  nncoss_vision 统一视觉质检模型（nncoss vision、nncoss run、C ABI 与 WASM）
 
 由单独的解码器文件（旧格式 .nncossllm，f32、INT8 或 Q4）生成：解码器原样复制，与分词器一起
 装成对话模型的包。
@@ -54,6 +55,7 @@ const PACKERS: &[(&str, &str, Packer)] = &[
     ("mistral", "Mistral", llm::pack),
     ("qwen3_asr", "Qwen3-ASR", nncoss_asr::pack),
     ("qwen3_tts", "Qwen3-TTS", nncoss_tts::pack),
+    ("nncoss_vision", "Vision", nncoss_vision::pack),
 ];
 
 #[derive(Debug, PartialEq)]
@@ -237,7 +239,7 @@ pub fn table(root: &Path) -> String {
         .map(|(name, _)| name.chars().count())
         .max()
         .unwrap_or(0);
-    let mut lines = vec!["其他模型（nncoss asr／tts 与对话中的语音使用）：".to_string()];
+    let mut lines = vec!["其他模型（nncoss asr／tts／vision 与统一接口使用）：".to_string()];
     for (name, note) in rows {
         let padding = " ".repeat(width - name.chars().count());
         lines.push(format!("  {name}{padding}  {note}"));
@@ -301,6 +303,11 @@ fn run(args: Args) -> Result<(), String> {
                     known.join("、")
                 )
             })?;
+        let write_precision = if model_type == nncoss_vision::MODEL_TYPE {
+            WritePrecision::F32
+        } else {
+            write_precision
+        };
         eprintln!(
             "正在把 {}（{name}）转换成 {}（{}）……",
             input.display(),

@@ -394,3 +394,29 @@ i7-9750H（6 核 12 线程、16 GiB RAM）+ AMD Radeon Pro 555X（4 GiB VRAM）�
 - **CPU（6 线程）**：英文 32 tok decode **5.77 tok/s**（尾段 **5.97 tok/s**），中文 MoE 解释 96 tok decode **6.36 tok/s**（尾段 **6.58 tok/s**，峰值 RSS **3.76 GiB**、0 swap），Rust 128 tok decode **6.22 tok/s**（稳态 **6.32 tok/s**）；
 - **最佳 GPU（`--gpu`，AMD Radeon Pro 555X）**：稠密投影、共享专家与双段 LM Head 全量驻留独显，中文 96 tok 稳态 **2.80 tok/s**（尾段 **2.81 tok/s**，较旧版 0.68 tok/s 提速 4.1×）；
 - **CPU + GPU 协同（`--hybrid`，词表头按行双总线并行）**：英文 32 tok 稳态 **6.04 tok/s**、尾段 **6.48 tok/s**（`lm_head` 单步由 14.69 ms 降至 **11.20 ms**）；长生成受笔记本共用热管 TDP 制约约 **5.86–5.94 tok/s**。详细优化与稠密 `.nncoss` 对比见 [decisions.md](decisions.md)。
+
+## 实时视觉质检模型（板栗多任务原型）
+
+`nncoss-vision` 基于 `nncoss-nn` 通用二维视觉层（`Conv2d`、`MaxPool2d`、`AvgPool2d`、`GlobalAvgPool2d`、`Upsample2d`、`roi_align2d_array`、`Linear`）实现无锚框 FPN 检测 + RoIAlign 多任务质检网络（好／坏必选主头 + 好果细类 + 坏果多标签缺陷 + Re-ID 外观嵌入），网络配置与分类体系完全由包内 `config.json` 驱动，支持原生 CPU、Vulkan GPU 与 `wasm32-unknown-unknown` 统一接口（`kind = "vision"`）。
+
+| 本地路径 | 生成方式 | 字节数 | SHA-256 | 说明 |
+|---|---|---:|---|---|
+| `model/chestnut-vision/chestnut-vision-v1.nncoss` | `tools/train_chestnut_vision.py --hf-chestnut --input-size 256 --steps 360` 训练（基于 Hugging Face CC-BY-4.0 `InriaXagriscienceFM/castanea_spp_chestnutdetdataset_detection` 真实板栗裁剪底座 + 桌面场景缺陷／形态／多视角 Re-ID 合成微调）并经 `nncoss pack` 打包 | 3,400,128 | `dbe5bd99a0ff11a1d741adbbf5189f543d52cd7d41c41c09a803205957ba148f` | 849,741 参数 f32 原生 `.nncoss`（50 个折叠后张量）；支持 4 种好果形态（特大圆果／标准中果／小果／扁果）与 6 种坏果多标签缺陷（虫眼／霉变／裂口破损／干瘪空壳／发芽／黑斑畸形）；该权重为冷启动基线原型，面向特定产线或实拍摄像头时建议补充真实标注图片微调 |
+
+复现训练、图片／摄像头实时质检与跨目标对拍：
+
+```bash
+# 1. 训练并打包原生 .nncoss（需 PyTorch + Pillow + safetensors）
+python3 tools/train_chestnut_vision.py --hf-chestnut --input-size 256 --steps 360 --batch-size 8
+
+# 2. 单张或多张图片质检 + 跨图 Re-ID 存档 + 标注图输出
+NNCOSS_THREADS=6 target/release/nncoss vision --model model/chestnut-vision/chestnut-vision-v1.nncoss \
+  --mm-per-px 0.15 --archive tmp/chestnut_archive.json --save-vis tmp/vis_out --image a.jpg b.jpg
+
+# 3. 实时摄像头流 + 零 JS 浏览器实时 MJPEG 监控（打开 http://127.0.0.1:8766/stream.mjpg）
+python3 tools/vision_camera.py --camera 0 --model model/chestnut-vision/chestnut-vision-v1.nncoss \
+  --mm-per-px 0.15 --archive tmp/chestnut_archive.json --serve 127.0.0.1:8766
+
+# 4. CPU / Vulkan GPU / WASM 全链路对拍与不可逆坏果锁存验收
+python3 tools/check_vision.py --gpu
+```

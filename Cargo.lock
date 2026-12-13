@@ -802,7 +802,6 @@ dependencies = [
  "nncoss-audio",
  "nncoss-llm",
  "nncoss-nn",
- "rayon",
  "serde_json",
 ]
 
@@ -810,8 +809,8 @@ dependencies = [
 name = "nncoss-audio"
 version = "0.1.0"
 dependencies = [
+ "nncoss-core",
  "nncoss-nn",
- "rayon",
  "serde_json",
 ]
 

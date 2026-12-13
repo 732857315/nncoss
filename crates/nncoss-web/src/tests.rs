@@ -680,3 +680,72 @@ fn retry_and_export_work_without_javascript() {
     let page = call(&app, "GET", "/", Some(&sid), "");
     assert_eq!(page.body.matches("MOCK_REPLY:测试问题").count(), 1);
 }
+
+#[test]
+fn unified_studio_routes_share_shell_security_and_zero_js() {
+    let app = app();
+    for route in ["/", "/vision", "/audio", "/models"] {
+        let resp = call(&app, "GET", route, None, "");
+        assert_eq!(resp.status, 200, "route {route}");
+        assert!(!resp.body.contains("<script"), "zero JS on {route}");
+        assert_eq!(resp.header("X-Content-Type-Options"), Some("nosniff"));
+        assert_eq!(resp.header("X-Frame-Options"), Some("DENY"));
+        assert!(resp.body.contains("href=\"/\""));
+        assert!(resp.body.contains("href=\"/vision\""));
+        assert!(resp.body.contains("href=\"/audio\""));
+        assert!(resp.body.contains("href=\"/models\""));
+    }
+
+    // /vision/panel 允许同源 iframe 嵌入（无闪烁实时遥测），禁止外部脚本。
+    let panel = call(&app, "GET", "/vision/panel", None, "");
+    assert_eq!(panel.status, 200);
+    assert_eq!(panel.header("X-Frame-Options"), Some("SAMEORIGIN"));
+    assert!(
+        panel
+            .header("Content-Security-Policy")
+            .unwrap()
+            .contains("frame-ancestors 'self'")
+    );
+    assert!(!panel.body.contains("<script"));
+
+    // /vision/config 与 /vision/status.json 协同工作。
+    let cfg = call(
+        &app,
+        "POST",
+        "/vision/config",
+        None,
+        "mm_per_px=0.35&score=0.55",
+    );
+    assert_eq!(cfg.status, 303);
+    assert_eq!(cfg.header("Location"), Some("/vision"));
+    let status = call(&app, "GET", "/vision/status.json", None, "");
+    assert_eq!(status.status, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&status.body).unwrap();
+    assert!((parsed["mm_per_px"].as_f64().unwrap() - 0.35).abs() < 1e-4);
+    assert!((parsed["score_threshold"].as_f64().unwrap() - 0.55).abs() < 1e-4);
+    assert_eq!(parsed["streaming"], false);
+
+    // /models/verify 禁止访问 model/ 以外的任意路径（防路径遍历）。
+    let traversal = call(&app, "POST", "/models/verify", None, "path=Cargo.toml");
+    assert_eq!(traversal.status, 200);
+    assert!(traversal.body.contains("校验失败"));
+    assert!(!traversal.body.contains("<script"));
+
+    // 方法约束检查。
+    assert_eq!(call(&app, "GET", "/vision/config", None, "").status, 405);
+    assert_eq!(call(&app, "POST", "/models", None, "").status, 405);
+    assert_eq!(call(&app, "GET", "/audio/tts", None, "").status, 405);
+}
+
+#[test]
+fn multipart_upload_limit_allows_vision_and_asr_routes() {
+    let big = MAX_BODY + 1;
+    for target in ["/vision/inspect", "/audio/asr"] {
+        let mut raw = format!(
+            "POST {target} HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: {big}\r\n\r\n"
+        )
+        .into_bytes();
+        raw.extend(std::iter::repeat_n(b'a', big));
+        assert_eq!(read_request(raw.as_slice()).unwrap().body.len(), big);
+    }
+}

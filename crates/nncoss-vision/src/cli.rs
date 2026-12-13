@@ -14,6 +14,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -542,8 +543,9 @@ fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 /// 极简纯 Rust HTTP MJPEG 流客户端（直接解析 `multipart/x-mixed-replace` 中的 SOI `FFD8`..EOI `FFD9` 帧）。
-fn read_mjpeg_http_stream(
+pub fn read_mjpeg_http_stream(
     url: &str,
+    stop: &AtomicBool,
     mut on_frame: impl FnMut(RgbImage) -> Result<(), String>,
 ) -> Result<(), String> {
     let rest = url
@@ -560,6 +562,7 @@ fn read_mjpeg_http_stream(
     };
     let mut stream =
         TcpStream::connect(&connect_addr).map_err(|e| format!("连接 {connect_addr} 失败：{e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: nncoss-vision\r\nConnection: close\r\n\r\n"
     );
@@ -570,16 +573,26 @@ fn read_mjpeg_http_stream(
     let mut reader = BufReader::new(stream);
     let mut chunk = [0u8; 8192];
     let mut buf: Vec<u8> = Vec::with_capacity(65536);
-    loop {
-        let n = reader
-            .read(&mut chunk)
-            .map_err(|e| format!("读取 MJPEG 流失败：{e}"))?;
-        if n == 0 {
-            break;
-        }
+    while !stop.load(Ordering::Relaxed) {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("读取 MJPEG 流失败：{e}")),
+        };
         buf.extend_from_slice(&chunk[..n]);
         // 在缓冲中定位完整 JPEG 帧（0xFF 0xD8 ... 0xFF 0xD9）
         while let Some(soi) = find_marker(&buf, [0xFF, 0xD8]) {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             if let Some(rel_eoi) = find_marker(&buf[soi + 2..], [0xFF, 0xD9]) {
                 let end = soi + 2 + rel_eoi + 2;
                 let jpg = buf[soi..end].to_vec();
@@ -606,10 +619,11 @@ fn find_marker(data: &[u8], marker: [u8; 2]) -> Option<usize> {
 }
 
 /// 纯 Rust 通过系统 `ffmpeg` 抓取本机摄像头或视频文件的 RGB24 帧流（无 Python 依赖）。
-fn read_ffmpeg_rgb_stream(
+pub fn read_ffmpeg_rgb_stream(
     ffmpeg_args: &[String],
     width: usize,
     height: usize,
+    stop: &AtomicBool,
     mut on_frame: impl FnMut(RgbImage) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut child = Command::new("ffmpeg")
@@ -627,7 +641,7 @@ fn read_ffmpeg_rgb_stream(
     let mut reader = BufReader::new(stdout);
     let mut buf = vec![0u8; width * height * 3];
     let mut res = Ok(());
-    loop {
+    while !stop.load(Ordering::Relaxed) {
         match reader.read_exact(&mut buf) {
             Ok(()) => {
                 let img = RgbImage::new(width, height, buf.clone())?;
@@ -648,7 +662,7 @@ fn read_ffmpeg_rgb_stream(
     res
 }
 
-fn camera_ffmpeg_args(device: &str, (w, h): (usize, usize), fps: f32) -> Vec<String> {
+pub fn camera_ffmpeg_args(device: &str, (w, h): (usize, usize), fps: f32) -> Vec<String> {
     let size = format!("{w}x{h}");
     let fps_str = format!("{fps:.1}");
     #[cfg(target_os = "macos")]
@@ -763,6 +777,48 @@ impl LiveBroadcaster {
     }
 }
 
+const STANDALONE_VIEWER_HTML: &str = r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nncoss Vision 实时流监视器</title>
+<style>
+:root { color-scheme: dark; font-family: "Noto Sans SC", "PingFang SC", system-ui, sans-serif; }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; background: #0b0f17; color: #f1f5f9;
+  display: flex; flex-direction: column; align-items: center; padding: 1.5rem; gap: 1rem; }
+header { width: min(64rem, 100%); display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 0.75rem; padding: 0.85rem 1.25rem; background: #141c2c;
+  border: 1px solid rgba(148,163,184,0.16); border-radius: 14px; }
+.brand { display: flex; align-items: center; gap: 0.65rem; font-weight: 650; }
+.dot { width: 9px; height: 9px; border-radius: 999px; background: #10b981;
+  box-shadow: 0 0 0 4px rgba(16,185,129,0.18); }
+.links { display: flex; gap: 0.6rem; flex-wrap: wrap; }
+a { color: #cbd5e1; text-decoration: none; font-size: 0.85rem; padding: 0.4rem 0.75rem;
+  border-radius: 8px; border: 1px solid rgba(148,163,184,0.2); background: #1c2638; }
+a:hover { color: #fff; border-color: #14b8a6; }
+.stage { width: min(64rem, 100%); background: #070a10; border: 1px solid rgba(148,163,184,0.16);
+  border-radius: 16px; overflow: hidden; display: grid; place-items: center; padding: 0.75rem; }
+.stage img { max-width: 100%; max-height: 76vh; border-radius: 10px; display: block; }
+footer { font-size: 0.82rem; color: #94a3b8; text-align: center; }
+code { background: #1c2638; padding: 0.15rem 0.4rem; border-radius: 6px; color: #5eead4; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="dot"></span><span>nncoss Vision · 命令行实时流监视器</span></div>
+  <nav class="links">
+    <a href="/stream.mjpg">原始 MJPEG 流</a>
+    <a href="/status.json">JSON 遥测</a>
+  </nav>
+</header>
+<main class="stage"><img src="/stream.mjpg" alt="nncoss Vision 实时标注视频流"></main>
+<footer>需要完整交互工作台（对话 + 视觉质检 + 语音 + 模型中心），请运行 <code>nncoss web</code> 访问统一界面。</footer>
+</body>
+</html>
+"#;
+
 fn handle_http_client(mut stream: TcpStream, hub: &LiveBroadcaster) {
     let mut buf = [0u8; 1024];
     let n = match stream.read(&mut buf) {
@@ -774,9 +830,23 @@ fn handle_http_client(mut stream: TcpStream, hub: &LiveBroadcaster) {
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .split('?')
+        .next()
         .unwrap_or("/");
 
-    if path.starts_with("/status.json") {
+    if path == "/" {
+        let body = STANDALONE_VIEWER_HTML.as_bytes();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body);
+        return;
+    }
+
+    if path == "/status.json" {
         let body = hub
             .state
             .lock()
@@ -788,6 +858,13 @@ fn handle_http_client(mut stream: TcpStream, hub: &LiveBroadcaster) {
         );
         let _ = stream.write_all(header.as_bytes());
         let _ = stream.write_all(body.as_bytes());
+        return;
+    }
+
+    if path != "/stream.mjpg" {
+        let _ = stream.write_all(
+            b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+        );
         return;
     }
 
@@ -959,7 +1036,7 @@ fn run_inspect(args: InspectArgs) -> Result<(), String> {
         let hub = LiveBroadcaster::new();
         hub.spawn_http(addr)?;
         eprintln!(
-            "nncoss vision 实时监控已启动：http://{addr}/stream.mjpg  (状态: http://{addr}/status.json)"
+            "nncoss vision 实时监控已启动：http://{addr}/  (MJPEG: /stream.mjpg · 状态: /status.json)"
         );
         Some(hub)
     } else {
@@ -1053,13 +1130,15 @@ fn run_inspect(args: InspectArgs) -> Result<(), String> {
             }
         }
         InputMode::MjpegUrl(url) => {
-            read_mjpeg_http_stream(&url, |img| {
+            let never = AtomicBool::new(false);
+            read_mjpeg_http_stream(&url, &never, |img| {
                 process_frame(&mut tracker, "mjpeg-url", img, None)
             })?;
         }
         InputMode::Camera { device, size, fps } => {
             let ff_args = camera_ffmpeg_args(&device, size, fps);
-            read_ffmpeg_rgb_stream(&ff_args, size.0, size.1, |img| {
+            let never = AtomicBool::new(false);
+            read_ffmpeg_rgb_stream(&ff_args, size.0, size.1, &never, |img| {
                 process_frame(&mut tracker, "camera", img, None)
             })?;
         }
@@ -1077,7 +1156,8 @@ fn run_inspect(args: InspectArgs) -> Result<(), String> {
                 "rgb24".into(),
                 "-".into(),
             ];
-            read_ffmpeg_rgb_stream(&ff_args, size.0, size.1, |img| {
+            let never = AtomicBool::new(false);
+            read_ffmpeg_rgb_stream(&ff_args, size.0, size.1, &never, |img| {
                 process_frame(&mut tracker, "video", img, None)
             })?;
         }

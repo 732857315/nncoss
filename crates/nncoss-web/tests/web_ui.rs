@@ -320,4 +320,14 @@ fn live_web_ui_acceptance() {
     let ia = client_a.get("/");
     let tia = html_unescape(&ia.body);
     assert!(tia.contains(pa) && !tia.contains(pb));
+
+    // 统一工作台其余工作区（单端口直达，零 JavaScript）
+    for route in ["/vision", "/vision/panel", "/audio", "/models"] {
+        let resp = client.get(route);
+        assert_eq!(resp.status, 200, "route {route} 应返回 200");
+        assert!(!resp.body.contains("<script"), "{route} 不得包含脚本标签");
+    }
+    let vision_status = client.get("/vision/status.json");
+    assert_eq!(vision_status.status, 200);
+    assert!(vision_status.body.contains("\"streaming\": false"));
 }

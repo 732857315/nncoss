@@ -37,7 +37,7 @@ pub use tracker::{
     TrackedObject,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use train::{TrainOptions, TrainReport, train_vision};
+pub use train::{TrainOptions, TrainReport, demo_sequence, train_vision};
 
 /// 模型包清单中记录的种类。
 pub const KIND: &str = "vision";

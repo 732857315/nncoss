@@ -1,28 +1,31 @@
-//! 本地浏览器对话界面：Rust HTTP 服务，没有 JavaScript，对话逻辑用 `nncoss-chat` 的引擎。
+//! 吻灵枢（nncoss）统一本地浏览器工作台（Unified Studio）：100% 纯 Rust HTTP 服务，零 JavaScript。
 //!
-//! - 每个浏览器会话（HttpOnly Cookie）一个对话，KV Cache 跨轮保留；模型在推理线程中运行，
-//!   一次生成一个回复（见 [`worker`]）。
-//! - `/chat` 边生成边把页面发给浏览器（响应没有长度，以关闭连接结束），浏览器逐段显示；
-//!   浏览器断开（停止加载、离开页面）时停止生成。
-//! - 页面带一个序号，刷新页面重新提交表单时不会再发一次（见 [`page`]），支持无 JS 的重试
-//!   （`/retry`）与导出 Markdown（`/export`）。
-//! - 勾选“工具”时模型可以调用其他模型、联网搜索、打开网页、计算、查询时间与本地知识库（`--knowledge`），
-//!   调用显示在回答之前。
-//! - model/ 下有 Qwen3-TTS 模型时，每个回答可以朗读（`/speech`，见 [`speech`]），与对话共用设备。
-//! - model/ 下有 Qwen3-ASR 模型时，输入框旁可以选择或录一段语音，随表单上传，识别成文字后
-//!   作为消息（见 [`listen`]），与对话共用设备。
+//! 单个端口（默认 `http://127.0.0.1:8765/`）统一承载全部模态能力：
+//! - **`/` 智能对话**：多会话 KV Cache 保留、纯 HTML 流式输出（`/chat`）、无 JS 重试（`/retry`）
+//!   与导出 Markdown（`/export`）、联网搜索、工具调用、本地知识库（`--knowledge`）及语音输入／朗读；
+//! - **`/vision` 视觉质检**：直接内置 `nncoss-vision` 实时板栗质检与多目标追踪引擎（单图上传、
+//!   一键跨图 Re-ID 复检演示、实时 MJPEG 视频流 + 独立无闪烁遥测面板 `/vision/panel`、
+//!   不可逆坏果锁存与三维体积／理论重量估算）；
+//! - **`/audio` 语音工作台**：独立 Qwen3-TTS 语音合成试听下载与 Qwen3-ASR 语音转写（一键发往对话）；
+//! - **`/models` 模型中心**：自动发现本地全部 LLM / Vision / ASR / TTS `.nncoss` 与 `.gguf` 模型、
+//!   查看 CPU/GPU 运行时状态并支持安全范围内的按需 SHA-256 完整性校验与一键切换。
 
+mod audio_hub;
 mod form;
 mod listen;
 mod markdown;
+mod models_view;
 mod page;
+mod shell;
 mod speech;
+mod style;
+mod vision_hub;
 mod worker;
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -30,24 +33,30 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nncoss_chat::options::{Args, COMMON_OPTIONS};
 use nncoss_chat::{GenerationOptions, Turn};
+use nncoss_nn::DeviceOptions;
 
+use audio_hub::AudioStudio;
 use form::Form;
 pub use listen::Hearing;
 pub use markdown::escape_html;
 use page::Streaming;
+use shell::ShellStatus;
 pub use speech::Speech;
+pub use vision_hub::{StreamSource, VisionStudio};
 pub use worker::{Backend, ModelChoice};
 use worker::{Job, Piece};
 
 const COOKIE_NAME: &str = "nncoss_sid";
 const MAX_BODY: usize = 64 * 1024;
-/// 带语音的表单（multipart/form-data 发到 /chat）的上限。
+/// multipart 文件上传（语音输入、图片质检、ASR 音频识别）的上限。
 const MAX_UPLOAD: usize = 32 * 1024 * 1024;
 const MAX_HEADERS: usize = 16 * 1024;
 const MAX_REQUEST_LINE: usize = 8 * 1024;
 const MAX_HEADER_LINE: usize = 8 * 1024;
 const MAX_PROMPT_BYTES: usize = 4096;
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const VISION_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const VISION_PANEL_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'self'";
 /// 等上一轮停下来的最长时间（新消息、停止与清空都会等）。
 const WAIT_IDLE: Duration = Duration::from_secs(30);
 /// 内存中保留的浏览器会话数上限，超出时淘汰最久未活跃且空闲的会话。
@@ -131,6 +140,12 @@ pub struct App {
     pub speech: Option<Speech>,
     /// 语音输入（有识别模型时）。
     pub hearing: Option<Hearing>,
+    /// 视觉质检工作台（共享同一服务与端口）。
+    pub vision: Arc<VisionStudio>,
+    /// 独立语音工作台（TTS 试听与 ASR 转写）。
+    audio_studio: AudioStudio,
+    /// 启动时检测到的本机 Vulkan GPU 可用状态。
+    gpu_available: bool,
 }
 
 impl App {
@@ -163,7 +178,27 @@ impl App {
             counter: AtomicU64::new(1),
             speech: None,
             hearing: None,
+            vision: VisionStudio::new(None, DeviceOptions::default()),
+            audio_studio: AudioStudio::new(),
+            gpu_available: false,
         })
+    }
+
+    fn shell_status(&self) -> ShellStatus {
+        let vision_ready = self.vision.is_ready();
+        let tts_ready = self.speech.is_some();
+        let asr_ready = self.hearing.is_some();
+        ShellStatus {
+            vision_ready,
+            vision_streaming: self.vision.is_streaming(),
+            tts_ready,
+            asr_ready,
+            model_count: self.models.len()
+                + usize::from(vision_ready)
+                + usize::from(tts_ready)
+                + usize::from(asr_ready),
+            gpu_available: self.gpu_available,
+        }
     }
 
     fn send_job(&self, job: Job) -> bool {
@@ -213,7 +248,14 @@ impl App {
             .as_ref()
             .map(|(path, description)| (path.as_str(), description.as_str()))
             .unwrap_or((self.default_model.as_str(), self.description.as_str()));
-        page::head(description, state.context, &self.models, path, streaming)
+        page::head_with_status(
+            description,
+            state.context,
+            &self.models,
+            path,
+            streaming,
+            &self.shell_status(),
+        )
     }
 
     /// 第 `index` 轮回答的语音播放器（没有语音模型或没有可读的文字时为空）。
@@ -318,18 +360,297 @@ impl App {
                 self.send_job(Job::Reset { client: id.clone() });
                 Response::redirect("/", set_cookie.then(|| set_cookie_header(&id))).write(out)
             }
-            (_, "/chat" | "/retry" | "/stop" | "/reset" | "/model") => {
-                Response::text(405, "method not allowed")
-                    .with_allow("POST")
+            // ---------------- 视觉质检工作台（/vision） ----------------
+            ("GET", "/vision") => {
+                let html = self.vision.render_page(&self.shell_status());
+                Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out)
+            }
+            ("GET", "/vision/panel") => {
+                let html = self.vision.render_panel();
+                Response::html_with_policy(200, html, None, VISION_PANEL_CSP, "SAMEORIGIN")
                     .write(out)
             }
-            (_, "/" | "/healthz" | "/speech" | "/export") => {
-                Response::text(405, "method not allowed")
-                    .with_allow("GET")
-                    .write(out)
+            ("GET", "/vision/stream.mjpg") => self.vision.write_mjpeg_stream(out),
+            ("GET", "/vision/result.png") => match self.vision.latest_png() {
+                Some(png) => {
+                    let mut resp = Response::new(200, "image/png", png);
+                    resp.headers
+                        .push(("Cache-Control".to_string(), "no-store".to_string()));
+                    resp.write(out)
+                }
+                None => Response::text(404, "暂无质检结果图像").write(out),
+            },
+            ("GET", "/vision/status.json") => {
+                let body = self.vision.status_json().into_bytes();
+                let mut resp = Response::new(200, "application/json; charset=utf-8", body);
+                resp.headers
+                    .push(("Cache-Control".to_string(), "no-store".to_string()));
+                resp.write(out)
             }
+            ("POST", "/vision/inspect") => self.vision_inspect(request, out),
+            ("POST", "/vision/demo-recheck") => {
+                if let Err(err) = self.vision.run_recheck_demo() {
+                    let html = self.vision_error_page(&err);
+                    return Response::html_with_policy(200, html, None, VISION_CSP, "DENY")
+                        .write(out);
+                }
+                Response::redirect("/vision", None).write(out)
+            }
+            ("POST", "/vision/stream/start") => self.vision_stream_start(request, out),
+            ("POST", "/vision/stream/stop") => {
+                self.vision.stop_stream();
+                Response::redirect("/vision", None).write(out)
+            }
+            ("POST", "/vision/archive") => {
+                self.vision.archive_active();
+                Response::redirect("/vision", None).write(out)
+            }
+            ("POST", "/vision/reset") => {
+                self.vision.reset_tracker();
+                Response::redirect("/vision", None).write(out)
+            }
+            ("POST", "/vision/config") => self.vision_config(request, out),
+            // ---------------- 语音工作台（/audio） ----------------
+            ("GET", "/audio") => {
+                let html = self.audio_studio.render_page(
+                    self.speech.as_ref(),
+                    self.hearing.as_ref(),
+                    &self.shell_status(),
+                );
+                Response::html(200, html, None).write(out)
+            }
+            ("GET", "/audio/tts/clip") => self.audio_tts_clip(request, out),
+            ("POST", "/audio/tts") => self.audio_tts(request, out),
+            ("POST", "/audio/asr") => self.audio_asr(request, out),
+            // ---------------- 模型与运行时中心（/models） ----------------
+            ("GET", "/models") => self.models_page(cookie.as_deref(), None, out),
+            ("POST", "/models/verify") => self.models_verify(request, cookie.as_deref(), out),
+            (
+                _,
+                "/chat"
+                | "/retry"
+                | "/stop"
+                | "/reset"
+                | "/model"
+                | "/vision/inspect"
+                | "/vision/demo-recheck"
+                | "/vision/stream/start"
+                | "/vision/stream/stop"
+                | "/vision/archive"
+                | "/vision/reset"
+                | "/vision/config"
+                | "/audio/tts"
+                | "/audio/asr"
+                | "/models/verify",
+            ) => Response::text(405, "method not allowed")
+                .with_allow("POST")
+                .write(out),
+            (
+                _,
+                "/"
+                | "/healthz"
+                | "/speech"
+                | "/export"
+                | "/vision"
+                | "/vision/panel"
+                | "/vision/stream.mjpg"
+                | "/vision/result.png"
+                | "/vision/status.json"
+                | "/audio"
+                | "/audio/tts/clip"
+                | "/models",
+            ) => Response::text(405, "method not allowed")
+                .with_allow("GET")
+                .write(out),
             _ => Response::text(404, "not found").write(out),
         }
+    }
+
+    fn vision_inspect(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let archive_before = form.text("archive_before").ok().flatten().is_some();
+        if let Some(image) = form.file("image") {
+            let name = image.filename.as_deref().unwrap_or("image");
+            if let Err(err) = self
+                .vision
+                .inspect_upload(name, &image.value, archive_before)
+            {
+                let html = self.vision_error_page(&err);
+                return Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out);
+            }
+        }
+        Response::redirect("/vision", None).write(out)
+    }
+
+    fn vision_stream_start(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let kind = form
+            .text("source")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "demo".into());
+        let target = form.text("target").ok().flatten().unwrap_or_default();
+        let target = target.trim();
+        let fps = form
+            .text("fps")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(2.0);
+        let source = match kind.as_str() {
+            "demo" => Ok(StreamSource::Demo { fps }),
+            "dir" => {
+                if target.is_empty() {
+                    Err("请填写本地图片目录路径（例如 tmp/vision_check）".to_string())
+                } else {
+                    Ok(StreamSource::Dir {
+                        path: PathBuf::from(target),
+                        fps,
+                    })
+                }
+            }
+            "mjpeg" => {
+                if !target.starts_with("http://") {
+                    Err("请填写以 http:// 开头的局域网 MJPEG 流地址".to_string())
+                } else {
+                    Ok(StreamSource::MjpegUrl {
+                        url: target.to_string(),
+                    })
+                }
+            }
+            "camera" => Ok(StreamSource::Camera {
+                device: if target.is_empty() {
+                    "0".to_string()
+                } else {
+                    target.to_string()
+                },
+                fps,
+            }),
+            other => Err(format!("未知输入源类型：{other}")),
+        };
+        let result = source.and_then(|src| self.vision.start_stream(src));
+        if let Err(err) = result {
+            let html = self.vision_error_page(&err);
+            return Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out);
+        }
+        Response::redirect("/vision", None).write(out)
+    }
+
+    fn vision_config(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let mm_per_px = form
+            .text("mm_per_px")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.5);
+        let score = form
+            .text("score")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.45);
+        self.vision.update_config(mm_per_px, score);
+        Response::redirect("/vision", None).write(out)
+    }
+
+    fn vision_error_page(&self, error: &str) -> String {
+        let mut page = self.vision.render_page(&self.shell_status());
+        let banner = format!(
+            "<main class=\"workspace\">\n<div class=\"banner banner-error\">{}</div>\n",
+            escape_html(error)
+        );
+        if let Some(pos) = page.find("<main class=\"workspace\">\n") {
+            page.replace_range(pos..pos + "<main class=\"workspace\">\n".len(), &banner);
+        }
+        page
+    }
+
+    fn audio_tts(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let text = form.text("text").ok().flatten().unwrap_or_default();
+        let speaker = form.text("speaker").ok().flatten().unwrap_or_default();
+        let language = form.text("language").ok().flatten().unwrap_or_default();
+        self.audio_studio
+            .synthesize(self.speech.as_ref(), &text, &speaker, &language);
+        Response::redirect("/audio", None).write(out)
+    }
+
+    fn audio_tts_clip(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+        let query = request
+            .target
+            .split_once('?')
+            .map_or("", |(_, query)| query);
+        let Ok(Some(id_str)) = form_value(query.as_bytes(), "id") else {
+            return Response::text(400, "缺少 id").write(out);
+        };
+        let Ok(id) = id_str.parse::<u64>() else {
+            return Response::text(400, "id 无效").write(out);
+        };
+        let Some(wav) = self.audio_studio.clip(id) else {
+            return Response::text(404, "音频片段不存在或已过期").write(out);
+        };
+        let range = header(&request.headers, "range");
+        Response::audio(&wav, range).write(out)
+    }
+
+    fn audio_asr(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        match form.file("audio") {
+            Some(file) => {
+                let name = file.filename.as_deref().unwrap_or("audio");
+                self.audio_studio
+                    .transcribe(self.hearing.as_ref(), name, &file.value);
+            }
+            None => {
+                self.audio_studio.transcribe(self.hearing.as_ref(), "", &[]);
+            }
+        }
+        Response::redirect("/audio", None).write(out)
+    }
+
+    fn models_page(
+        &self,
+        cookie: Option<&str>,
+        verified: Option<&Result<(String, String), String>>,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let (path, desc) = cookie
+            .and_then(valid_session_id)
+            .and_then(|id| {
+                self.clients
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&id)
+                    .cloned()
+            })
+            .and_then(|client| client.lock().model.clone())
+            .unwrap_or_else(|| (self.default_model.clone(), self.description.clone()));
+        let html = models_view::render_page(&path, &desc, verified, &self.shell_status());
+        Response::html(200, html, None).write(out)
+    }
+
+    fn models_verify(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let Ok(Some(path)) = form_value(&request.body, "path") else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let result = models_view::verify_model_sha256(&path);
+        self.models_page(cookie, Some(&result), out)
     }
 
     /// `GET /export`：把当前会话导出为 Markdown 附件。
@@ -817,7 +1138,24 @@ impl Response {
     }
 
     fn html(status: u16, body: String, cookie: Option<String>) -> Self {
+        Self::html_with_policy(status, body, cookie, CONTENT_SECURITY_POLICY, "DENY")
+    }
+
+    fn html_with_policy(
+        status: u16,
+        body: String,
+        cookie: Option<String>,
+        csp: &str,
+        frame_options: &str,
+    ) -> Self {
         let mut response = Self::new(status, "text/html; charset=utf-8", body.into_bytes());
+        for (name, value) in &mut response.headers {
+            if name == "Content-Security-Policy" {
+                *value = csp.to_string();
+            } else if name == "X-Frame-Options" {
+                *value = frame_options.to_string();
+            }
+        }
         response
             .headers
             .push(("Cache-Control".to_string(), "no-store".to_string()));
@@ -989,16 +1327,17 @@ fn read_request(stream: impl Read) -> Result<Request, (u16, &'static str)> {
         headers.push((name, value));
     }
 
-    // 只有发到 /chat 的 multipart 表单（带语音）可以更大。
+    // 只允许带文件上传的 multipart 表单（语音输入、视觉质检图像、ASR 音频）超出 64 KiB。
+    let route = target.split('?').next();
     let upload = method == "POST"
-        && target.split('?').next() == Some("/chat")
+        && matches!(route, Some("/chat" | "/vision/inspect" | "/audio/asr"))
         && header(&headers, "content-type").is_some_and(|value| {
             value
                 .to_ascii_lowercase()
                 .starts_with("multipart/form-data")
         });
     if upload && content_length > MAX_UPLOAD {
-        return Err((413, "语音文件超过 32 MiB"));
+        return Err((413, "上传文件超过 32 MiB"));
     }
     if !upload && content_length > MAX_BODY {
         return Err((413, "请求体超过 64 KiB"));
@@ -1041,7 +1380,7 @@ pub struct Options {
 pub fn usage() -> String {
     format!(
         "用法: nncoss web [选项]（或 nncoss-web）\n\n\
-         本地浏览器对话界面，打开 http://127.0.0.1:8765/ 使用。\n\n选项:\n\
+         吻灵枢统一本地多模态工作台（对话 / 视觉质检 / 语音 / 模型中心），打开 http://127.0.0.1:8765/ 使用。\n\n选项:\n\
          \x20 --host <地址>          监听地址，默认 127.0.0.1\n\
          \x20 --port <端口>          监听端口，默认 8765\n\
          \x20 --mock                 不加载模型，回复“MOCK_REPLY:”加上提问（验收用）\n\
@@ -1106,10 +1445,19 @@ pub fn serve(options: Options) -> Result<(), String> {
     app.search = options.chat.search;
     app.tools = options.chat.tools || has_knowledge;
     if !options.mock {
-        match nncoss_tts::find_model(std::path::Path::new(nncoss_tts::cli::MODEL_ROOT)) {
+        app.gpu_available = nncoss_nn::Device::gpu().is_ok();
+        let vision_path = nncoss_vision::find_model(Path::new(nncoss_nn::MODEL_ROOT));
+        if let Some(ref path) = vision_path {
+            eprintln!(
+                "nncoss-web 已挂接视觉质检工作台（{}，/vision 首次使用时加载）",
+                path.display()
+            );
+        }
+        app.vision = VisionStudio::new(vision_path, device_options);
+        match nncoss_tts::find_model(Path::new(nncoss_tts::cli::MODEL_ROOT)) {
             Some(path) => {
                 eprintln!(
-                    "nncoss-web 可以朗读回答（{}，第一次播放时加载）",
+                    "nncoss-web 可以朗读回答与语音合成（{}，第一次播放时加载）",
                     path.display()
                 );
                 app.speech = Some(Speech::new_on(&path, options.chat.speak, device_options));
@@ -1119,11 +1467,9 @@ pub fn serve(options: Options) -> Result<(), String> {
             }
             None => {}
         }
-        if let Some(path) =
-            nncoss_asr::find_model(std::path::Path::new(nncoss_asr::cli::MODEL_ROOT))
-        {
+        if let Some(path) = nncoss_asr::find_model(Path::new(nncoss_asr::cli::MODEL_ROOT)) {
             eprintln!(
-                "nncoss-web 可以识别语音输入（{}，第一次上传时加载）",
+                "nncoss-web 可以识别语音输入与音频转写（{}，第一次上传时加载）",
                 path.display()
             );
             app.hearing = Some(Hearing::new_on(&path, device_options));
@@ -1133,7 +1479,7 @@ pub fn serve(options: Options) -> Result<(), String> {
     let listener = TcpListener::bind((options.host.as_str(), options.port))
         .map_err(|error| format!("无法绑定 {}:{}：{error}", options.host, options.port))?;
     eprintln!(
-        "nncoss-web 已加载 {}，正在监听 http://{}:{}",
+        "nncoss Studio 统一工作台已就绪（{}），请访问 http://{}:{}/  （/vision · /audio · /models）",
         app.description, options.host, options.port
     );
     for stream in listener.incoming() {

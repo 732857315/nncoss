@@ -13,17 +13,17 @@ use nncoss_nn::package::{EXTENSION, find_all, precision_name};
 use nncoss_nn::{Content, Package, Packed, Source, WritePrecision};
 
 const USAGE: &str = "\
-用法: nncoss pack [选项] <模型目录、GGUF 或解码器文件>
+用法: nncoss pack [选项] <模型目录、GGUF、ncnn 目录或解码器文件>
 
 生成 nncoss 模型包（.nncoss）：一个文件装下模型运行所需的全部内容，nncoss 的所有模型都用它。
 
 由 GGUF（单文件、多分片 *-00001-of-0000N.gguf 或仅含 GGUF 的目录）生成：
   低内存流式打包为原生 .nncoss，预构建 tokenizer.json，将 MoE 专家重排为 4 KiB 对齐连续整页
-  （单次 pread 读取冷专家）并跳过末尾草稿层；默认 --precision native 无损保留压缩块，也支持
-  --precision q4 / int8 / f32。
+  （单次 pread 读取冷专家）并跳过末尾草稿层；稠密 Q8_0 GGUF 指定 --precision int8 时逐码无损转换。
+  默认 --precision native 无损保留压缩块，也支持 --precision q4 / int8 / f32。
 
 由 Hugging Face 模型目录生成：装进模型加载时实际读过的配置、分词器与张量，解码器预先转换好
-（INT8 或 f32），加载时直接读入，不再转换与量化。按 config.json 的 model_type 支持：
+（q4、int8 或 f32）；--precision q4 时支持 --calibration 执行纯 Rust GPTQ 校准量化。按 config.json 的 model_type 支持：
   qwen3       Qwen3 对话模型（nncoss chat、tui、web、train）
   qwen2       Qwen2 对话模型
   qwen4_moe   Qwen4-MoE 混合架构对话模型
@@ -33,13 +33,21 @@ const USAGE: &str = "\
   qwen3_tts     Qwen3-TTS-12Hz CustomVoice（nncoss tts、对话与网页的朗读）
   nncoss_vision 统一视觉质检模型（nncoss vision、nncoss run、C ABI 与 WASM）
 
+由 ncnn_llm INT8 目录（含 model.json 与 *.ncnn.param/.bin）生成：
+  逐字节保留块长 64 的 int8 量化码并自动转换 1/scale，需通过 --tokenizer 提供 tokenizer.json。
+
 由单独的解码器文件（旧格式 .nncossllm，f32、INT8 或 Q4）生成：解码器原样复制，与分词器一起
 装成对话模型的包。
 
 选项:
   --out <文件>                        输出路径；GGUF 默认同名 .nncoss，目录默认同级 <目录名>-<精度>.nncoss
-  --precision <native|q4|int8|f32>    存储精度：GGUF 默认 native，目录默认 int8（目录仅支持 int8/f32）
-  --tokenizer <路径>                  旧 .nncossllm 解码器的分词器，默认同目录 tokenizer.json
+  --precision <native|q4|int8|f32>    存储精度：GGUF 默认 native，目录默认 int8
+  --calibration <文本文件>            Q4 GPTQ 校准文本（可重复多次指定；纯 Rust 收集 Hessian 并量化）
+  --calibration-tokens <数量>         GPTQ 校准最多使用的 token 数（默认 65536）
+  --tokenizer <路径>                  覆盖或提供 tokenizer.json（旧 .nncossllm、ncnn 与 GGUF 可用）
+  --max-context <数量>                覆盖上下文长度（GGUF／ncnn 导入时可用）
+  --rope-theta <值>                   覆盖 RoPE theta（ncnn 导入时可用）
+  --embeddings <bf16|f32>             ncnn 导入时的嵌入精度（默认 bf16）
   --force                             输出文件已存在时覆盖
   -h, --help                          显示帮助";
 
@@ -64,6 +72,11 @@ struct Args {
     out: Option<PathBuf>,
     precision: Option<PackPrecision>,
     tokenizer: Option<PathBuf>,
+    calibration: Vec<PathBuf>,
+    calibration_tokens: usize,
+    max_context: Option<usize>,
+    rope_theta: Option<f32>,
+    bf16_embeddings: bool,
     force: bool,
 }
 
@@ -72,6 +85,11 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
     let mut out = None;
     let mut precision = None;
     let mut tokenizer = None;
+    let mut calibration = Vec::new();
+    let mut calibration_tokens = 65_536usize;
+    let mut max_context = None;
+    let mut rope_theta = None;
+    let mut bf16_embeddings = true;
     let mut force = false;
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
@@ -85,6 +103,35 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
             "--out" => out = Some(PathBuf::from(value()?)),
             "--precision" => precision = Some(PackPrecision::parse(&value()?)?),
             "--tokenizer" => tokenizer = Some(PathBuf::from(value()?)),
+            "--calibration" => calibration.push(PathBuf::from(value()?)),
+            "--calibration-tokens" => {
+                let raw = value()?;
+                calibration_tokens = raw
+                    .parse()
+                    .map_err(|_| format!("--calibration-tokens 需要正整数：{raw}"))?;
+            }
+            "--max-context" => {
+                let raw = value()?;
+                max_context = Some(
+                    raw.parse()
+                        .map_err(|_| format!("--max-context 需要正整数：{raw}"))?,
+                );
+            }
+            "--rope-theta" => {
+                let raw = value()?;
+                rope_theta = Some(
+                    raw.parse()
+                        .map_err(|_| format!("--rope-theta 需要有效浮点数：{raw}"))?,
+                );
+            }
+            "--embeddings" => {
+                let raw = value()?;
+                bf16_embeddings = match raw.as_str() {
+                    "bf16" => true,
+                    "f32" => false,
+                    _ => return Err(format!("--embeddings 只能是 bf16 或 f32：{raw}")),
+                };
+            }
             "--force" => force = true,
             other if other.starts_with("--") => {
                 return Err(format!("未知参数：{other}（--help 查看用法）"));
@@ -99,6 +146,11 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
         out,
         precision,
         tokenizer,
+        calibration,
+        calibration_tokens,
+        max_context,
+        rope_theta,
+        bf16_embeddings,
         force,
     }))
 }
@@ -270,21 +322,67 @@ fn run(args: Args) -> Result<(), String> {
         ));
     }
     let started = Instant::now();
-    let packed = if is_gguf {
+    let is_ncnn = llm::ncnn::is_ncnn_dir(input);
+    let packed = if is_ncnn {
+        let tokenizer = args
+            .tokenizer
+            .clone()
+            .ok_or("导入 ncnn_llm 目录需要用 --tokenizer 指定对应的 tokenizer.json")?;
+        eprintln!(
+            "正在把 ncnn INT8 目录 {} 转换为原生 {}……",
+            input.display(),
+            output.display()
+        );
+        llm::ncnn::pack_ncnn_int8(
+            input,
+            &output,
+            &llm::ncnn::NcnnPackOptions {
+                tokenizer,
+                rope_theta: args.rope_theta,
+                max_context: args.max_context.unwrap_or(40_960),
+                bf16_embeddings: args.bf16_embeddings,
+            },
+        )?
+    } else if is_gguf {
         eprintln!(
             "正在流式把 GGUF {} 打包为原生 {}（{}）……",
             input.display(),
             output.display(),
             effective_precision.name()
         );
-        llm::pack_gguf(input, &output, effective_precision)?
+        llm::pack_gguf_with_options(
+            input,
+            &output,
+            effective_precision,
+            args.tokenizer.as_deref(),
+            args.max_context,
+        )?
+    } else if !args.calibration.is_empty() {
+        if !matches!(effective_precision, PackPrecision::Q4) {
+            return Err("--calibration 仅用于 --precision q4（纯 Rust GPTQ 校准量化）".into());
+        }
+        eprintln!(
+            "正在执行纯 Rust GPTQ 校准量化：{} → {}（{} 份校准文本，最多 {} token）……",
+            input.display(),
+            output.display(),
+            args.calibration.len(),
+            args.calibration_tokens
+        );
+        llm::gptq::pack_q4_gptq(
+            input,
+            &output,
+            &args.calibration,
+            args.calibration_tokens,
+            args.tokenizer.as_deref(),
+        )?
     } else if is_directory {
         let write_precision = match effective_precision {
+            PackPrecision::Q4 => WritePrecision::Q4,
             PackPrecision::Int8 => WritePrecision::Int8,
             PackPrecision::F32 => WritePrecision::F32,
             other => {
                 return Err(format!(
-                    "由 Hugging Face 目录生成时不支持 --precision {}（仅支持 int8 或 f32）",
+                    "由 Hugging Face 目录生成时不支持 --precision {}（支持 q4、int8 或 f32）",
                     other.name()
                 ));
             }
@@ -341,11 +439,13 @@ fn run(args: Args) -> Result<(), String> {
     } else {
         return Err(format!("找不到 {}", input.display()));
     };
+    let digest = nncoss_core::sha256::sha256_file(&packed.path).unwrap_or_default();
     println!(
-        "已写出 {}：{}，用时 {:.1} s",
+        "已写出 {}：{}，用时 {:.1} s（SHA-256: {}）",
         packed.path.display(),
         format_bytes(packed.bytes),
-        started.elapsed().as_secs_f64()
+        started.elapsed().as_secs_f64(),
+        digest
     );
     println!(
         "  文件 {} 个；张量／专家页 {} 项，{}；解码器 {} 个，{}；只在解码器中用到、不另存的张量 {} 个",
@@ -460,6 +560,11 @@ mod tests {
             out: None,
             precision: Some(PackPrecision::Int8),
             tokenizer: None,
+            calibration: Vec::new(),
+            calibration_tokens: 65_536,
+            max_context: None,
+            rope_theta: None,
+            bf16_embeddings: true,
             force: false,
         })
         .unwrap_err();

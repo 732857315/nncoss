@@ -14,10 +14,14 @@ mod cache;
 pub mod decoder;
 pub mod export;
 pub mod gguf;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gptq;
 pub mod hf;
 mod matrix;
 mod model;
 pub mod modular;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ncnn;
 mod ops;
 pub mod package_io;
 mod session;
@@ -45,7 +49,10 @@ pub use modular::{ModularConfig, ModularModel, ModularSession, is_modular_config
 pub use nncoss_core::{
     Error, KvPrecision, Result, RopeMode, Sampler, SamplingConfig, WritePrecision,
 };
-pub use package_io::{PackPrecision, inspect_quant_package, load_quant_package_decoder, pack_gguf};
+pub use package_io::{
+    PackPrecision, inspect_quant_package, load_quant_package_decoder, pack_gguf,
+    pack_gguf_with_options,
+};
 #[cfg(nncoss_gpu)]
 pub use session::HybridDense;
 pub use session::Session;

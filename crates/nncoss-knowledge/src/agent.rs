@@ -18,7 +18,7 @@ const PASSAGE_CHARS: usize = 360;
 const PAGE_CHARS: usize = 4000;
 const PREFETCH_CHARS: usize = 300;
 const MIN_SUPPORT: f32 = 0.6;
-/// 作答之后追问最终选项；模型给 A–D 的概率反映它对自己答案的把握（见 `tools/answer_confidence.py`）。
+/// 作答之后追问最终选项；模型给 A–D 的概率反映它对自己答案的把握（见 `docs/brain-experiments.md`）。
 const CONFIDENCE_PROBE: &str = "<|im_start|>user\n你的最终答案是哪个选项？只回答一个字母。<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 const CHOICES: [&str; 4] = ["A", "B", "C", "D"];
 const REFERENCE_INTRO: &str =

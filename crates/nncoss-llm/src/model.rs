@@ -4,16 +4,16 @@ use crate::q8::matrix_bytes as q8_matrix_bytes;
 use crate::sparse::ColumnWeights;
 use crate::{Error, Result, WritePrecision};
 
+#[cfg(test)]
+use nncoss_core::dense::FLAG_BF16_EMBEDDINGS;
 pub(crate) use nncoss_core::dense::MODEL_MAGIC;
 pub use nncoss_core::dense::{
     Config, HEADER_BYTES, INTERMEDIATE_SIZE_OFFSET, LAYER_COUNT_OFFSET, MODEL_FORMAT_VERSION,
     read_header,
 };
-#[cfg(test)]
-use nncoss_core::dense::{FLAG_BF16_EMBEDDINGS, FLAG_Q4_WEIGHTS};
 use nncoss_core::dense::{
-    FLAG_INT8_BLOCK32, FLAG_INT8_EMBEDDINGS, FLAG_INT8_WEIGHTS, FLAG_QK_NORM, FLAG_QKV_BIAS,
-    FLAG_TIED_EMBEDDINGS, MODEL_ARCHITECTURE,
+    FLAG_INT8_BLOCK32, FLAG_INT8_EMBEDDINGS, FLAG_INT8_WEIGHTS, FLAG_Q4_WEIGHTS, FLAG_QK_NORM,
+    FLAG_QKV_BIAS, FLAG_TIED_EMBEDDINGS, MODEL_ARCHITECTURE,
 };
 
 const HEADER_LENGTH: usize = HEADER_BYTES;
@@ -689,7 +689,7 @@ pub fn write_model(
 /// 每一步只检查自己的张量，出错时已经写出的部分不会撤回。
 pub struct ModelWriter<'a> {
     config: Config,
-    int8: bool,
+    precision: WritePrecision,
     out: &'a mut dyn std::io::Write,
     written_layers: usize,
 }
@@ -702,22 +702,34 @@ impl<'a> ModelWriter<'a> {
         embedding: &[f32],
         out: &'a mut dyn std::io::Write,
     ) -> std::io::Result<Self> {
+        Self::new_with_hessian(config, precision, embedding, None, out)
+    }
+
+    /// 检查配置，写出头部与嵌入（支持 Q4 GPTQ 校准 Hessian）。
+    pub fn new_with_hessian(
+        config: &Config,
+        precision: WritePrecision,
+        embedding: &[f32],
+        embedding_hessian: Option<&[f64]>,
+        out: &'a mut dyn std::io::Write,
+    ) -> std::io::Result<Self> {
         config
             .validate()
             .map_err(|error| invalid_input(&error.to_string()))?;
         let (vocab, hidden) = (config.vocab_size, config.hidden_size);
         check_length(embedding, vocab * hidden, "嵌入")?;
-        let int8 = precision == WritePrecision::Int8;
         let flags = if config.tied_embeddings {
             FLAG_TIED_EMBEDDINGS
         } else {
             0
         } | if config.qkv_bias { FLAG_QKV_BIAS } else { 0 }
             | if config.qk_norm { FLAG_QK_NORM } else { 0 }
-            | if int8 {
-                FLAG_INT8_WEIGHTS | FLAG_INT8_BLOCK32 | FLAG_INT8_EMBEDDINGS
-            } else {
-                0
+            | match precision {
+                WritePrecision::F32 => 0,
+                WritePrecision::Int8 => {
+                    FLAG_INT8_WEIGHTS | FLAG_INT8_BLOCK32 | FLAG_INT8_EMBEDDINGS
+                }
+                WritePrecision::Q4 => FLAG_Q4_WEIGHTS,
             };
         let mut header = Vec::with_capacity(HEADER_LENGTH);
         header.extend_from_slice(MODEL_MAGIC);
@@ -741,10 +753,10 @@ impl<'a> ModelWriter<'a> {
         header.extend_from_slice(&config.rope_theta.to_le_bytes());
         debug_assert_eq!(header.len(), HEADER_LENGTH);
         out.write_all(&header)?;
-        write_matrix(out, embedding, vocab, hidden, int8)?;
+        write_matrix(out, embedding, vocab, hidden, precision, embedding_hessian)?;
         Ok(Self {
             config: config.clone(),
-            int8,
+            precision,
             out,
             written_layers: 0,
         })
@@ -753,13 +765,12 @@ impl<'a> ModelWriter<'a> {
     /// 按 `config` 与 `precision` 写出的总字节数（`config` 须有效）。边写边交给
     /// [`ModelLoader`] 加载时需要预先知道，这样不必在内存中另存整个文件。
     pub fn encoded_length(config: &Config, precision: WritePrecision) -> usize {
-        let int8 = precision == WritePrecision::Int8;
-        let matrix = |rows: usize, columns: usize| {
-            if int8 {
+        let matrix = |rows: usize, columns: usize| match precision {
+            WritePrecision::F32 => rows * columns * VALUE_LENGTH,
+            WritePrecision::Int8 => {
                 crate::q8::matrix_bytes(rows, columns, 32).unwrap_or(usize::MAX)
-            } else {
-                rows * columns * VALUE_LENGTH
             }
+            WritePrecision::Q4 => q4_matrix_bytes(rows, columns).unwrap_or(usize::MAX),
         };
         let vector = |length: usize| length * VALUE_LENGTH;
         let (vocab, hidden, inner) = (
@@ -791,17 +802,26 @@ impl<'a> ModelWriter<'a> {
 
     /// 写出下一层。
     pub fn layer(&mut self, layer: &F32Layer<'_>) -> std::io::Result<()> {
+        self.layer_with_hessians(layer, [None; 4])
+    }
+
+    /// 写出下一层（可选提供 `[qkv, o, gate_up, down]` 的 GPTQ Hessian 矩阵）。
+    pub fn layer_with_hessians(
+        &mut self,
+        layer: &F32Layer<'_>,
+        hessians: [Option<&[f64]>; 4],
+    ) -> std::io::Result<()> {
         if self.written_layers == self.config.layer_count {
             return Err(invalid_input("层数超过 config"));
         }
         check_layer(&self.config, layer)?;
         let (hidden, inner) = (self.config.hidden_size, self.config.intermediate_size);
         let (q_dim, kv_dim) = (self.config.q_dim(), self.config.kv_dim());
-        let (out, int8) = (&mut *self.out, self.int8);
+        let (out, precision) = (&mut *self.out, self.precision);
         write_vector(out, layer.attn_norm)?;
-        write_matrix(out, layer.q, q_dim, hidden, int8)?;
-        write_matrix(out, layer.k, kv_dim, hidden, int8)?;
-        write_matrix(out, layer.v, kv_dim, hidden, int8)?;
+        write_matrix(out, layer.q, q_dim, hidden, precision, hessians[0])?;
+        write_matrix(out, layer.k, kv_dim, hidden, precision, hessians[0])?;
+        write_matrix(out, layer.v, kv_dim, hidden, precision, hessians[0])?;
         for bias in [layer.q_bias, layer.k_bias, layer.v_bias]
             .into_iter()
             .flatten()
@@ -811,17 +831,27 @@ impl<'a> ModelWriter<'a> {
         for norm in [layer.q_norm, layer.k_norm].into_iter().flatten() {
             write_vector(out, norm)?;
         }
-        write_matrix(out, layer.o, hidden, q_dim, int8)?;
+        write_matrix(out, layer.o, hidden, q_dim, precision, hessians[1])?;
         write_vector(out, layer.ffn_norm)?;
-        write_matrix(out, layer.gate, inner, hidden, int8)?;
-        write_matrix(out, layer.up, inner, hidden, int8)?;
-        write_matrix(out, layer.down, hidden, inner, int8)?;
+        write_matrix(out, layer.gate, inner, hidden, precision, hessians[2])?;
+        write_matrix(out, layer.up, inner, hidden, precision, hessians[2])?;
+        write_matrix(out, layer.down, hidden, inner, precision, hessians[3])?;
         self.written_layers += 1;
         Ok(())
     }
 
     /// 写出最后的归一化与 LM Head（`config` 为共享嵌入时传 None）。
     pub fn finish(self, final_norm: &[f32], lm_head: Option<&[f32]>) -> std::io::Result<()> {
+        self.finish_with_hessian(final_norm, lm_head, None)
+    }
+
+    /// 写出最后的归一化与 LM Head（可选提供独立输出头的 GPTQ Hessian）。
+    pub fn finish_with_hessian(
+        self,
+        final_norm: &[f32],
+        lm_head: Option<&[f32]>,
+        head_hessian: Option<&[f64]>,
+    ) -> std::io::Result<()> {
         if self.written_layers != self.config.layer_count {
             return Err(invalid_input("层数与 config 不一致"));
         }
@@ -829,7 +859,7 @@ impl<'a> ModelWriter<'a> {
         write_vector(self.out, final_norm)?;
         if let Some(head) = lm_head {
             let (vocab, hidden) = (self.config.vocab_size, self.config.hidden_size);
-            write_matrix(self.out, head, vocab, hidden, self.int8)?;
+            write_matrix(self.out, head, vocab, hidden, self.precision, head_hessian)?;
         }
         Ok(())
     }
@@ -888,18 +918,26 @@ fn check_layer(config: &Config, layer: &F32Layer<'_>) -> std::io::Result<()> {
     check_length(layer.down, hidden * inner, "down")
 }
 
-/// 矩阵：INT8 时按 32 个元素一块量化后写出，否则写 f32。
+/// 矩阵：按 `precision` 写出 f32、INT8（块长 32）或 Q4（最小二乘／GPTQ）。
 fn write_matrix(
     out: &mut dyn std::io::Write,
     values: &[f32],
     rows: usize,
     columns: usize,
-    int8: bool,
+    precision: WritePrecision,
+    hessian: Option<&[f64]>,
 ) -> std::io::Result<()> {
-    if int8 {
-        out.write_all(&crate::q8::encode(values, rows, columns, 32))
-    } else {
-        write_vector(out, values)
+    match precision {
+        WritePrecision::F32 => write_vector(out, values),
+        WritePrecision::Int8 => out.write_all(&crate::q8::encode(values, rows, columns, 32)),
+        WritePrecision::Q4 => {
+            let bytes = match hessian {
+                Some(h) => crate::q4::encode_gptq(values, rows, columns, h),
+                None => crate::q4::encode_least_squares(values, rows, columns),
+            }
+            .map_err(|e| invalid_input(&e.to_string()))?;
+            out.write_all(&bytes)
+        }
     }
 }
 

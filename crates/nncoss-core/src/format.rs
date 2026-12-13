@@ -9,6 +9,8 @@ pub enum WritePrecision {
     /// 全部矩阵（投影、嵌入与 LM Head）为 INT8，32 个元素一块，与 GGUF 的 Q8_0 相同；
     /// 文件约为 f32 的 28%，CPU 与 GPU 都能运行。
     Int8,
+    /// 全部矩阵为对称 4-bit（每 32 列一组，约 4.25 bit／权重，最小二乘或 GPTQ 步长搜索）。
+    Q4,
 }
 
 /// RoPE 的成对维度排布方式。

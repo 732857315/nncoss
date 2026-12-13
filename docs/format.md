@@ -4,7 +4,7 @@
 
 nncoss 的所有模型都用模型包：对话模型（种类 `llm`，`nncoss chat`、`tui`、`web`、`train`、`nncoss-know` 与 `nncoss-edit`）、语音识别（`asr`）与文本转语音（`tts`）。解码器在包中按 nncoss-llm 的编码存放（f32、INT8 或 Q4，以前单独作为 `.nncossllm` 文件发布）；这种编码只是包的一部分，不再作为模型文件单独使用。
 
-格式与生成代码都在通用库 `nncoss-nn`（`crates/nncoss-nn/src/package.rs` 与 `source.rs`），不为单个模型特化；对话模型的加载、打包与组装统一放在 `nncoss-llm`（`crates/nncoss-llm/src/task.rs`、`gguf.rs` 与 `package_io.rs`），其余模型 crate 只提供一个调用 `nncoss_nn::pack` 的 `pack` 函数。`Source` 同时支持 Hugging Face 目录、`.nncoss` 模型包以及原生纯 Rust 读取的单文件／多分片 `.gguf`（如 `*-00001-of-0000N.gguf`）；单文件或多分片 GGUF 亦可通过 `nncoss pack` 低内存流式打包为原生 `.nncoss` 模型包。辅助脚本用 `tools/nncoss_package.py` 读写对话模型包，写出的文件与 Rust 的逐字节相同。
+格式与生成代码都在通用库 `nncoss-nn`（`crates/nncoss-nn/src/package.rs` 与 `source.rs`），不为单个模型特化；对话模型的加载、打包与组装统一放在 `nncoss-llm`（`crates/nncoss-llm/src/task.rs`、`gguf.rs`、`ncnn.rs`、`gptq.rs` 与 `package_io.rs`），其余模型 crate 只提供一个调用 `nncoss_nn::pack` 的 `pack` 函数。`Source` 同时支持 Hugging Face 目录、`.nncoss` 模型包以及原生纯 Rust 读取的单文件／多分片 `.gguf`（如 `*-00001-of-0000N.gguf`）；单文件或多分片 GGUF、ncnn_llm INT8 目录与 Hugging Face 目录（含纯 Rust Q4／GPTQ 校准量化）均由纯 Rust `nncoss pack` 直接打包为原生 `.nncoss` 模型包，不再依赖 Python 导出脚本。
 
 ## 用法
 
@@ -21,7 +21,7 @@ target/release/nncoss asr --model model/Qwen3-ASR-0.6B-int8.nncoss 录音.wav
 
 - 由 Hugging Face 目录生成时，`nncoss pack` 按 `config.json` 的 `model_type` 选择模型：`qwen3`、`qwen2`、`llama`、`mistral`、`qwen4_moe`／`qwen4_moe_text`、`qwen3_asr` 或 `qwen3_tts`。默认输出与目录同级的 `<目录名>-<精度>.nncoss`；`--precision f32` 写出 f32 的解码器，只用于对拍。标准稠密模型在包中存为预编码解码器，混合／MoE 架构（如 Qwen4-MoE）保留原始张量并统一标记为 `kind = "llm"`。
 - 由单文件／多分片 `.gguf`（或仅含 GGUF 的目录）生成时，`nncoss pack` 以流式分块（32 GiB 模型峰值内存约 169 MiB）打包为原生 `.nncoss`：预序列化 `tokenizer.json` 与归一化 `config.json` 进 `files`，稠密量化矩阵写入 `quant_tensors`，MoE 层的 `gate`/`up`/`down` 3D 专家重排为 **4 KiB 页对齐的连续单专家页**（`expert_pages`），并自动跳过末尾 MTP 草稿层。默认 `--precision native` 无损保留 GGML 分块编码（推理 logits 与源 GGUF 逐位一致），亦支持 `--precision q4`、`int8` 或 `f32`；默认输出同目录同名 `.nncoss`。
-- 由单独的解码器文件（以前的 `.nncossllm`，f32、INT8 或 Q4）生成时，解码器原样复制，与 `--tokenizer`（默认同目录的 `tokenizer.json`）一起装成对话模型的包，默认输出同名的 `.nncoss`。Q4 与 Python 导出的模型（`tools/export_llm.py` 等）直接写出模型包，不需要这一步；它只用来转换以前的文件。
+- 由单独的解码器文件（以前的 `.nncossllm`，f32、INT8 或 Q4）生成时，解码器原样复制，与 `--tokenizer`（默认同目录的 `tokenizer.json`）一起装成对话模型的包，默认输出同名的 `.nncoss`。用 `nncoss pack` 直接由目录、GGUF 或 ncnn 目录打包时已直接写出模型包，不需要这一步；它只用来转换以前的文件。
 - 输出已存在时需要 `--force`。
 - `--model` 可以给模型包、目录或 `.gguf`。`model/` 下的模型包会被自动找到，优先于同一模型的目录与同目录同名 `.gguf`（`nncoss models` 中原生 `.nncoss` 保留主名，同目录同名 `.gguf` 自动加 `.gguf` 后缀消歧）；同一模型有多个包时优先 INT8。
 
@@ -157,7 +157,7 @@ i7-9750H，12 线程，INT8。
 
 两个包的 SHA-256 记在 [models.md](models.md)。
 
-`cargo test -p nncoss-nn` 用一个很小的 Qwen3 结构目录检查以下几项（`tools/test_nncoss_package.py` 另外检查 Python 写出的包与 Rust 的逐字节相同）：
+`cargo test -p nncoss-nn` 用一个很小的 Qwen3 结构目录检查以下几项：
 
 - 生成与读取；
 - f32 与 INT8 的 logits 与从目录加载完全相同；

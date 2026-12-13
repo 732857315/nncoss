@@ -71,12 +71,12 @@ nncoss run --model model/chestnut-vision/chestnut-vision-v1.nncoss --input 板�
 
 ## 对拍
 
-`tools/check_wasm_models.py` 用 wasmtime 运行 WASM 模块、实现 `nncoss_host.read`，与原生的 `nncoss run` 跑同一个模型包、同一个请求：对话模型比较生成的 token，语音识别比较语言与文本，语音合成比较每句的码与波形（最大逐点差不超过 1e-3，实际逐位相同），视觉质检（`--model <vision.nncoss>`）比较检测框、不可逆质量锁存状态与坏果概率。加上 `--gpu` 时原生再以 `--device gpu` 运行一次，用同样的方法与原生 CPU 比较。
+`tools/check_wasm.py models` 用 wasmtime 运行 WASM 模块、实现 `nncoss_host.read`，与原生的 `nncoss run` 跑同一个模型包、同一个请求：对话模型比较生成的 token，语音识别比较语言与文本，语音合成比较每句的码与波形（最大逐点差不超过 1e-3，实际逐位相同），视觉质检（`--model <vision.nncoss>`）比较检测框、不可逆质量锁存状态与坏果概率。加上 `--gpu` 时原生再以 `--device gpu` 运行一次，用同样的方法与原生 CPU 比较。
 
 ```sh
-python3 tools/check_wasm_models.py --tiny          # 随机权重的小 Qwen3（f32 与 INT8），CI 用
-python3 tools/check_wasm_models.py                 # model/ 下的对话、语音合成与语音识别模型包
-python3 tools/check_wasm_models.py --gpu           # 同上，另外比较原生 GPU 与原生 CPU
+python3 tools/check_wasm.py models --tiny          # 随机权重的小 Qwen3（f32、INT8 与 Q4），CI 用
+python3 tools/check_wasm.py models                 # model/ 下的对话、语音合成与语音识别模型包
+python3 tools/check_wasm.py models --gpu           # 同上，另外比较原生 GPU 与原生 CPU
 ```
 
 不给模型时按顺序对拍 `model/` 下的 Qwen3-0.6B Q4、Qwen3-TTS INT8 与 Qwen3-ASR INT8；语音识别的输入是语音合成在原生上合成的语音，不需要另外的音频文件。2026-12-06 在 i7-9750H 与 Radeon Pro 555X 上，三个模型在 WASM、原生 CPU 与原生 GPU 上的结果都相同，详见 [基准](benchmarks.md#统一接口的-wasm-与原生对拍)。

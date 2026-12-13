@@ -11,3 +11,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "nncoss-gpuc"
 path = "src/main.rs"
+
+[dependencies]
+nncoss-core = { path = "../nncoss-core" }
+serde_json = "1"

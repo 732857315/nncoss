@@ -11,8 +11,7 @@ nncoss-nn 的各种层（线性、归一化、激活、注意力、一维与二�
 | 位置 | 作用 |
 |---|---|
 | [`crates/nncoss-gpu-kernels`](../crates/nncoss-gpu-kernels) | 内核源码（`no_std` Rust）：`gpu` 模块（缓冲区、共享内存、线程编号、屏障、数学与子组函数）、`math`（与 CPU 逐位相同的 exp、silu、erf、tanh、sin、f16 转换等）、`llm`（decode）、`prefill`（INT8 模型的多个 token）、`q4`（Q4 模型的矩阵乘向量、矩阵乘、激活量化与嵌入）、`dense`（f32 权重的矩阵乘向量与矩阵乘）、`nn`（nncoss-nn 各种层） |
-| [`crates/nncoss-gpuc`](../crates/nncoss-gpuc) | 把 rustc 生成的 wasm32 LLVM IR 改写成 SPIR-V 后端能接受的形式，并修正后端生成的 SPIR-V |
-| [`tools/build_gpu_kernels.py`](../tools/build_gpu_kernels.py) | 串起整条编译流程，生成 `crates/nncoss-gpu/kernels/*.spv` 与哈希清单 |
+| [`crates/nncoss-gpuc`](../crates/nncoss-gpuc) | 把 rustc 生成的 wasm32 LLVM IR 改写成 SPIR-V 后端能接受的形式，修正后端生成的 SPIR-V，并由 `nncoss-gpuc build [--check]` 串联整条编译流程、生成 `crates/nncoss-gpu/kernels/*.spv` 与哈希清单 |
 | [`crates/nncoss-gpu`](../crates/nncoss-gpu) | Vulkan 运行时（[ash](https://crates.io/crates/ash) 0.38）：设备、显存、预先录制的命令缓冲（支持同步与非阻塞 `submit_async`/`wait`）、`GpuModel`／`GpuSession`；`nn::Context`（各种层的运算，并复用预编译 BF16／INT8／Q4 量化线性核与零分配异步 `GpuMatvecRunner`/`GpuSwiGluRunner`）；单独的 `Q8Matvec` 测速 |
 | `nncoss_nn::{Device, Array, Param, WeightParam}` | 模型代码用的设备抽象（`cpu`、`gpu` 与 `hybrid` CPU+GPU 协同）：激活在主机或显存中，各层的 `run` 在激活所在的设备上计算，`WeightParam` 统一承载 F32／BF16／Q8／Q4／GGUF 权重并按需懒上传 GPU |
 | `nncoss_llm::{Decoder, DecoderSession, export}` | 统一因果语言模型解码器会话（稠密快路径走 `GpuSession`，混合／MoE 架构经 `nncoss-nn` 通用层执行）及只读权重导出视图 |
@@ -75,8 +74,8 @@ wasm32 是 rustc 自带、不依赖操作系统的目标，内核与 nncoss 其�
 
 ```sh
 NNCOSS_LLVM_BIN=/path/to/llvm-23/bin NNCOSS_SPIRV_TOOLS_BIN=/path/to/spirv-tools/bin \
-  python3 tools/build_gpu_kernels.py          # 全部内核，并更新清单
-python3 tools/build_gpu_kernels.py --check    # 只核对哈希，不需要 LLVM（CI 用）
+  cargo run -p nncoss-gpuc -- build          # 全部内核，并更新清单
+cargo run -p nncoss-gpuc -- build --check    # 只核对哈希，不需要 LLVM（CI 用）
 ```
 
 LLVM 23 与 SPIRV-Tools 的取得方式不限，需要 `llc --version` 列出 `spirv` 目标。当前入库的 SPIR-V 由 conda-forge 的 LLVM 23.1.6 与 spirv-tools 2026.4 生成。给内核名作参数时只编译这些内核（调试用），不更新清单。
@@ -201,7 +200,7 @@ f32 模型每层 9 次调度：RMSNorm、Q/K/V、RoPE、注意力、各段合并
 
 `cargo test -p nncoss-nn --release --lib gpu` 在 GPU 上逐一检查这些层与回到 CPU 的情况，以及会话的复用（需要 `NNCOSS_GPU_REQUIRED=1`，否则跳过）。`Gpu::bit_exact()` 为真时逐位比较，555X 上全部逐位相同；CI 在 lavapipe 上运行。
 
-真实模型（2026-12-06，555X；`tools/check_wasm_models.py --gpu`，请求与 [benchmarks.md](benchmarks.md#统一接口的-wasm-与原生对拍) 相同）：
+真实模型（2026-12-06，555X；`tools/check_wasm.py models --gpu`，请求与 [benchmarks.md](benchmarks.md#统一接口的-wasm-与原生对拍) 相同）：
 
 | 模型 | 在 GPU 上的部分 | 与 CPU 比较 | CPU 运行（s） | GPU 运行（s） |
 |---|---|---|---|---|

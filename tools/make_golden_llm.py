@@ -1,29 +1,29 @@
 import argparse
-import contextlib
 import copy
 import hashlib
-import io
 import json
 import math
 import platform
-import re
 import struct
+import sys
 import tempfile
 from pathlib import Path
 
-import export_llm
-from check_golden_llm import (
+from check_wasm import (
     ABS_TOLERANCE,
     GOLDEN_DIR,
     REL_TOLERANCE,
+    ROOT,
     GoldenMismatch,
+    NativeTarget,
+    WasmTarget,
     decode_golden,
     encode_golden,
     load_fixtures,
+    native_library_name,
     run_case,
     within_tolerance,
 )
-from check_wasm_llm import ROOT, NativeTarget, WasmTarget, native_library_name
 
 MASK = (1 << 64) - 1
 PROMPT_LENGTH = 12
@@ -36,9 +36,9 @@ HEADER_LENGTH = 64
 ROPE_MODE_OFFSET = 52
 ROPE_THETA_OFFSET = 60
 FAMILIES = {
-    "llama": ("LlamaConfig", "LlamaForCausalLM"),
-    "qwen2": ("Qwen2Config", "Qwen2ForCausalLM"),
-    "qwen3": ("Qwen3Config", "Qwen3ForCausalLM"),
+    "llama": ("LlamaConfig", "LlamaForCausalLM", False, False),
+    "qwen2": ("Qwen2Config", "Qwen2ForCausalLM", True, False),
+    "qwen3": ("Qwen3Config", "Qwen3ForCausalLM", False, True),
 }
 CASES = (
     {
@@ -102,10 +102,6 @@ CASES = (
         },
     },
 )
-REJECTION_BASE = {
-    "vocab_size": 16, "hidden_size": 16, "intermediate_size": 16, "num_hidden_layers": 2,
-    "num_attention_heads": 4, "num_key_value_heads": 2, "max_position_embeddings": 16,
-}
 
 
 class SplitMix64:
@@ -170,7 +166,7 @@ def require_dependencies():
 
 
 def family_classes(family, transformers):
-    config_name, model_name = FAMILIES[family]
+    config_name, model_name, _, _ = FAMILIES[family]
     return getattr(transformers, config_name), getattr(transformers, model_name)
 
 
@@ -184,10 +180,83 @@ def save_checkpoint(case_name, family, config, directory, torch, transformers):
     model.save_pretrained(directory, safe_serialization=True)
 
 
-def quiet_export(checkpoint, output):
-    with contextlib.redirect_stdout(io.StringIO()):
-        export_llm.export_decoder(checkpoint, output)
-    return output.read_bytes()
+def tensor_plan(config, has_qkv_bias, has_qk_norm):
+    vocab, hidden, intermediate = int(config["vocab_size"]), int(config["hidden_size"]), int(config["intermediate_size"])
+    heads = int(config["num_attention_heads"])
+    kv_heads = int(config.get("num_key_value_heads") or heads)
+    head_dim = int(config.get("head_dim") or (hidden // heads))
+    q_dim, kv_dim = heads * head_dim, kv_heads * head_dim
+    plan = [("model.embed_tokens.weight", (vocab, hidden))]
+    for layer in range(int(config["num_hidden_layers"])):
+        prefix = f"model.layers.{layer}"
+        plan.extend((
+            (f"{prefix}.input_layernorm.weight", (hidden,)),
+            (f"{prefix}.self_attn.q_proj.weight", (q_dim, hidden)),
+            (f"{prefix}.self_attn.k_proj.weight", (kv_dim, hidden)),
+            (f"{prefix}.self_attn.v_proj.weight", (kv_dim, hidden)),
+        ))
+        if has_qkv_bias:
+            plan.extend((
+                (f"{prefix}.self_attn.q_proj.bias", (q_dim,)),
+                (f"{prefix}.self_attn.k_proj.bias", (kv_dim,)),
+                (f"{prefix}.self_attn.v_proj.bias", (kv_dim,)),
+            ))
+        if has_qk_norm:
+            plan.extend((
+                (f"{prefix}.self_attn.q_norm.weight", (head_dim,)),
+                (f"{prefix}.self_attn.k_norm.weight", (head_dim,)),
+            ))
+        plan.extend((
+            (f"{prefix}.self_attn.o_proj.weight", (hidden, q_dim)),
+            (f"{prefix}.post_attention_layernorm.weight", (hidden,)),
+            (f"{prefix}.mlp.gate_proj.weight", (intermediate, hidden)),
+            (f"{prefix}.mlp.up_proj.weight", (intermediate, hidden)),
+            (f"{prefix}.mlp.down_proj.weight", (hidden, intermediate)),
+        ))
+    plan.append(("model.norm.weight", (hidden,)))
+    if not bool(config.get("tie_word_embeddings", False)):
+        plan.append(("lm_head.weight", (vocab, hidden)))
+    return plan
+
+
+def serialize_f32_fixture(checkpoint, family, torch, safetensors_torch):
+    config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
+    _, _, has_qkv_bias, has_qk_norm = FAMILIES[family]
+    plan = tensor_plan(config, has_qkv_bias, has_qk_norm)
+    tensors = safetensors_torch.load_file(str(checkpoint / "model.safetensors"))
+    heads = int(config["num_attention_heads"])
+    kv_heads = int(config.get("num_key_value_heads") or heads)
+    head_dim = int(config.get("head_dim") or (int(config["hidden_size"]) // heads))
+    tied = bool(config.get("tie_word_embeddings", False))
+    flags = int(tied) | (int(has_qkv_bias) << 1) | (int(has_qk_norm) << 2)
+    chunks = [
+        b"NNCSLLM\0",
+        struct.pack(
+            "<12I",
+            1,
+            1,
+            int(config["vocab_size"]),
+            int(config["hidden_size"]),
+            int(config["intermediate_size"]),
+            int(config["num_hidden_layers"]),
+            heads,
+            kv_heads,
+            head_dim,
+            int(config["max_position_embeddings"]),
+            flags,
+            0,
+        ),
+        struct.pack("<2f", float(config["rms_norm_eps"]), float(config["rope_theta"])),
+    ]
+    for name, shape in plan:
+        tensor = tensors[name].detach().to(dtype=torch.float32).cpu().contiguous()
+        if tuple(tensor.shape) != tuple(shape):
+            raise ValueError(f"权重 {name} 形状为 {list(tensor.shape)}，预期为 {list(shape)}")
+        array = tensor.numpy()
+        if sys.byteorder != "little":
+            array = array.byteswap()
+        chunks.append(array.tobytes())
+    return b"".join(chunks), plan
 
 
 def reference(model, prompt, torch):
@@ -223,11 +292,11 @@ def reference(model, prompt, torch):
     }
 
 
-def build_case(case, workdir, torch, transformers):
+def build_case(case, workdir, torch, transformers, safetensors_torch):
     name, family, config = case["name"], case["family"], case["config"]
     checkpoint = workdir / name / "checkpoint"
     save_checkpoint(name, family, config, checkpoint, torch, transformers)
-    model_bytes = quiet_export(checkpoint, workdir / name / f"{name}.nncossllm")
+    model_bytes, plan = serialize_f32_fixture(checkpoint, family, torch, safetensors_torch)
     _, model_class = family_classes(family, transformers)
     model = model_class.from_pretrained(checkpoint, local_files_only=True).eval()
     prompt = prompt_tokens(name, case["prompt_seed"], config["vocab_size"])
@@ -243,8 +312,6 @@ def build_case(case, workdir, torch, transformers):
         f"  {name}: model_bytes={len(model_bytes)} hf_f32_vs_f64={result['f32_error']:.3g} "
         f"hf_cache_vs_full={result['cache_error']:.3g} greedy_margin={result['margin']:.3g}"
     )
-    saved_config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
-    plan = export_llm.tensor_plan(export_llm.parse_config(saved_config), *export_llm.FAMILY_FEATURES[family])
     return {
         "name": name,
         "family": family,
@@ -296,105 +363,6 @@ def run_mutation_controls(target, built):
         f"  {target.name}: {len(built)} 个用例在改写 RoPE 布局、放大 rope_theta "
         f"或对任一导出张量取反（共 {tensors} 个）后均被黄金数据判为不一致"
     )
-
-
-def edit_config(checkpoint, change):
-    path = checkpoint / "config.json"
-    config = json.loads(path.read_text(encoding="utf-8"))
-    change(config)
-    path.write_text(json.dumps(config), encoding="utf-8")
-
-
-def relabel(model_type):
-    def apply(checkpoint, torch, safetensors_torch):
-        edit_config(checkpoint, lambda config: config.update(model_type=model_type))
-
-    return apply
-
-
-def use_rope_parameters(checkpoint, torch, safetensors_torch):
-    def change(config):
-        config["rope_parameters"] = {"rope_type": "default", "rope_theta": config.pop("rope_theta")}
-        config.pop("rope_scaling", None)
-
-    edit_config(checkpoint, change)
-
-
-def drop_configured_layer(checkpoint, torch, safetensors_torch):
-    edit_config(checkpoint, lambda config: config.update(num_hidden_layers=1))
-
-
-def edit_tensors(checkpoint, safetensors_torch, change):
-    path = checkpoint / "model.safetensors"
-    tensors = safetensors_torch.load_file(str(path))
-    change(tensors)
-    safetensors_torch.save_file(tensors, str(path))
-
-
-def add_unknown_tensor(checkpoint, torch, safetensors_torch):
-    edit_tensors(checkpoint, safetensors_torch, lambda tensors: tensors.update({"model.adapter.weight": torch.ones(2)}))
-
-
-def add_divergent_head(checkpoint, torch, safetensors_torch):
-    edit_tensors(
-        checkpoint,
-        safetensors_torch,
-        lambda tensors: tensors.update({"lm_head.weight": tensors["model.embed_tokens.weight"] + 1.0}),
-    )
-
-
-def add_identical_head(checkpoint, torch, safetensors_torch):
-    edit_tensors(
-        checkpoint,
-        safetensors_torch,
-        lambda tensors: tensors.update({"lm_head.weight": tensors["model.embed_tokens.weight"].clone()}),
-    )
-
-
-REJECTIONS = (
-    ("llama_attention_bias", "llama", {"attention_bias": True}, None, "暂不支持以下 bias"),
-    ("llama_mlp_bias", "llama", {"mlp_bias": True}, None, "暂不支持以下 bias"),
-    ("llama_gelu", "llama", {"hidden_act": "gelu"}, None, "hidden_act"),
-    ("llama_rope_scaling", "llama", {"rope_scaling": {"rope_type": "linear", "factor": 2.0}}, None, "rope_scaling"),
-    ("llama_rope_parameters", "llama", {}, use_rope_parameters, "rope_parameters"),
-    ("llama_unconfigured_layer", "llama", {}, drop_configured_layer, "不会被导出"),
-    ("llama_unknown_tensor", "llama", {}, add_unknown_tensor, "不会被导出"),
-    ("llama_tied_divergent_head", "llama", {"tie_word_embeddings": True}, add_divergent_head, "不一致"),
-    ("llama_as_qwen3", "llama", {}, relabel("qwen3"), "缺少 Q/K norm"),
-    ("qwen2_sliding_window", "qwen2", {"use_sliding_window": True, "sliding_window": 4, "max_window_layers": 1}, None, "sliding window"),
-    ("qwen2_as_llama", "qwen2", {}, relabel("llama"), "包含 Q/K/V bias"),
-    ("qwen3_attention_bias", "qwen3", {"head_dim": 8, "attention_bias": True}, None, "暂不支持以下 bias"),
-    ("qwen3_as_qwen2", "qwen3", {"head_dim": 8}, relabel("qwen2"), "缺少 Q/K/V bias"),
-    ("qwen3_as_llama", "qwen3", {"head_dim": 8}, relabel("llama"), "包含 Q/K norm"),
-)
-
-
-def run_rejections(workdir, torch, transformers, safetensors_torch):
-    for name, family, overrides, change, pattern in REJECTIONS:
-        checkpoint = workdir / "rejections" / name / "checkpoint"
-        save_checkpoint(name, family, {**REJECTION_BASE, **overrides}, checkpoint, torch, transformers)
-        if change is not None:
-            change(checkpoint, torch, safetensors_torch)
-        output = checkpoint.parent / "model.nncossllm"
-        try:
-            quiet_export(checkpoint, output)
-        except ValueError as error:
-            if not re.search(pattern, str(error)):
-                raise RuntimeError(f"{name} 被拒绝的原因不符合预期：{error}") from error
-        else:
-            raise RuntimeError(f"{name} 应被导出器拒绝，但导出成功")
-        leftovers = [path.name for path in checkpoint.parent.iterdir() if path.name != "checkpoint"]
-        if leftovers:
-            raise RuntimeError(f"{name} 导出失败后残留文件：{leftovers}")
-    print(f"  导出器拒绝了 {len(REJECTIONS)} 个由 Hugging Face 实际保存的不支持检查点")
-    checkpoint = workdir / "rejections" / "llama_tied_identical_head" / "checkpoint"
-    config = {**REJECTION_BASE, "tie_word_embeddings": True}
-    save_checkpoint("llama_tied_identical_head", "llama", config, checkpoint, torch, transformers)
-    plain = quiet_export(checkpoint, checkpoint.parent / "plain.nncossllm")
-    add_identical_head(checkpoint, torch, safetensors_torch)
-    if quiet_export(checkpoint, checkpoint.parent / "duplicated.nncossllm") != plain:
-        raise RuntimeError("绑定权重检查点附带相同 lm_head.weight 时导出结果发生变化")
-    print("  绑定权重检查点附带相同 lm_head.weight 时导出结果不变")
 
 
 def manifest_for(built, versions):
@@ -476,13 +444,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix="nncoss-golden-") as folder:
         workdir = Path(folder)
         print("生成 tiny 模型、导出并计算 Hugging Face 参考：")
-        built = [build_case(case, workdir, torch, transformers) for case in CASES]
+        built = [build_case(case, workdir, torch, transformers, safetensors_torch) for case in CASES]
         native = NativeTarget(args.native)
         print("对拍 Rust 后端：")
         run_live((native, WasmTarget(args.wasm)), built)
         print("反向对照：")
         run_mutation_controls(native, built)
-        run_rejections(workdir, torch, transformers, safetensors_torch)
     print("夹具：")
     if args.write:
         write_fixtures(built, args.fixtures, versions)

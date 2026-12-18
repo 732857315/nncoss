@@ -1311,7 +1311,7 @@ impl GpuSession {
         &mut self,
         count: usize,
         embedded: bool,
-        mut write: impl FnMut(&Scratch, usize, usize),
+        mut write: impl FnMut(&mut Scratch, usize, usize),
     ) -> Result<()> {
         self.has_logits = false;
         self.has_hidden = false;
@@ -1327,7 +1327,7 @@ impl GpuSession {
                     hidden: false,
                 }
             };
-            write(&self.scratch, self.position, index);
+            write(&mut self.scratch, self.position, index);
             let model = self.model.clone();
             let recording = self.step_recording(io)?;
             seconds += model.gpu.run(recording)?;
@@ -1377,7 +1377,7 @@ impl GpuSession {
         &mut self,
         count: usize,
         embedded: bool,
-        mut fill: impl FnMut(&Prefill, usize, usize) -> Vec<u32>,
+        mut fill: impl FnMut(&mut Prefill, usize, usize) -> Vec<u32>,
     ) -> Result<()> {
         if self.prefill.is_none() {
             self.prefill = Some(Prefill::new(&self.model, self.capacity)?);
@@ -1440,7 +1440,7 @@ impl GpuSession {
         if self.prefill.is_none() {
             self.prefill = Some(Prefill::new(&self.model, self.capacity)?);
         }
-        let prefill = self.prefill.as_ref().expect("刚建立");
+        let prefill = self.prefill.as_mut().expect("刚建立");
         let mut step = vec![self.position as u32];
         step.extend_from_slice(tokens);
         prefill.step.write(0, bytes_of(&step));

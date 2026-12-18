@@ -77,6 +77,9 @@ unsafe fn bytes<'a>(pointer: *const u8, length: usize) -> Result<&'a [u8], Strin
             Err("空指针".into())
         };
     }
+    if length > isize::MAX as usize {
+        return Err("字节长度超出平台上限".into());
+    }
     Ok(unsafe { std::slice::from_raw_parts(pointer, length) })
 }
 
@@ -187,7 +190,12 @@ pub unsafe extern "C" fn nncoss_runtime_open_memory(
     options_length: usize,
 ) -> *mut Model {
     guard(std::ptr::null_mut(), || {
-        let package = unsafe { bytes(package, package_length)? }.to_vec();
+        let slice = unsafe { bytes(package, package_length)? };
+        let mut package = Vec::new();
+        package
+            .try_reserve_exact(slice.len())
+            .map_err(|_| "内存不足，无法复制模型包".to_string())?;
+        package.extend_from_slice(slice);
         let options = unsafe { json(options, options_length)? };
         let storage = Arc::new(MemoryStorage::new("内存中的模型包", package));
         load(Source::from_storage(storage)?, &options)

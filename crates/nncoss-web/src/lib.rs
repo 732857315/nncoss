@@ -23,13 +23,15 @@ mod vision_hub;
 mod worker;
 
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nncoss_chat::options::{Args, COMMON_OPTIONS};
 use nncoss_chat::{Device, GenerationOptions, Turn};
@@ -56,6 +58,8 @@ const MAX_UPLOAD: usize = 32 * 1024 * 1024;
 const MAX_HEADERS: usize = 16 * 1024;
 const MAX_REQUEST_LINE: usize = 8 * 1024;
 const MAX_HEADER_LINE: usize = 8 * 1024;
+/// 最多同时处理的 HTTP 连接数（含 SSE/MJPEG 流），防无上限创建 OS 线程。
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 const MAX_PROMPT_BYTES: usize = 4096;
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const VISION_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
@@ -242,6 +246,9 @@ pub struct App {
     options: GenerationOptions,
     clients: Mutex<HashMap<String, Arc<Client>>>,
     counter: AtomicU64,
+    session_secret: [u8; 32],
+    /// 绑定主机名（用于校验 Host/Origin，防 DNS 重绑定与跨站 POST）。
+    allowed_host: Option<String>,
     /// 朗读回答（有语音模型时）。
     pub speech: Option<Speech>,
     /// 语音输入（有识别模型时）。
@@ -289,6 +296,8 @@ impl App {
             options,
             clients: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(1),
+            session_secret: generate_session_secret(),
+            allowed_host: None,
             speech: None,
             hearing: None,
             vision: VisionStudio::new(None, DeviceOptions::default()),
@@ -431,26 +440,34 @@ impl App {
             .clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(id) = cookie.and_then(valid_session_id) {
-            let client = clients.entry(id.clone()).or_default().clone();
+        // 仅复用服务端已签发的会话 ID，拒绝接受未知客户端 Cookie（防会话固定与 MAX_CLIENTS 绕过）。
+        if let Some(id) = cookie.and_then(valid_session_id)
+            && let Some(client) = clients.get(&id).cloned()
+        {
             client.last_seen.store(tick, Ordering::Relaxed);
             return (id, false, client);
         }
-        if clients.len() >= MAX_CLIENTS {
+        while clients.len() >= MAX_CLIENTS {
             let victim = clients
                 .iter()
                 .filter(|(_, client)| client.state.try_lock().is_ok_and(|state| !state.busy))
                 .min_by_key(|(_, client)| client.last_seen.load(Ordering::Relaxed))
                 .map(|(key, _)| key.clone());
-            if let Some(key) = victim {
-                clients.remove(&key);
-            }
+            let Some(key) = victim else {
+                break;
+            };
+            clients.remove(&key);
         }
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as u64)
+            .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let id = format!("{nanos:016x}{tick:016x}");
+        let mut hasher = nncoss_core::sha256::Sha256::new();
+        hasher.update(&self.session_secret);
+        hasher.update(&tick.to_le_bytes());
+        hasher.update(&nanos.to_le_bytes());
+        let digest = hasher.finalize();
+        let id = nncoss_core::sha256::to_hex(&digest)[..32].to_string();
         let client = Arc::new(Client::default());
         client.last_seen.store(tick, Ordering::Relaxed);
         clients.insert(id.clone(), Arc::clone(&client));
@@ -526,8 +543,67 @@ impl App {
         html
     }
 
+    fn is_allowed_host(&self, host_only: &str) -> bool {
+        let h = host_only
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1" {
+            return true;
+        }
+        match self.allowed_host.as_deref() {
+            Some("0.0.0.0" | "::") => !h.is_empty(),
+            Some(bound) => {
+                h.eq_ignore_ascii_case(bound.trim_start_matches('[').trim_end_matches(']'))
+            }
+            None => false,
+        }
+    }
+
+    fn check_request_origin(&self, request: &Request) -> Result<(), (u16, &'static str)> {
+        let host_hdr = header(&request.headers, "host");
+        if let Some(host_val) = host_hdr {
+            let host_only = strip_host_port(host_val);
+            if !self.is_allowed_host(host_only) {
+                return Err((403, "不允许的 Host 请求头"));
+            }
+        }
+        if request.method != "GET" && request.method != "HEAD" {
+            if let Some(site) = header(&request.headers, "sec-fetch-site")
+                && !site.eq_ignore_ascii_case("same-origin")
+                && !site.eq_ignore_ascii_case("none")
+            {
+                return Err((403, "拒绝跨站请求"));
+            }
+            if let Some(origin) = header(&request.headers, "origin") {
+                if origin.eq_ignore_ascii_case("null") {
+                    return Err((403, "拒绝 null Origin 跨站请求"));
+                }
+                let origin_authority = origin
+                    .strip_prefix("http://")
+                    .or_else(|| origin.strip_prefix("https://"))
+                    .ok_or((403, "Origin 协议无效"))?;
+                if origin_authority.contains(['/', '?', '#', '@']) {
+                    return Err((403, "Origin 格式无效"));
+                }
+                if !self.is_allowed_host(strip_host_port(origin_authority)) {
+                    return Err((403, "拒绝跨站 Origin"));
+                }
+                if let Some(host_val) = host_hdr
+                    && !origin_authority.eq_ignore_ascii_case(host_val.trim())
+                {
+                    return Err((403, "Origin 与 Host 不一致"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 处理一个请求，把完整的响应写到 `out`。
     pub fn respond(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+        if let Err((status, message)) = self.check_request_origin(request) {
+            return Response::text(status, message).write(out);
+        }
         let path = request.target.split('?').next().unwrap_or("/");
         let cookie = request_cookie(&request.headers);
         let theme = request_theme(&request.headers);
@@ -854,6 +930,37 @@ impl App {
             return Response::text(400, "invalid form").write(out);
         };
         let next = safe_next_path(form.text("next").ok().flatten().as_deref());
+        // 仅允许切换到已发现的模型、启动时显式指定的默认模型，或 model/ 目录内合法路径（防任意路径探测）。
+        let model = if self.is_mock {
+            model
+        } else {
+            let trimmed = model.trim();
+            let discovered = self
+                .current_models()
+                .into_iter()
+                .find(|m| m.path == trimmed || m.name == trimmed)
+                .map(|m| m.path);
+            let is_default = !self.default_model.is_empty() && trimmed == self.default_model;
+            let in_model_root = if let Ok(root) = std::fs::canonicalize(nncoss_nn::MODEL_ROOT)
+                && let Ok(cand) = std::fs::canonicalize(trimmed)
+                && cand.starts_with(&root)
+            {
+                Some(cand.display().to_string())
+            } else {
+                None
+            };
+            match discovered
+                .or_else(|| is_default.then(|| trimmed.to_string()))
+                .or(in_model_root)
+            {
+                Some(allowed) => allowed,
+                None => {
+                    client.lock().notice =
+                        Some("仅允许切换到 model/ 目录内已存在的模型或启动默认模型。".into());
+                    return Response::redirect(next, cookie_header).write(out);
+                }
+            }
+        };
         // 标记 busy 后立即释放状态锁，避免阻塞加载模型期间饿死同一会话的其他请求。
         let (wanted_dev, system, history) = match client.stop_and_wait() {
             Ok(mut state) => {
@@ -1475,6 +1582,9 @@ impl App {
             .and_then(|()| out.write_all(html.as_bytes()))
             .and_then(|()| out.flush())
             .is_ok();
+        if !alive {
+            stop.store(true, Ordering::SeqCst);
+        }
         let mut write = |text: &str| {
             if alive
                 && out
@@ -1741,6 +1851,9 @@ impl App {
             .and_then(|()| out.write_all(html.as_bytes()))
             .and_then(|()| out.flush())
             .is_ok();
+        if !alive {
+            stop.store(true, Ordering::SeqCst);
+        }
         let mut write = |text: &str| {
             if alive
                 && out
@@ -2054,11 +2167,15 @@ fn reason(status: u16) -> &'static str {
         206 => "Partial Content",
         303 => "See Other",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         416 => "Range Not Satisfiable",
         431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }
@@ -2072,7 +2189,13 @@ fn read_line_bounded<R: BufRead>(
         .by_ref()
         .take(limit as u64 + 1)
         .read_until(b'\n', &mut buffer)
-        .map_err(|_| (400, "请求读取失败"))?;
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::TimedOut {
+                (408, "请求读取超时")
+            } else {
+                (400, "请求读取失败")
+            }
+        })?;
     if read == 0 {
         return Ok(None);
     }
@@ -2100,7 +2223,7 @@ fn read_request(stream: impl Read) -> Result<Request, (u16, &'static str)> {
     }
 
     let mut headers = Vec::new();
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
     loop {
         let header =
             read_line_bounded(&mut reader, MAX_HEADER_LINE)?.ok_or((400, "请求头不完整"))?;
@@ -2116,13 +2239,21 @@ fn read_request(stream: impl Read) -> Result<Request, (u16, &'static str)> {
         let (name, value) = header.split_once(':').ok_or((400, "请求头无效"))?;
         let name = name.trim().to_ascii_lowercase();
         let value = value.trim().to_string();
+        if name == "transfer-encoding" {
+            return Err((501, "暂不支持 Transfer-Encoding"));
+        }
         if name == "content-length" {
-            content_length = value
+            let parsed = value
                 .parse::<usize>()
                 .map_err(|_| (400, "Content-Length 无效"))?;
+            if content_length.is_some() {
+                return Err((400, "重复的 Content-Length 请求头"));
+            }
+            content_length = Some(parsed);
         }
         headers.push((name, value));
     }
+    let content_length = content_length.unwrap_or(0);
 
     // 只允许带文件上传的 multipart 表单（语音输入、视觉质检图像、ASR 音频）超出 64 KiB。
     let route = target.split('?').next();
@@ -2142,10 +2273,21 @@ fn read_request(stream: impl Read) -> Result<Request, (u16, &'static str)> {
     if !upload && content_length > MAX_BODY {
         return Err((413, "请求体超过 64 KiB"));
     }
-    let mut body = vec![0u8; content_length];
+    // 按需增量读取请求体，避免仅凭头部 Content-Length 就预分配 32 MiB 内存。
+    let mut body = Vec::with_capacity(content_length.min(MAX_BODY));
     reader
-        .read_exact(&mut body)
-        .map_err(|_| (400, "请求体读取失败"))?;
+        .take(content_length as u64)
+        .read_to_end(&mut body)
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::TimedOut {
+                (408, "请求体读取超时")
+            } else {
+                (400, "请求体读取失败")
+            }
+        })?;
+    if body.len() != content_length {
+        return Err((400, "请求体读取不完整"));
+    }
     Ok(Request {
         method,
         target,
@@ -2154,12 +2296,64 @@ fn read_request(stream: impl Read) -> Result<Request, (u16, &'static str)> {
     })
 }
 
+struct DeadlineReader<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(remaining) = self.deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "请求总读取超时"));
+        };
+        let _ = self
+            .stream
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
+        self.stream.read(buf)
+    }
+}
+
+fn generate_session_secret() -> [u8; 32] {
+    let mut hasher = nncoss_core::sha256::Sha256::new();
+    #[cfg(unix)]
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let mut raw = [0u8; 32];
+        if f.read_exact(&mut raw).is_ok() {
+            hasher.update(&raw);
+        }
+    }
+    for _ in 0..4 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        hasher.update(&h.finish().to_le_bytes());
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(&nanos.to_le_bytes());
+    hasher.finalize()
+}
+
+fn strip_host_port(authority: &str) -> &str {
+    let trimmed = authority.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    }
+}
+
 fn handle_connection(mut stream: TcpStream, app: &App) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     // 流式输出时每段都立即发出。
     let _ = stream.set_nodelay(true);
-    match read_request(&mut stream) {
+    let mut reader = DeadlineReader {
+        stream: &mut stream,
+        deadline: Instant::now() + Duration::from_secs(60),
+    };
+    let parsed = read_request(&mut reader);
+    match parsed {
         Ok(request) => {
             let _ = app.respond(&request, &mut stream);
         }
@@ -2266,6 +2460,13 @@ pub fn serve(options: Options) -> Result<(), String> {
     )?;
     app.search = options.chat.search;
     app.tools = options.chat.tools || has_knowledge;
+    app.allowed_host = Some(options.host.clone());
+    if matches!(options.host.as_str(), "0.0.0.0" | "::") {
+        eprintln!(
+            "警告：nncoss-web 正在监听全部网卡（{}:{}）且未启用身份认证，请勿直接暴露在不可信网络中。",
+            options.host, options.port
+        );
+    }
     if !options.mock {
         app.gpu_name =
             nncoss_nn::Device::gpu_with(device_options.preference, device_options.precision)
@@ -2307,12 +2508,50 @@ pub fn serve(options: Options) -> Result<(), String> {
         "nncoss Studio 统一工作台已就绪（{}），请访问 http://{}:{}/  （/vision · /audio · /models）",
         app.description, options.host, options.port
     );
+    struct ConnGuard(Arc<AtomicUsize>);
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
-        let Ok(stream) = stream else {
+        let Ok(mut stream) = stream else {
             continue;
         };
+        let acquired = {
+            let mut cur = active.load(Ordering::Acquire);
+            loop {
+                if cur >= MAX_CONCURRENT_CONNECTIONS {
+                    break false;
+                }
+                match active.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break true,
+                    Err(next) => cur = next,
+                }
+            }
+        };
+        if !acquired {
+            let _ = Response::text(503, "并发连接过多，请稍后重试").write(&mut stream);
+            continue;
+        }
+        let guard = ConnGuard(Arc::clone(&active));
         let app = Arc::clone(&app);
-        std::thread::spawn(move || handle_connection(stream, &app));
+        if std::thread::Builder::new()
+            .name("nncoss-http".into())
+            .spawn(move || {
+                let _guard = guard;
+                handle_connection(stream, &app);
+            })
+            .is_err()
+        {
+            // guard 在此处释放并回退计数；stream 已移入闭包。
+        }
     }
     Ok(())
 }

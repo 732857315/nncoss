@@ -14,6 +14,10 @@ const KAISER_BETA: f64 = 8.6;
 const ROLLOFF: f64 = 0.945;
 /// 相位数不超过它时预先算好全部滤波器。
 const MAX_TABLE_PHASES: usize = 4096;
+/// 预计算多相滤波表的总浮点数上限（约 8 MiB），避免极端采样率比值触发数十 GB 分配。
+const MAX_TABLE_FLOATS: usize = 2 * 1024 * 1024;
+/// 单侧滤波器最大半宽（限制极端降采样比值下的 CPU/内存消耗）。
+const MAX_HALF_WIDTH: usize = 4096;
 
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
@@ -45,10 +49,11 @@ struct Filter {
 
 impl Filter {
     fn new(from: u32, to: u32) -> Self {
-        let cutoff = ROLLOFF * (to as f64 / from as f64).min(1.0);
+        let cutoff = (ROLLOFF * (to as f64 / from as f64).min(1.0)).max(1.0e-6);
+        let half_width = ((ZERO_CROSSINGS as f64 / cutoff).ceil() as usize).min(MAX_HALF_WIDTH);
         Self {
             cutoff,
-            half_width: (ZERO_CROSSINGS as f64 / cutoff).ceil() as usize,
+            half_width,
             normalizer: bessel_i0(KAISER_BETA),
         }
     }
@@ -75,19 +80,33 @@ impl Filter {
 }
 
 /// 把 `from` Hz 的单声道采样重采样到 `to` Hz。输出长度为 ⌈len·to/from⌉。
+/// 若输出长度超出 `MAX_OUTPUT_SAMPLES`（约 128 MiB）或发生溢出，返回空切片以避免 OOM。
 pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+    const MAX_OUTPUT_SAMPLES: usize = 32 * 1024 * 1024;
     if from == to || samples.is_empty() || from == 0 || to == 0 {
         return samples.to_vec();
     }
     let divisor = gcd(from as u64, to as u64);
     let (step, phases) = (from as u64 / divisor, to as u64 / divisor);
-    let length = (samples.len() as u64 * phases).div_ceil(step) as usize;
+    let Some(scaled) = (samples.len() as u128).checked_mul(phases as u128) else {
+        return Vec::new();
+    };
+    let length_u128 = scaled.div_ceil(step as u128);
+    let Ok(length) = usize::try_from(length_u128) else {
+        return Vec::new();
+    };
+    if length > MAX_OUTPUT_SAMPLES {
+        return Vec::new();
+    }
     let filter = Filter::new(from, to);
-    let table: Option<Vec<Vec<f32>>> = (phases as usize <= MAX_TABLE_PHASES).then(|| {
-        (0..phases)
-            .map(|phase| filter.taps(phase as f64 / phases as f64))
-            .collect()
-    });
+    let taps_per_phase = filter.half_width.saturating_mul(2);
+    let table_floats = (phases as usize).saturating_mul(taps_per_phase);
+    let table: Option<Vec<Vec<f32>>> =
+        (phases as usize <= MAX_TABLE_PHASES && table_floats <= MAX_TABLE_FLOATS).then(|| {
+            (0..phases)
+                .map(|phase| filter.taps(phase as f64 / phases as f64))
+                .collect()
+        });
     let half = filter.half_width as isize;
     let mut out = vec![0.0; length];
     let table = &table;
@@ -160,5 +179,15 @@ mod tests {
         let output = resample(&tone(12_000.0, 48_000, 0.5), 48_000, 16_000);
         assert!(rms(&output[800..7200]) < 1e-3);
         assert_eq!(resample(&[1.0, 2.0], 16_000, 16_000), [1.0, 2.0]);
+    }
+
+    #[test]
+    fn rejects_extreme_sample_rate_oom_bombs() {
+        // 极端降采样（1 采样、高采样率）不得分配数十 GB 多相滤波表。
+        let down = resample(&[0.25], 4_000_000_016, 16_000);
+        assert_eq!(down.len(), 1);
+        // 极端升采样超过 MAX_OUTPUT_SAMPLES 时安全返回空而不是 OOM。
+        let up = resample(&vec![0.0; 10_000], 1, 16_000);
+        assert!(up.is_empty());
     }
 }

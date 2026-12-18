@@ -24,7 +24,7 @@ pub const IDLE_SESSIONS: usize = 2;
 const GPU_CONTEXT_STEP: usize = 256;
 
 #[cfg(nncoss_gpu)]
-type Idle = Mutex<Vec<Box<nncoss_gpu::GpuSession>>>;
+type Idle = Mutex<Vec<(usize, Box<nncoss_gpu::GpuSession>)>>;
 #[cfg(nncoss_gpu)]
 type GpuCacheSlot = Option<(usize, Result<Arc<nncoss_gpu::GpuModel>, String>)>;
 #[cfg(nncoss_gpu)]
@@ -199,7 +199,10 @@ impl Decoder {
         let result = nncoss_gpu::GpuModel::new(context.gpu(), model.as_ref())
             .map(Arc::new)
             .map_err(|error| error.to_string());
-        *guard = Some((id, result.clone()));
+        // 仅缓存成功结果，避免瞬时显存不足/设备忙导致该设备永久不可用。
+        if result.is_ok() {
+            *guard = Some((id, result.clone()));
+        }
         result
     }
 
@@ -287,7 +290,8 @@ impl Decoder {
                             .next_multiple_of(GPU_CONTEXT_STEP)
                             .min(self.config.max_context)
                             .min(gpu_context_limit());
-                        let session = match Self::take_idle(idle, capacity) {
+                        let device_id = context.gpu().device_id();
+                        let session = match Self::take_idle(idle, device_id, capacity) {
                             Some(session) => session,
                             None => Box::new(
                                 nncoss_gpu::GpuSession::new(gpu_model, capacity)
@@ -295,6 +299,7 @@ impl Decoder {
                             ),
                         };
                         Ok(DecoderSession::Gpu(GpuSession {
+                            device_id,
                             session: Some(session),
                             idle: Arc::downgrade(idle),
                         }))
@@ -326,12 +331,16 @@ impl Decoder {
     }
 
     #[cfg(nncoss_gpu)]
-    fn take_idle(idle: &Idle, capacity: usize) -> Option<Box<nncoss_gpu::GpuSession>> {
+    fn take_idle(
+        idle: &Idle,
+        device_id: usize,
+        capacity: usize,
+    ) -> Option<Box<nncoss_gpu::GpuSession>> {
         let mut idle = idle.lock().unwrap_or_else(|error| error.into_inner());
         let index = (0..idle.len())
-            .filter(|&index| idle[index].capacity() >= capacity)
-            .min_by_key(|&index| idle[index].capacity())?;
-        let mut session = idle.swap_remove(index);
+            .filter(|&index| idle[index].0 == device_id && idle[index].1.capacity() >= capacity)
+            .min_by_key(|&index| idle[index].1.capacity())?;
+        let mut session = idle.swap_remove(index).1;
         session.reset();
         session.set_compute_logits(true);
         session.set_capture_hidden(false);
@@ -373,6 +382,7 @@ pub enum DecoderSession {
 /// GPU 上的稠密会话：丢弃时回到 [`Decoder`] 的空闲会话中。
 #[cfg(nncoss_gpu)]
 pub struct GpuSession {
+    device_id: usize,
     session: Option<Box<nncoss_gpu::GpuSession>>,
     idle: Weak<Idle>,
 }
@@ -400,10 +410,10 @@ impl Drop for GpuSession {
             return;
         };
         let mut idle = idle.lock().unwrap_or_else(|error| error.into_inner());
-        idle.push(session);
+        idle.push((self.device_id, session));
         if idle.len() > IDLE_SESSIONS {
             let smallest = (0..idle.len())
-                .min_by_key(|&index| idle[index].capacity())
+                .min_by_key(|&index| idle[index].1.capacity())
                 .expect("不为空");
             idle.swap_remove(smallest);
         }

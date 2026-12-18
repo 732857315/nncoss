@@ -205,9 +205,9 @@ impl ModelFile {
                 if factor == 0.0 {
                     code_slice.fill(0);
                 } else if factor < 0.0 {
-                    // INT8 码严格落在 [-127, 127]，取反无溢出，且保持还原系数非负。
+                    // 正常 INT8 码落在 [-127, 127]，对畸形 0x80 (-128) 使用 saturating_neg 防溢出。
                     for byte in code_slice.iter_mut() {
-                        *byte = (-(*byte as i8)) as u8;
+                        *byte = (*byte as i8).saturating_neg() as u8;
                     }
                 }
             }

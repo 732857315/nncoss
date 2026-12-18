@@ -946,3 +946,125 @@ fn commercial_switchers_support_theme_threads_device_and_settings() {
     assert!(nncoss_vision::cli::parse_http_mjpeg_url("http://[::1]:8080/video").is_ok());
     assert!(nncoss_vision::cli::parse_http_mjpeg_url("http://127.0.0.1/a\r\nb").is_err());
 }
+
+#[test]
+fn security_hardening_blocks_csrf_rebinding_smuggling_and_session_flood() {
+    let app = app();
+    let respond_with = |method: &str, target: &str, extra: &[(&str, &str)], body: &str| -> u16 {
+        let req = Request {
+            method: method.to_string(),
+            target: target.to_string(),
+            headers: extra
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            body: body.as_bytes().to_vec(),
+        };
+        let mut out = Vec::new();
+        app.respond(&req, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        text.lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+
+    // Host 校验防 DNS 重绑定。
+    assert_eq!(
+        respond_with("GET", "/", &[("host", "evil.example:8765")], ""),
+        403
+    );
+    assert_eq!(
+        respond_with("GET", "/", &[("host", "127.0.0.1:8765")], ""),
+        200
+    );
+    assert_eq!(respond_with("GET", "/", &[("host", "[::1]:8765")], ""), 200);
+
+    // 跨站 POST 校验。
+    assert_eq!(
+        respond_with(
+            "POST",
+            "/theme",
+            &[
+                ("host", "127.0.0.1:8765"),
+                ("origin", "https://evil.example")
+            ],
+            "theme=dark"
+        ),
+        403
+    );
+    assert_eq!(
+        respond_with(
+            "POST",
+            "/theme",
+            &[("host", "127.0.0.1:8765"), ("origin", "null")],
+            "theme=dark"
+        ),
+        403
+    );
+    assert_eq!(
+        respond_with(
+            "POST",
+            "/theme",
+            &[("host", "127.0.0.1:8765"), ("sec-fetch-site", "cross-site")],
+            "theme=dark"
+        ),
+        403
+    );
+    assert_eq!(
+        respond_with(
+            "POST",
+            "/theme",
+            &[
+                ("host", "127.0.0.1:8765"),
+                ("origin", "http://127.0.0.1:8765"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            "theme=dark"
+        ),
+        303
+    );
+
+    // 重复 Content-Length 与 Transfer-Encoding 均拒绝。
+    let dup_cl = b"POST /theme HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcde";
+    assert_eq!(read_request(dup_cl.as_slice()).err().unwrap().0, 400);
+    let te = b"POST /theme HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    assert_eq!(read_request(te.as_slice()).err().unwrap().0, 501);
+
+    // 宣称 32 MiB 但实际截断的请求体不会预分配 32 MiB 且直接报错 400。
+    let trunc = format!(
+        "POST /chat HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: {MAX_UPLOAD}\r\n\r\nhi"
+    );
+    assert_eq!(read_request(trunc.as_bytes()).err().unwrap().0, 400);
+
+    // 未知 Cookie 不会被接受（防会话固定），且大量伪造 Cookie 受 MAX_CLIENTS 上限约束。
+    let first = call(&app, "GET", "/", Some("attacker_fixed_sid"), "");
+    let issued = first.session().expect("应签发新的服务端会话 ID");
+    assert_ne!(issued, "attacker_fixed_sid");
+    for i in 0..(MAX_CLIENTS + 16) {
+        let _ = call(&app, "GET", "/", Some(&format!("forged_{i}")), "");
+    }
+    assert!(app.clients.lock().unwrap().len() <= MAX_CLIENTS);
+
+    // source=dir 禁止读取工作区数据目录外；source=camera 拒绝非法设备字符串。
+    let bad_dir = call(
+        &app,
+        "POST",
+        "/vision/stream/start",
+        None,
+        "source=dir&target=crates",
+    );
+    assert!(bad_dir.body.contains("banner-error"));
+    let bad_cam = call(
+        &app,
+        "POST",
+        "/vision/stream/start",
+        None,
+        "source=camera&target=http%3A%2F%2F127.0.0.1",
+    );
+    assert!(bad_cam.body.contains("banner-error"));
+}

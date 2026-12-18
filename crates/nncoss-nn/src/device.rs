@@ -760,8 +760,8 @@ impl WeightParam {
                 .map(GpuWeight::Quant)
                 .map_err(gpu_error),
             Weight::Gguf(_) => {
-                // 原生 GGUF 块量化（Q4_K/Q5_K/Q6_K 等）：在大中型投影上实时无损转 Q8(32) 并建立
-                // 预录制 `MATVEC_LOADED32` 运行器，避免逐层回退 CPU 带来的上百次 PCIe 同步往返。
+                // 原生 GGUF 块量化（Q4_K/Q5_K/Q6_K 等）：在大中型投影上实时对称重定量化为 Q8(32)
+                // 并建立预录制 `MATVEC_LOADED32` 运行器，避免逐层回退 CPU 带来的上百次 PCIe 同步往返。
                 if self.rows.saturating_mul(self.columns) >= 262_144
                     && let Some(runner) = build_matvec_runner(
                         self.weight.as_ref(),
@@ -780,7 +780,7 @@ impl WeightParam {
     }
 }
 
-/// 将任意 [`Weight`] 的行区间 `rows` 并行无损量化为行主序 INT8（块长 32）：`(codes, descales)`。
+/// 将任意 [`Weight`] 的行区间 `rows` 并行对称重定量化（有损，与 `q8::quantize_block` 一致）为行主序 INT8（块长 32）：`(codes, descales)`。
 #[cfg(nncoss_gpu)]
 pub(crate) fn quantize_weight_rows_q8_32(
     weight: &Weight,
@@ -788,6 +788,7 @@ pub(crate) fn quantize_weight_rows_q8_32(
     columns: usize,
 ) -> (Vec<i8>, Vec<f32>) {
     const BLOCK: usize = 32;
+    const MIN_PEAK: f32 = 1.0e-30;
     let count = rows.len();
     let blocks = columns.div_ceil(BLOCK);
     let width = blocks * BLOCK;
@@ -812,13 +813,19 @@ pub(crate) fn quantize_weight_rows_q8_32(
                 let end = (start + BLOCK).min(columns);
                 let slice = &row_buf[start..end];
                 let mut peak = 0.0_f32;
+                let mut invalid = false;
                 for &v in slice {
-                    let a = v.abs();
-                    if a > peak {
-                        peak = a;
-                    }
+                    peak = peak.max(v.abs());
+                    invalid |= !v.is_finite();
                 }
-                let inv = if peak > 0.0 { 127.0 / peak } else { 0.0 };
+                if invalid {
+                    *desc_slot = f32::NAN;
+                    continue;
+                }
+                if peak < MIN_PEAK {
+                    continue;
+                }
+                let inv = 127.0 / peak;
                 *desc_slot = peak / 127.0;
                 for (i, &v) in slice.iter().enumerate() {
                     dst_codes[start + i] = (v * inv).round().clamp(-127.0, 127.0) as i8;
@@ -875,7 +882,7 @@ pub(crate) enum GpuWeight {
 #[derive(Clone, Default)]
 struct GpuWeightCache {
     #[cfg(nncoss_gpu)]
-    cell: OnceLock<(usize, GpuWeight)>,
+    cell: OnceLock<(u64, GpuWeight)>,
 }
 
 #[cfg(nncoss_gpu)]
@@ -885,7 +892,7 @@ impl GpuWeightCache {
         context: &Arc<Context>,
         make: impl FnOnce() -> Result<GpuWeight, String>,
     ) -> Result<GpuWeight, String> {
-        let key = Arc::as_ptr(context) as usize;
+        let key = context.id();
         if let Some((cached, weight)) = self.cell.get()
             && *cached == key
         {
@@ -902,7 +909,7 @@ impl GpuWeightCache {
 #[derive(Clone, Default)]
 pub struct GpuCache {
     #[cfg(nncoss_gpu)]
-    cell: OnceLock<(usize, DeviceArray)>,
+    cell: OnceLock<(u64, DeviceArray)>,
 }
 
 impl fmt::Debug for GpuCache {
@@ -918,7 +925,7 @@ impl GpuCache {
         context: &Arc<Context>,
         make: impl FnOnce() -> std::borrow::Cow<'a, [f32]>,
     ) -> Result<DeviceArray, String> {
-        let key = Arc::as_ptr(context) as usize;
+        let key = context.id();
         if let Some((cached, array)) = self.cell.get()
             && *cached == key
         {

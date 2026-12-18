@@ -1419,7 +1419,7 @@ impl ExpertBank for InMemoryExperts {
 #[derive(Default)]
 struct SharedGpuCache {
     #[cfg(nncoss_gpu)]
-    runner: OnceLock<(usize, Option<Arc<GpuSwiGluRunner>>)>,
+    runner: OnceLock<(u64, Option<Arc<GpuSwiGluRunner>>)>,
 }
 
 impl Clone for SharedGpuCache {
@@ -1528,7 +1528,7 @@ impl SparseMoe {
 
     #[cfg(nncoss_gpu)]
     fn shared_gpu_runner(&self, gpu: &Arc<Context>) -> Option<&Arc<GpuSwiGluRunner>> {
-        let key = Arc::as_ptr(gpu) as usize;
+        let key = gpu.id();
         if let Some((cached, runner)) = self.shared_gpu.runner.get() {
             return (*cached == key).then_some(runner.as_ref()).flatten();
         }

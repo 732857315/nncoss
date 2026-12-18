@@ -275,6 +275,11 @@ pub fn tensor_layout(bytes: &[u8]) -> Result<(Config, Vec<TensorLayout>)> {
         .get(..HEADER_LENGTH)
         .ok_or(Error::InvalidModel("模型数据被截断"))?;
     let config = parse_header(header)?;
+    // tensor_layout 允许仅传入 64 字节头部计算目标文件大小；限制层数防止畸形头部触发 OOM。
+    const MAX_LAYERS: usize = 4096;
+    if config.layer_count > MAX_LAYERS {
+        return Err(Error::InvalidModel("模型层数超过上限"));
+    }
     let mut tensors = Vec::new();
     let mut offset = HEADER_LENGTH;
     let mut finished = 0;
@@ -367,7 +372,10 @@ impl Tensor {
             return Ok(Weight::Q8(matrix));
         }
         if self.bf16 {
-            let mut values = Vec::with_capacity(self.byte_count / BF16_LENGTH);
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(self.byte_count / BF16_LENGTH)
+                .map_err(|_| Error::Allocation)?;
             for chunk in self.values.chunks_exact(BF16_LENGTH) {
                 let value = Bf16(u16::from_le_bytes([chunk[0], chunk[1]]));
                 if !value.to_f32().is_finite() {
@@ -377,7 +385,10 @@ impl Tensor {
             }
             return Ok(Weight::BF16(values));
         }
-        let mut values = Vec::with_capacity(self.byte_count / VALUE_LENGTH);
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(self.byte_count / VALUE_LENGTH)
+            .map_err(|_| Error::Allocation)?;
         for chunk in self.values.chunks_exact(VALUE_LENGTH) {
             let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             if !value.is_finite() {
@@ -1757,6 +1768,17 @@ mod tests {
         infinite[HEADER_LENGTH..HEADER_LENGTH + 2].copy_from_slice(&0x7f80_u16.to_le_bytes());
         assert!(matches!(
             Model::from_bytes(&infinite),
+            Err(Error::InvalidModel(_))
+        ));
+    }
+
+    #[test]
+    fn tensor_layout_rejects_excessive_layer_count_from_header() {
+        let mut header = tiny_model_bytes()[..HEADER_LENGTH].to_vec();
+        // layer_count 在第 24..28 字节（LAYER_COUNT_OFFSET）。
+        header[LAYER_COUNT_OFFSET..LAYER_COUNT_OFFSET + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            tensor_layout(&header),
             Err(Error::InvalidModel(_))
         ));
     }

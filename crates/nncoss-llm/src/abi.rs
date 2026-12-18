@@ -86,6 +86,9 @@ unsafe fn raw_bytes<'a>(pointer: *const u8, length: usize) -> Result<&'a [u8]> {
         }
         return Err(Error::InvalidArgument("空指针"));
     }
+    if length > isize::MAX as usize {
+        return Err(Error::InvalidArgument("字节长度超出平台上限"));
+    }
     Ok(unsafe { std::slice::from_raw_parts(pointer, length) })
 }
 
@@ -95,6 +98,12 @@ unsafe fn read_tokens(pointer: *const u32, length: usize) -> Result<Vec<u32>> {
             return Ok(Vec::new());
         }
         return Err(Error::InvalidArgument("空指针"));
+    }
+    let Some(bytes) = length.checked_mul(std::mem::size_of::<u32>()) else {
+        return Err(Error::InvalidArgument("token 数量溢出"));
+    };
+    if bytes > isize::MAX as usize {
+        return Err(Error::InvalidArgument("token 数量超出平台上限"));
     }
     let mut tokens = Vec::new();
     tokens

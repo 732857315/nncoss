@@ -2,6 +2,7 @@
 name = "nncoss-gpu"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 publish = false
 description = "在 Vulkan 上运行 nncoss-gpu-kernels 编译出的 SPIR-V 内核（macOS 上经 MoltenVK）"
 

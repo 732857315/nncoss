@@ -9,6 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_wasm import (
     ABS_TOLERANCE,
     GOLDEN_DIR,
@@ -441,7 +442,8 @@ def main():
     torch, transformers, safetensors_torch, versions = require_dependencies()
     print(f"参考实现：{', '.join(f'{key} {value}' for key, value in versions.items())}")
     print(f"对拍容差：{ABS_TOLERANCE:g} + {REL_TOLERANCE:g}×|参考值|")
-    with tempfile.TemporaryDirectory(prefix="nncoss-golden-") as folder:
+    (ROOT / "tmp").mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT / "tmp", prefix="nncoss-golden-") as folder:
         workdir = Path(folder)
         print("生成 tiny 模型、导出并计算 Hugging Face 参考：")
         built = [build_case(case, workdir, torch, transformers, safetensors_torch) for case in CASES]

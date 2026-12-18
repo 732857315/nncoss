@@ -276,7 +276,7 @@ impl SpeechDecoder {
         context: usize,
     ) -> Result<Vec<f32>, String> {
         let groups = self.config.quantizers;
-        if codes.len() % groups != 0 {
+        if !codes.len().is_multiple_of(groups) {
             return Err(format!("码的个数必须是 {groups} 的倍数"));
         }
         if chunk == 0 {

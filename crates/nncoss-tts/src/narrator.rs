@@ -178,10 +178,10 @@ struct Worker {
 impl Worker {
     fn run(mut self, jobs: Receiver<Job>) {
         for job in jobs {
-            if !job.cancel.load(Ordering::SeqCst) {
-                if let Err(error) = self.speak(&job) {
-                    *lock(&self.shared.error) = Some(error);
-                }
+            if !job.cancel.load(Ordering::SeqCst)
+                && let Err(error) = self.speak(&job)
+            {
+                *lock(&self.shared.error) = Some(error);
             }
             self.shared.queued.fetch_sub(1, Ordering::SeqCst);
         }

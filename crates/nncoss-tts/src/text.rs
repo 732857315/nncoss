@@ -183,14 +183,14 @@ pub fn sentences(text: &str) -> Vec<String> {
     let mut merged: Vec<String> = Vec::new();
     let mut carry = String::new();
     for piece in split {
-        if carry.is_empty() && piece.chars().count() < MIN_SENTENCE {
-            if let Some(last) = merged
+        if carry.is_empty()
+            && piece.chars().count() < MIN_SENTENCE
+            && let Some(last) = merged
                 .last_mut()
                 .filter(|last| last.chars().count() + piece.chars().count() <= MAX_SENTENCE)
-            {
-                join(last, &piece);
-                continue;
-            }
+        {
+            join(last, &piece);
+            continue;
         }
         join(&mut carry, &piece);
         if carry.chars().count() >= MIN_SENTENCE {

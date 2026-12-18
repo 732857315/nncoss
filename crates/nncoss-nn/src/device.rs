@@ -431,7 +431,7 @@ impl Array {
     #[allow(clippy::should_implement_trait)]
     pub fn add(self, other: &Array) -> Result<Array, String> {
         let period = other.len();
-        if period == 0 || self.len() % period != 0 {
+        if period == 0 || !self.len().is_multiple_of(period) {
             return Err(format!("相加的长度 {} 与 {} 不符", self.len(), period));
         }
         match self {
@@ -457,7 +457,8 @@ impl Array {
 
     /// 每一行（`scale.len()` 个）：self + scale ⊙ update（层缩放的残差连接）。在主机上时原地计算。
     pub fn add_scaled(self, update: &Array, scale: &Param) -> Result<Array, String> {
-        if update.len() != self.len() || scale.is_empty() || self.len() % scale.len() != 0 {
+        if update.len() != self.len() || scale.is_empty() || !self.len().is_multiple_of(scale.len())
+        {
             return Err("层缩放残差的长度不符".into());
         }
         match self {

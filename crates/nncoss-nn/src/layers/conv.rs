@@ -81,7 +81,11 @@ impl Conv1d {
         kernel: usize,
         groups: usize,
     ) -> Result<Self, String> {
-        if groups == 0 || inputs % groups != 0 || outputs % groups != 0 || kernel == 0 {
+        if groups == 0
+            || !inputs.is_multiple_of(groups)
+            || !outputs.is_multiple_of(groups)
+            || kernel == 0
+        {
             return Err(format!(
                 "卷积的分组 {groups} 不能整除通道数 {inputs}→{outputs}"
             ));
@@ -627,7 +631,10 @@ impl Conv2d {
         kernel: (usize, usize),
         groups: usize,
     ) -> Result<Self, String> {
-        if groups == 0 || inputs % groups != 0 || outputs % groups != 0 || kernel.0 * kernel.1 == 0
+        if groups == 0
+            || !inputs.is_multiple_of(groups)
+            || !outputs.is_multiple_of(groups)
+            || kernel.0 * kernel.1 == 0
         {
             return Err(format!(
                 "二维卷积的分组 {groups} 不能整除通道数 {inputs}→{outputs}"

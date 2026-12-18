@@ -2,7 +2,7 @@
 name = "nncoss-nn"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 description = "通用的神经网络部件：量化感知层（线性、卷积、归一化、注意力、DeltaNet、QSA、HyperConnection、SparseMoE、PLE）、权重读取、模型包、分词器、聊天模板与统一 Task 接口"
 

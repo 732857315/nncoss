@@ -12,7 +12,7 @@
 //! 相同。prefill 每批最多 [`PREFILL_BATCH`] 个 token，结果与逐个 decode 相同。
 //!
 //! 支持范围：
-//! - INT8 模型：投影矩阵为 INT8（块长 32 或 64），f16 KV Cache；hidden ≤ 2048，补齐后的 q_dim 与
+//! - INT8 模型：投影矩阵为 INT8（块长 32 或 64），f16 KV Cache；hidden 与补齐后的 q_dim ≤ 2048，
 //!   intermediate ≤ 6144，Q 头不超过 32 个。
 //! - Q4 模型：全部矩阵（投影、嵌入与 LM Head）为 Q4，f16 KV Cache；hidden 与 q_dim ≤ 2048，
 //!   intermediate ≤ 6144，Q 头不超过 32 个。decode 与 prefill 读同一份权重。

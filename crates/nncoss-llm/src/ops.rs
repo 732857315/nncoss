@@ -366,7 +366,7 @@ impl AttendValue for f32 {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             unsafe {
-                if head_dim % (LANES * 2) == 0 {
+                if head_dim.is_multiple_of(LANES * 2) {
                     chunk_blocked_f32(queries, rows, scores, partials);
                 } else {
                     chunk_f32_avx2(queries, rows, scores, partials);
@@ -407,7 +407,7 @@ impl AttendValue for F16 {
             && std::arch::is_x86_feature_detected!("f16c")
         {
             unsafe {
-                if head_dim % (LANES * 2) == 0 {
+                if head_dim.is_multiple_of(LANES * 2) {
                     chunk_blocked_f16(queries, rows, scores, partials);
                 } else {
                     chunk_f16_avx2(queries, rows, scores, partials);
@@ -444,7 +444,7 @@ impl AttendValue for I8 {
             count,
         };
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") && head_dim % (LANES * 2) == 0 {
+        if std::arch::is_x86_feature_detected!("avx2") && head_dim.is_multiple_of(LANES * 2) {
             unsafe { chunk_blocked_i8(queries, rows, scores, partials) };
             return;
         }

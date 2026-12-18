@@ -54,12 +54,12 @@ fn is_prime(value: usize) -> bool {
     if value < 2 {
         return false;
     }
-    if value % 2 == 0 {
+    if value.is_multiple_of(2) {
         return value == 2;
     }
     let mut divisor = 3usize;
     while divisor <= value / divisor {
-        if value % divisor == 0 {
+        if value.is_multiple_of(divisor) {
             return false;
         }
         divisor += 2;
@@ -522,7 +522,7 @@ impl NgramPle {
         conv1d: CausalDepthwiseConv1d,
     ) -> Result<Self, String> {
         let ngram_heads = config.ngram_size.saturating_sub(1) * config.heads_per_ngram;
-        if ngram_heads == 0 || config.ple_embed_dim % ngram_heads != 0 {
+        if ngram_heads == 0 || !config.ple_embed_dim.is_multiple_of(ngram_heads) {
             return Err("NgramPle 的 ple_embed_dim 与 ngram 头数不匹配".into());
         }
         if layer_multipliers.len() != config.ngram_size

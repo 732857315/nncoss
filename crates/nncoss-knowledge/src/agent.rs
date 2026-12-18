@@ -730,11 +730,12 @@ fn check_public_url(url: &str) -> Result<(), String> {
         }
         return Ok(());
     }
-    if let Ok(addrs) = (host, port).to_socket_addrs() {
-        for addr in addrs {
-            if !is_public_ip(addr.ip()) {
-                return Err("只允许访问公网网址（主机解析到非公网地址）".to_string());
-            }
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|error| format!("无法解析主机名（拒绝访问以防绕过公网校验）：{error}"))?;
+    for addr in addrs {
+        if !is_public_ip(addr.ip()) {
+            return Err("只允许访问公网网址（主机解析到非公网地址）".to_string());
         }
     }
     Ok(())
@@ -745,7 +746,10 @@ pub fn fetch_page(url: &str) -> Result<String, String> {
     let output = Command::new("curl")
         .args([
             "-sSL",
+            "--globoff",
             "--proto",
+            "=http,https",
+            "--proto-redir",
             "=http,https",
             "--max-redirs",
             "3",

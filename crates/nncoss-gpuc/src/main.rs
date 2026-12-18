@@ -27,12 +27,11 @@ fn run(arguments: &[String]) -> Result<(), String> {
         [command, input, output] if command == "shared" => write(output, nncoss_gpuc::lower_shared(&read(input)?)?),
         [command, input, output] if command == "merges" => {
             let bytes = std::fs::read(input).map_err(|error| format!("读取 {input}：{error}"))?;
-            let words: Vec<u32> = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|chunk| u32::from_le_bytes(*chunk))
-                .collect();
+            let (chunks, remainder) = bytes.as_chunks::<4>();
+            if !remainder.is_empty() {
+                return Err(format!("SPIR-V 文件 {input} 长度 {} 不是 4 的倍数", bytes.len()));
+            }
+            let words: Vec<u32> = chunks.iter().map(|chunk| u32::from_le_bytes(*chunk)).collect();
             let fixed: Vec<u8> = nncoss_gpuc::fix_merges(&words)?
                 .iter()
                 .flat_map(|word| word.to_le_bytes())

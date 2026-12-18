@@ -580,7 +580,7 @@ impl Session {
 
     fn validate_embeddings(&self, embeddings: &[f32]) -> Result<()> {
         let hidden = self.model.config.hidden_size;
-        if embeddings.is_empty() || embeddings.len() % hidden != 0 {
+        if embeddings.is_empty() || !embeddings.len().is_multiple_of(hidden) {
             return Err(Error::InvalidArgument(
                 "嵌入向量的长度必须是 hidden_size 的正整数倍",
             ));

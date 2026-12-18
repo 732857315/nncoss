@@ -11,7 +11,7 @@ pub struct Embedding {
 
 impl Embedding {
     pub fn new(table: Vec<f32>, dim: usize) -> Result<Self, String> {
-        if dim == 0 || table.len() % dim != 0 {
+        if dim == 0 || !table.len().is_multiple_of(dim) {
             return Err("嵌入表的长度不是维数的整数倍".into());
         }
         Ok(Self { table, dim })

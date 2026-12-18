@@ -141,7 +141,7 @@ impl HyperConnection {
     /// 计算子层输入 `[T][hidden_size]` 以及（若启用组合）注回权重 `[T][hc_count]`。
     pub fn mix(&self, hyper_input: &Array) -> Result<(Array, Option<Vec<f32>>), String> {
         let hc_hidden = self.hc_count * self.hidden_size;
-        if hyper_input.len() % hc_hidden != 0 {
+        if !hyper_input.len().is_multiple_of(hc_hidden) {
             return Err(format!(
                 "HyperConnection 输入长度 {} 不能整除 {hc_hidden}",
                 hyper_input.len()

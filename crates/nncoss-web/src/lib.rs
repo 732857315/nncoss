@@ -1730,27 +1730,27 @@ impl App {
         let mut prompt = prompt.unwrap_or_default().trim().to_string();
         // 语音：识别出的话接在输入的文字之后（旧页面重新提交时不识别）。
         let mut heard_notice = None;
-        if let Some(audio) = form.file("audio") {
-            if serial.is_none_or(|serial| serial == client.lock().serial) {
-                let name = audio.filename.as_deref().unwrap_or("");
-                let heard = match &self.hearing {
-                    Some(hearing) => hearing.transcribe(name, &audio.value),
-                    None => Err("没有语音识别模型（下载方法见 docs/models.md）".into()),
-                };
-                match heard {
-                    Ok(heard) => {
-                        if !prompt.is_empty() {
-                            prompt.push('\n');
-                        }
-                        prompt.push_str(&heard.text);
-                        heard_notice = Some(heard.notice);
+        if let Some(audio) = form.file("audio")
+            && serial.is_none_or(|serial| serial == client.lock().serial)
+        {
+            let name = audio.filename.as_deref().unwrap_or("");
+            let heard = match &self.hearing {
+                Some(hearing) => hearing.transcribe(name, &audio.value),
+                None => Err("没有语音识别模型（下载方法见 docs/models.md）".into()),
+            };
+            match heard {
+                Ok(heard) => {
+                    if !prompt.is_empty() {
+                        prompt.push('\n');
                     }
-                    Err(error) => {
-                        let mut state = client.lock();
-                        state.notice = Some(format!("语音识别失败：{error}"));
-                        let html = self.page(&mut state, theme);
-                        return Response::html(200, html, cookie_header).write(out);
-                    }
+                    prompt.push_str(&heard.text);
+                    heard_notice = Some(heard.notice);
+                }
+                Err(error) => {
+                    let mut state = client.lock();
+                    state.notice = Some(format!("语音识别失败：{error}"));
+                    let html = self.page(&mut state, theme);
+                    return Response::html(200, html, cookie_header).write(out);
                 }
             }
         }

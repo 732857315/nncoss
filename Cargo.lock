@@ -873,7 +873,6 @@ version = "0.1.0"
 dependencies = [
  "nncoss-core",
  "nncoss-nn",
- "serde_json",
 ]
 
 [[package]]

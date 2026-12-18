@@ -31,7 +31,7 @@ WASM 承载可移植的计算与扩展模块；LLVM 负责优化与目标代码�
 
 ## 快速开始
 
-本段只介绍当前可运行的 LLM 原型。需要 Rust 1.85+、Python 3.11（本机验证版本）以及对应平台的 C/C++ 构建工具；使用 `modelbook/` 中的 Git LFS 资料时另需 Git LFS，仅下载并运行下列模型不需要。x86_64 原生目标在检测到 AVX2 时启用向量化与线程池，`wasm32-unknown-unknown` 默认启用 WASM SIMD128（与标量参考逐位一致），其他原生架构使用标量路径。以下以 `python3` 指向 Python 3.11 为例；在启用 PEP 668 或不允许向环境安装包的系统上，先执行 `python3.11 -m venv tmp/infer-env`，并用 `tmp/infer-env/bin/python` 替代后续命令中的 `python3`。
+本段只介绍当前可运行的 LLM 原型。需要 Rust 1.88+、Python 3.11（本机验证版本）以及对应平台的 C/C++ 构建工具；使用 `modelbook/` 中的 Git LFS 资料时另需 Git LFS，仅下载并运行下列模型不需要。x86_64 原生目标在检测到 AVX2 时启用向量化与线程池，`wasm32-unknown-unknown` 默认启用 WASM SIMD128（与标量参考逐位一致），其他原生架构使用标量路径。以下以 `python3` 指向 Python 3.11 为例；在启用 PEP 668 或不允许向环境安装包的系统上，先执行 `python3.11 -m venv tmp/infer-env`，并用 `tmp/infer-env/bin/python` 替代后续命令中的 `python3`。
 
 ```bash
 git clone https://github.com/732857315/nncoss && cd nncoss
@@ -130,15 +130,14 @@ WASM 模块 ◀── 符合接口约定的外部 WASM 扩展
 仓库的 `.cargo/config.toml` 已为 `wasm32-unknown-unknown` 默认启用 `+simd128`；下面给出配合 LTO 裁剪发布体积的配置草案。发布时需分别提供基础与加速配置，并声明所需 WASM 特性；原生编译器与各宿主适配另行构建：
 
 ```toml
-# .cargo/config.toml
+# .cargo/config.toml（仅示例；仓库实际还包含 --cfg getrandom_backend="custom"，且原生 release 保留 unwind 以支持 C ABI 捕获 panic 返回 -99）
 [target.wasm32-unknown-unknown]
-rustflags = ["-C", "target-feature=+simd128"]
+rustflags = ["-C", "target-feature=+simd128", "--cfg", "getrandom_backend=\"custom\""]
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
 ```
 
 > Apple GPU（Metal）与浏览器 WebGPU 的适配列为探索方向；初期在这些环境使用 CPU 路径。具体平台能力以[运行目标](#运行目标)与验收结果为准。
@@ -182,7 +181,7 @@ AI 编写的扩展同样只使用 Rust。人类可以选择 C/C++ 或其他语�
 
 > 以下是实现完成后的预期使用流程，用于说明设计目标；当前命令与示例尚不可运行，仓库地址为占位符。
 
-开发 Rust 实现计划使用 Rust 1.85+（edition 2024）；构建 `nncoss-compiler` 另需兼容版本的 LLVM 开发库（初步以 LLVM 20+ 为基础，具体版本随原型验证固定）。使用预编译 WASM 或原生库的应用只需对应运行环境和语言绑定。以下 Rust 与浏览器示例展示预期开发流程，浏览器示例另需 Node.js：
+开发 Rust 实现需要 Rust 1.88+（edition 2024）；构建 `nncoss-compiler` 另需兼容版本的 LLVM 开发库（初步以 LLVM 20+ 为基础，具体版本随原型验证固定）。使用预编译 WASM 或原生库的应用只需对应运行环境和语言绑定。以下 Rust 与浏览器示例展示预期开发流程，浏览器示例另需 Node.js：
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -811,7 +810,7 @@ GPU 训练与更快的反向仍是后续工作。
   - 直接读取 Hugging Face 的模型目录（`config.json`、`model.safetensors`、`vocab.json`、`merges.txt` 与 `speech_tokenizer/`），不需要 Python。下载方法见[模型说明](docs/models.md#语音合成模型)。
   - `nncoss pack <目录>` 把它转成 nncoss 模型包（[格式](docs/format.md)）：一个 1.79 GB 的文件，talker 与预测器已经转成 INT8，加载从约 6 s 缩短到约 2.7 s，输出与从目录加载逐字节相同。`model/` 下有模型包时优先使用。
 - **计算**：
-  - talker（28 层 Qwen3）与多码本预测器（5 层）在加载时逐层转成 nncoss-llm 模型，经 `nncoss-nn` 解码器会话在 CPU 或 GPU（`--device gpu`／`--gpu`）上推理。默认 INT8（Q8_0 分块），`--precision f32` 只用于对拍。
+  - talker（28 层 Qwen3）与多码本预测器（5 层）在加载时逐层转成 nncoss-llm 模型，经 `nncoss-llm` 解码器会话在 CPU 或 GPU（`--device gpu`／`--gpu`）上推理。默认 INT8（Q8_0 分块），`--precision f32` 只用于对拍。
   - 文本投影与声码器保持 f32。声码器包括 RVQ 还原、滑动窗口 Transformer、ConvNeXt 与 SnakeBeta 卷积上采样，全部由 [nncoss-nn](#通用部件nncoss-corenncoss-nn-与-nncoss-audio) 的通用层组成。
   - 采样与官方实现相同：重复惩罚、温度、top-k、top-p，参数取自模型的 `generation_config.json`。声码器按官方方式解码，每块 300 帧，带 25 帧上下文。
 - **长文本**：按句切开逐句合成，每合成完一句就可以先播放；`--markdown` 时先略去代码块、链接地址、表格线与强调符号。
@@ -845,7 +844,7 @@ target/release/nncoss chat --speak                                 # 朗读每�
 
 ```bash
 python3.11 -m venv tmp/tts-env
-tmp/tts-env/bin/python -m pip install torch==2.2.2 transformers==4.57.3 safetensors "numpy<2"
+tmp/tts-env/bin/python -m pip install torch==2.2.2 transformers==4.57.6 safetensors "numpy<2"
 tmp/tts-env/bin/python -I tools/check_tts.py
 ```
 
@@ -934,7 +933,7 @@ cargo build --release -p nncoss-runtime --target wasm32-unknown-unknown   # WASM
 python3 tools/check_wasm.py models --gpu                                  # WASM、原生 CPU 与 GPU 对拍
 ```
 
-`--device gpu` 与 `--device hybrid` 经 Vulkan 计算（macOS 上需要 MoltenVK 的环境变量，见 [GPU](docs/gpu.md#用法)），WASM 模块只有 CPU。对话、视觉质检、语音识别与语音合成的 WASM、原生 CPU 与 GPU 结果逐位一致（[对拍结果](docs/benchmarks.md#统一接口的-wasm-与原生对拍)）。请求的字段、C ABI 与对拍方法见 [docs/runtime.md](docs/runtime.md)。
+`--device gpu` 与 `--device hybrid` 经 Vulkan 计算（macOS 上需要 MoltenVK 的环境变量，见 [GPU](docs/gpu.md#用法)），WASM 模块只有 CPU。对话、视觉质检、语音识别与语音合成的 WASM、原生 CPU 与 GPU 结果对拍一致（文本/token 逐位一致，视觉检测框/概率与 TTS 波形在容差内一致，见[对拍结果](docs/benchmarks.md#统一接口的-wasm-与原生对拍)）。请求的字段、C ABI 与对拍方法见 [docs/runtime.md](docs/runtime.md)。
 
 ### 基准
 
@@ -965,7 +964,7 @@ python3 tools/check_wasm.py bench --preset small
 target/release/nncoss pack model/Qwen3-0.6B                                             # → model/Qwen3-0.6B-int8.nncoss
 target/release/nncoss pack model/Qwen3-0.6B --out model.nncoss --precision q4           # 最小二乘 Q4（加 --calibration 启用纯 Rust GPTQ）
 target/release/nncoss pack model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.gguf          # 流式打包 GGUF 为 4 KiB 连续专家页 .nncoss
-target/release/nncoss verify inspect model.nncoss                                        # 检查清单、张量大小与 SHA-256
+target/release/nncoss verify inspect model.nncoss                                        # 检查清单、包与解码器大小及 SHA-256
 ```
 
 导出 Q4 时可用 `--calibration` 做纯 Rust GPTQ 量化，再用 `nncoss train distill` 蒸馏，见[校准量化与蒸馏](#校准量化与蒸馏)。模型包与其中的解码器编码都是版本为 1 的原型格式，尚未承诺跨版本兼容。
@@ -1021,6 +1020,7 @@ fn load(path: &str) -> Result<Model, Box<dyn std::error::Error>> {
 | `nncoss_llm_abi_version` / `nncoss_llm_last_error` | 查询 ABI 版本与当前线程最近的错误消息 |
 | `nncoss_llm_alloc` / `nncoss_llm_dealloc` | 分配与释放供宿主写入的线性内存 |
 | `nncoss_llm_model_load` / `nncoss_llm_model_free` | 整块加载模型与释放模型句柄 |
+| `nncoss_llm_model_vocab_size` / `nncoss_llm_model_max_context` | 查询模型词表大小与最大上下文长度 |
 | `nncoss_llm_model_loader_new` / `nncoss_llm_model_loader_write` / `nncoss_llm_model_loader_finish` / `nncoss_llm_model_loader_free` | 按声明的总长度分块加载模型；加载器须单独释放 |
 | `nncoss_llm_session_new` / `nncoss_llm_session_free` | 创建与释放会话；会话在内部共享模型权重 |
 | `nncoss_llm_prefill` / `nncoss_llm_decode` | 推进提示词与生成 token |
@@ -1049,7 +1049,7 @@ cargo run --release -p nncoss-gpu --example llm -- --model model.nncoss --tokens
 
 ### 外部知识库：nncoss-knowledge
 
-`crates/nncoss-knowledge` 提供命令行 `nncoss-know`，经 `nncoss-nn` 在 CPU 或 GPU（`--device gpu`／`--gpu`）上运行解码器，并把知识库作为工具交给模型使用：
+`crates/nncoss-knowledge` 提供命令行 `nncoss-know`，经 `nncoss-llm` 在 CPU 或 GPU（`--device gpu`／`--gpu`）上运行解码器，并把知识库作为工具交给模型使用：
 
 - **知识库**：段落与模型自己写的笔记分别保存在 `passages.jsonl` 与 `notes.jsonl`，检索对全角／上下标／希腊字母做归一化，采用加权多粒度中文分词（trigram／bigram／非停用词 unigram）、高频模板词剪枝、BM25F 字段加权（来源与笔记问题加权，习题段落降权）、近重复抑制与结构化多查询 RRF 融合，并支持 `--source` 按来源过滤。
 - **工具**：`search_knowledge` 检索，`write_note` 记笔记，可选的 `browse` 用 curl 打开公网网页并提取正文（拦截本机、私网、链路本地与云元数据地址及 DNS 解析结果，防止 SSRF）；调用格式沿用模型聊天模板并自动检测 EOS。模型抄进参数的 LaTeX 反斜杠不构成合法 JSON 转义时，会改成字面反斜杠后再解析；重复调用同一工具会被拦截，工具轮数用尽时告诉模型直接作答，再给它一次机会。

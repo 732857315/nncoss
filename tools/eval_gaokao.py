@@ -112,7 +112,7 @@ def other_questions(questions):
 
 def main():
     parser = argparse.ArgumentParser(description="用 nncoss-know 在高考客观题上测评；作答由 Rust 完成，本脚本只负责抽题与判分")
-    parser.add_argument("--model", type=Path, required=True, help="对话模型包（.nncoss）")
+    parser.add_argument("--model", type=Path, help="对话模型包（.nncoss，非 --rejudge 模式必填）")
     parser.add_argument("--store", type=Path, help="基础知识库目录；每次运行会复制一份，笔记只在这次运行中积累")
     parser.add_argument("--label", required=True)
     parser.add_argument("--think", action="store_true")
@@ -140,6 +140,8 @@ def main():
     work = args.work / args.label
     if args.rejudge:
         return rejudge(work, args.split, args.per_subject)
+    if not args.model:
+        parser.error("--model 在非 --rejudge 模式下必填")
     if args.resume and not args.no_learn:
         parser.error("--resume 要求 --no-learn：归纳笔记时前面的题会影响后面的题，不能分段作答")
     work.mkdir(parents=True, exist_ok=True)

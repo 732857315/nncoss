@@ -322,7 +322,7 @@ mod native {
             }
             std::hint::spin_loop();
             spins = spins.wrapping_add(1);
-            if spins % 512 != 0 {
+            if !spins.is_multiple_of(512) {
                 continue;
             }
             let now = Instant::now();

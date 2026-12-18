@@ -262,7 +262,7 @@ fn resolve_init_shape(args: &Args, preset: &str) -> Result<Shape, String> {
     }
     if let Some(kv_heads) = args.kv_heads {
         shape.kv_heads = kv_heads;
-    } else if shape.kv_heads > shape.heads || shape.heads % shape.kv_heads != 0 {
+    } else if shape.kv_heads > shape.heads || !shape.heads.is_multiple_of(shape.kv_heads) {
         shape.kv_heads = shape.heads;
     }
     if let Some(intermediate) = args.intermediate {
@@ -278,20 +278,20 @@ fn resolve_init_shape(args: &Args, preset: &str) -> Result<Shape, String> {
     {
         return Err("模型结构尺寸都必须大于 0".into());
     }
-    if shape.hidden % shape.heads != 0 {
+    if !shape.hidden.is_multiple_of(shape.heads) {
         return Err(format!(
             "--hidden（{}）必须是 --heads（{}）的整数倍",
             shape.hidden, shape.heads
         ));
     }
-    if shape.heads % shape.kv_heads != 0 {
+    if !shape.heads.is_multiple_of(shape.kv_heads) {
         return Err(format!(
             "--heads（{}）必须是 --kv-heads（{}）的整数倍",
             shape.heads, shape.kv_heads
         ));
     }
     shape.head_dim = shape.hidden / shape.heads;
-    if shape.head_dim % 2 != 0 {
+    if !shape.head_dim.is_multiple_of(2) {
         return Err(format!(
             "单头维度 head_dim（{}）必须是偶数（RoPE 要求）",
             shape.head_dim
@@ -705,7 +705,7 @@ fn run(args: Args) -> Result<(), String> {
             "seconds": report.seconds,
         }));
         if args.eval_every > 0
-            && report.step % args.eval_every == 0
+            && report.step.is_multiple_of(args.eval_every)
             && report.step < steps
             && let Some(eval_data) = &evaluation
         {
@@ -740,7 +740,8 @@ fn run(args: Args) -> Result<(), String> {
                 eprintln!("已更新最佳模型 {}", best_path.display());
             }
         }
-        if args.save_every > 0 && report.step % args.save_every == 0 && report.step < steps {
+        if args.save_every > 0 && report.step.is_multiple_of(args.save_every) && report.step < steps
+        {
             let snapshot_path = sibling_output(&out, &format!("step{}", report.step));
             save(
                 &snapshot_path,

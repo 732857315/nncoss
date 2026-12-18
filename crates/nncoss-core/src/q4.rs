@@ -928,7 +928,7 @@ struct Plan<'a> {
 pub fn linear_many(inputs: &[f32], activations: &mut [Activation], jobs: &mut [Linear<'_>]) {
     assert!(jobs.len() <= MAX_JOBS);
     let tokens = activations.len();
-    assert!(tokens > 0 && inputs.len() % tokens == 0);
+    assert!(tokens > 0 && inputs.len().is_multiple_of(tokens));
     let columns = inputs.len() / tokens;
     let quantize_q4 = jobs
         .iter()

@@ -241,10 +241,10 @@ impl Parser {
 }
 
 fn parse_number(text: &str) -> Result<Number, String> {
-    if text.bytes().all(|byte| byte.is_ascii_digit()) {
-        if let Ok(integer) = text.parse::<i128>() {
-            return Ok(Number::Integer(integer));
-        }
+    if text.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(integer) = text.parse::<i128>()
+    {
+        return Ok(Number::Integer(integer));
     }
     text.parse::<f64>()
         .map(Number::Real)
@@ -267,10 +267,10 @@ fn add(left: Number, right: Number, subtract: bool) -> Number {
 }
 
 fn multiply(left: Number, right: Number) -> Number {
-    if let (Number::Integer(a), Number::Integer(b)) = (left, right) {
-        if let Some(value) = a.checked_mul(b) {
-            return Number::Integer(value);
-        }
+    if let (Number::Integer(a), Number::Integer(b)) = (left, right)
+        && let Some(value) = a.checked_mul(b)
+    {
+        return Number::Integer(value);
     }
     Number::Real(left.real() * right.real())
 }
@@ -279,12 +279,11 @@ fn divide(left: Number, right: Number) -> Result<Number, String> {
     if right.real() == 0.0 {
         return Err("除数为 0".into());
     }
-    if let (Number::Integer(a), Number::Integer(b)) = (left, right) {
-        if a.checked_rem(b) == Some(0) {
-            if let Some(value) = a.checked_div(b) {
-                return Ok(Number::Integer(value));
-            }
-        }
+    if let (Number::Integer(a), Number::Integer(b)) = (left, right)
+        && a.checked_rem(b) == Some(0)
+        && let Some(value) = a.checked_div(b)
+    {
+        return Ok(Number::Integer(value));
     }
     Ok(Number::Real(left.real() / right.real()))
 }
@@ -293,21 +292,20 @@ fn remainder(left: Number, right: Number) -> Result<Number, String> {
     if right.real() == 0.0 {
         return Err("取余的除数为 0".into());
     }
-    if let (Number::Integer(a), Number::Integer(b)) = (left, right) {
-        if let Some(value) = a.checked_rem(b) {
-            return Ok(Number::Integer(value));
-        }
+    if let (Number::Integer(a), Number::Integer(b)) = (left, right)
+        && let Some(value) = a.checked_rem(b)
+    {
+        return Ok(Number::Integer(value));
     }
     Ok(Number::Real(left.real() % right.real()))
 }
 
 fn power(base: Number, exponent: Number) -> Number {
-    if let (Number::Integer(a), Number::Integer(b)) = (base, exponent) {
-        if let Ok(b) = u32::try_from(b) {
-            if let Some(value) = a.checked_pow(b) {
-                return Number::Integer(value);
-            }
-        }
+    if let (Number::Integer(a), Number::Integer(b)) = (base, exponent)
+        && let Ok(b) = u32::try_from(b)
+        && let Some(value) = a.checked_pow(b)
+    {
+        return Number::Integer(value);
     }
     Number::Real(base.real().powf(exponent.real()))
 }

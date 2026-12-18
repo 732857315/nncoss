@@ -82,10 +82,10 @@ impl Config {
         {
             return Err(Error::InvalidModel("模型维度必须为非零值"));
         }
-        if self.head_dim % 2 != 0 {
+        if !self.head_dim.is_multiple_of(2) {
             return Err(Error::InvalidModel("RoPE head_dim 必须为偶数"));
         }
-        if self.head_count % self.kv_head_count != 0 {
+        if !self.head_count.is_multiple_of(self.kv_head_count) {
             return Err(Error::InvalidModel(
                 "head_count 必须能被 kv_head_count 整除",
             ));

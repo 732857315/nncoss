@@ -260,7 +260,7 @@ impl VisionConfig {
                 self.model_type
             ));
         }
-        if self.input_size < 32 || self.input_size % 16 != 0 {
+        if self.input_size < 32 || !self.input_size.is_multiple_of(16) {
             return Err(format!(
                 "input_size={} 必须 ≥ 32 且是 16 的倍数",
                 self.input_size

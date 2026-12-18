@@ -106,19 +106,19 @@ fn inline(text: &str, base: Style) -> Vec<Cell> {
     let mut out = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("**") {
-            if let Some(end) = after.find("**").filter(|end| *end > 0) {
-                out.extend(cells(&after[..end], base.add_modifier(Modifier::BOLD)));
-                rest = &after[end + 2..];
-                continue;
-            }
+        if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**").filter(|end| *end > 0)
+        {
+            out.extend(cells(&after[..end], base.add_modifier(Modifier::BOLD)));
+            rest = &after[end + 2..];
+            continue;
         }
-        if let Some(after) = rest.strip_prefix('`') {
-            if let Some(end) = after.find('`').filter(|end| *end > 0) {
-                out.extend(cells(&after[..end], base.fg(Color::Yellow)));
-                rest = &after[end + 1..];
-                continue;
-            }
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(end) = after.find('`').filter(|end| *end > 0)
+        {
+            out.extend(cells(&after[..end], base.fg(Color::Yellow)));
+            rest = &after[end + 1..];
+            continue;
         }
         let next = rest
             .char_indices()

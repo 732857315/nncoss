@@ -187,10 +187,10 @@ fn run(
         None => None,
     };
     let mut toolbox = Toolbox::with_knowledge(&workbench, knowledge.clone());
-    if tools || knowledge.is_some() {
-        if let Err(error) = conversation.set_tools(Some(&toolbox)) {
-            let _ = outbox.send(Event::Error(format!("没有打开工具：{error}")));
-        }
+    if (tools || knowledge.is_some())
+        && let Err(error) = conversation.set_tools(Some(&toolbox))
+    {
+        let _ = outbox.send(Event::Error(format!("没有打开工具：{error}")));
     }
     let (used, capacity) = conversation.context();
     let _ = outbox.send(Event::Loaded {

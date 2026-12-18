@@ -2,9 +2,9 @@
 name = "nncoss-cli"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
-description = "nncoss 的统一命令：chat、tui、web、train、tts、asr、vision、pack、run、models"
+description = "nncoss 的统一命令：chat、tui、web、train、tts、asr、vision、pack、run、models、verify"
 
 [[bin]]
 name = "nncoss"

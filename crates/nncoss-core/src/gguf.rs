@@ -163,7 +163,7 @@ impl GgmlType {
     /// 一行（最内维 `ne0 = columns`）占用的字节数；列数不能整除块长时返回 `None`。
     pub fn row_bytes(self, columns: usize) -> Option<usize> {
         let bs = self.block_size();
-        if columns % bs != 0 {
+        if !columns.is_multiple_of(bs) {
             return None;
         }
         (columns / bs).checked_mul(self.type_bytes())
@@ -330,7 +330,8 @@ pub struct RawGgmlView<'a> {
 impl RawGgmlView<'_> {
     #[inline]
     pub const fn uses_q8k(&self) -> bool {
-        matches!(self.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) && self.columns % 256 == 0
+        matches!(self.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
+            && self.columns.is_multiple_of(256)
     }
 
     /// 使用单条 `Q8_K` 激活计算 `rows` 区间并写入连续 `output[0..rows.len()]`。
@@ -424,7 +425,7 @@ impl RawGgmlView<'_> {
         output: *mut f32,
         stride: usize,
     ) {
-        debug_assert!(inputs.len() % self.columns == 0);
+        debug_assert!(inputs.len().is_multiple_of(self.columns));
         let tokens = inputs.len() / self.columns;
         for (offset, row) in rows.enumerate() {
             let row_bytes = &self.bytes[row * self.row_bytes..(row + 1) * self.row_bytes];
@@ -501,7 +502,8 @@ impl GgufMatrix {
 
     /// 是否支持 `Q8_K` 整型激活加速路径（`Q4_K` / `Q5_K` / `Q6_K`，与 `llama.cpp` 对齐）。
     pub const fn uses_q8k(&self) -> bool {
-        matches!(self.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) && self.columns % 256 == 0
+        matches!(self.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
+            && self.columns.is_multiple_of(256)
     }
 
     /// 以零拷贝原始视图借用此矩阵。
@@ -618,7 +620,7 @@ impl GgufMatrix {
 /// 将 GGUF `Q8_0`（块长 32，f16 scale + 32 i8）无损转换为 [`Q8Matrix`]（块长 32，f32 scale + 32 i8）。
 /// 若遇非标准 `-128` 量化码或非有限缩放系数，返回 `None` 以回退 `Weight::Gguf` 精确路径。
 fn try_q8_0_to_q8_matrix(matrix: &GgufMatrix) -> Option<Q8Matrix> {
-    if matrix.ty != GgmlType::Q8_0 || matrix.columns % 32 != 0 {
+    if matrix.ty != GgmlType::Q8_0 || !matrix.columns.is_multiple_of(32) {
         return None;
     }
     let blocks_per_row = matrix.columns / 32;

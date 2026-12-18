@@ -308,11 +308,11 @@ fn run(args: Args) -> Result<(), String> {
                 },
                 preview(spoken.text)
             );
-            if let Some(player) = &player {
-                if let Err(error) = player.play(&speech.samples, speech.sample_rate) {
-                    failure = Some(error);
-                    return false;
-                }
+            if let Some(player) = &player
+                && let Err(error) = player.play(&speech.samples, speech.sample_rate)
+            {
+                failure = Some(error);
+                return false;
             }
             true
         },

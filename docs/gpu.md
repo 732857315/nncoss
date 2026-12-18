@@ -130,7 +130,7 @@ CPU 的运算顺序都是确定的（AVX2 与标量路径逐位相同，批量 p
 
 ### 近似模式
 
-`Gpu::with_precision(preference, Precision::Approximate)`（`llm` 示例以及 `nncoss run`／`chat`／`tui`／`web`／`vision`／`tts`／`asr`／`nncoss-know` 的 `--approximate` 与 `--gpu-preference`）直接用设备的除法、开方与乘加，不改写内核，也不因浮点核对不合格而拒绝设备。结果只与 CPU 接近：INT8 激活的取整会放大细小的差别，生成的 token 可能与 CPU 不同，`Gpu::bit_exact()` 为假。`Gpu::new` 等同于默认的 `Precision::Exact`，不会自动退到近似模式。
+`Gpu::with_precision(preference, Precision::Approximate)`（`llm` 示例的 `--approximate` 与 `--integrated`，以及 `nncoss run`／`chat`／`tui`／`web`／`vision`／`tts`／`asr`／`nncoss-know` 的 `--approximate` 与 `--gpu-preference`）直接用设备的除法、开方与乘加，不改写内核，也不因浮点核对不合格而拒绝设备。结果只与 CPU 接近：INT8 激活的取整会放大细小的差别，生成的 token 可能与 CPU 不同，`Gpu::bit_exact()` 为假。`Gpu::new` 等同于默认的 `Precision::Exact`，不会自动退到近似模式。
 
 在 555X 上打开 MoltenVK 的快速数学（除法与开方变成近似，`Gpu::new` 原来会拒绝，与 #21 的现象相同），MNN-Pocket-0.3B Q8_0 的结果（256 个 token 的 prefill，64 步贪心 decode）：
 

@@ -63,6 +63,15 @@ fn summaries_and_responses_follow_the_template() {
         responses_text(&uses),
         "<|im_start|>user\n<tool_response>\n诗\n</tool_response>\n<tool_response>\nError: 没有这个模型\n</tool_response><|im_end|>\n"
     );
+    let llama = responses_text_for(ChatFormat::Llama3, &uses);
+    assert!(
+        llama.starts_with("<|start_header_id|>user<|end_header_id|>\n\n")
+            && llama.ends_with("<|eot_id|>")
+    );
+    let mistral = responses_text_for(ChatFormat::Mistral, &uses);
+    assert!(mistral.starts_with("[INST] ") && mistral.ends_with(" [/INST]"));
+    let raw = responses_text_for(ChatFormat::Raw, &uses);
+    assert!(raw.starts_with("User:\n") && !raw.contains("<|im_start|>"));
     assert_eq!(truncate("一二三四", 2), "一二…");
     assert_eq!(truncate("一二", 2), "一二");
 }

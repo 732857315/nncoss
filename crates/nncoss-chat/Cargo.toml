@@ -2,7 +2,7 @@
 name = "nncoss-chat"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 autobins = false
 description = "本地对话：命令行、终端界面与共用的对话引擎（CPU 或 GPU，流式输出，语音输入与朗读）"

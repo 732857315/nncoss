@@ -54,9 +54,16 @@ struct DetHead {
 impl DetHead {
     fn load(scope: &Scope, name: &str) -> Result<Self, String> {
         let s = scope.scope(name);
+        let pred = Conv2d::load(&s, "pred")?;
+        if pred.outputs() != 5 {
+            return Err(format!(
+                "{name}.pred 输出通道数必须为 5（当前 {}）",
+                pred.outputs()
+            ));
+        }
         Ok(Self {
             conv: Conv2d::load(&s, "conv")?.padding((1, 1)),
-            pred: Conv2d::load(&s, "pred")?,
+            pred,
         })
     }
 
@@ -129,6 +136,12 @@ impl VisionModel {
         let roi_conv = Conv2d::load(&scope, "roi.conv")?.padding((1, 1));
         let head_fc = Linear::load(&scope, "roi.fc")?;
         let quality_head = Linear::load(&scope, "roi.quality")?;
+        if quality_head.outputs() != 1 {
+            return Err(format!(
+                "roi.quality 输出维度必须为 1（当前 {}）",
+                quality_head.outputs()
+            ));
+        }
         let good_type_head = if config.good_types.is_empty() {
             None
         } else {

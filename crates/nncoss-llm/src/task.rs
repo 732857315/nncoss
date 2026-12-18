@@ -241,7 +241,9 @@ impl TextModel {
         session.prefill(&prompt)?;
         let mut tokens = Vec::new();
         let mut finish = "length";
-        let mut emitted = String::new();
+        // 用固定 4-token 上下文窗口做 O(1) 增量解码，避免每生成 1 个 token 重解整段序列 O(N²)。
+        let mut emitted_tokens = 0usize;
+        const DECODE_CTX: usize = 4;
         while tokens.len() < cap_tokens {
             let token = sampler.sample(session.last_logits()?).map_err(error)?;
             if stop && self.eos.contains(&token) {
@@ -250,16 +252,20 @@ impl TextModel {
             }
             tokens.push(token);
             if let Some(callback) = on_chunk.as_mut() {
-                let decoded = self
+                let ctx = emitted_tokens.saturating_sub(DECODE_CTX);
+                let base = self
                     .tokenizer
-                    .decode(&tokens, false)
+                    .decode(&tokens[ctx..emitted_tokens], false)
                     .map_err(|error| format!("解码 token 失败：{error}"))?;
-                let prefix_len = common_utf8_prefix_len(&emitted, &decoded);
-                let tail = &decoded[prefix_len..];
+                let full = self
+                    .tokenizer
+                    .decode(&tokens[ctx..], false)
+                    .map_err(|error| format!("解码 token 失败：{error}"))?;
+                let prefix_len = common_utf8_prefix_len(&base, &full);
+                let tail = &full[prefix_len..];
                 if !tail.is_empty() && !tail.ends_with('\u{FFFD}') {
-                    let delta = tail.to_string();
-                    emitted = decoded;
-                    let chunk = StreamChunk::json(json!({"token": token, "delta": delta}));
+                    emitted_tokens = tokens.len();
+                    let chunk = StreamChunk::json(json!({"token": token, "delta": tail}));
                     if !callback(&chunk) {
                         finish = "stopped";
                         break;
@@ -275,10 +281,20 @@ impl TextModel {
             .decode(&tokens, false)
             .map_err(|error| format!("解码 token 失败：{error}"))?;
         if finish != "stopped"
+            && emitted_tokens < tokens.len()
             && let Some(callback) = on_chunk.as_mut()
         {
-            let prefix_len = common_utf8_prefix_len(&emitted, &text);
-            let remaining = &text[prefix_len..];
+            let ctx = emitted_tokens.saturating_sub(DECODE_CTX);
+            let base = self
+                .tokenizer
+                .decode(&tokens[ctx..emitted_tokens], false)
+                .map_err(|error| format!("解码 token 失败：{error}"))?;
+            let full = self
+                .tokenizer
+                .decode(&tokens[ctx..], false)
+                .map_err(|error| format!("解码 token 失败：{error}"))?;
+            let prefix_len = common_utf8_prefix_len(&base, &full);
+            let remaining = &full[prefix_len..];
             if !remaining.is_empty()
                 && let Some(&last_token) = tokens.last()
             {

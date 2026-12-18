@@ -999,9 +999,9 @@ name = "nncoss-train"
 version = "0.1.0"
 dependencies = [
  "ctrlc",
+ "nncoss-core",
  "nncoss-llm",
  "nncoss-nn",
- "rayon",
  "serde_json",
  "tokenizers",
 ]

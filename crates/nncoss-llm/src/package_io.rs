@@ -1423,17 +1423,16 @@ fn pack_dense_gguf(
         return builder.finish(output);
     }
 
-    // Native / Q4 稠密 GGUF：打包为 quant_tensors + config.json + tokenizer.json
-    let cfg = parse_dense_config(&gguf, arch)?;
+    // Native 稠密 GGUF：流式打包为 quant_tensors + config.json + tokenizer.json
+    let mut cfg = parse_dense_config(&gguf, arch)?;
+    if let Some(mc) = max_context_override {
+        cfg.max_context = mc;
+    }
     let sample_ty = gguf
         .tensor_info("blk.0.attn_q.weight")
         .map(|i| i.ty.lower_name())
         .unwrap_or("native");
-    let format_label = if matches!(precision, PackPrecision::Q4) {
-        "q4".to_string()
-    } else {
-        format!("nncoss-{sample_ty}")
-    };
+    let format_label = format!("nncoss-{sample_ty}");
     let eos_ids = gguf_eos_ids(&gguf);
     let config_json = serde_json::to_vec_pretty(&json!({
         "nncoss_layout": "dense_quant_v1",

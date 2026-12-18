@@ -51,13 +51,23 @@ pub struct Form {
 
 /// `haystack[from..]` 中第一次出现 `needle` 的位置。
 fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from > haystack.len() {
+    if needle.is_empty() || from > haystack.len() || haystack.len() - from < needle.len() {
         return None;
     }
-    haystack[from..]
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|position| from + position)
+    let first = needle[0];
+    let last_idx = needle.len() - 1;
+    let last = needle[last_idx];
+    let limit = haystack.len() - needle.len();
+    let mut pos = from;
+    while pos <= limit {
+        let rel = haystack[pos..=limit].iter().position(|&b| b == first)?;
+        let i = pos + rel;
+        if haystack[i + last_idx] == last && &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        pos = i + 1;
+    }
+    None
 }
 
 /// 头部的参数，例如 `form-data; name="a"; filename="b.wav"` 中的 name。
@@ -137,11 +147,15 @@ impl Form {
         } else {
             find(body, &separator, 0).ok_or(())? + separator.len()
         };
+        const MAX_MULTIPART_FIELDS: usize = 64;
         let mut fields = Vec::new();
         loop {
             let rest = &body[position..];
             if rest.starts_with(b"--") {
                 return Ok(Self { fields });
+            }
+            if fields.len() >= MAX_MULTIPART_FIELDS {
+                return Err(());
             }
             // 分隔行之后可以有空白，然后换行。
             let line_end = find(body, b"\r\n", position).ok_or(())?;

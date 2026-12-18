@@ -45,9 +45,9 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all --check
       - name: Run Clippy on native workspace
-        run: cargo clippy --workspace --exclude nncoss-gpu --exclude nncoss-gpuc --exclude nncoss-gpu-kernels --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude nncoss-gpu --exclude nncoss-gpuc --exclude nncoss-gpu-kernels --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
       - name: Run Clippy on WASM crates
-        run: cargo clippy -p nncoss-core -p nncoss-nn -p nncoss-audio -p nncoss-llm -p nncoss-asr -p nncoss-tts -p nncoss-vision -p nncoss-runtime --target wasm32-unknown-unknown -- -D warnings
+        run: cargo clippy -p nncoss-core -p nncoss-nn -p nncoss-audio -p nncoss-llm -p nncoss-asr -p nncoss-tts -p nncoss-vision -p nncoss-runtime --target wasm32-unknown-unknown -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
       - name: Test native workspace
         run: cargo test --workspace --exclude nncoss-gpu --exclude nncoss-gpu-kernels && cargo test -p nncoss-llm --release
       - name: Build native release libraries and CLI
@@ -85,11 +85,11 @@ jobs:
       - name: Check committed SPIR-V against kernel sources
         run: cargo run -p nncoss-gpuc -- build --check
       - name: Run Clippy on GPU crates
-        run: cargo clippy -p nncoss-gpu -p nncoss-gpuc -p nncoss-gpu-kernels --all-targets -- -D warnings
+        run: cargo clippy -p nncoss-gpu -p nncoss-gpuc -p nncoss-gpu-kernels --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
       - name: Run Clippy on WASM kernels
-        run: cargo clippy -p nncoss-gpu-kernels --target wasm32-unknown-unknown -- -D warnings
+        run: cargo clippy -p nncoss-gpu-kernels --target wasm32-unknown-unknown -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
       - name: Run Clippy on synthetic models
-        run: cargo clippy -p nncoss-llm --features synthetic --all-targets -- -D warnings
+        run: cargo clippy -p nncoss-llm --features synthetic --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
       - name: Test GPU kernels crate
         run: cargo test -p nncoss-gpu-kernels
       - name: Run kernels on lavapipe

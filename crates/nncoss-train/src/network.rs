@@ -5,7 +5,7 @@
 //! 按 (序列, 头) 并行。反向时按层倒序，注意力的概率重新计算，不保存 L×L 的矩阵。损失是交叉熵，
 //! 只在权重不为零的行上计算 logits（对话数据只学助手的回答，提示部分不算）。
 
-use rayon::prelude::*;
+use nncoss_core::pool::{SharedPtr, parallel_chunks_mut, parallel_map, parallel_units};
 
 use nncoss_llm::{Config, RopeMode};
 use nncoss_nn::math::{exp, silu};
@@ -83,24 +83,22 @@ impl Rope {
     fn apply(&self, values: &mut [f32], width: usize, positions: &[usize], inverse: bool) {
         let (half, mode) = (self.half, self.mode);
         let head_dim = half * 2;
-        values
-            .par_chunks_mut(width)
-            .zip(positions)
-            .for_each(|(row, &position)| {
-                let table = &self.table[position * half..(position + 1) * half];
-                for head in row.chunks_exact_mut(head_dim) {
-                    for (index, &(sine, cosine)) in table.iter().enumerate() {
-                        let sine = if inverse { -sine } else { sine };
-                        let (first, second) = match mode {
-                            RopeMode::HalfSplit => (index, index + half),
-                            RopeMode::Interleaved => (2 * index, 2 * index + 1),
-                        };
-                        let (a, b) = (head[first], head[second]);
-                        head[first] = a * cosine - b * sine;
-                        head[second] = b * cosine + a * sine;
-                    }
+        parallel_chunks_mut(values, width, width * 4, &|idx, row| {
+            let position = positions[idx];
+            let table = &self.table[position * half..(position + 1) * half];
+            for head in row.chunks_exact_mut(head_dim) {
+                for (index, &(sine, cosine)) in table.iter().enumerate() {
+                    let sine = if inverse { -sine } else { sine };
+                    let (first, second) = match mode {
+                        RopeMode::HalfSplit => (index, index + half),
+                        RopeMode::Interleaved => (2 * index, 2 * index + 1),
+                    };
+                    let (a, b) = (head[first], head[second]);
+                    head[first] = a * cosine - b * sine;
+                    head[second] = b * cosine + a * sine;
                 }
-            });
+            }
+        });
     }
 }
 
@@ -325,30 +323,31 @@ pub fn run_kl_distill(
     gemm::forward(&h, params.head(), rows, hidden, vocab, &mut s_logits, false);
 
     let inv_rows = 1.0 / rows.max(1) as f32;
-    let kl_sum: f64 = s_logits
-        .par_chunks_exact_mut(vocab)
-        .zip(teacher_logits.par_chunks_exact(vocab))
-        .map(|(s_row, t_row)| {
-            let t_max = t_row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let t_sum: f64 = t_row.iter().map(|&v| f64::from(v - t_max).exp()).sum();
-            let t_log_z = t_sum.ln() + f64::from(t_max);
+    let s_ptr = SharedPtr(s_logits.as_mut_ptr());
+    let kl_parts = parallel_map(rows, vocab * 4, &|row| {
+        // SAFETY: 每个 row 独占 [row*vocab .. (row+1)*vocab)。
+        let s_row = unsafe { std::slice::from_raw_parts_mut(s_ptr.get().add(row * vocab), vocab) };
+        let t_row = &teacher_logits[row * vocab..(row + 1) * vocab];
+        let t_max = t_row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let t_sum: f64 = t_row.iter().map(|&v| f64::from(v - t_max).exp()).sum();
+        let t_log_z = t_sum.ln() + f64::from(t_max);
 
-            let s_max = s_row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let s_sum: f64 = s_row.iter().map(|&v| f64::from(v - s_max).exp()).sum();
-            let s_log_z = s_sum.ln() + f64::from(s_max);
+        let s_max = s_row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let s_sum: f64 = s_row.iter().map(|&v| f64::from(v - s_max).exp()).sum();
+        let s_log_z = s_sum.ln() + f64::from(s_max);
 
-            let mut row_kl = 0.0_f64;
-            for (sv, &tv) in s_row.iter_mut().zip(t_row) {
-                let log_p = f64::from(tv) - t_log_z;
-                let log_q = f64::from(*sv) - s_log_z;
-                let p = log_p.exp();
-                let q = log_q.exp();
-                row_kl += p * (log_p - log_q);
-                *sv = ((q - p) as f32) * inv_rows;
-            }
-            row_kl
-        })
-        .sum();
+        let mut row_kl = 0.0_f64;
+        for (sv, &tv) in s_row.iter_mut().zip(t_row) {
+            let log_p = f64::from(tv) - t_log_z;
+            let log_q = f64::from(*sv) - s_log_z;
+            let p = log_p.exp();
+            let q = log_q.exp();
+            row_kl += p * (log_p - log_q);
+            *sv = ((q - p) as f32) * inv_rows;
+        }
+        row_kl
+    });
+    let kl_sum: f64 = kl_parts.into_iter().sum();
 
     let mut dh = vec![0.0; rows * hidden];
     gemm::backward_input(
@@ -403,12 +402,10 @@ pub fn run_kl_distill(
 fn embed(params: &Params, tokens: &[u32]) -> Vec<f32> {
     let hidden = params.config.hidden_size;
     let mut x = vec![0.0; tokens.len() * hidden];
-    x.par_chunks_exact_mut(hidden)
-        .zip(tokens.par_iter())
-        .for_each(|(row, &token)| {
-            let token = token as usize;
-            row.copy_from_slice(&params.embedding[token * hidden..(token + 1) * hidden]);
-        });
+    parallel_chunks_mut(&mut x, hidden, hidden, &|idx, row| {
+        let token = tokens[idx] as usize;
+        row.copy_from_slice(&params.embedding[token * hidden..(token + 1) * hidden]);
+    });
     x
 }
 
@@ -430,7 +427,7 @@ fn linear(
     let mut y = vec![0.0; rows * outputs];
     gemm::forward(x, weight, rows, inputs, outputs, &mut y, false);
     if let Some(bias) = bias {
-        y.par_chunks_mut(outputs).for_each(|row| {
+        parallel_chunks_mut(&mut y, outputs, outputs, &|_, row| {
             for (value, bias) in row.iter_mut().zip(bias) {
                 *value += bias;
             }
@@ -468,18 +465,19 @@ fn linear_backward(
     }
     if let Some(dbias) = dbias {
         if rows >= 256 {
-            let partials: Vec<Vec<f32>> = dy
-                .par_chunks(256 * outputs)
-                .map(|chunk| {
-                    let mut partial = vec![0.0f32; outputs];
-                    for row in chunk.chunks_exact(outputs) {
-                        for (slot, value) in partial.iter_mut().zip(row) {
-                            *slot += value;
-                        }
+            let block_rows = 256;
+            let blocks = rows.div_ceil(block_rows);
+            let partials: Vec<Vec<f32>> = parallel_map(blocks, block_rows * outputs, &|b| {
+                let r0 = b * block_rows;
+                let r1 = (r0 + block_rows).min(rows);
+                let mut partial = vec![0.0f32; outputs];
+                for row in dy[r0 * outputs..r1 * outputs].chunks_exact(outputs) {
+                    for (slot, value) in partial.iter_mut().zip(row) {
+                        *slot += value;
                     }
-                    partial
-                })
-                .collect();
+                }
+                partial
+            });
             for partial in partials {
                 for (slot, value) in dbias.iter_mut().zip(partial) {
                     *slot += value;
@@ -497,9 +495,20 @@ fn linear_backward(
         // y += scale · (x·Aᵀ)·Bᵀ。
         let mut dxa = vec![0.0; rows * rank];
         gemm::backward_input(dy, &adapter.b, rows, outputs, rank, &mut dxa, false);
-        dxa.par_iter_mut().for_each(|value| *value *= scale);
+        parallel_chunks_mut(&mut dxa, 4096, 4096, &|_, chunk| {
+            for value in chunk {
+                *value *= scale;
+            }
+        });
         if let Some(dadapter) = dadapter {
-            let scaled: Vec<f32> = xa.par_iter().map(|value| value * scale).collect();
+            let mut scaled = vec![0.0f32; xa.len()];
+            parallel_chunks_mut(&mut scaled, 4096, 4096, &|idx, chunk| {
+                let start = idx * 4096;
+                let len = chunk.len();
+                for (dst, &src) in chunk.iter_mut().zip(&xa[start..start + len]) {
+                    *dst = src * scale;
+                }
+            });
             gemm::backward_weight(dy, &scaled, rows, outputs, rank, &mut dadapter.b, true);
             gemm::backward_weight(&dxa, x, rows, rank, inputs, &mut dadapter.a, true);
         }
@@ -617,10 +626,17 @@ fn layer_forward(
         scale,
     );
     let mut mixed = vec![0.0; rows * inner];
-    mixed
-        .par_iter_mut()
-        .zip(gate.par_iter().zip(&up))
-        .for_each(|(out, (g, u))| *out = silu(*g) * u);
+    parallel_chunks_mut(&mut mixed, 4096, 4096 * 2, &|idx, chunk| {
+        let start = idx * 4096;
+        let len = chunk.len();
+        for ((out, &g), &u) in chunk
+            .iter_mut()
+            .zip(&gate[start..start + len])
+            .zip(&up[start..start + len])
+        {
+            *out = silu(g) * u;
+        }
+    });
     let (mut output, down_xa) = linear(
         &mixed,
         rows,
@@ -679,10 +695,17 @@ fn layer_backward(
 
     // MLP：out = x2 + down(silu(gate) · up)。
     let mut mixed = vec![0.0; rows * inner];
-    mixed
-        .par_iter_mut()
-        .zip(cache.gate.par_iter().zip(&cache.up))
-        .for_each(|(out, (g, u))| *out = silu(*g) * u);
+    parallel_chunks_mut(&mut mixed, 4096, 4096 * 2, &|idx, chunk| {
+        let start = idx * 4096;
+        let len = chunk.len();
+        for ((out, &g), &u) in chunk
+            .iter_mut()
+            .zip(&cache.gate[start..start + len])
+            .zip(&cache.up[start..start + len])
+        {
+            *out = silu(g) * u;
+        }
+    });
     let mut dmixed = vec![0.0; rows * inner];
     linear_backward(
         dout,
@@ -701,16 +724,31 @@ fn layer_backward(
     drop(mixed);
     let mut dgate = vec![0.0; rows * inner];
     let mut dup = vec![0.0; rows * inner];
-    dgate
-        .par_iter_mut()
-        .zip(dup.par_iter_mut())
-        .zip(dmixed.par_iter().zip(cache.gate.par_iter().zip(&cache.up)))
-        .for_each(|((dg, du), (dm, (g, u)))| {
-            let sigmoid = 1.0 / (1.0 + exp(-*g));
-            let activated = g * sigmoid;
-            *du = dm * activated;
-            *dg = dm * u * sigmoid * (1.0 + g * (1.0 - sigmoid));
-        });
+    let dg_ptr = SharedPtr(dgate.as_mut_ptr());
+    let du_ptr = SharedPtr(dup.as_mut_ptr());
+    let total_mlp = dmixed.len();
+    let mlp_chunks = total_mlp.div_ceil(4096);
+    parallel_units(mlp_chunks, 4096 * 4, &|range| {
+        for c in range {
+            let start = c * 4096;
+            let len = (total_mlp - start).min(4096);
+            // SAFETY: 各块互不重叠。
+            let dg = unsafe { std::slice::from_raw_parts_mut(dg_ptr.get().add(start), len) };
+            let du = unsafe { std::slice::from_raw_parts_mut(du_ptr.get().add(start), len) };
+            for ((((dg, du), &dm), &g), &u) in dg
+                .iter_mut()
+                .zip(du)
+                .zip(&dmixed[start..start + len])
+                .zip(&cache.gate[start..start + len])
+                .zip(&cache.up[start..start + len])
+            {
+                let sigmoid = 1.0 / (1.0 + exp(-g));
+                let activated = g * sigmoid;
+                *du = dm * activated;
+                *dg = dm * u * sigmoid * (1.0 + g * (1.0 - sigmoid));
+            }
+        }
+    });
     drop(dmixed);
     let mut dh2 = vec![0.0; rows * hidden];
     linear_backward(
@@ -879,28 +917,25 @@ fn attention_forward(
     let jobs: Vec<(usize, usize)> = (0..segments.len())
         .flat_map(|segment| (0..heads).map(move |head| (segment, head)))
         .collect();
-    let outputs: Vec<Vec<f32>> = jobs
-        .par_iter()
-        .map(|&(segment, head)| {
-            let (start, length) = segments[segment];
-            let kv_head = head / group;
-            let probabilities = attention_probabilities(
-                q, k, start, length, head, kv_head, head_dim, q_dim, kv_dim,
-            );
-            let mut out = vec![0.0; length * head_dim];
-            gemm_serial(
-                length,
-                head_dim,
-                length,
-                Matrix::rows(&probabilities, length),
-                Matrix::rows(&v[start * kv_dim + kv_head * head_dim..], kv_dim),
-                &mut out,
-                head_dim,
-                false,
-            );
-            out
-        })
-        .collect();
+    let outputs: Vec<Vec<f32>> = parallel_map(jobs.len(), 65_536, &|idx| {
+        let (segment, head) = jobs[idx];
+        let (start, length) = segments[segment];
+        let kv_head = head / group;
+        let probabilities =
+            attention_probabilities(q, k, start, length, head, kv_head, head_dim, q_dim, kv_dim);
+        let mut out = vec![0.0; length * head_dim];
+        gemm_serial(
+            length,
+            head_dim,
+            length,
+            Matrix::rows(&probabilities, length),
+            Matrix::rows(&v[start * kv_dim + kv_head * head_dim..], kv_dim),
+            &mut out,
+            head_dim,
+            false,
+        );
+        out
+    });
     let mut attended = vec![0.0; rows * q_dim];
     for ((segment, head), out) in jobs.iter().zip(outputs) {
         let start = segments[*segment].0;
@@ -976,78 +1011,75 @@ fn attention_backward(
     let jobs: Vec<(usize, usize)> = (0..segments.len())
         .flat_map(|segment| (0..heads).map(move |head| (segment, head)))
         .collect();
-    let results: Vec<HeadGradients> = jobs
-        .par_iter()
-        .map(|&(segment, head)| {
-            let (start, length) = segments[segment];
-            let kv_head = head / group;
-            let key = &k[start * kv_dim + kv_head * head_dim..];
-            let value = &v[start * kv_dim + kv_head * head_dim..];
-            let probabilities = attention_probabilities(
-                q, k, start, length, head, kv_head, head_dim, q_dim, kv_dim,
-            );
-            let dout = Matrix::rows(&dattended[start * q_dim + head * head_dim..], q_dim);
-            // dP = dO·Vᵀ；dV += Pᵀ·dO。
-            let mut dprobabilities = vec![0.0; length * length];
-            gemm_serial(
-                length,
-                length,
-                head_dim,
-                dout,
-                Matrix::transposed(value, kv_dim),
-                &mut dprobabilities,
-                length,
-                false,
-            );
-            let mut dv = vec![0.0; length * head_dim];
-            gemm_serial(
-                length,
-                head_dim,
-                length,
-                Matrix::transposed(&probabilities, length),
-                dout,
-                &mut dv,
-                head_dim,
-                false,
-            );
-            // dS = P ⊙ (dP − Σ P·dP)，再乘缩放。
-            for (row, (dp, p)) in dprobabilities
-                .chunks_exact_mut(length)
-                .zip(probabilities.chunks_exact(length))
-                .enumerate()
-            {
-                let dot: f32 = dp[..=row].iter().zip(&p[..=row]).map(|(a, b)| a * b).sum();
-                for (dp, p) in dp[..=row].iter_mut().zip(&p[..=row]) {
-                    *dp = p * (*dp - dot) * scale;
-                }
-                dp[row + 1..].fill(0.0);
+    let results: Vec<HeadGradients> = parallel_map(jobs.len(), 65_536, &|idx| {
+        let (segment, head) = jobs[idx];
+        let (start, length) = segments[segment];
+        let kv_head = head / group;
+        let key = &k[start * kv_dim + kv_head * head_dim..];
+        let value = &v[start * kv_dim + kv_head * head_dim..];
+        let probabilities =
+            attention_probabilities(q, k, start, length, head, kv_head, head_dim, q_dim, kv_dim);
+        let dout = Matrix::rows(&dattended[start * q_dim + head * head_dim..], q_dim);
+        // dP = dO·Vᵀ；dV += Pᵀ·dO。
+        let mut dprobabilities = vec![0.0; length * length];
+        gemm_serial(
+            length,
+            length,
+            head_dim,
+            dout,
+            Matrix::transposed(value, kv_dim),
+            &mut dprobabilities,
+            length,
+            false,
+        );
+        let mut dv = vec![0.0; length * head_dim];
+        gemm_serial(
+            length,
+            head_dim,
+            length,
+            Matrix::transposed(&probabilities, length),
+            dout,
+            &mut dv,
+            head_dim,
+            false,
+        );
+        // dS = P ⊙ (dP − Σ P·dP)，再乘缩放。
+        for (row, (dp, p)) in dprobabilities
+            .chunks_exact_mut(length)
+            .zip(probabilities.chunks_exact(length))
+            .enumerate()
+        {
+            let dot: f32 = dp[..=row].iter().zip(&p[..=row]).map(|(a, b)| a * b).sum();
+            for (dp, p) in dp[..=row].iter_mut().zip(&p[..=row]) {
+                *dp = p * (*dp - dot) * scale;
             }
-            // dQ = dS·K；dK += dSᵀ·Q。
-            let mut dq = vec![0.0; length * head_dim];
-            gemm_serial(
-                length,
-                head_dim,
-                length,
-                Matrix::rows(&dprobabilities, length),
-                Matrix::rows(key, kv_dim),
-                &mut dq,
-                head_dim,
-                false,
-            );
-            let mut dk = vec![0.0; length * head_dim];
-            gemm_serial(
-                length,
-                head_dim,
-                length,
-                Matrix::transposed(&dprobabilities, length),
-                Matrix::rows(&q[start * q_dim + head * head_dim..], q_dim),
-                &mut dk,
-                head_dim,
-                false,
-            );
-            (dq, dk, dv)
-        })
-        .collect();
+            dp[row + 1..].fill(0.0);
+        }
+        // dQ = dS·K；dK += dSᵀ·Q。
+        let mut dq = vec![0.0; length * head_dim];
+        gemm_serial(
+            length,
+            head_dim,
+            length,
+            Matrix::rows(&dprobabilities, length),
+            Matrix::rows(key, kv_dim),
+            &mut dq,
+            head_dim,
+            false,
+        );
+        let mut dk = vec![0.0; length * head_dim];
+        gemm_serial(
+            length,
+            head_dim,
+            length,
+            Matrix::transposed(&dprobabilities, length),
+            Matrix::rows(&q[start * q_dim + head * head_dim..], q_dim),
+            &mut dk,
+            head_dim,
+            false,
+        );
+        (dq, dk, dv)
+    });
     let mut dq = vec![0.0; rows * q_dim];
     let mut dk = vec![0.0; rows * kv_dim];
     let mut dv = vec![0.0; rows * kv_dim];
@@ -1103,34 +1135,35 @@ fn head_loss(
         let mut logits = vec![0.0; count * vocab];
         gemm::forward(&inputs, head, count, hidden, vocab, &mut logits, false);
         let train = dh.is_some();
-        let stats: Vec<(f64, f64, f64)> = logits
-            .par_chunks_mut(vocab)
-            .zip(rows.par_iter())
-            .map(|(values, row)| {
-                let target = batch.targets[*row] as usize;
-                let weight = batch.weights[*row];
-                let maximum = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let total: f64 = values
-                    .iter()
-                    .map(|value| f64::from(value - maximum).exp())
-                    .sum();
-                let log_total = total.ln() + f64::from(maximum);
-                let cross_entropy = log_total - f64::from(values[target]);
-                let correct = values[target] >= maximum;
-                if train {
-                    let factor = weight / normalizer;
-                    for value in values.iter_mut() {
-                        *value = (f64::from(*value) - log_total).exp() as f32 * factor;
-                    }
-                    values[target] -= factor;
+        let logits_ptr = SharedPtr(logits.as_mut_ptr());
+        let stats: Vec<(f64, f64, f64)> = parallel_map(rows.len(), vocab * 4, &|idx| {
+            // SAFETY: 每个 idx 独占 [idx*vocab .. (idx+1)*vocab)。
+            let values =
+                unsafe { std::slice::from_raw_parts_mut(logits_ptr.get().add(idx * vocab), vocab) };
+            let row = &rows[idx];
+            let target = batch.targets[*row] as usize;
+            let weight = batch.weights[*row];
+            let maximum = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let total: f64 = values
+                .iter()
+                .map(|value| f64::from(value - maximum).exp())
+                .sum();
+            let log_total = total.ln() + f64::from(maximum);
+            let cross_entropy = log_total - f64::from(values[target]);
+            let correct = values[target] >= maximum;
+            if train {
+                let factor = weight / normalizer;
+                for value in values.iter_mut() {
+                    *value = (f64::from(*value) - log_total).exp() as f32 * factor;
                 }
-                (
-                    cross_entropy * f64::from(weight),
-                    f64::from(weight),
-                    if correct { f64::from(weight) } else { 0.0 },
-                )
-            })
-            .collect();
+                values[target] -= factor;
+            }
+            (
+                cross_entropy * f64::from(weight),
+                f64::from(weight),
+                if correct { f64::from(weight) } else { 0.0 },
+            )
+        });
         for (sum, weight, correct) in stats {
             loss.add(Loss {
                 sum,
@@ -1157,26 +1190,35 @@ fn head_loss(
 }
 
 fn add_into(target: &mut [f32], values: &[f32]) {
-    target
-        .par_iter_mut()
-        .zip(values.par_iter())
-        .for_each(|(target, value)| *target += value);
+    parallel_chunks_mut(target, 4096, 4096, &|idx, chunk| {
+        let start = idx * 4096;
+        let len = chunk.len();
+        for (dst, &src) in chunk.iter_mut().zip(&values[start..start + len]) {
+            *dst += src;
+        }
+    });
 }
 
 /// RMSNorm：每 `weight.len()` 个值一行，y = x · r · w，r = 1/√(mean(x²) + ε)。
 fn rms_forward(x: &[f32], weight: &[f32], epsilon: f32, y: &mut [f32], inv: &mut [f32]) {
     let width = weight.len();
-    y.par_chunks_mut(width)
-        .zip(x.par_chunks(width))
-        .zip(inv.par_iter_mut())
-        .for_each(|((y, x), inv)| {
-            let mean_square = x.iter().map(|value| value * value).sum::<f32>() / width as f32;
+    let rows = inv.len();
+    let y_ptr = SharedPtr(y.as_mut_ptr());
+    let inv_ptr = SharedPtr(inv.as_mut_ptr());
+    parallel_units(rows, width * 2, &|range| {
+        for r in range {
+            // SAFETY: 每行 r 独占对应输出区间。
+            let y_row =
+                unsafe { std::slice::from_raw_parts_mut(y_ptr.get().add(r * width), width) };
+            let x_row = &x[r * width..(r + 1) * width];
+            let mean_square = x_row.iter().map(|value| value * value).sum::<f32>() / width as f32;
             let scale = (mean_square + epsilon).sqrt().recip();
-            *inv = scale;
-            for ((y, x), w) in y.iter_mut().zip(x).zip(weight) {
+            unsafe { *inv_ptr.get().add(r) = scale };
+            for ((y, x), w) in y_row.iter_mut().zip(x_row).zip(weight) {
                 *y = x * scale * w;
             }
-        });
+        }
+    });
 }
 
 /// RMSNorm 的反向：dx (+)= r·(dy⊙w) − r³·x·Σ(dy⊙w⊙x)/n；dw += Σ dy⊙x·r。
@@ -1190,43 +1232,42 @@ fn rms_backward(
     dweight: Option<&mut [f32]>,
 ) {
     let width = weight.len();
-    dx.par_chunks_mut(width)
-        .zip(x.par_chunks(width).zip(dy.par_chunks(width)))
-        .zip(inv.par_iter())
-        .for_each(|((dx, (x, dy)), scale)| {
-            let dot: f32 = dy
-                .iter()
-                .zip(weight)
-                .zip(x)
-                .map(|((dy, w), x)| dy * w * x)
-                .sum();
-            let correction = scale * scale * scale * dot / width as f32;
-            for (((dx, dy), w), x) in dx.iter_mut().zip(dy).zip(weight).zip(x) {
-                let value = scale * dy * w - correction * x;
-                *dx = if add { *dx + value } else { value };
-            }
-        });
+    parallel_chunks_mut(dx, width, width * 3, &|r, dx_row| {
+        let x_row = &x[r * width..(r + 1) * width];
+        let dy_row = &dy[r * width..(r + 1) * width];
+        let scale = inv[r];
+        let dot: f32 = dy_row
+            .iter()
+            .zip(weight)
+            .zip(x_row)
+            .map(|((dy, w), x)| dy * w * x)
+            .sum();
+        let correction = scale * scale * scale * dot / width as f32;
+        for (((dx, dy), w), x) in dx_row.iter_mut().zip(dy_row).zip(weight).zip(x_row) {
+            let value = scale * dy * w - correction * x;
+            *dx = if add { *dx + value } else { value };
+        }
+    });
     if let Some(dweight) = dweight {
         // 按行分块求和，再合起来。
         let rows = inv.len();
-        let partials: Vec<Vec<f32>> = (0..rows)
-            .collect::<Vec<_>>()
-            .par_chunks(256)
-            .map(|chunk| {
-                let mut partial = vec![0.0f32; width];
-                for &row in chunk {
-                    let scale = inv[row];
-                    let (x, dy) = (
-                        &x[row * width..(row + 1) * width],
-                        &dy[row * width..(row + 1) * width],
-                    );
-                    for ((slot, dy), x) in partial.iter_mut().zip(dy).zip(x) {
-                        *slot += dy * x * scale;
-                    }
+        let blocks = rows.div_ceil(256);
+        let partials: Vec<Vec<f32>> = parallel_map(blocks, 256 * width, &|b| {
+            let r0 = b * 256;
+            let r1 = (r0 + 256).min(rows);
+            let mut partial = vec![0.0f32; width];
+            for row in r0..r1 {
+                let scale = inv[row];
+                let (x, dy) = (
+                    &x[row * width..(row + 1) * width],
+                    &dy[row * width..(row + 1) * width],
+                );
+                for ((slot, dy), x) in partial.iter_mut().zip(dy).zip(x) {
+                    *slot += dy * x * scale;
                 }
-                partial
-            })
-            .collect();
+            }
+            partial
+        });
         for partial in partials {
             for (slot, value) in dweight.iter_mut().zip(partial) {
                 *slot += value;

@@ -447,9 +447,7 @@ fn megabytes(bytes: f64) -> String {
 
 fn run(args: Args) -> Result<(), String> {
     if let Some(threads) = args.threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build_global()
+        nncoss_core::pool::set_threads(threads)
             .map_err(|error| format!("无法设置线程数：{error}"))?;
     }
     let started = Instant::now();
@@ -617,7 +615,7 @@ fn run(args: Args) -> Result<(), String> {
         },
         args.batch,
         options.learning_rate,
-        rayon::current_num_threads()
+        nncoss_core::pool::threads()
     );
     let mut sampler = Sampler::new(examples.len(), args.seed);
     let mut history: Vec<Value> = Vec::new();

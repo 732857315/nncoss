@@ -461,7 +461,12 @@ impl QsaAttention {
             if seq_len == 1
                 && target_device.is_gpu()
                 && let Some(context) = target_device.gpu_context()
-                && matches!(self.q_proj.weight(), nncoss_core::Weight::Gguf(_))
+                && matches!(
+                    self.q_proj.weight(),
+                    nncoss_core::Weight::Gguf(_)
+                        | nncoss_core::Weight::Q4(_)
+                        | nncoss_core::Weight::Q8(_)
+                )
             {
                 let x_owned;
                 let x_host: &[f32] = match hidden {

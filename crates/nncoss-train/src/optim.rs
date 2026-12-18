@@ -1,6 +1,6 @@
 //! AdamW、按全局范数裁剪梯度与学习率计划（先线性升温，再余弦下降到最大值的 10%）。
 
-use rayon::prelude::*;
+use nncoss_core::pool::{SharedPtr, parallel_chunks_mut, parallel_map, parallel_units};
 
 use crate::params::Kind;
 
@@ -84,7 +84,7 @@ impl AdamW {
     /// 更新一步（跨张量与大张量分块两级并行，使 LoRA 众多小矩阵与全参数大矩阵都能吃满核心）。
     pub fn step(
         &mut self,
-        params: Vec<&mut [f32]>,
+        mut params: Vec<&mut [f32]>,
         grads: Vec<&[f32]>,
         kinds: &[Kind],
         learning_rate: f32,
@@ -96,83 +96,92 @@ impl AdamW {
         let step = self.steps as i32;
         let correction1 = 1.0 - config.beta1.powi(step);
         let correction2 = 1.0 - config.beta2.powi(step);
-        params
-            .into_par_iter()
-            .zip(grads.into_par_iter())
-            .zip(self.first.par_iter_mut().zip(self.second.par_iter_mut()))
-            .zip(kinds.par_iter())
-            .for_each(|(((param, grad), (first, second)), kind)| {
-                let decay = if *kind == Kind::Matrix {
-                    config.weight_decay
-                } else {
-                    0.0
-                };
-                let update_slice = |p: &mut [f32], g: &[f32], f: &mut [f32], s: &mut [f32]| {
-                    for (((value, grad), m), v) in p.iter_mut().zip(g).zip(f).zip(s) {
-                        *m = config.beta1 * *m + (1.0 - config.beta1) * grad;
-                        *v = config.beta2 * *v + (1.0 - config.beta2) * grad * grad;
-                        let update =
-                            (*m / correction1) / ((*v / correction2).sqrt() + config.epsilon);
-                        *value -= learning_rate * (update + decay * *value);
-                    }
-                };
-                if param.len() >= 16384 {
-                    param
-                        .par_chunks_mut(4096)
-                        .zip(grad.par_chunks(4096))
-                        .zip(first.par_chunks_mut(4096).zip(second.par_chunks_mut(4096)))
-                        .for_each(|((p, g), (f, s))| update_slice(p, g, f, s));
-                } else {
-                    update_slice(param, grad, first, second);
+        // 扁平化分块并行：对大张量按 4096 元素切片分发到统一线程池，避免嵌套并行退化。
+        let mut jobs: Vec<(usize, usize, usize, f32)> = Vec::new();
+        for (ti, (param, kind)) in params.iter().zip(kinds.iter()).enumerate() {
+            let decay = if *kind == Kind::Matrix {
+                config.weight_decay
+            } else {
+                0.0
+            };
+            let chunk = 4096;
+            let mut start = 0;
+            while start < param.len() {
+                let len = (param.len() - start).min(chunk);
+                jobs.push((ti, start, len, decay));
+                start += len;
+            }
+        }
+        let p_ptrs: Vec<SharedPtr<f32>> = params
+            .iter_mut()
+            .map(|s| SharedPtr(s.as_mut_ptr()))
+            .collect();
+        let g_ptrs: Vec<SharedPtr<f32>> = grads
+            .iter()
+            .map(|s| SharedPtr(s.as_ptr().cast_mut()))
+            .collect();
+        let f_ptrs: Vec<SharedPtr<f32>> = self
+            .first
+            .iter_mut()
+            .map(|s| SharedPtr(s.as_mut_ptr()))
+            .collect();
+        let s_ptrs: Vec<SharedPtr<f32>> = self
+            .second
+            .iter_mut()
+            .map(|s| SharedPtr(s.as_mut_ptr()))
+            .collect();
+        parallel_units(jobs.len(), 4096, &|range| {
+            for idx in range {
+                let (ti, start, len, decay) = jobs[idx];
+                // SAFETY: 每个 (ti, start..start+len) 区间严格互不重叠。
+                let p = unsafe { std::slice::from_raw_parts_mut(p_ptrs[ti].get().add(start), len) };
+                let g = unsafe { std::slice::from_raw_parts(g_ptrs[ti].get().add(start), len) };
+                let f = unsafe { std::slice::from_raw_parts_mut(f_ptrs[ti].get().add(start), len) };
+                let s = unsafe { std::slice::from_raw_parts_mut(s_ptrs[ti].get().add(start), len) };
+                for (((value, grad), m), v) in p.iter_mut().zip(g).zip(f).zip(s) {
+                    *m = config.beta1 * *m + (1.0 - config.beta1) * grad;
+                    *v = config.beta2 * *v + (1.0 - config.beta2) * grad * grad;
+                    let update = (*m / correction1) / ((*v / correction2).sqrt() + config.epsilon);
+                    *value -= learning_rate * (update + decay * *value);
                 }
-            });
+            }
+        });
     }
 }
 
 /// 梯度的全局 L2 范数（按张量顺序归约，保证跨线程结果确定）。
 pub fn norm(grads: &[&[f32]]) -> f64 {
-    let partials: Vec<f64> = grads
-        .par_iter()
-        .map(|grad| {
-            if grad.len() >= 16384 {
-                grad.par_chunks(4096)
-                    .map(|chunk| {
-                        chunk
-                            .iter()
-                            .map(|value| f64::from(*value) * f64::from(*value))
-                            .sum::<f64>()
-                    })
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .sum()
-            } else {
-                grad.iter()
-                    .map(|value| f64::from(*value) * f64::from(*value))
-                    .sum()
-            }
-        })
-        .collect();
+    let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
+    for (ti, grad) in grads.iter().enumerate() {
+        let mut start = 0;
+        while start < grad.len() {
+            let len = (grad.len() - start).min(4096);
+            chunks.push((ti, start, len));
+            start += len;
+        }
+    }
+    let partials = parallel_map(chunks.len(), 4096, &|idx| {
+        let (ti, start, len) = chunks[idx];
+        grads[ti][start..start + len]
+            .iter()
+            .map(|value| f64::from(*value) * f64::from(*value))
+            .sum::<f64>()
+    });
     partials.into_iter().sum::<f64>().sqrt()
 }
 
 /// 范数超过 `limit` 时按比例缩小；返回裁剪前的范数。
-pub fn clip(grads: Vec<&mut [f32]>, limit: f64) -> f64 {
+pub fn clip(mut grads: Vec<&mut [f32]>, limit: f64) -> f64 {
     let total = norm(&grads.iter().map(|grad| &**grad).collect::<Vec<_>>());
     if limit > 0.0 && total > limit {
         let factor = (limit / total) as f32;
-        grads.into_par_iter().for_each(|grad| {
-            if grad.len() >= 16384 {
-                grad.par_chunks_mut(4096).for_each(|chunk| {
-                    for value in chunk {
-                        *value *= factor;
-                    }
-                });
-            } else {
-                for value in grad {
+        for grad in &mut grads {
+            parallel_chunks_mut(grad, 4096, 4096, &|_, chunk| {
+                for value in chunk {
                     *value *= factor;
                 }
-            }
-        });
+            });
+        }
     }
     total
 }

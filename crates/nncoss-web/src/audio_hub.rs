@@ -83,9 +83,15 @@ impl AudioStudio {
     }
 
     pub fn synthesize(&self, speech: Option<&Speech>, text: &str, speaker: &str, language: &str) {
+        const MAX_TTS_CHARS: usize = 2000;
         let trimmed = text.trim();
         if trimmed.is_empty() {
             lock(&self.state).tts_error = Some("请输入要合成朗读的文字。".into());
+            return;
+        }
+        if trimmed.chars().count() > MAX_TTS_CHARS {
+            lock(&self.state).tts_error =
+                Some(format!("单次语音合成最多 {MAX_TTS_CHARS} 字，请分段提交。"));
             return;
         }
         let Some(speech) = speech else {

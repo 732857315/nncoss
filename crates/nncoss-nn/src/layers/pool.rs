@@ -333,7 +333,7 @@ pub fn concat_channels(inputs: &[(&Array, usize)], spatial: usize) -> Result<Arr
             col += channels;
         }
     }
-    inputs[0].0.map_on_host(|_| out)
+    inputs[0].0.device().array(out)
 }
 
 /// RoIAlign 的候选框（特征图像素坐标）。

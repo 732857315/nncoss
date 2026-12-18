@@ -224,7 +224,7 @@ pub struct PhysicalEstimate {
 
 impl MultiViewGeometry {
     pub fn observe(&mut self, ellipse: &ContourEllipse, calibration: &ScaleCalibration) {
-        self.observations += 1;
+        self.observations = self.observations.saturating_add(1);
         self.last_major_px = ellipse.major_px;
         self.last_minor_px = ellipse.minor_px;
         self.last_area_px2 = ellipse.area_px2;
@@ -236,11 +236,52 @@ impl MultiViewGeometry {
         }
     }
 
+    /// 切换标定比例或切回像素模式时清空旧毫米样本，避免不同比例尺混合。
+    pub fn clear_mm_samples(&mut self) {
+        self.major_mm_samples.clear();
+        self.minor_mm_samples.clear();
+    }
+
+    /// 导入外部归档后过滤非有限／非正值并截断到 `MAX_GEOM_SAMPLES`，防止排序 CPU/内存放大。
+    pub fn sanitize_limits(&mut self) {
+        for buf in [
+            &mut self.major_px_samples,
+            &mut self.minor_px_samples,
+            &mut self.major_mm_samples,
+            &mut self.minor_mm_samples,
+        ] {
+            buf.retain(|v| v.is_finite() && *v > 0.0);
+            if buf.len() > MAX_GEOM_SAMPLES {
+                let drop_n = buf.len() - MAX_GEOM_SAMPLES;
+                buf.drain(..drop_n);
+            }
+        }
+    }
+
     /// 稳健等效像素直径（供未标定对比与 Re-ID 尺寸一致性检验）。
     pub fn robust_diameter_px(&self) -> f32 {
-        let maj = percentile(&self.major_px_samples, 0.75).max(self.last_major_px);
-        let min = percentile(&self.minor_px_samples, 0.50).max(self.last_minor_px);
+        let maj = if self.major_px_samples.is_empty() {
+            self.last_major_px
+        } else {
+            percentile(&self.major_px_samples, 0.75)
+        };
+        let min = if self.minor_px_samples.is_empty() {
+            self.last_minor_px
+        } else {
+            percentile(&self.minor_px_samples, 0.50)
+        };
         (maj * min).max(0.0).sqrt()
+    }
+
+    /// 稳健等效物理直径（mm），供已标定时的跨距离 Re-ID 尺寸一致性检验。
+    pub fn robust_diameter_mm(&self) -> Option<f32> {
+        if self.major_mm_samples.is_empty() || self.minor_mm_samples.is_empty() {
+            return None;
+        }
+        let maj = percentile(&self.major_mm_samples, 0.75);
+        let min = percentile(&self.minor_mm_samples, 0.50);
+        let diam = (maj * min).max(0.0).sqrt();
+        (diam.is_finite() && diam > 0.0).then_some(diam)
     }
 
     /// 计算当前累积的物理尺寸、空间体积与理论重量。

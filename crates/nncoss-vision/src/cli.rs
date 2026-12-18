@@ -14,7 +14,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -615,11 +615,9 @@ pub fn read_mjpeg_http_stream(
         .map_err(|e| format!("发送 MJPEG 请求失败：{e}"))?;
 
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let header_read = reader
-        .read_line(&mut status_line)
+    let status_line = read_http_line_bounded(&mut reader, 8 * 1024)
         .map_err(|e| format!("读取 MJPEG 响应状态行失败：{e}"))?;
-    if header_read == 0 {
+    if status_line.is_empty() {
         return Err("MJPEG 服务端在返回响应头前断开连接".into());
     }
     let status_code = status_line
@@ -634,14 +632,11 @@ pub fn read_mjpeg_http_stream(
         ));
     }
     // 跳过响应头直到空行
-    let mut header_line = String::new();
     let mut header_count = 0usize;
     loop {
-        header_line.clear();
-        let n = reader
-            .read_line(&mut header_line)
+        let header_line = read_http_line_bounded(&mut reader, 8 * 1024)
             .map_err(|e| format!("读取 MJPEG 响应头失败：{e}"))?;
-        if n == 0 || header_line == "\r\n" || header_line == "\n" {
+        if header_line.is_empty() || header_line == "\r\n" || header_line == "\n" {
             break;
         }
         header_count += 1;
@@ -652,16 +647,25 @@ pub fn read_mjpeg_http_stream(
 
     let mut chunk = [0u8; 8192];
     let mut buf: Vec<u8> = Vec::with_capacity(65536);
+    let mut idle_timeouts = 0u32;
+    const MAX_IDLE_TIMEOUTS: u32 = 38; // 约 30 秒无任何字节到达即退出，避免永久挂起。
     while !stop.load(Ordering::Relaxed) {
         let n = match reader.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => n,
+            Ok(n) => {
+                idle_timeouts = 0;
+                n
+            }
             Err(e)
                 if matches!(
                     e.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
+                idle_timeouts += 1;
+                if idle_timeouts >= MAX_IDLE_TIMEOUTS {
+                    return Err("MJPEG 流长时间无数据（超过 30 秒），已断开".into());
+                }
                 continue;
             }
             Err(e) => return Err(format!("读取 MJPEG 流失败：{e}")),
@@ -693,6 +697,22 @@ pub fn read_mjpeg_http_stream(
     Ok(())
 }
 
+fn read_http_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> Result<String, String> {
+    let mut raw = Vec::new();
+    let n = reader
+        .by_ref()
+        .take(limit as u64 + 1)
+        .read_until(b'\n', &mut raw)
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Ok(String::new());
+    }
+    if raw.len() > limit {
+        return Err(format!("响应行超过 {limit} 字节上限"));
+    }
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
 fn find_marker(data: &[u8], marker: [u8; 2]) -> Option<usize> {
     data.windows(2).position(|w| w == marker)
 }
@@ -708,8 +728,8 @@ pub fn read_ffmpeg_rgb_stream(
     let frame_bytes = width
         .checked_mul(height)
         .and_then(|px| px.checked_mul(3))
-        .filter(|&b| b > 0)
-        .ok_or_else(|| format!("ffmpeg 帧尺寸无效或溢出：{width}×{height}"))?;
+        .filter(|&b| b > 0 && b <= 64 * 1024 * 1024)
+        .ok_or_else(|| format!("ffmpeg 帧尺寸无效、溢出或超过 64 MiB：{width}×{height}"))?;
     let mut child = Command::new("ffmpeg")
         .args(ffmpeg_args)
         .stdin(Stdio::null())
@@ -722,27 +742,59 @@ pub fn read_ffmpeg_rgb_stream(
             )
         })?;
     let stdout = child.stdout.take().ok_or("无法接管 ffmpeg 输出流")?;
-    let mut reader = BufReader::new(stdout);
-    let mut buf = vec![0u8; frame_bytes];
+    let child_handle = Arc::new(Mutex::new(Some(child)));
+    let done = Arc::new(AtomicBool::new(false));
     let mut res = Ok(());
-    while !stop.load(Ordering::Relaxed) {
-        match reader.read_exact(&mut buf) {
-            Ok(()) => {
-                let img = RgbImage::new(width, height, buf.clone())?;
-                if let Err(err) = on_frame(img) {
-                    res = Err(err);
+    // 用 scoped 线程监听 stop 标志：一旦外部要求停止，立即 kill 卡在 read_exact 中的 ffmpeg。
+    thread::scope(|scope| {
+        let watcher_child = Arc::clone(&child_handle);
+        let watcher_done = Arc::clone(&done);
+        scope.spawn(move || {
+            while !watcher_done.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed) {
+                    if let Ok(mut guard) = watcher_child.lock()
+                        && let Some(ref mut c) = *guard
+                    {
+                        let _ = c.kill();
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(80));
+            }
+        });
+        let mut reader = BufReader::new(stdout);
+        let mut buf = vec![0u8; frame_bytes];
+        while !stop.load(Ordering::Relaxed) {
+            match reader.read_exact(&mut buf) {
+                Ok(()) => {
+                    let img = match RgbImage::new(width, height, buf.clone()) {
+                        Ok(img) => img,
+                        Err(err) => {
+                            res = Err(err);
+                            break;
+                        }
+                    };
+                    if let Err(err) = on_frame(img) {
+                        res = Err(err);
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(_) if stop.load(Ordering::Relaxed) => break,
+                Err(e) => {
+                    res = Err(format!("读取 ffmpeg RGB24 帧失败：{e}"));
                     break;
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(e) => {
-                res = Err(format!("读取 ffmpeg RGB24 帧失败：{e}"));
-                break;
-            }
         }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+        done.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = child_handle.lock()
+            && let Some(mut c) = guard.take()
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    });
     res
 }
 
@@ -848,13 +900,48 @@ impl LiveBroadcaster {
     }
 
     fn spawn_http(self: &Arc<Self>, addr: &str) -> Result<(), String> {
+        const MAX_CLIENTS: usize = 32;
+        struct Guard(Arc<AtomicUsize>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
         let listener =
             TcpListener::bind(addr).map_err(|e| format!("无法监听监控地址 {addr}：{e}"))?;
         let hub = Arc::clone(self);
+        let active = Arc::new(AtomicUsize::new(0));
         thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+            for mut stream in listener.incoming().flatten() {
+                let mut cur = active.load(Ordering::Acquire);
+                let acquired = loop {
+                    if cur >= MAX_CLIENTS {
+                        break false;
+                    }
+                    match active.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break true,
+                        Err(next) => cur = next,
+                    }
+                };
+                if !acquired {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                let guard = Guard(Arc::clone(&active));
                 let hub = Arc::clone(&hub);
-                thread::spawn(move || handle_http_client(stream, &hub));
+                let _ = thread::Builder::new()
+                    .name("nncoss-vision-http".into())
+                    .spawn(move || {
+                        let _guard = guard;
+                        handle_http_client(stream, &hub);
+                    });
             }
         });
         Ok(())
@@ -904,25 +991,28 @@ code { background: #1c2638; padding: 0.15rem 0.4rem; border-radius: 6px; color: 
 "#;
 
 fn handle_http_client(mut stream: TcpStream, hub: &LiveBroadcaster) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut buf = [0u8; 1024];
     let n = match stream.read(&mut buf) {
         Ok(n) if n > 0 => n,
         _ => return,
     };
     let req_line = String::from_utf8_lossy(&buf[..n]);
-    let path = req_line
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .unwrap_or("/")
-        .split('?')
-        .next()
-        .unwrap_or("/");
+    let mut parts = req_line.lines().next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("");
+    if method != "GET" {
+        let _ = stream.write_all(
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
+    let path = parts.next().unwrap_or("/").split('?').next().unwrap_or("/");
 
     if path == "/" {
         let body = STANDALONE_VIEWER_HTML.as_bytes();
         let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; img-src 'self'; style-src 'unsafe-inline'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         let _ = stream.write_all(header.as_bytes());

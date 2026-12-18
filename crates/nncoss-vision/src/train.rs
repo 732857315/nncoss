@@ -1881,6 +1881,7 @@ pub(crate) fn render_chestnut_sprite(
 }
 
 /// 用户实拍分类目录样本池（支持 `<dir>/good/<细类>/*.jpg` 与 `<dir>/bad/<缺陷>/*.jpg`）。
+#[derive(Default)]
 struct CustomPool {
     good: Vec<(RgbImage, usize)>,
     bad: Vec<(RgbImage, Vec<usize>)>,
@@ -1888,6 +1889,37 @@ struct CustomPool {
 }
 
 impl CustomPool {
+    /// 按确定性随机顺序把真实样本按约 85%/15% 切分为训练集与独立验证集，防止验证集泄漏。
+    /// 当某类样本不足 2 张时全部留在训练集（验证阶段自动退化为合成样本评估）。
+    fn split_train_val(self, rng: &mut Rng) -> (Self, Self) {
+        fn split_vec<T>(mut items: Vec<T>, rng: &mut Rng) -> (Vec<T>, Vec<T>) {
+            for i in (1..items.len()).rev() {
+                let j = rng.usize(i + 1);
+                items.swap(i, j);
+            }
+            if items.len() < 2 {
+                return (items, Vec::new());
+            }
+            let val_n = ((items.len() * 15) / 100).max(1).min(items.len() - 1);
+            let val = items.split_off(items.len() - val_n);
+            (items, val)
+        }
+        let (tr_g, va_g) = split_vec(self.good, rng);
+        let (tr_b, va_b) = split_vec(self.bad, rng);
+        let (tr_c, va_c) = split_vec(self.raw_crops, rng);
+        (
+            Self {
+                good: tr_g,
+                bad: tr_b,
+                raw_crops: tr_c,
+            },
+            Self {
+                good: va_g,
+                bad: va_b,
+                raw_crops: va_c,
+            },
+        )
+    }
     fn load(
         cfg: &VisionConfig,
         dataset_dir: Option<&Path>,
@@ -2002,7 +2034,10 @@ fn build_paired_batch(
     let sz = cfg.input_size;
     let mut tensor = Vec::with_capacity(batch_size * sz * sz * 3);
     let mut targets = Vec::with_capacity(batch_size);
-    let pairs = (batch_size / 2).max(1);
+    if batch_size == 0 {
+        return (tensor, targets);
+    }
+    let pairs = batch_size.div_ceil(2);
     let bgs: [[u8; 3]; 5] = [
         [228, 224, 216],
         [206, 196, 178],
@@ -2022,6 +2057,22 @@ fn build_paired_batch(
             let is_bad = rng.f32() < 0.50;
             let mut good_type = rng.usize(cfg.good_types.len().max(1));
             let mut defects = Vec::new();
+            // 先决定是否采用真实照片并确定其真实标签，再按对应分类生成粘贴宽高（避免尺寸与标签错配）。
+            let real_good = if !is_bad && !pool.good.is_empty() && rng.f32() < 0.75 {
+                let (im, gt) = &pool.good[rng.usize(pool.good.len())];
+                good_type = *gt;
+                Some(im)
+            } else {
+                None
+            };
+            let real_bad =
+                if real_good.is_none() && is_bad && !pool.bad.is_empty() && rng.f32() < 0.75 {
+                    let (im, defs) = &pool.bad[rng.usize(pool.bad.len())];
+                    defects = defs.clone();
+                    Some(im)
+                } else {
+                    None
+                };
             let (bw, bh) = match good_type {
                 0 => {
                     let w = rng.range(54.0, 70.0) as usize;
@@ -2040,13 +2091,9 @@ fn build_paired_batch(
                     (w, (w as f32 * rng.range(0.58, 0.72)) as usize)
                 }
             };
-            let sprite = if !is_bad && !pool.good.is_empty() && rng.f32() < 0.75 {
-                let (im, gt) = &pool.good[rng.usize(pool.good.len())];
-                good_type = *gt;
+            let sprite = if let Some(im) = real_good {
                 sprite_from_real_photo(im, bw, bh)
-            } else if is_bad && !pool.bad.is_empty() && rng.f32() < 0.75 {
-                let (im, defs) = &pool.bad[rng.usize(pool.bad.len())];
-                defects = defs.clone();
+            } else if let Some(im) = real_bad {
                 sprite_from_real_photo(im, bw, bh)
             } else {
                 if is_bad && !cfg.bad_types.is_empty() {
@@ -2282,6 +2329,12 @@ pub struct TrainReport {
 
 /// 在纯 Rust 中执行多任务视觉训练／微调并直接写出原生 `.nncoss` 模型包。
 pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
+    if opts.batch_size == 0 {
+        return Err("batch_size 必须大于 0".into());
+    }
+    if !opts.lr.is_finite() || opts.lr <= 0.0 {
+        return Err(format!("学习率 lr 必须为有限正数（当前 {}）", opts.lr));
+    }
     let mut cfg = VisionConfig {
         input_size: opts.input_size,
         ..VisionConfig::chestnut_default()
@@ -2290,27 +2343,38 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
         let src = Source::open(resume)?;
         cfg = serde_json::from_str(&src.read_string("config.json")?)
             .map_err(|e| format!("读取续训配置失败：{e}"))?;
+        if cfg.input_size != opts.input_size {
+            eprintln!(
+                "[nncoss vision train] 提示：续训权重使用输入尺寸 {}×{}，已忽略命令行指定的 {}×{}。",
+                cfg.input_size, cfg.input_size, opts.input_size, opts.input_size
+            );
+        }
     }
     cfg.validate()?;
 
     let pool = CustomPool::load(&cfg, opts.dataset_dir.as_deref(), opts.crops_dir.as_deref())?;
     let mut rng = Rng::new(opts.seed);
+    let mut split_rng = Rng::new(opts.seed.wrapping_add(13_371));
+    let (train_pool, val_pool) = pool.split_train_val(&mut split_rng);
     let mut net = TrainVisionNet::new(cfg.clone(), &mut rng);
     if let Some(resume) = &opts.resume {
         net.load_from_existing(resume)?;
     }
     let params = net.param_count();
     eprintln!(
-        "[nncoss vision train] 纯 Rust 多任务训练：参数 {}（{:.2} MB f32），输入 {}×{}，步数 {}，批大小 {}（自定义好果 {} / 坏果 {} / 壳纹理 {}）",
+        "[nncoss vision train] 纯 Rust 多任务训练：参数 {}（{:.2} MB f32），输入 {}×{}，步数 {}，批大小 {}（训练 好果 {}/坏果 {}/纹理 {}，独立验证 好果 {}/坏果 {}/纹理 {}）",
         params,
         params as f64 * 4.0 / 1e6,
         cfg.input_size,
         cfg.input_size,
         opts.steps,
         opts.batch_size,
-        pool.good.len(),
-        pool.bad.len(),
-        pool.raw_crops.len(),
+        train_pool.good.len(),
+        train_pool.bad.len(),
+        train_pool.raw_crops.len(),
+        val_pool.good.len(),
+        val_pool.bad.len(),
+        val_pool.raw_crops.len(),
     );
 
     let started = Instant::now();
@@ -2318,7 +2382,7 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
     for step in 1..=opts.steps {
         let progress = (step - 1) as f32 / opts.steps.max(1) as f32;
         let lr = min_lr + 0.5 * (opts.lr - min_lr) * (1.0 + (PI * progress).cos());
-        let (imgs, targets) = build_paired_batch(&mut rng, &pool, &cfg, opts.batch_size);
+        let (imgs, targets) = build_paired_batch(&mut rng, &train_pool, &cfg, opts.batch_size);
         net.zero_grad();
         let (loss, _) = net.forward_and_backward(&imgs, opts.batch_size, &targets, true);
         net.optimizer_step(lr, 1e-4, 5.0, step);
@@ -2340,11 +2404,11 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
         }
     }
 
-    // 独立验证集评估
+    // 独立验证集评估（使用未参与训练的留出样本；若真实样本不足 2 张则仅用合成样本）
     let mut eval_rng = Rng::new(opts.seed.wrapping_add(999));
     let mut eval = EvalBatchStats::default();
     for _ in 0..10 {
-        let (imgs, targets) = build_paired_batch(&mut eval_rng, &pool, &cfg, 8);
+        let (imgs, targets) = build_paired_batch(&mut eval_rng, &val_pool, &cfg, 8);
         let (_, batch_stats) = net.forward_and_backward(&imgs, 8, &targets, false);
         eval.add(&batch_stats);
     }
@@ -2505,5 +2569,42 @@ mod tests {
         let (seq, _) = build_verify_frames();
         let _det = model.detect(&seq[0], Some(0.3)).unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_builder_handles_odd_sizes_and_split_prevents_leakage() {
+        let cfg = VisionConfig {
+            input_size: 128,
+            ..VisionConfig::chestnut_default()
+        };
+        let mut rng = Rng::new(7);
+        let empty = CustomPool::default();
+        for bs in [0, 1, 2, 3, 5] {
+            let (imgs, targets) = build_paired_batch(&mut rng, &empty, &cfg, bs);
+            assert_eq!(targets.len(), bs);
+            assert_eq!(imgs.len(), bs * 128 * 128 * 3);
+        }
+        // batch_size == 0 在 train_vision 入口被拒绝。
+        let bad_opts = TrainOptions {
+            batch_size: 0,
+            ..TrainOptions::default()
+        };
+        assert!(train_vision(&bad_opts).is_err());
+
+        // split_train_val 按比例切分且总数守恒、训练集与验证集互不为空（len >= 2）。
+        let dummy = RgbImage::new(4, 4, vec![120; 48]).unwrap();
+        let pool = CustomPool {
+            good: (0..10).map(|i| (dummy.clone(), i % 4)).collect(),
+            bad: (0..4).map(|_| (dummy.clone(), vec![0])).collect(),
+            raw_crops: vec![dummy],
+        };
+        let (tr, va) = pool.split_train_val(&mut rng);
+        assert_eq!(tr.good.len() + va.good.len(), 10);
+        assert!(!tr.good.is_empty() && !va.good.is_empty());
+        assert_eq!(tr.bad.len() + va.bad.len(), 4);
+        assert!(!tr.bad.is_empty() && !va.bad.is_empty());
+        // 不足 2 张时全部留在训练集。
+        assert_eq!(tr.raw_crops.len(), 1);
+        assert!(va.raw_crops.is_empty());
     }
 }

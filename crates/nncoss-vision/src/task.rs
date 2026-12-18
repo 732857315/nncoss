@@ -88,6 +88,11 @@ impl VisionTask {
         let req = Request::new(&req_obj, &names)?;
 
         let score_override = req.f32("score_threshold")?;
+        if let Some(score) = score_override
+            && (!score.is_finite() || !(0.0..=1.0).contains(&score))
+        {
+            return Err(format!("score_threshold 必须在 [0, 1] 内（当前 {score}）"));
+        }
         let raw_w = req.usize("raw_width")?;
         let raw_h = req.usize("raw_height")?;
         let mm_per_px = req.f32("mm_per_px")?;

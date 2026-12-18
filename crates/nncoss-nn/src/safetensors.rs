@@ -100,9 +100,9 @@ impl SafeTensors {
                 .as_array()
                 .ok_or_else(|| fail(format!("{name} 缺少 shape")))?
                 .iter()
-                .map(|value| value.as_u64().map(|value| value as usize))
+                .map(|value| value.as_u64().and_then(|value| usize::try_from(value).ok()))
                 .collect::<Option<_>>()
-                .ok_or_else(|| fail(format!("{name} 的 shape 无效")))?;
+                .ok_or_else(|| fail(format!("{name} 的 shape 无效或溢出")))?;
             let offsets = entry["data_offsets"]
                 .as_array()
                 .and_then(|offsets| Some((offsets.first()?.as_u64()?, offsets.get(1)?.as_u64()?)))
@@ -111,11 +111,16 @@ impl SafeTensors {
                 .iter()
                 .try_fold(1usize, |product, value| product.checked_mul(*value))
                 .ok_or_else(|| fail(format!("{name} 的尺寸溢出")))?;
-            let bytes = elements * dtype.size();
-            if offsets.1 < offsets.0
-                || offsets.1 - offsets.0 != bytes as u64
-                || data_start + offsets.1 > total
-            {
+            let bytes = elements
+                .checked_mul(dtype.size())
+                .ok_or_else(|| fail(format!("{name} 的字节长度溢出")))?;
+            let start = data_start
+                .checked_add(offsets.0)
+                .ok_or_else(|| fail(format!("{name} 的起始偏移溢出")))?;
+            let end = data_start
+                .checked_add(offsets.1)
+                .ok_or_else(|| fail(format!("{name} 的结束偏移溢出")))?;
+            if offsets.1 < offsets.0 || offsets.1 - offsets.0 != bytes as u64 || end > total {
                 return Err(fail(format!("{name} 的数据范围无效")));
             }
             tensors.insert(
@@ -123,7 +128,7 @@ impl SafeTensors {
                 TensorInfo {
                     dtype,
                     shape,
-                    offset: data_start + offsets.0,
+                    offset: start,
                     bytes,
                 },
             );

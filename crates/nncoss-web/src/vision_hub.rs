@@ -497,12 +497,20 @@ impl VisionStudio {
         match source {
             StreamSource::Demo { .. } => Ok(()),
             StreamSource::Dir { path, .. } => {
-                let files = collect_dir_images(path)?;
+                const DENIED: &str = "仅允许读取 tmp/、model/ 或 modelbook/ 目录内已存在的图片目录";
+                let canon_dir = fs::canonicalize(path).map_err(|_| DENIED.to_string())?;
+                if !canon_dir.is_dir() {
+                    return Err(DENIED.into());
+                }
+                let allowed = ["tmp", "model", "modelbook"].iter().any(|root| {
+                    fs::canonicalize(root).is_ok_and(|canon_root| canon_dir.starts_with(canon_root))
+                });
+                if !allowed {
+                    return Err(DENIED.into());
+                }
+                let files = collect_dir_images(&canon_dir)?;
                 if files.is_empty() {
-                    Err(format!(
-                        "目录 {} 中没有支持的 PNG / JPG / BMP / PPM 图像文件",
-                        path.display()
-                    ))
+                    Err("该目录中没有支持的 PNG / JPG / BMP / PPM 图像文件".into())
                 } else {
                     Ok(())
                 }
@@ -517,7 +525,20 @@ impl VisionStudio {
                     .map_err(|e| format!("连接 MJPEG 摄像头 {addr_str} 失败：{e}"))?;
                 Ok(())
             }
-            StreamSource::Camera { .. } => {
+            StreamSource::Camera { device, .. } => {
+                let is_digits = |s: &str| {
+                    !s.is_empty() && s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit())
+                };
+                let valid_device = is_digits(device)
+                    || device.strip_prefix("/dev/video").is_some_and(is_digits)
+                    || device
+                        .split_once(':')
+                        .is_some_and(|(v, a)| is_digits(v) && (a == "none" || is_digits(a)));
+                if !valid_device {
+                    return Err(
+                        "摄像头设备标识无效（仅支持设备编号如 0、0:none 或 /dev/video0）".into(),
+                    );
+                }
                 if !self.has_ffmpeg {
                     Err(
                         "本机未安装 ffmpeg，无法直接采集系统摄像头。macOS 可执行 `brew install ffmpeg`，或改用零依赖的「局域网 HTTP MJPEG 摄像头 / 图片上传」。"

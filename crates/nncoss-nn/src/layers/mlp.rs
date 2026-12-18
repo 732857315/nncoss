@@ -169,9 +169,12 @@ impl Mlp {
                 let (gate, up) = (gate.gpu(x)?, up.gpu(x)?);
                 let gated = match activation.kernel() {
                     Some(kernel) => context.gated(&gate, &up, kernel).map_err(gpu_error)?,
-                    // 恒等的门控（只剩乘法）没有内核：在 CPU 上算。
+                    // 无独立 GPU 内核的激活（Identity / Sigmoid）：在 CPU 上保持与前向逐位一致。
                     None => {
-                        let gate = gate.download().map_err(gpu_error)?;
+                        let mut gate = gate.download().map_err(gpu_error)?;
+                        if *activation != super::Activation::Identity {
+                            activation.apply(&mut gate);
+                        }
                         let up = up.download().map_err(gpu_error)?;
                         let product: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| g * u).collect();
                         context.upload(&product).map_err(gpu_error)?

@@ -89,11 +89,18 @@ impl RgbImage {
         })
     }
 
-    /// 自动解码 PNG / JPEG / BMP / PNM 字节为 RGB24。
+    /// 自动解码 PNG / JPEG / BMP / PNM 字节为 RGB24（限制最大分辨率与解码内存，防解压炸弹）。
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let reader = ImageReader::new(Cursor::new(bytes))
+        const MAX_IMAGE_DIM: u32 = 8192;
+        const MAX_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
+        let mut reader = ImageReader::new(Cursor::new(bytes))
             .with_guessed_format()
             .map_err(|e| format!("识别图像格式失败：{e}"))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_DIM);
+        limits.max_image_height = Some(MAX_IMAGE_DIM);
+        limits.max_alloc = Some(MAX_DECODE_ALLOC);
+        reader.limits(limits);
         let dynamic = reader.decode().map_err(|e| format!("解码图像失败：{e}"))?;
         let rgb = dynamic.to_rgb8();
         let (w, h) = (rgb.width() as usize, rgb.height() as usize);
@@ -418,9 +425,16 @@ impl RgbImage {
         if factor <= 1 {
             return self.clone();
         }
-        let nw = self.width * factor;
-        let nh = self.height * factor;
-        let mut data = vec![0u8; nw * nh * 3];
+        let Some(nw) = self.width.checked_mul(factor) else {
+            return self.clone();
+        };
+        let Some(nh) = self.height.checked_mul(factor) else {
+            return self.clone();
+        };
+        let Some(total) = nw.checked_mul(nh).and_then(|p| p.checked_mul(3)) else {
+            return self.clone();
+        };
+        let mut data = vec![0u8; total];
         for y in 0..nh {
             let sy = y / factor;
             for x in 0..nw {

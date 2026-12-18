@@ -270,7 +270,9 @@ mod native {
             let segments = (self.workers + 1).min(tasks);
             shared.segments.store(segments, Ordering::Relaxed);
             for (segment, cursor) in shared.cursors[..segments].iter().enumerate() {
-                cursor.set(tasks * segment / segments, tasks * (segment + 1) / segments);
+                let start = (tasks as u64 * segment as u64 / segments as u64) as usize;
+                let end = (tasks as u64 * (segment + 1) as u64 / segments as u64) as usize;
+                cursor.set(start, end);
             }
             shared.panicked.store(false, Ordering::Relaxed);
             shared.state.fetch_add(1, Ordering::SeqCst);
@@ -286,8 +288,10 @@ mod native {
                 body(task);
             }
             drop(close);
+            // 必须在释放 run_lock 之前读取 panicked，避免下一个并发调用在读取前将其清零。
+            let panicked = shared.panicked.load(Ordering::Acquire);
             drop(guard);
-            if shared.panicked.load(Ordering::Relaxed) {
+            if panicked {
                 panic!("并行任务在工作线程中 panic");
             }
         }

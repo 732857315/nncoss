@@ -1,5 +1,7 @@
 //! 单独的 INT8 矩阵乘向量（f32 激活），用于测速与示例。
 
+use std::sync::Mutex;
+
 use crate::{Buffer, Error, Gpu, Pipeline, Q8_MATVEC_F32, Result, bytes_of};
 
 /// 显存中的 INT8 分块矩阵（每 64 个元素一块），用于 y = W·x。
@@ -11,6 +13,7 @@ pub struct Q8Matvec<'a> {
     input: Buffer,
     output: Buffer,
     params: Buffer,
+    run_lock: Mutex<()>,
     rows: usize,
     columns: usize,
 }
@@ -40,6 +43,7 @@ impl<'a> Q8Matvec<'a> {
             input: gpu.host_buffer(columns * 4)?,
             output: gpu.buffer(rows * 4)?,
             params: gpu.upload(bytes_of(&[rows as u32, columns as u32]))?,
+            run_lock: Mutex::new(()),
             rows,
             columns,
         })
@@ -48,7 +52,9 @@ impl<'a> Q8Matvec<'a> {
     /// y = W·x。
     pub fn run(&self, x: &[f32]) -> Result<Vec<f32>> {
         assert_eq!(x.len(), self.columns, "x 的长度与列数不同");
-        self.input.write(0, bytes_of(x));
+        let _guard = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `run_lock` 保证 `input` 在写入与本次 GPU 提交期间无并发访问。
+        unsafe { self.input.write_shared(0, bytes_of(x)) };
         self.time(1)?;
         let bytes = self.gpu.download(&self.output)?;
         Ok(bytes

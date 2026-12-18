@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::{
@@ -262,8 +263,11 @@ struct Queue {
     allocated: usize,
 }
 
+static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
+
 /// 一块 GPU 上运行各种层的环境：管线、缓冲池与命令队列。多个线程可以同时使用。
 pub struct Context {
+    id: u64,
     gpu: Gpu,
     pipelines: Mutex<HashMap<&'static str, Arc<Pipeline>>>,
     pool: Arc<Pool>,
@@ -325,7 +329,9 @@ fn u32_of(value: usize, what: &str) -> Result<u32> {
 
 impl Context {
     pub fn new(gpu: Gpu) -> Arc<Context> {
+        let id = NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed);
         Arc::new_cyclic(|me| Context {
+            id,
             gpu,
             pipelines: Mutex::new(HashMap::new()),
             pool: Arc::new(Pool::default()),
@@ -338,6 +344,11 @@ impl Context {
 
     pub fn gpu(&self) -> &Gpu {
         &self.gpu
+    }
+
+    /// 进程内单调递增的唯一上下文编号，用于缓存键（避免复用已释放地址导致 ABA）。
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     fn me(&self) -> Arc<Context> {
@@ -470,7 +481,8 @@ impl Context {
     ) -> Result<()> {
         let pipeline = self.pipeline(kernel)?;
         let parameters = self.block(params.len() * 4, Place::Upload)?;
-        parameters.buffer().write(0, bytes_of(params));
+        // SAFETY: `parameters` 刚从池/分配器独占取出，尚未入队或共享给 GPU。
+        unsafe { parameters.buffer().write_shared(0, bytes_of(params)) };
         let dummy = self.dummy()?;
         let mut bound: Vec<Arc<Block>> = buffers
             .iter()
@@ -592,7 +604,8 @@ impl Context {
         let target = self.output(len)?;
         if !bytes.is_empty() {
             let staging = self.block(bytes.len(), Place::Upload)?;
-            staging.buffer().write(0, bytes);
+            // SAFETY: `staging` 刚独占取出，尚未入队或共享给 GPU。
+            unsafe { staging.buffer().write_shared(0, bytes) };
             self.push(Op::Copy {
                 source: staging,
                 source_offset: 0,
@@ -618,7 +631,8 @@ impl Context {
         });
         if !bytes.is_empty() {
             let staging = self.block(bytes.len(), Place::Upload)?;
-            staging.buffer().write(0, bytes);
+            // SAFETY: `staging` 刚独占取出，尚未入队或共享给 GPU。
+            unsafe { staging.buffer().write_shared(0, bytes) };
             self.push(Op::Copy {
                 source: staging,
                 source_offset: 0,
@@ -758,7 +772,8 @@ impl Context {
                         0,
                     ];
                     let parameters = self.block(params.len() * 4, Place::Upload)?;
-                    parameters.buffer().write(0, bytes_of(&params));
+                    // SAFETY: `parameters` 刚独占取出，尚未入队或共享给 GPU。
+                    unsafe { parameters.buffer().write_shared(0, bytes_of(&params)) };
                     let dummy = self.dummy()?;
                     let bound = vec![
                         nibbles.clone(),
@@ -1814,7 +1829,8 @@ impl GpuMatvecRunner {
         let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         match &self.input {
             MatvecInputKind::Q4 { x_host } => {
-                x_host.write(0, bytes_of(x));
+                // SAFETY: `guard` 锁定 `scratch`，在本次异步提交完成前独占 `x_host`。
+                unsafe { x_host.write_shared(0, bytes_of(x)) };
             }
             MatvecInputKind::Q8 {
                 block,
@@ -1827,8 +1843,11 @@ impl GpuMatvecRunner {
                 s.values.clear();
                 s.sums.clear();
                 s.act.write_codes_f32(&mut s.values, &mut s.sums);
-                values_host.write(0, bytes_of(&s.values));
-                scales_host.write(0, bytes_of(s.act.descales()));
+                // SAFETY: `guard` 锁定 `scratch`，在本次异步提交完成前独占输入暂存缓冲。
+                unsafe {
+                    values_host.write_shared(0, bytes_of(&s.values));
+                    scales_host.write_shared(0, bytes_of(s.act.descales()));
+                }
             }
         }
         self.gpu.submit_async(&self.recording)?;
@@ -2054,8 +2073,11 @@ impl GpuSwiGluRunner {
         s.values.clear();
         s.sums.clear();
         s.act.write_codes_f32(&mut s.values, &mut s.sums);
-        self.values_host.write(0, bytes_of(&s.values));
-        self.scales_host.write(0, bytes_of(s.act.descales()));
+        // SAFETY: `guard` 锁定 `scratch`，在本次异步提交完成前独占输入暂存缓冲。
+        unsafe {
+            self.values_host.write_shared(0, bytes_of(&s.values));
+            self.scales_host.write_shared(0, bytes_of(s.act.descales()));
+        }
         self.gpu.submit_async(&self.recording)?;
         Ok(PendingGpu {
             gpu: &self.gpu,

@@ -1156,9 +1156,8 @@ impl<'a> HeaderReader<'a> {
         if self.pos >= self.buf_base && end <= buf_end {
             return Ok(());
         }
-        let chunk = needed
-            .max(256 * 1024)
-            .min((self.storage.len() - self.pos) as usize);
+        let remaining = self.storage.len() - self.pos;
+        let chunk = (needed.max(256 * 1024) as u64).min(remaining) as usize;
         self.buf.resize(chunk, 0);
         self.storage.read_at(self.pos, &mut self.buf)?;
         self.buf_base = self.pos;
@@ -1194,14 +1193,30 @@ impl<'a> HeaderReader<'a> {
     }
 
     fn read_string(&mut self) -> std::result::Result<String, String> {
+        const MAX_STRING_BYTES: usize = 64 * 1024 * 1024;
         let len =
             usize::try_from(self.read_u64()?).map_err(|_| "GGUF 字符串长度溢出".to_string())?;
+        if len > MAX_STRING_BYTES {
+            return Err(format!("GGUF 字符串长度 {len} 超过上限 {MAX_STRING_BYTES}"));
+        }
         let bytes = self.read_exact(len)?.to_vec();
         Ok(String::from_utf8(bytes)
             .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
 
     fn read_value(&mut self, vtype: u32) -> std::result::Result<MetaValue, String> {
+        self.read_value_depth(vtype, 0)
+    }
+
+    fn read_value_depth(
+        &mut self,
+        vtype: u32,
+        depth: usize,
+    ) -> std::result::Result<MetaValue, String> {
+        const MAX_NESTING: usize = 32;
+        if depth > MAX_NESTING {
+            return Err(format!("GGUF 数组嵌套深度超过上限 {MAX_NESTING}"));
+        }
         match vtype {
             0 => Ok(MetaValue::U8(self.read_u8()?)),
             1 => Ok(MetaValue::I8(self.read_u8()? as i8)),
@@ -1216,9 +1231,16 @@ impl<'a> HeaderReader<'a> {
                 let elem_type = self.read_u32()?;
                 let count = usize::try_from(self.read_u64()?)
                     .map_err(|_| "GGUF 数组长度溢出".to_string())?;
-                let mut items = Vec::with_capacity(count.min(1 << 20));
+                // 每个元素至少占 1 字节，先结合剩余字节数限制，避免畸形头部触发 OOM。
+                let remaining = self.storage.len() - self.pos;
+                if (count as u64) > remaining {
+                    return Err(format!(
+                        "GGUF 数组长度 {count} 超出文件剩余字节 {remaining}"
+                    ));
+                }
+                let mut items = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
-                    items.push(self.read_value(elem_type)?);
+                    items.push(self.read_value_depth(elem_type, depth + 1)?);
                 }
                 Ok(MetaValue::Array(items))
             }
@@ -1270,10 +1292,23 @@ fn parse_shard_header(
         }
     }
 
-    let mut pending = Vec::with_capacity(tensor_count);
+    // 每个张量条目至少包含 8B name_len + 4B ndim + 4B type + 8B offset = 24B。
+    const MAX_TENSOR_DIMS: usize = 16;
+    let max_possible_tensors = (reader.storage.len() - reader.pos) / 24;
+    if (tensor_count as u64) > max_possible_tensors {
+        return Err(format!(
+            "GGUF 张量数量 {tensor_count} 超出文件剩余长度可容纳上限 {max_possible_tensors}"
+        ));
+    }
+    let mut pending = Vec::with_capacity(tensor_count.min(4096));
     for _ in 0..tensor_count {
         let name = reader.read_string()?;
         let ndim = reader.read_u32()? as usize;
+        if ndim > MAX_TENSOR_DIMS {
+            return Err(format!(
+                "张量 {name} 维度数 {ndim} 超过上限 {MAX_TENSOR_DIMS}"
+            ));
+        }
         let mut dims = Vec::with_capacity(ndim);
         for _ in 0..ndim {
             let d =
@@ -1288,7 +1323,10 @@ fn parse_shard_header(
         pending.push((name, dims, ty, rel_offset, byte_size));
     }
 
-    let data_offset = reader.pos.div_ceil(alignment) * alignment;
+    let data_offset = reader
+        .pos
+        .checked_next_multiple_of(alignment)
+        .ok_or_else(|| format!("GGUF 数据对齐偏移溢出（alignment={alignment}）"))?;
     for (name, dims, ty, rel_offset, byte_size) in pending {
         let abs_offset = data_offset
             .checked_add(rel_offset)
@@ -3475,5 +3513,34 @@ mod tests {
                 assert_eq!(batched[rows + i].to_bits(), single1[i].to_bits());
             }
         }
+    }
+
+    #[test]
+    fn rejects_crafted_gguf_oom_and_deep_nesting() {
+        use crate::storage::MemoryStorage;
+        // 1) tensor_count 远超文件长度。
+        let mut huge_tensors = Vec::new();
+        huge_tensors.extend_from_slice(b"GGUF");
+        huge_tensors.extend_from_slice(&3u32.to_le_bytes());
+        huge_tensors.extend_from_slice(&u64::MAX.to_le_bytes()); // tensor_count
+        huge_tensors.extend_from_slice(&0u64.to_le_bytes()); // kv_count
+        assert!(Gguf::from_storage(Arc::new(MemoryStorage::new("bad", huge_tensors))).is_err());
+
+        // 2) 深度嵌套数组（> 32 层）不得触发栈溢出：vtype=9，重复 40 次 (elem_type=9, count=1)。
+        let mut nested = Vec::new();
+        nested.extend_from_slice(b"GGUF");
+        nested.extend_from_slice(&3u32.to_le_bytes());
+        nested.extend_from_slice(&0u64.to_le_bytes());
+        nested.extend_from_slice(&1u64.to_le_bytes()); // kv_count = 1
+        nested.extend_from_slice(&1u64.to_le_bytes()); // key len = 1
+        nested.push(b'k');
+        nested.extend_from_slice(&9u32.to_le_bytes());
+        for _ in 0..40 {
+            nested.extend_from_slice(&9u32.to_le_bytes());
+            nested.extend_from_slice(&1u64.to_le_bytes());
+        }
+        nested.extend_from_slice(&0u32.to_le_bytes());
+        nested.extend_from_slice(&0u64.to_le_bytes());
+        assert!(Gguf::from_storage(Arc::new(MemoryStorage::new("nest", nested))).is_err());
     }
 }

@@ -51,12 +51,21 @@ impl ModelVerifier {
             *last = Some(display.clone());
         }
         {
-            let map = lock(&self.entries);
+            let mut map = lock(&self.entries);
             if matches!(
                 map.get(&display),
                 Some(VerifyEntry::Done(_) | VerifyEntry::Running { .. })
             ) {
                 return Ok(display);
+            }
+            if bytes > SYNC_HASH_LIMIT_BYTES {
+                // 在同一临界区内占位 Running，避免并发请求对同一个大文件重复拉起哈希线程。
+                map.insert(
+                    display.clone(),
+                    VerifyEntry::Running {
+                        size_label: format_bytes(bytes),
+                    },
+                );
             }
         }
         if bytes <= SYNC_HASH_LIMIT_BYTES {
@@ -68,15 +77,9 @@ impl ModelVerifier {
             return Ok(display);
         }
 
-        lock(&self.entries).insert(
-            display.clone(),
-            VerifyEntry::Running {
-                size_label: format_bytes(bytes),
-            },
-        );
         let verifier = Arc::clone(self);
         let key = display.clone();
-        thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name("nncoss-sha256".into())
             .spawn(move || {
                 let outcome = match nncoss_core::sha256::sha256_file(&canon_file) {
@@ -85,7 +88,10 @@ impl ModelVerifier {
                 };
                 lock(&verifier.entries).insert(key, outcome);
             })
-            .map_err(|e| format!("启动后台校验线程失败：{e}"))?;
+        {
+            lock(&self.entries).remove(&display);
+            return Err(format!("启动后台校验线程失败：{e}"));
+        }
         Ok(display)
     }
 
@@ -261,14 +267,13 @@ pub fn scan_all_models(root: &Path) -> Vec<RegisteredModel> {
 }
 
 fn resolve_safe_model_file(requested_path: &str) -> Result<(String, PathBuf, u64), String> {
+    const DENIED: &str = "仅允许校验 model/ 目录内已存在的常规模型文件";
     let root = Path::new(MODEL_ROOT);
-    let canon_root = std::fs::canonicalize(root)
-        .map_err(|e| format!("模型目录 {} 不可访问：{e}", root.display()))?;
+    let canon_root = std::fs::canonicalize(root).map_err(|_| DENIED.to_string())?;
     let candidate = Path::new(requested_path);
-    let canon_file =
-        std::fs::canonicalize(candidate).map_err(|_| "目标模型文件不存在".to_string())?;
+    let canon_file = std::fs::canonicalize(candidate).map_err(|_| DENIED.to_string())?;
     if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
-        return Err("仅允许校验 model/ 目录内的常规模型文件".into());
+        return Err(DENIED.into());
     }
     let bytes = std::fs::metadata(&canon_file).map(|m| m.len()).unwrap_or(0);
     let display = canon_file
@@ -368,7 +373,7 @@ pub fn render_page(ctx: &ModelsPageCtx<'_>) -> String {
             VerifyEntry::Done(digest) => {
                 html.push_str(&format!(
                     "<div class=\"banner banner-info\">\
-                       <strong>SHA-256 校验通过</strong> · <code>{}</code><br>\
+                       <strong>SHA-256 已计算（请与发布摘要核对）</strong> · <code>{}</code><br>\
                        <span class=\"mono\">{digest}</span>\
                      </div>\n",
                     escape_html(&path),

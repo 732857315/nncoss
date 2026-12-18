@@ -39,9 +39,9 @@ type ChunkedRunners = Vec<(usize, usize, Arc<GpuMatvecRunner>)>;
 #[cfg(nncoss_gpu)]
 #[derive(Default)]
 struct HybridLinearState {
-    full: OnceLock<(usize, Option<Arc<GpuMatvecRunner>>)>,
-    full_chunks: OnceLock<(usize, ChunkedRunners)>,
-    split: OnceLock<(usize, usize, Option<Arc<GpuMatvecRunner>>)>,
+    full: OnceLock<(u64, Option<Arc<GpuMatvecRunner>>)>,
+    full_chunks: OnceLock<(u64, ChunkedRunners)>,
+    split: OnceLock<(u64, usize, Option<Arc<GpuMatvecRunner>>)>,
 }
 
 #[derive(Default)]
@@ -515,7 +515,7 @@ impl Linear {
         gpu: &Arc<Context>,
     ) -> Result<Option<&Arc<GpuMatvecRunner>>, String> {
         let state = self.hybrid.state();
-        let key = Arc::as_ptr(gpu) as usize;
+        let key = gpu.id();
         if let Some((cached, runner)) = state.full.get() {
             if *cached == key {
                 return Ok(runner.as_ref());
@@ -558,7 +558,7 @@ impl Linear {
         default_gpu_fraction: f32,
     ) -> Result<Option<(usize, &Arc<GpuMatvecRunner>)>, String> {
         let state = self.hybrid.state();
-        let key = Arc::as_ptr(gpu) as usize;
+        let key = gpu.id();
         if let Some((cached, split, runner)) = state.split.get() {
             if *cached == key {
                 return Ok(runner.as_ref().map(|r| (*split, r)));
@@ -631,7 +631,7 @@ impl Linear {
             return Ok(out);
         }
         // 超大词表（如 248,320×2048，单块 > 512 MiB 超过部分驱动单缓冲上限）：按行切成两段全部在 GPU 执行。
-        let key = Arc::as_ptr(context) as usize;
+        let key = context.id();
         let chunks = self.hybrid.state().full_chunks.get_or_init(|| {
             if self.outputs >= 131_072 && self.inputs <= 6144 {
                 let mid = (self.outputs / 2) & !63usize;

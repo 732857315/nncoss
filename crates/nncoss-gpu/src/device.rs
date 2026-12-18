@@ -240,9 +240,23 @@ impl Buffer {
     }
 
     /// 写入主机可见的缓冲区。GPU 正在使用时不能调用。
-    pub fn write(&self, offset: usize, data: &[u8]) {
+    pub fn write(&mut self, offset: usize, data: &[u8]) {
+        // SAFETY: `&mut self` 保证无其他 CPU 线程并发访问此缓冲区。
+        unsafe { self.write_shared(offset, data) }
+    }
+
+    /// 在调用方已保证跨线程与 GPU 独占访问时，写入主机可见缓冲区。
+    ///
+    /// # Safety
+    /// 调用期间不得有其他 CPU 线程并发读写或 GPU 正在访问 `offset..offset + data.len()`。
+    pub(crate) unsafe fn write_shared(&self, offset: usize, data: &[u8]) {
         assert!(!self.mapped.is_null(), "只能写主机可见的缓冲区");
-        assert!(offset + data.len() <= self.bytes, "写入越界");
+        assert!(
+            offset
+                .checked_add(data.len())
+                .is_some_and(|end| end <= self.bytes),
+            "写入越界"
+        );
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), self.mapped.add(offset), data.len())
         };
@@ -251,7 +265,12 @@ impl Buffer {
     /// 读取主机可见的缓冲区。GPU 正在使用时不能调用。
     pub fn read(&self, offset: usize, data: &mut [u8]) {
         assert!(!self.mapped.is_null(), "只能读主机可见的缓冲区");
-        assert!(offset + data.len() <= self.bytes, "读取越界");
+        assert!(
+            offset
+                .checked_add(data.len())
+                .is_some_and(|end| end <= self.bytes),
+            "读取越界"
+        );
         unsafe {
             std::ptr::copy_nonoverlapping(self.mapped.add(offset), data.as_mut_ptr(), data.len())
         };
@@ -261,7 +280,12 @@ impl Buffer {
     pub fn read_f32(&self, offset: usize, dst: &mut [f32]) {
         let bytes = std::mem::size_of_val(dst);
         assert!(!self.mapped.is_null(), "只能读主机可见的缓冲区");
-        assert!(offset + bytes <= self.bytes, "读取越界");
+        assert!(
+            offset
+                .checked_add(bytes)
+                .is_some_and(|end| end <= self.bytes),
+            "读取越界"
+        );
         #[cfg(target_endian = "little")]
         unsafe {
             std::ptr::copy_nonoverlapping(self.mapped.add(offset), dst.as_mut_ptr().cast(), bytes);
@@ -447,7 +471,15 @@ impl Recorder<'_> {
         target_offset: usize,
         bytes: usize,
     ) {
-        assert!(source_offset + bytes <= source.bytes && target_offset + bytes <= target.bytes);
+        assert!(
+            source_offset
+                .checked_add(bytes)
+                .is_some_and(|end| end <= source.bytes)
+                && target_offset
+                    .checked_add(bytes)
+                    .is_some_and(|end| end <= target.bytes),
+            "缓冲区复制越界"
+        );
         self.barrier(Access::COMPUTE, Access::TRANSFER);
         unsafe {
             self.device.cmd_copy_buffer(
@@ -895,7 +927,7 @@ impl Gpu {
     /// 经暂存区把数据复制到显存。
     pub fn upload(&self, data: &[u8]) -> Result<Buffer> {
         let target = self.buffer(data.len())?;
-        let staging = self.host_buffer(data.len())?;
+        let mut staging = self.host_buffer(data.len())?;
         staging.write(0, data);
         self.copy(&staging, &target, data.len())?;
         Ok(target)
@@ -907,7 +939,7 @@ impl Gpu {
         let target_b = self.buffer(b.len())?;
         let off_b = a.len().next_multiple_of(16);
         let total = off_b + b.len();
-        let staging = self.host_buffer(total)?;
+        let mut staging = self.host_buffer(total)?;
         if !a.is_empty() {
             staging.write(0, a);
         }

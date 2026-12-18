@@ -102,8 +102,10 @@ pub fn decode_wav(bytes: &[u8]) -> Result<Audio, String> {
                 }
                 tag = u16::from_le_bytes([body[24], body[25]]);
             }
-            if channels == 0 || rate == 0 {
-                return Err("声道数或采样率为 0".into());
+            if channels == 0 || channels > 32 || !(1_000..=384_000).contains(&rate) {
+                return Err(format!(
+                    "声道数或采样率超出支持范围（channels={channels}，rate={rate} Hz）"
+                ));
             }
             format = Some((tag, channels, rate, bits));
         } else if id == b"data" {
@@ -235,5 +237,12 @@ mod tests {
         assert_eq!(audio.samples, [0.75]);
         assert!(decode_wav(&wav(2, 1, 4, &[0], false)).is_err());
         assert!(decode_wav(b"not a wav file").is_err());
+        // 拒绝极端采样率与声道数（防重采样器 OOM）。
+        for bad_rate in [0u32, 1, 999, 384_001, 4_000_000_016] {
+            let mut raw = wav(PCM, 1, 8, &[128], false);
+            raw[24..28].copy_from_slice(&bad_rate.to_le_bytes());
+            assert!(decode_wav(&raw).is_err(), "应拒绝采样率 {bad_rate}");
+        }
+        assert!(decode_wav(&wav(PCM, 64, 8, &[128; 64], false)).is_err());
     }
 }

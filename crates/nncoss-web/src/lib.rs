@@ -2519,12 +2519,24 @@ pub fn serve(options: Options) -> Result<(), String> {
         let Ok(mut stream) = stream else {
             continue;
         };
-        if active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_CONCURRENT_CONNECTIONS).then_some(n + 1)
-            })
-            .is_err()
-        {
+        let acquired = {
+            let mut cur = active.load(Ordering::Acquire);
+            loop {
+                if cur >= MAX_CONCURRENT_CONNECTIONS {
+                    break false;
+                }
+                match active.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break true,
+                    Err(next) => cur = next,
+                }
+            }
+        };
+        if !acquired {
             let _ = Response::text(503, "并发连接过多，请稍后重试").write(&mut stream);
             continue;
         }

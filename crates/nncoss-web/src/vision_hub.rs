@@ -489,7 +489,14 @@ impl VisionStudio {
                 }
                 guard.finished = true;
             })
-            .map_err(|e| format!("启动实时流线程失败：{e}"))?;
+            .map_err(|e| {
+                let mut st = lock(&self.state);
+                if st.stream_gen == gen_id {
+                    st.streaming = false;
+                    self.frame_cond.notify_all();
+                }
+                format!("启动实时流线程失败：{e}")
+            })?;
         Ok(())
     }
 
@@ -750,16 +757,23 @@ impl VisionStudio {
         loop {
             let jpeg = {
                 let mut guard = lock(&self.state);
-                guard.last_viewer_touch = Instant::now();
+                if last_seq == 0 {
+                    guard.last_viewer_touch = Instant::now();
+                }
                 while guard.frame_seq == last_seq && guard.streaming {
-                    let (next, _) = self
+                    let (next, wait_res) = self
                         .frame_cond
                         .wait_timeout(guard, Duration::from_secs(2))
                         .unwrap_or_else(|p| p.into_inner());
                     guard = next;
-                    guard.last_viewer_touch = Instant::now();
+                    // 无新帧超时时不再刷新 last_viewer_touch，确保断开/卡死连接 8 秒后触发空闲停止。
+                    if wait_res.timed_out()
+                        && guard.last_viewer_touch.elapsed() > STREAM_IDLE_TIMEOUT
+                    {
+                        break;
+                    }
                 }
-                if guard.frame_seq == last_seq && !guard.streaming {
+                if guard.frame_seq == last_seq {
                     break;
                 }
                 last_seq = guard.frame_seq;
@@ -896,7 +910,7 @@ impl VisionStudio {
              <div class=\"bar-heading\">\
                <h1>视觉质检</h1>\
                {state_pill}\
-               <span class=\"bar-sub\">{}（合成数据参考权重）</span>\
+               <span class=\"bar-sub\">{}</span>\
              </div>\
              <div class=\"bar-actions\">\
                {dev_toggle}\

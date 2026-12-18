@@ -1,7 +1,7 @@
 //! 持久多目标追踪锁定、跨视角／跨图重识别（Re-ID）与不可逆单调坏果锁存状态机。
 //!
 //! 核心不变量（面向板栗质检业务硬约束）：
-//! 1. **持续锁定**：视频连续帧通过 Kalman 预测 + IoU + 外观嵌入 + 尺寸一致性做最优关联；
+//! 1. **持续锁定**：视频连续帧通过 alpha-beta 预测 + IoU + 外观嵌入 + 尺寸一致性做贪心关联；
 //! 2. **是不是之前的板栗**：短暂遮挡或跨图片／重新放入镜头时，通过多视角外观档案库（每颗板栗
 //!    最多保存 8 个不同朝向的代表性嵌入）+ 尺寸容差做 Re-ID 复检匹配，并明确标出
 //!    `is_previous_instance` 与匹配相似度；
@@ -180,7 +180,7 @@ impl QualityVerdict {
                         last_seen_frame: frame_index,
                     });
                     entry.peak_confidence = entry.peak_confidence.max(prob);
-                    entry.hit_frames += 1;
+                    entry.hit_frames = entry.hit_frames.saturating_add(1);
                     entry.last_seen_frame = frame_index;
                 }
             }
@@ -192,7 +192,7 @@ impl QualityVerdict {
                 bad_streak,
             } => {
                 if is_bad_frame {
-                    *bad_streak += 1;
+                    *bad_streak = bad_streak.saturating_add(1);
                     if instant_bad || *bad_streak >= policy.bad_confirm_frames {
                         let defects = seed_defects(frame_index, bad_prob, active_defects);
                         *self = Self::Bad {
@@ -204,7 +204,7 @@ impl QualityVerdict {
                     }
                 } else {
                     *bad_streak = 0;
-                    *confirm_frames += 1;
+                    *confirm_frames = confirm_frames.saturating_add(1);
                     merge_good_subtypes(
                         subtype,
                         subtype_confidence,
@@ -220,7 +220,7 @@ impl QualityVerdict {
             } => {
                 *last_bad_prob = bad_prob;
                 if is_bad_frame {
-                    *bad_streak += 1;
+                    *bad_streak = bad_streak.saturating_add(1);
                     *good_streak = 0;
                     if instant_bad || *bad_streak >= policy.bad_confirm_frames {
                         let defects = seed_defects(frame_index, bad_prob, active_defects);
@@ -232,7 +232,7 @@ impl QualityVerdict {
                         };
                     }
                 } else {
-                    *good_streak += 1;
+                    *good_streak = good_streak.saturating_add(1);
                     *bad_streak = 0;
                     if *good_streak >= policy.good_confirm_frames {
                         let mut subtype = None;
@@ -375,6 +375,8 @@ pub struct MultiViewGallery {
 }
 
 const MAX_GALLERY_VIEWS: usize = 8;
+const MAX_EMBEDDING_DIM: usize = 256;
+const MAX_ARCHIVE_RECORDS: usize = 10_000;
 
 impl MultiViewGallery {
     pub fn max_similarity(&self, emb: &[f32]) -> f32 {
@@ -516,6 +518,10 @@ impl InspectionTracker {
 
     pub fn set_calibration(&mut self, calibration: ScaleCalibration) {
         self.calibration = calibration;
+        // 切换标定比例或切回像素模式后清空历史毫米样本，避免不同比例尺混合。
+        for rec in &mut self.records {
+            rec.geometry.clear_mm_samples();
+        }
     }
 
     pub fn calibration(&self) -> &ScaleCalibration {
@@ -537,13 +543,34 @@ impl InspectionTracker {
         }
     }
 
-    pub fn import_archive(&mut self, archive: InspectionArchive) -> Result<(), String> {
+    pub fn import_archive(&mut self, mut archive: InspectionArchive) -> Result<(), String> {
         if archive.version != 1 {
             return Err(format!(
                 "不支持的质检档案版本：{}（当前仅支持版本 1）",
                 archive.version
             ));
         }
+        if archive.records.len() > MAX_ARCHIVE_RECORDS {
+            return Err(format!(
+                "质检档案记录数 {} 超过上限 {MAX_ARCHIVE_RECORDS}",
+                archive.records.len()
+            ));
+        }
+        // 裁剪外部归档中的模板与几何样本长度，并清除重复 ID。
+        let mut seen_ids = std::collections::HashSet::with_capacity(archive.records.len());
+        archive.records.retain_mut(|rec| {
+            if !seen_ids.insert(rec.id) {
+                return false;
+            }
+            rec.gallery.templates.truncate(MAX_GALLERY_VIEWS);
+            for tmpl in &mut rec.gallery.templates {
+                if tmpl.len() > MAX_EMBEDDING_DIM {
+                    tmpl.truncate(MAX_EMBEDDING_DIM);
+                }
+            }
+            rec.geometry.sanitize_limits();
+            true
+        });
         self.frame_index = archive.frame_index;
         self.next_id = archive
             .next_id
@@ -581,8 +608,18 @@ impl InspectionTracker {
         observations: &[DetectionObservation],
         inference_ms: f64,
     ) -> FrameInspection {
-        self.frame_index += 1;
+        self.frame_index = self.frame_index.saturating_add(1);
         let frame = self.frame_index;
+
+        // 优先用标定后的物理毫米直径做尺寸一致性检验（跨拍摄距离不变），未标定时回退像素直径。
+        let obs_diams_mm: Vec<Option<f32>> = observations
+            .iter()
+            .map(|obs| {
+                self.calibration
+                    .ellipse_to_mm(&obs.ellipse)
+                    .map(|(maj, min)| (maj * min).max(0.0).sqrt())
+            })
+            .collect();
 
         // 1. 预测活跃轨迹下一帧位置
         let mut predicted: Vec<(usize, BBox)> = Vec::new();
@@ -601,13 +638,19 @@ impl InspectionTracker {
         for &(rec_idx, pred_box) in &predicted {
             let rec = &self.records[rec_idx];
             let rec_diam = rec.geometry.robust_diameter_px();
+            let rec_diam_mm = rec.geometry.robust_diameter_mm();
             for (obs_idx, obs) in observations.iter().enumerate() {
                 let iou = pred_box.iou(obs.bbox);
                 let sim = rec.gallery.max_similarity(&obs.embedding);
-                let obs_diam = (obs.ellipse.major_px * obs.ellipse.minor_px)
-                    .max(0.0)
-                    .sqrt();
-                let size_ok = size_compatible(rec_diam, obs_diam, self.policy.size_tolerance);
+                let size_ok = match (rec_diam_mm, obs_diams_mm[obs_idx]) {
+                    (Some(rm), Some(om)) => size_compatible(rm, om, self.policy.size_tolerance),
+                    _ => {
+                        let obs_diam = (obs.ellipse.major_px * obs.ellipse.minor_px)
+                            .max(0.0)
+                            .sqrt();
+                        size_compatible(rec_diam, obs_diam, self.policy.size_tolerance)
+                    }
+                };
                 if iou >= 0.20 || (iou >= 0.05 && sim >= self.policy.reid_threshold && size_ok) {
                     let score = 0.65 * iou + 0.35 * sim.max(0.0);
                     stage1_pairs.push((score, rec_idx, obs_idx, iou, sim));
@@ -637,14 +680,21 @@ impl InspectionTracker {
                 continue;
             }
             let rec_diam = rec.geometry.robust_diameter_px();
+            let rec_diam_mm = rec.geometry.robust_diameter_mm();
             for (obs_idx, obs) in observations.iter().enumerate() {
                 if matched_obs[obs_idx] {
                     continue;
                 }
-                let obs_diam = (obs.ellipse.major_px * obs.ellipse.minor_px)
-                    .max(0.0)
-                    .sqrt();
-                if !size_compatible(rec_diam, obs_diam, self.policy.size_tolerance) {
+                let size_ok = match (rec_diam_mm, obs_diams_mm[obs_idx]) {
+                    (Some(rm), Some(om)) => size_compatible(rm, om, self.policy.size_tolerance),
+                    _ => {
+                        let obs_diam = (obs.ellipse.major_px * obs.ellipse.minor_px)
+                            .max(0.0)
+                            .sqrt();
+                        size_compatible(rec_diam, obs_diam, self.policy.size_tolerance)
+                    }
+                };
+                if !size_ok {
                     continue;
                 }
                 let sim = rec.gallery.max_similarity(&obs.embedding);
@@ -673,7 +723,7 @@ impl InspectionTracker {
         // 4. 更新未命中的活跃轨迹丢失计数，超限时转入持久档案
         for (rec_idx, rec) in self.records.iter_mut().enumerate() {
             if rec.active && !matched_rec[rec_idx] {
-                rec.missed_frames += 1;
+                rec.missed_frames = rec.missed_frames.saturating_add(1);
                 if rec.missed_frames > self.policy.max_missed_frames {
                     rec.active = false;
                 }
@@ -686,7 +736,7 @@ impl InspectionTracker {
                 continue;
             }
             let id = self.next_id;
-            self.next_id += 1;
+            self.next_id = self.next_id.saturating_add(1);
             let rec_idx = self.records.len();
             self.records.push(ChestnutRecord {
                 id,
@@ -718,7 +768,7 @@ impl InspectionTracker {
             rec.active = true;
             rec.missed_frames = 0;
             rec.last_seen_frame = frame;
-            rec.seen_count += 1;
+            rec.seen_count = rec.seen_count.saturating_add(1);
             rec.gallery.absorb(&obs.embedding);
             rec.geometry.observe(&obs.ellipse, &self.calibration);
             rec.quality.update(
@@ -756,6 +806,29 @@ impl InspectionTracker {
             obj.physical = est;
         }
         objects.sort_by_key(|o| o.id);
+
+        // 长时间连续流运行时限制档案总量：优先淘汰最早的非坏果归档，其次最早的坏果归档。
+        while self.records.len() > MAX_ARCHIVE_RECORDS {
+            let victim = self
+                .records
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| !r.active && !r.quality.is_bad_locked())
+                .min_by_key(|(_, r)| r.last_seen_frame)
+                .map(|(i, _)| i)
+                .or_else(|| {
+                    self.records
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| !r.active)
+                        .min_by_key(|(_, r)| r.last_seen_frame)
+                        .map(|(i, _)| i)
+                });
+            let Some(idx) = victim else {
+                break;
+            };
+            self.records.swap_remove(idx);
+        }
 
         let summary = FrameSummary {
             visible_total: objects.len(),
@@ -953,5 +1026,64 @@ mod tests {
         // #2 确认为新板栗
         assert!(!obj2.is_previous_instance);
         assert!(matches!(obj2.match_source, MatchSource::NewInstance));
+    }
+
+    #[test]
+    fn import_sanitizes_limits_and_calibration_resets_mm_samples() {
+        let mut tracker = InspectionTracker::new(
+            LatchPolicy::default(),
+            PhysicalPrior::default(),
+            ScaleCalibration::MmPerPixel { mm_per_px: 0.5 },
+        );
+        let obs = |diam_px: f32| DetectionObservation {
+            bbox: BBox {
+                x1: 0.0,
+                y1: 0.0,
+                x2: diam_px,
+                y2: diam_px,
+            },
+            ellipse: ContourEllipse {
+                cx: diam_px * 0.5,
+                cy: diam_px * 0.5,
+                major_px: diam_px,
+                minor_px: diam_px,
+                angle_rad: 0.0,
+                area_px2: diam_px * diam_px * 0.785,
+                solidity: 1.0,
+            },
+            det_score: 0.9,
+            bad_prob: 0.05,
+            good_type_probs: vec![("大果".into(), 0.9)],
+            bad_type_probs: Vec::new(),
+            embedding: vec![1.0, 0.0, 0.0, 0.0],
+        };
+        let _ = tracker.step(&[obs(60.0)], 1.0); // 30 mm
+        assert!((tracker.records()[0].geometry.robust_diameter_mm().unwrap() - 30.0).abs() < 1e-3);
+
+        // 切换为像素模式后历史毫米样本被清空。
+        tracker.set_calibration(ScaleCalibration::PixelsOnly);
+        assert!(tracker.records()[0].geometry.robust_diameter_mm().is_none());
+
+        // 导出归档后构造超限模板、超限几何样本与重复 ID，导入应自动裁剪并去重。
+        let mut archive = tracker.export_archive();
+        let mut rec = archive.records[0].clone();
+        rec.gallery.templates = vec![vec![0.1; 500]; 20];
+        rec.geometry.major_px_samples = vec![50.0; 200];
+        rec.geometry.major_px_samples.push(f32::NAN);
+        archive.records = vec![rec.clone(), rec];
+        archive.next_id = u64::MAX;
+        tracker.import_archive(archive).unwrap();
+        assert_eq!(tracker.records().len(), 1);
+        assert_eq!(
+            tracker.records()[0].gallery.templates.len(),
+            MAX_GALLERY_VIEWS
+        );
+        assert_eq!(
+            tracker.records()[0].gallery.templates[0].len(),
+            MAX_EMBEDDING_DIM
+        );
+        assert!(tracker.records()[0].geometry.major_px_samples.len() <= 64);
+        // u64::MAX 步进不溢出 panic。
+        let _ = tracker.step(&[obs(60.0)], 1.0);
     }
 }

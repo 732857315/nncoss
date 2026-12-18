@@ -332,7 +332,8 @@ fn serve(
         HashMap::new();
     let mut clock = 0u64;
     let searcher = Searcher::new();
-    let toolbox = Toolbox::with_knowledge(&workbench, knowledge);
+    let knowledge_path = knowledge.clone();
+    let mut toolbox = Toolbox::with_knowledge(&workbench, knowledge);
     for job in inbox {
         clock += 1;
         match job {
@@ -347,8 +348,9 @@ fn serve(
                 history,
                 replies,
             } => {
-                // 每次切换前刷新本地模型目录，支持运行期间新放入 model/ 的模型立即加载。
+                // 每次切换前刷新本地模型目录与工具列表，支持运行期间新放入 model/ 的模型立即加载。
                 workbench.rescan();
+                toolbox = Toolbox::with_knowledge(&workbench, knowledge_path.clone());
                 let wanted_dev = device.unwrap_or(default_device);
                 let active_sys = sys_override.or_else(|| system.clone());
                 let result = workbench.find(&model).and_then(|path| {

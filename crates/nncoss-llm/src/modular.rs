@@ -814,7 +814,7 @@ impl ModularSession {
             return Err("含 PLE 层的模型需要 token id，暂不支持仅传嵌入向量".into());
         }
         let hidden = self.model.config.hidden_size;
-        if embeddings.is_empty() || embeddings.len() % hidden != 0 {
+        if embeddings.is_empty() || !embeddings.len().is_multiple_of(hidden) {
             return Err("嵌入向量长度与 hidden_size 不符".into());
         }
         let seq_len = embeddings.len() / hidden;

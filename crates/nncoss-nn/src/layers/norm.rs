@@ -232,7 +232,7 @@ pub struct GroupedRmsNorm {
 
 impl GroupedRmsNorm {
     pub fn new(weight: Vec<f32>, group_size: usize, eps: f32) -> Result<Self, String> {
-        if weight.is_empty() || group_size == 0 || weight.len() % group_size != 0 {
+        if weight.is_empty() || group_size == 0 || !weight.len().is_multiple_of(group_size) {
             return Err(format!(
                 "GroupedRmsNorm 的权重长度 {} 与分组大小 {group_size} 不符",
                 weight.len()
@@ -363,7 +363,7 @@ impl RmsNormGated {
 
     pub fn forward(&self, x: &[f32], gate: &[f32]) -> Result<Vec<f32>, String> {
         let width = self.weight.len();
-        if x.len() != gate.len() || x.len() % width != 0 {
+        if x.len() != gate.len() || !x.len().is_multiple_of(width) {
             return Err(format!(
                 "RmsNormGated 输入长度 {} 与门控长度 {} 不匹配（行宽 {width}）",
                 x.len(),

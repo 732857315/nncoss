@@ -109,7 +109,15 @@ pub(crate) fn env_expert_cache_budget() -> usize {
     {
         return mb.saturating_mul(1024 * 1024);
     }
-    PagedExpertCache::DEFAULT_BUDGET_BYTES
+    #[cfg(target_arch = "wasm32")]
+    {
+        // wasm32 线性地址空间仅 4 GiB，默认把分页专家缓存限制在 256 MiB 以免耗尽内存。
+        256 * 1024 * 1024
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        PagedExpertCache::DEFAULT_BUDGET_BYTES
+    }
 }
 
 // ============================================================================

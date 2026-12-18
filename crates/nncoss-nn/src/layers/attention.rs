@@ -204,7 +204,11 @@ impl Attention {
         let key = Linear::load(scope, &names.key)?;
         let value = Linear::load(scope, &names.value)?;
         let output = Linear::load(scope, &names.output)?;
-        if heads == 0 || kv_heads == 0 || heads % kv_heads != 0 || query.outputs() % heads != 0 {
+        if heads == 0
+            || kv_heads == 0
+            || !heads.is_multiple_of(kv_heads)
+            || query.outputs() % heads != 0
+        {
             return Err(format!("{}：注意力的头数无效", scope.prefix()));
         }
         let head_dim = query.outputs() / heads;

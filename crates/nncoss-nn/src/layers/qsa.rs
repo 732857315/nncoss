@@ -26,7 +26,7 @@ pub struct PartialRope {
 impl PartialRope {
     pub fn new(head_dim: usize, partial_rotary_factor: f64, theta: f64) -> Result<Self, String> {
         let rotary_dim = ((head_dim as f64) * partial_rotary_factor).floor() as usize;
-        if rotary_dim == 0 || rotary_dim > head_dim || rotary_dim % 2 != 0 {
+        if rotary_dim == 0 || rotary_dim > head_dim || !rotary_dim.is_multiple_of(2) {
             return Err(format!(
                 "PartialRope 维度无效：head_dim={head_dim}, factor={partial_rotary_factor} -> rotary_dim={rotary_dim}"
             ));
@@ -176,7 +176,7 @@ impl QsaIndexer {
             || head_dim == 0
             || compress_ratio == 0
             || token_budget == 0
-            || token_budget % compress_ratio != 0
+            || !token_budget.is_multiple_of(compress_ratio)
         {
             return Err("QsaIndexer 配置参数无效".into());
         }
@@ -345,7 +345,7 @@ impl QsaAttention {
     ) -> Result<Self, String> {
         if config.num_heads == 0
             || config.num_kv_heads == 0
-            || config.num_heads % config.num_kv_heads != 0
+            || !config.num_heads.is_multiple_of(config.num_kv_heads)
             || config.head_dim == 0
         {
             return Err("QsaAttention 头数或 head_dim 无效".into());
@@ -436,7 +436,7 @@ impl QsaAttention {
         target_device: &Device,
     ) -> Result<Array, String> {
         let cfg = self.config;
-        if hidden.len() % cfg.hidden_size != 0 {
+        if !hidden.len().is_multiple_of(cfg.hidden_size) {
             return Err("QsaAttention 输入长度不能整除 hidden_size".into());
         }
         if cache.num_kv_heads != cfg.num_kv_heads
@@ -461,7 +461,12 @@ impl QsaAttention {
             if seq_len == 1
                 && target_device.is_gpu()
                 && let Some(context) = target_device.gpu_context()
-                && matches!(self.q_proj.weight(), nncoss_core::Weight::Gguf(_))
+                && matches!(
+                    self.q_proj.weight(),
+                    nncoss_core::Weight::Gguf(_)
+                        | nncoss_core::Weight::Q4(_)
+                        | nncoss_core::Weight::Q8(_)
+                )
             {
                 let x_owned;
                 let x_host: &[f32] = match hidden {

@@ -201,15 +201,14 @@ fn play_clip(shared: &Shared, clip: &Clip) {
     };
     *shared.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
     // stop() 可能在启动之前已经发生：此时立即结束。
-    if clip.generation != shared.generation.load(Ordering::SeqCst) {
-        if let Some(child) = shared
+    if clip.generation != shared.generation.load(Ordering::SeqCst)
+        && let Some(child) = shared
             .current
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
-        {
-            let _ = child.kill();
-        }
+    {
+        let _ = child.kill();
     }
     loop {
         let mut current = shared.current.lock().unwrap_or_else(|e| e.into_inner());

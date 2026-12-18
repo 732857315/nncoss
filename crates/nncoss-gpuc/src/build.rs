@@ -224,20 +224,37 @@ fn check_manifest(root: &Path) -> Result<(), String> {
 }
 
 fn find_tool(name: &str, env_var: &str) -> Result<PathBuf, String> {
-    if let Ok(dir) = env::var(env_var) {
-        let candidate = Path::new(&dir).join(name);
-        if candidate.is_file() {
-            return Ok(candidate);
+    let try_in = |base: &Path| -> Option<PathBuf> {
+        let direct = base.join(name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        #[cfg(windows)]
+        {
+            let exe = base.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+        None
+    };
+    if let Ok(value) = env::var(env_var) {
+        let p = Path::new(&value);
+        // 兼容标准环境变量语义（如 RUSTC=/path/to/rustc 直接指向可执行文件）以及目录路径。
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+        if let Some(found) = try_in(p) {
+            return Ok(found);
         }
         return Err(format!(
-            "找不到 {name}：已设置 {env_var}={dir} 但文件不存在"
+            "找不到 {name}：已设置 {env_var}={value} 但文件不存在"
         ));
     }
     let paths = env::var_os("PATH").unwrap_or_default();
     for dir in env::split_paths(&paths) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Ok(candidate);
+        if let Some(found) = try_in(&dir) {
+            return Ok(found);
         }
     }
     Err(format!("找不到 {name}：请设置 {env_var} 或把它加入 PATH"))
@@ -251,7 +268,12 @@ fn run_cmd(program: &Path, args: &[String]) -> Result<String, String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let tail = if stderr.len() > 4000 {
-            &stderr[stderr.len() - 4000..]
+            let start = stderr
+                .char_indices()
+                .map(|(i, _)| i)
+                .find(|&i| i >= stderr.len() - 4000)
+                .unwrap_or(0);
+            &stderr[start..]
         } else {
             &stderr
         };
@@ -370,12 +392,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
             ],
         )?;
         let raw_bytes = fs::read(&raw_spv).map_err(|e| e.to_string())?;
-        let words: Vec<u32> = raw_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
+        let (chunks, remainder) = raw_bytes.as_chunks::<4>();
+        if !remainder.is_empty() {
+            return Err(format!(
+                "SPIR-V 输出 {} 长度 {} 不是 4 的倍数",
+                raw_spv.display(),
+                raw_bytes.len()
+            ));
+        }
+        let words: Vec<u32> = chunks.iter().map(|c| u32::from_le_bytes(*c)).collect();
         let fixed: Vec<u8> = nncoss_gpuc::fix_merges(&words)?
             .iter()
             .flat_map(|w| w.to_le_bytes())

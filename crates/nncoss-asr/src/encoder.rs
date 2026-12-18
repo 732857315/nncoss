@@ -144,7 +144,7 @@ impl AudioEncoder {
         // 注意力窗口：每 n_window_infer 帧（按块的输出长度换算）一个窗口。
         let window = chunk_positions(padded) * (self.config.n_window_infer / chunk);
         let mut windows = vec![window; positions / window];
-        if positions % window != 0 {
+        if !positions.is_multiple_of(window) {
             windows.push(positions % window);
         }
         let mask = Mask::Blocks(windows);

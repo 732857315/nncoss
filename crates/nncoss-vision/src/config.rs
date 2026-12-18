@@ -260,17 +260,23 @@ impl VisionConfig {
                 self.model_type
             ));
         }
-        if self.input_size < 32 || self.input_size % 16 != 0 {
+        if self.input_size < 32 || self.input_size > 2048 || !self.input_size.is_multiple_of(16) {
             return Err(format!(
-                "input_size={} 必须 ≥ 32 且是 16 的倍数",
+                "input_size={} 必须在 [32, 2048] 且是 16 的倍数",
                 self.input_size
             ));
         }
-        if self.channels.contains(&0) || self.fpn_channels == 0 || self.roi_size == 0 {
-            return Err("视觉网络通道数与 roi_size 必须大于 0".into());
+        if self.channels.contains(&0)
+            || self.channels.iter().any(|&c| c > 2048)
+            || self.fpn_channels == 0
+            || self.fpn_channels > 1024
+            || self.roi_size == 0
+            || self.roi_size > 64
+        {
+            return Err("视觉网络通道数或 roi_size 超出有效范围".into());
         }
-        if self.embed_dim == 0 {
-            return Err("embed_dim 必须大于 0".into());
+        if self.embed_dim == 0 || self.embed_dim > 2048 {
+            return Err("embed_dim 必须在 [1, 2048] 内".into());
         }
         if !(0.0 < self.physical.density_g_cm3 && self.physical.density_g_cm3 < 10.0) {
             return Err("物理密度 density_g_cm3 必须在 (0, 10) g/cm³ 内".into());

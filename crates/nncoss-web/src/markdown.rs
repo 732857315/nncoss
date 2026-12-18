@@ -21,23 +21,23 @@ fn inline(text: &str) -> String {
     let mut html = String::new();
     let mut rest = text;
     while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix('`') {
-            if let Some(end) = after.find('`').filter(|end| *end > 0) {
-                html.push_str("<code>");
-                html.push_str(&escape_html(&after[..end]));
-                html.push_str("</code>");
-                rest = &after[end + 1..];
-                continue;
-            }
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(end) = after.find('`').filter(|end| *end > 0)
+        {
+            html.push_str("<code>");
+            html.push_str(&escape_html(&after[..end]));
+            html.push_str("</code>");
+            rest = &after[end + 1..];
+            continue;
         }
-        if let Some(after) = rest.strip_prefix("**") {
-            if let Some(end) = after.find("**").filter(|end| *end > 0) {
-                html.push_str("<strong>");
-                html.push_str(&inline(&after[..end]));
-                html.push_str("</strong>");
-                rest = &after[end + 2..];
-                continue;
-            }
+        if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**").filter(|end| *end > 0)
+        {
+            html.push_str("<strong>");
+            html.push_str(&inline(&after[..end]));
+            html.push_str("</strong>");
+            rest = &after[end + 2..];
+            continue;
         }
         let next = rest
             .char_indices()

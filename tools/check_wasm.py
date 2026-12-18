@@ -511,14 +511,20 @@ class WasmRuntime:
         return out.decode("utf-8")
 
     def open(self, path, options=None):
-        fid = len(self.files) + 1
-        self.files[fid] = open(path, "rb")
+        fid = max(self.files.keys(), default=0) + 1
+        handle = open(path, "rb")
+        self.files[fid] = handle
         n, o = self._put(str(path).encode()), self._put(json.dumps(options or {}).encode())
         model = self._ptr("nncoss_runtime_open_host", fid, Path(path).stat().st_size, *n, *o)
         self._free(*n)
         self._free(*o)
         if model == 0:
+            self.files.pop(fid, None)
+            handle.close()
             raise RuntimeError(f"WASM 加载 {path} 失败：{self._error()}")
+        if not hasattr(self, "model_files"):
+            self.model_files = {}
+        self.model_files[model] = fid
         info = self._read(self._ptr("nncoss_runtime_model_info", model),
                           self.exports["nncoss_runtime_model_info_length"](self.store, model))
         return model, json.loads(info)
@@ -539,6 +545,11 @@ class WasmRuntime:
 
     def close(self, model):
         self.exports["nncoss_runtime_close"](self.store, model)
+        fid = getattr(self, "model_files", {}).pop(model, None)
+        if fid is not None:
+            handle = self.files.pop(fid, None)
+            if handle is not None:
+                handle.close()
 
     def memory_mib(self):
         return self.memory.data_len(self.store) / (1 << 20)
@@ -579,11 +590,14 @@ def compare_outputs(kind, nat, oth, nat_b, oth_b, label="WASM"):
     if kind == "vision":
         a, b = nat.get("objects", []), oth.get("objects", [])
         same = len(a) == len(b) and all(
-            x["id"] == y["id"] and abs(x["det_score"] - y["det_score"]) < 1e-5
-            and abs(x["bad_prob"] - y["bad_prob"]) < 1e-5 and x["quality"] == y["quality"]
+            x["id"] == y["id"]
+            and abs(x["det_score"] - y["det_score"]) < 1e-5
+            and abs(x["bad_prob"] - y["bad_prob"]) < 1e-5
+            and x["quality"] == y["quality"]
+            and all(abs(x["bbox"][k] - y["bbox"][k]) < 1e-4 for k in ("x1", "y1", "x2", "y2"))
             for x, y in zip(a, b)
         )
-        return same, f"检测 {len(a)} 颗，锁存与概率{'一致' if same else '不一致'}"
+        return same, f"检测 {len(a)} 颗，检测框、锁存与概率{'一致' if same else '不一致'}"
     same = nat == oth and nat_b == oth_b
     return same, "结果相同" if same else "结果不同"
 
@@ -654,14 +668,16 @@ def cmd_models(args):
     models.sort(key=lambda m: package_kind(m) == "asr")
     cases += [(m, DEFAULT_REQUESTS.get(package_kind(m), {}), None) for m in models]
     if not cases:
-        print("没有可以对拍的模型包：请使用 --tiny 或 --model <路径>")
-        return
+        raise SystemExit("没有可以对拍的模型包：请使用 --tiny 或 --model <路径>")
     failed = 0
+    skipped = 0
     for model, req, data_path in cases:
         kind = package_kind(model)
         if kind == "asr":
             data_path = WORK / "tts.wav"
             if not data_path.is_file():
+                print(f"跳过 asr {model.name}（缺少测试音频 {data_path}，请先运行 TTS 对拍生成）")
+                skipped += 1
                 continue
         elif kind == "vision" and data_path is None:
             vw, vh = int(req.get("raw_width", 256)), int(req.get("raw_height", 256))
@@ -702,9 +718,13 @@ def cmd_models(args):
             print(f"{'通过' if ok_g else '失败'} {kind} {model.name}（GPU）：{msg_g}")
             print(f"    原生 {gpu_t}")
             failed += not ok_g
+    checked = len(cases) - skipped
+    if checked == 0:
+        raise SystemExit("没有实际完成对拍的模型包（全部被跳过）")
     if failed:
         raise SystemExit(f"{failed} 次对拍与原生 CPU 不一致")
-    print(f"全部 {len(cases)} 个模型的 WASM{' 与 GPU' if args.gpu else ''} 结果与原生 CPU 一致")
+    suffix = f"（跳过 {skipped} 个）" if skipped else ""
+    print(f"全部 {checked} 个模型的 WASM{' 与 GPU' if args.gpu else ''} 结果与原生 CPU 一致{suffix}")
 
 
 # ---------------------------------------------------------------------------
@@ -714,7 +734,8 @@ def cmd_models(args):
 def cmd_bench(args):
     presets = {"tiny": (512, 32, 32), "small": (4096, 64, 64)}
     vocab, plen, dlen = presets[args.preset]
-    with tempfile.TemporaryDirectory() as tmp:
+    (ROOT / "tmp").mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT / "tmp", prefix="nncoss-bench-") as tmp:
         path = Path(tmp) / f"{args.preset}.nncossllm"
         subprocess.run(["cargo", "run", "-q", "-p", "nncoss-llm", "--release", "--example", "bench", "--",
                         "--preset", args.preset, "--write-model", str(path)], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)

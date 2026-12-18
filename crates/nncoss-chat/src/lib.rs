@@ -551,7 +551,7 @@ pub struct Conversation {
     tool_names: Vec<String>,
     turns: Vec<Turn>,
     /// 已经算在各轮里、还没写进 KV Cache 的文字（下一轮开头先 prefill）：通常是上一轮回复
-    /// 结尾的 <|im_end|>。
+    /// 结尾的模板结束标记与换行（如 ChatML 的 `<|im_end|>`）。
     pending: String,
     /// 测试用：依次代替模型生成的回答。
     #[cfg(test)]
@@ -890,7 +890,7 @@ impl Conversation {
             stats.tool_time += tools_started.elapsed();
             text = format!(
                 "{turn_end}{}{assistant_header}{no_think}",
-                tools::responses_text(&uses)
+                tools::responses_text_for(template, &uses)
             );
             steps.push(Step {
                 thinking: output.thinking,
@@ -933,7 +933,7 @@ impl Conversation {
         let engine = Arc::clone(&self.engine);
         let prompt = engine.encode(text)?;
         let (used, capacity) = self.context();
-        // 给回复结尾的 <|im_end|> 与换行留两个位置。
+        // 给回复结尾的模板结束标记与换行留两个位置。
         let room = capacity.saturating_sub(used + prompt.len() + 2);
         if room == 0 {
             return Err(ChatError::ContextFull { used, capacity });
@@ -1071,7 +1071,7 @@ fn history_text_for(
                 &step.thinking,
                 &step.text,
             ));
-            text.push_str(&tools::responses_text(&step.uses));
+            text.push_str(&tools::responses_text_for(template, &step.uses));
         }
         text.push_str(&assistant_text(
             template,

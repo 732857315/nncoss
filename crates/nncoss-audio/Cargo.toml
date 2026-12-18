@@ -2,7 +2,7 @@
 name = "nncoss-audio"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 description = "音频的通用部件：WAV 读写、重采样、梅尔频谱（含 Whisper 的对数梅尔特征）与系统播放器"
 
@@ -13,4 +13,3 @@ path = "src/lib.rs"
 [dependencies]
 nncoss-core = { path = "../nncoss-core" }
 nncoss-nn = { path = "../nncoss-nn" }
-serde_json = "1"

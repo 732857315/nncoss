@@ -1183,7 +1183,7 @@ impl ExpertBank for PagedQuantExperts {
     fn forward_expert(&self, expert: usize, x: &[f32], out: &mut [f32]) -> Result<(), String> {
         let h = self.hidden_size;
         let i_dim = self.intermediate_size;
-        if expert >= self.num_experts || x.len() % h != 0 || out.len() != x.len() {
+        if expert >= self.num_experts || !x.len().is_multiple_of(h) || out.len() != x.len() {
             return Err("PagedQuantExperts::forward_expert 参数越界或长度不符".into());
         }
         let rows = x.len() / h;
@@ -1364,7 +1364,7 @@ impl ExpertBank for InMemoryExperts {
     fn forward_expert(&self, expert: usize, x: &[f32], out: &mut [f32]) -> Result<(), String> {
         let h = self.hidden_size;
         let i_dim = self.intermediate_size;
-        if expert >= self.experts.len() || x.len() % h != 0 || out.len() != x.len() {
+        if expert >= self.experts.len() || !x.len().is_multiple_of(h) || out.len() != x.len() {
             return Err("InMemoryExperts::forward_expert 参数越界或长度不符".into());
         }
         let rows = x.len() / h;
@@ -1586,7 +1586,7 @@ impl SparseMoe {
     /// 彻底隐藏共享专家延迟。
     pub fn run_on(&self, hidden: &Array, target_device: &Device) -> Result<Array, String> {
         let h = self.experts.hidden_size();
-        if hidden.len() % h != 0 {
+        if !hidden.len().is_multiple_of(h) {
             return Err("SparseMoe 输入长度不能整除 hidden_size".into());
         }
         let seq_len = hidden.len() / h;

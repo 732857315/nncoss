@@ -249,6 +249,8 @@ pub struct App {
     session_secret: [u8; 32],
     /// 绑定主机名（用于校验 Host/Origin，防 DNS 重绑定与跨站 POST）。
     allowed_host: Option<String>,
+    /// 本地 `model/` 扫描缓存（3 秒 TTL），避免每次页面/对话请求持锁反复打开磁盘模型头。
+    scan_cache: Mutex<Option<(Instant, Vec<ModelChoice>, usize)>>,
     /// 朗读回答（有语音模型时）。
     pub speech: Option<Speech>,
     /// 语音输入（有识别模型时）。
@@ -298,6 +300,7 @@ impl App {
             counter: AtomicU64::new(1),
             session_secret: generate_session_secret(),
             allowed_host: None,
+            scan_cache: Mutex::new(None),
             speech: None,
             hearing: None,
             vision: VisionStudio::new(None, DeviceOptions::default()),
@@ -308,11 +311,26 @@ impl App {
         })
     }
 
-    fn current_models(&self) -> Vec<ModelChoice> {
+    fn invalidate_scan_cache(&self) {
+        *self.scan_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// 带 3 秒 TTL 的 `model/` 扫描缓存，同时在刷新时热发现新放入的视觉模型（无需重启服务）。
+    fn cached_scan(&self) -> (Vec<ModelChoice>, usize) {
+        const TTL: Duration = Duration::from_secs(3);
         if self.is_mock {
-            return self.models.clone();
+            return (self.models.clone(), self.models.len());
         }
-        nncoss_chat::workbench::scan(Path::new(nncoss_nn::MODEL_ROOT))
+        {
+            let guard = self.scan_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((at, ref models, total)) = *guard
+                && at.elapsed() < TTL
+            {
+                return (models.clone(), total);
+            }
+        }
+        let root = Path::new(nncoss_nn::MODEL_ROOT);
+        let choices: Vec<ModelChoice> = nncoss_chat::workbench::scan(root)
             .into_iter()
             .map(|m| ModelChoice {
                 name: m.name.clone(),
@@ -320,7 +338,20 @@ impl App {
                 summary: m.summary(),
                 gpu_supported: m.runs_on_gpu(),
             })
-            .collect()
+            .collect();
+        let total = models_view::scan_all_models(root).len();
+        if !self.vision.is_ready()
+            && let Some(vpath) = nncoss_vision::find_model(root)
+        {
+            self.vision.attach_model_if_missing(vpath);
+        }
+        let mut guard = self.scan_cache.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some((Instant::now(), choices.clone(), total));
+        (choices, total)
+    }
+
+    fn current_models(&self) -> Vec<ModelChoice> {
+        self.cached_scan().0
     }
 
     fn has_chat_model(&self, state: &ClientState) -> bool {
@@ -355,7 +386,7 @@ impl App {
                 + usize::from(tts_ready)
                 + usize::from(asr_ready)
         } else {
-            models_view::scan_all_models(Path::new(nncoss_nn::MODEL_ROOT)).len()
+            self.cached_scan().1
         };
         let device_label = match (active_device, self.gpu_name.as_deref()) {
             (Device::Gpu, Some(name)) => format!("GPU：{name}"),
@@ -627,6 +658,7 @@ impl App {
                         .as_deref()
                         .unwrap_or("auto"),
                 );
+                self.invalidate_scan_cache();
                 let next = safe_next_path(form.text("next").ok().flatten().as_deref());
                 Response::redirect(next, Some(set_theme_cookie(next_theme))).write(out)
             }
@@ -644,8 +676,9 @@ impl App {
                             state.next_thread_id += 1;
                             state.serial += 1;
                         }
-                        drop(state);
+                        // 在释放 state 锁前入队 Reset，避免并发 POST /chat 抢先排在 Reset 之前。
                         self.send_job(Job::Reset { client: id });
+                        drop(state);
                     }
                     Err(mut state) => {
                         state.notice = Some("上一个任务仍在执行中，请稍后再新建对话。".into());
@@ -697,6 +730,7 @@ impl App {
                 let Ok(target_id) = raw_id.parse::<u64>() else {
                     return Response::text(400, "invalid id").write(out);
                 };
+                self.invalidate_scan_cache();
                 let next = safe_next_path(form.text("next").ok().flatten().as_deref());
                 let mut state = client.lock();
                 state.saved_threads.retain(|t| t.id != target_id);
@@ -720,8 +754,9 @@ impl App {
                         state.turns.clear();
                         state.context = None;
                         state.serial += 1;
-                        drop(state);
+                        // 在释放 state 锁前入队 Reset，避免并发 POST /chat 抢先排在 Reset 之前。
                         self.send_job(Job::Reset { client: id });
+                        drop(state);
                     }
                     Err(mut state) => {
                         state.notice = Some("上一个任务仍在执行中，请稍后再清空对话。".into());
@@ -929,6 +964,7 @@ impl App {
         let Ok(Some(model)) = form.text("model") else {
             return Response::text(400, "invalid form").write(out);
         };
+        self.invalidate_scan_cache();
         let next = safe_next_path(form.text("next").ok().flatten().as_deref());
         // 仅允许切换到已发现的模型、启动时显式指定的默认模型，或 model/ 目录内合法路径（防任意路径探测）。
         let model = if self.is_mock {
@@ -985,7 +1021,11 @@ impl App {
             history,
             replies,
         });
-        let result = if sent { reply.recv().ok() } else { None };
+        let result = if sent {
+            reply.recv_timeout(Duration::from_secs(120)).ok()
+        } else {
+            None
+        };
         let mut state = client.lock();
         state.notice = Some(match result {
             Some(Ok(switched)) => {
@@ -1033,6 +1073,7 @@ impl App {
         else {
             return Response::text(400, "invalid device").write(out);
         };
+        self.invalidate_scan_cache();
         let next = safe_next_path(form.text("next").ok().flatten().as_deref());
         // 模拟模式或待机无模型时直接更新会话偏好设备，待加载模型时自动生效。
         let (model_path, system, history) = match client.stop_and_wait() {
@@ -1068,7 +1109,11 @@ impl App {
             history,
             replies,
         });
-        let result = if sent { reply.recv().ok() } else { None };
+        let result = if sent {
+            reply.recv_timeout(Duration::from_secs(120)).ok()
+        } else {
+            None
+        };
         let mut state = client.lock();
         state.notice = Some(match result {
             Some(Ok(switched)) => {
@@ -1133,7 +1178,6 @@ impl App {
                 Some(trimmed.chars().take(2000).collect::<String>())
             }
         });
-        let mut reset_worker = false;
         match client.stop_and_wait() {
             Ok(mut state) => {
                 if let Some(t) = temp {
@@ -1146,16 +1190,13 @@ impl App {
                     && state.system_prompt != sys_opt
                 {
                     state.system_prompt = sys_opt;
-                    reset_worker = true;
+                    self.send_job(Job::Reset { client: id });
                 }
                 state.notice = Some("已保存对话生成参数。".into());
             }
             Err(mut state) => {
                 state.notice = Some("上一个任务仍在执行中，请稍后再保存参数。".into());
             }
-        }
-        if reset_worker {
-            self.send_job(Job::Reset { client: id });
         }
         Response::redirect("/", cookie_header).write(out)
     }
@@ -1730,27 +1771,31 @@ impl App {
         let mut prompt = prompt.unwrap_or_default().trim().to_string();
         // 语音：识别出的话接在输入的文字之后（旧页面重新提交时不识别）。
         let mut heard_notice = None;
-        if let Some(audio) = form.file("audio") {
-            if serial.is_none_or(|serial| serial == client.lock().serial) {
-                let name = audio.filename.as_deref().unwrap_or("");
-                let heard = match &self.hearing {
-                    Some(hearing) => hearing.transcribe(name, &audio.value),
-                    None => Err("没有语音识别模型（下载方法见 docs/models.md）".into()),
-                };
-                match heard {
-                    Ok(heard) => {
-                        if !prompt.is_empty() {
-                            prompt.push('\n');
-                        }
-                        prompt.push_str(&heard.text);
-                        heard_notice = Some(heard.notice);
+        if let Some(audio) = form.file("audio")
+            && serial.is_none_or(|serial| serial == client.lock().serial)
+        {
+            let name = audio.filename.as_deref().unwrap_or("");
+            let heard = match &self.hearing {
+                Some(hearing) => hearing.transcribe(name, &audio.value),
+                None => Err("没有语音识别模型（下载方法见 docs/models.md）".into()),
+            };
+            match heard {
+                Ok(heard) => {
+                    if !prompt.is_empty() {
+                        prompt.push('\n');
                     }
-                    Err(error) => {
-                        let mut state = client.lock();
-                        state.notice = Some(format!("语音识别失败：{error}"));
-                        let html = self.page(&mut state, theme);
-                        return Response::html(200, html, cookie_header).write(out);
+                    prompt.push_str(&heard.text);
+                    if prompt.len() > MAX_PROMPT_BYTES {
+                        return Response::text(413, "合并语音转写后的提示词超过 4096 字节")
+                            .write(out);
                     }
+                    heard_notice = Some(heard.notice);
+                }
+                Err(error) => {
+                    let mut state = client.lock();
+                    state.notice = Some(format!("语音识别失败：{error}"));
+                    let html = self.page(&mut state, theme);
+                    return Response::html(200, html, cookie_header).write(out);
                 }
             }
         }

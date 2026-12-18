@@ -66,7 +66,7 @@ impl Matrix {
     /// `output`（tokens×rows）= `input`（tokens×columns）· Wᵀ，有 `bias`（rows 个）时再加上。
     /// tokens 由 `input` 的长度决定；多个 token 时一次读权重供它们共用。
     pub fn multiply(&self, input: &[f32], bias: Option<&[f32]>, output: &mut [f32]) -> Result<()> {
-        if input.is_empty() || input.len() % self.columns != 0 {
+        if input.is_empty() || !input.len().is_multiple_of(self.columns) {
             return Err(Error::InvalidArgument("输入长度必须是列数的正整数倍"));
         }
         let tokens = input.len() / self.columns;

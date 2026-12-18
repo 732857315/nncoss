@@ -2,7 +2,7 @@
 name = "nncoss-tts"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 description = "文本转语音：Qwen3-TTS（12Hz）的 Rust 推理，由 nncoss-nn 的通用层与 nncoss-llm 的解码器组成"
 

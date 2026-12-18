@@ -13,6 +13,8 @@ pub mod calc;
 
 use std::sync::Arc;
 
+use nncoss_nn::ChatFormat;
+
 use nncoss_knowledge::KnowledgeBase;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -261,17 +263,30 @@ pub fn strip_calls(text: &str) -> String {
     kept.trim().to_string()
 }
 
-/// 工具调用结果交回模型的文字（Qwen3 模板中连续几个 tool 消息合成一条 user 消息）。
+/// 工具调用结果交回模型的文字（默认沿用 ChatML 模板；跨模板调用请用 [`responses_text_for`]）。
 pub fn responses_text(uses: &[ToolUse]) -> String {
-    let mut text = "<|im_start|>user".to_string();
+    responses_text_for(ChatFormat::ChatMl, uses)
+}
+
+/// 按给定 [`ChatFormat`] 把工具调用结果拼成回传给模型的 user/tool 消息。
+pub fn responses_text_for(template: ChatFormat, uses: &[ToolUse]) -> String {
+    let mut inner = String::new();
     for item in uses {
-        text.push_str(&format!(
-            "\n<tool_response>\n{}\n</tool_response>",
-            item.response()
-        ));
+        if !inner.is_empty() {
+            inner.push('\n');
+        }
+        inner.push_str("<tool_response>\n");
+        inner.push_str(&item.response());
+        inner.push_str("\n</tool_response>");
     }
-    text.push_str("<|im_end|>\n");
-    text
+    match template {
+        ChatFormat::ChatMl => format!("<|im_start|>user\n{inner}<|im_end|>\n"),
+        ChatFormat::Llama3 => {
+            format!("<|start_header_id|>user<|end_header_id|>\n\n{inner}<|eot_id|>")
+        }
+        ChatFormat::Mistral => format!("[INST] {inner} [/INST]"),
+        ChatFormat::Raw => format!("User:\n{inner}\n"),
+    }
 }
 
 /// 前 `limit` 个字符；截断时加省略号。

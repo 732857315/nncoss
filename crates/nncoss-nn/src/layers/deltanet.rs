@@ -134,7 +134,7 @@ impl GatedDeltaNet {
     ) -> Result<Self, String> {
         if config.num_k_heads == 0
             || config.num_v_heads == 0
-            || config.num_v_heads % config.num_k_heads != 0
+            || !config.num_v_heads.is_multiple_of(config.num_k_heads)
         {
             return Err(format!(
                 "GatedDeltaNet 头数无效：k={}, v={}",
@@ -250,7 +250,7 @@ impl GatedDeltaNet {
         target_device: &Device,
     ) -> Result<Array, String> {
         let cfg = self.config;
-        if hidden.len() % cfg.hidden_size != 0 {
+        if !hidden.len().is_multiple_of(cfg.hidden_size) {
             return Err("GatedDeltaNet 输入长度不能整除 hidden_size".into());
         }
         if state.num_v_heads != cfg.num_v_heads
@@ -279,7 +279,12 @@ impl GatedDeltaNet {
             if seq_len == 1
                 && target_device.is_gpu()
                 && let Some(context) = target_device.gpu_context()
-                && matches!(self.in_proj_qkv.weight(), nncoss_core::Weight::Gguf(_))
+                && matches!(
+                    self.in_proj_qkv.weight(),
+                    nncoss_core::Weight::Gguf(_)
+                        | nncoss_core::Weight::Q4(_)
+                        | nncoss_core::Weight::Q8(_)
+                )
             {
                 let x_owned;
                 let x_host: &[f32] = match hidden {

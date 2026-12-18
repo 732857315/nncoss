@@ -212,10 +212,10 @@ impl TalkerConfig {
             None => None,
         };
         // 方言说话人在中文或自动语言下改用方言的语言 id。
-        if let Some(dialect) = speaker.as_ref().and_then(|name| config.dialects.get(name)) {
-            if language == "chinese" || language == "auto" {
-                language_id = config.languages.get(dialect).copied();
-            }
+        if let Some(dialect) = speaker.as_ref().and_then(|name| config.dialects.get(name))
+            && (language == "chinese" || language == "auto")
+        {
+            language_id = config.languages.get(dialect).copied();
         }
         let mut codes = match language_id {
             None => vec![
@@ -334,7 +334,10 @@ impl CodecConfig {
         if total != config.upsample || config.decoder_dim >> config.upsample_rates.len() == 0 {
             return Err("声码器的上采样倍数与配置不一致".into());
         }
-        if config.codebook_dim % 2 != 0 || config.quantizers < 2 || config.head_dim % 2 != 0 {
+        if !config.codebook_dim.is_multiple_of(2)
+            || config.quantizers < 2
+            || !config.head_dim.is_multiple_of(2)
+        {
             return Err("声码器的码本或注意力尺寸无效".into());
         }
         Ok(config)

@@ -142,7 +142,7 @@ impl CausalDepthwiseConv1d {
         state: Option<&mut CausalConvState>,
     ) -> Result<Vec<f32>, String> {
         let c = self.channels;
-        if input.len() % c != 0 {
+        if !input.len().is_multiple_of(c) {
             return Err(format!(
                 "CausalDepthwiseConv1d 输入长度 {} 不能整除通道数 {c}",
                 input.len()

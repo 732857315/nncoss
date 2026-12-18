@@ -135,7 +135,7 @@ impl VisionTab {
 
 /// 统一视觉质检工作台控制器。
 pub struct VisionStudio {
-    model_path: Option<PathBuf>,
+    model_path: Mutex<Option<PathBuf>>,
     device: Mutex<DeviceOptions>,
     has_ffmpeg: bool,
     model: Mutex<Option<VisionModel>>,
@@ -155,7 +155,7 @@ impl VisionStudio {
         }
         let has_ffmpeg = detect_ffmpeg();
         Arc::new(Self {
-            model_path,
+            model_path: Mutex::new(model_path),
             device: Mutex::new(device),
             has_ffmpeg,
             model: Mutex::new(None),
@@ -186,8 +186,16 @@ impl VisionStudio {
         Ok(())
     }
 
+    /// 运行期间热发现视觉模型：若尚未挂载模型，挂接新发现的 `.nncoss` 路径（无需重启服务）。
+    pub fn attach_model_if_missing(&self, path: PathBuf) {
+        let mut guard = lock(&self.model_path);
+        if guard.is_none() {
+            *guard = Some(path);
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
-        self.model_path.is_some()
+        lock(&self.model_path).is_some()
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -199,7 +207,7 @@ impl VisionStudio {
     }
 
     fn ensure_model(&self) -> Result<MutexGuard<'_, Option<VisionModel>>, String> {
-        let Some(path) = &self.model_path else {
+        let Some(path) = lock(&self.model_path).clone() else {
             return Err(
                 "未在 model/ 下找到视觉模型包（kind=vision），可运行 `nncoss vision train` 生成。"
                     .into(),
@@ -209,7 +217,7 @@ impl VisionStudio {
         if guard.is_none() {
             let opts = *lock(&self.device);
             let device = Device::open_with(&opts)?;
-            *guard = Some(VisionModel::from_path(path)?.on_device(device));
+            *guard = Some(VisionModel::from_path(&path)?.on_device(device));
         }
         Ok(guard)
     }
@@ -283,8 +291,15 @@ impl VisionStudio {
         files: &[(&str, &[u8])],
         archive_before: bool,
     ) -> Result<(), String> {
+        const MAX_BATCH_IMAGES: usize = 32;
         if files.is_empty() {
             return Err("请先选择至少一张图片文件。".into());
+        }
+        if files.len() > MAX_BATCH_IMAGES {
+            return Err(format!(
+                "单次最多批量上传 {MAX_BATCH_IMAGES} 张图片（当前 {} 张）。",
+                files.len()
+            ));
         }
         self.stop_stream();
         let total = files.len();
@@ -727,9 +742,10 @@ impl VisionStudio {
             .as_ref()
             .map(|t| t.records().to_vec())
             .unwrap_or_default();
+        let model_path = lock(&self.model_path).clone();
         serde_json::to_string_pretty(&serde_json::json!({
-            "model_ready": self.model_path.is_some(),
-            "model_path": self.model_path.as_ref().map(|p| p.display().to_string()),
+            "model_ready": model_path.is_some(),
+            "model_path": model_path.as_ref().map(|p| p.display().to_string()),
             "ffmpeg_available": self.has_ffmpeg,
             "streaming": st.streaming,
             "demo_step": st.demo_step,
@@ -842,8 +858,7 @@ impl VisionStudio {
             )
         };
 
-        let model_label = self
-            .model_path
+        let model_label = lock(&self.model_path)
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())

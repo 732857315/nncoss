@@ -92,6 +92,23 @@ pub fn parallel_map<T: Send>(
         .collect()
 }
 
+/// 在线程池首次初始化之前设置线程数上限（1..=16；WASM 无效）。
+/// 若线程池已初始化，返回当前实际线程数并报错提示需在首次并行前调用。
+pub fn set_threads(count: usize) -> Result<usize, String> {
+    if count == 0 {
+        return Err("线程数必须大于 0".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        native::set_threads(count)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = count;
+        Ok(1)
+    }
+}
+
 /// 当前线程池总线程数（含调用线程；WASM 恒为 1）。
 pub fn threads() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
@@ -195,12 +212,33 @@ mod native {
         run_lock: Mutex<()>,
     }
 
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    static REQUESTED_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn set_threads(count: usize) -> Result<usize, String> {
+        let clamped = count.clamp(1, MAX_THREADS);
+        if let Some(pool) = POOL.get() {
+            if pool.threads() == clamped {
+                return Ok(clamped);
+            }
+            return Err(format!(
+                "全局线程池已按 {} 线程初始化，无法改为 {clamped}",
+                pool.threads()
+            ));
+        }
+        REQUESTED_THREADS.store(clamped, Ordering::Release);
+        Ok(clamped)
+    }
+
     pub(super) fn pool() -> &'static Pool {
-        static POOL: OnceLock<Pool> = OnceLock::new();
         POOL.get_or_init(|| Pool::new(thread_count()))
     }
 
     fn thread_count() -> usize {
+        let requested = REQUESTED_THREADS.load(Ordering::Acquire);
+        if requested > 0 {
+            return requested.min(MAX_THREADS);
+        }
         if let Some(count) = std::env::var("NNCOSS_THREADS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -322,7 +360,7 @@ mod native {
             }
             std::hint::spin_loop();
             spins = spins.wrapping_add(1);
-            if spins % 512 != 0 {
+            if !spins.is_multiple_of(512) {
                 continue;
             }
             let now = Instant::now();

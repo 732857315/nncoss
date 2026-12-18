@@ -1881,6 +1881,193 @@ pub(crate) fn render_chestnut_sprite(
 }
 
 /// 用户实拍分类目录样本池（支持 `<dir>/good/<细类>/*.jpg` 与 `<dir>/bad/<缺陷>/*.jpg`）。
+#[derive(Clone)]
+struct YoloSample {
+    image: RgbImage,
+    /// `(class_id, [cx, cy, w, h])`，归一化坐标 `[0, 1]`。
+    boxes: Vec<(usize, [f32; 4])>,
+}
+
+fn load_yolo_dataset(dir: &Path) -> Result<Vec<YoloSample>, String> {
+    let img_dir = if dir.join("images").is_dir() {
+        dir.join("images")
+    } else {
+        dir.to_path_buf()
+    };
+    let lbl_dir = if dir.join("labels").is_dir() {
+        dir.join("labels")
+    } else {
+        img_dir.clone()
+    };
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(&img_dir)
+        .map_err(|e| format!("读取 YOLO 图像目录 {} 失败：{e}", img_dir.display()))?
+    {
+        let p = entry.map_err(|e| e.to_string())?.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase);
+        if matches!(ext.as_deref(), Some("jpg" | "jpeg" | "png" | "bmp" | "ppm")) {
+            paths.push(p);
+        }
+    }
+    paths.sort();
+    let mut samples = Vec::new();
+    for img_path in paths {
+        let Some(stem) = img_path.file_stem() else {
+            continue;
+        };
+        let lbl_path = lbl_dir.join(format!("{}.txt", stem.to_string_lossy()));
+        let Ok(txt) = fs::read_to_string(&lbl_path) else {
+            continue;
+        };
+        let mut boxes = Vec::new();
+        for line in txt.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 5 {
+                continue;
+            }
+            let (Ok(cls), Ok(cx), Ok(cy), Ok(w), Ok(h)) = (
+                parts[0].parse::<usize>(),
+                parts[1].parse::<f32>(),
+                parts[2].parse::<f32>(),
+                parts[3].parse::<f32>(),
+                parts[4].parse::<f32>(),
+            ) else {
+                continue;
+            };
+            if cx.is_finite()
+                && cy.is_finite()
+                && w.is_finite()
+                && h.is_finite()
+                && w > 1e-4
+                && h > 1e-4
+            {
+                boxes.push((cls, [cx, cy, w, h]));
+            }
+        }
+        let bytes = fs::read(&img_path)
+            .map_err(|e| format!("读取 YOLO 图像 {} 失败：{e}", img_path.display()))?;
+        let image = RgbImage::decode(&bytes)?;
+        samples.push(YoloSample { image, boxes });
+    }
+    if samples.is_empty() {
+        return Err(format!(
+            "YOLO 目录 {} 中未找到有效的图像/标注配对（需 images/*.jpg + labels/*.txt 或同目录同名 .txt）",
+            dir.display()
+        ));
+    }
+    Ok(samples)
+}
+
+fn split_yolo_train_val(
+    mut samples: Vec<YoloSample>,
+    rng: &mut Rng,
+) -> (Vec<YoloSample>, Vec<YoloSample>) {
+    for i in (1..samples.len()).rev() {
+        let j = rng.usize(i + 1);
+        samples.swap(i, j);
+    }
+    if samples.len() < 2 {
+        return (samples, Vec::new());
+    }
+    let val_n = ((samples.len() * 15) / 100).max(1).min(samples.len() - 1);
+    let val = samples.split_off(samples.len() - val_n);
+    (samples, val)
+}
+
+fn build_yolo_batch(
+    rng: &mut Rng,
+    samples: &[YoloSample],
+    cfg: &VisionConfig,
+    batch_size: usize,
+) -> (Vec<f32>, Vec<Vec<TargetItem>>) {
+    let sz = cfg.input_size;
+    let mut tensor = Vec::with_capacity(batch_size * sz * sz * 3);
+    let mut targets = Vec::with_capacity(batch_size);
+    if batch_size == 0 || samples.is_empty() {
+        return (tensor, targets);
+    }
+    let pairs = batch_size.div_ceil(2);
+    let n_good = cfg.good_types.len();
+    let n_bad = cfg.bad_types.len();
+    let push_view = |sample: &YoloSample,
+                     flip_x: bool,
+                     gain: f32,
+                     tensor: &mut Vec<f32>,
+                     targets: &mut Vec<Vec<TargetItem>>| {
+        let lb = sample.image.letterbox(sz);
+        if flip_x {
+            for y in 0..sz {
+                for x in (0..sz).rev() {
+                    let off = (y * sz + x) * 3;
+                    tensor.push((lb.tensor[off] * gain).clamp(0.0, 1.0));
+                    tensor.push((lb.tensor[off + 1] * gain).clamp(0.0, 1.0));
+                    tensor.push((lb.tensor[off + 2] * gain).clamp(0.0, 1.0));
+                }
+            }
+        } else {
+            for &v in &lb.tensor {
+                tensor.push((v * gain).clamp(0.0, 1.0));
+            }
+        }
+        let mut items = Vec::with_capacity(sample.boxes.len());
+        let ow = lb.orig_width as f32;
+        let oh = lb.orig_height as f32;
+        let sz_f = sz as f32;
+        for (inst_key, &(cls, [cx, cy, w, h])) in sample.boxes.iter().enumerate() {
+            let mut x1 = ((cx - 0.5 * w) * ow * lb.scale + lb.pad_x).clamp(0.0, sz_f);
+            let mut x2 = ((cx + 0.5 * w) * ow * lb.scale + lb.pad_x).clamp(0.0, sz_f);
+            let y1 = ((cy - 0.5 * h) * oh * lb.scale + lb.pad_y).clamp(0.0, sz_f);
+            let y2 = ((cy + 0.5 * h) * oh * lb.scale + lb.pad_y).clamp(0.0, sz_f);
+            if flip_x {
+                let nx1 = sz_f - x2;
+                let nx2 = sz_f - x1;
+                x1 = nx1;
+                x2 = nx2;
+            }
+            if x2 - x1 < 4.0 || y2 - y1 < 4.0 {
+                continue;
+            }
+            let is_bad = cls >= n_good.max(1);
+            let good_type = if is_bad {
+                0
+            } else {
+                cls.min(n_good.saturating_sub(1))
+            };
+            let defects = if is_bad && n_bad > 0 {
+                vec![(cls - n_good.max(1)) % n_bad]
+            } else {
+                Vec::new()
+            };
+            items.push(TargetItem {
+                inst_key,
+                bbox: BBox { x1, y1, x2, y2 },
+                is_bad: if is_bad { 1.0 } else { 0.0 },
+                good_type,
+                defects,
+            });
+        }
+        targets.push(items);
+    };
+    for _ in 0..pairs {
+        let sample = &samples[rng.usize(samples.len())];
+        let flip1 = rng.f32() < 0.5;
+        let gain1 = rng.range(0.88, 1.12);
+        push_view(sample, flip1, gain1, &mut tensor, &mut targets);
+        if targets.len() < batch_size {
+            // 成对第二视图共享 inst_key（随机水平翻转 + 亮度扰动），同步训练真实图 Re-ID。
+            let gain2 = rng.range(0.85, 1.15);
+            push_view(sample, !flip1, gain2, &mut tensor, &mut targets);
+        }
+    }
+    (tensor, targets)
+}
+
 #[derive(Default)]
 struct CustomPool {
     good: Vec<(RgbImage, usize)>,
@@ -2294,6 +2481,7 @@ pub struct TrainOptions {
     pub lr: f32,
     pub seed: u64,
     pub dataset_dir: Option<PathBuf>,
+    pub yolo_dir: Option<PathBuf>,
     pub crops_dir: Option<PathBuf>,
     pub resume: Option<PathBuf>,
 }
@@ -2308,6 +2496,7 @@ impl Default for TrainOptions {
             lr: 3e-3,
             seed: 42,
             dataset_dir: None,
+            yolo_dir: None,
             crops_dir: None,
             resume: None,
         }
@@ -2356,19 +2545,25 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
     let mut rng = Rng::new(opts.seed);
     let mut split_rng = Rng::new(opts.seed.wrapping_add(13_371));
     let (train_pool, val_pool) = pool.split_train_val(&mut split_rng);
+    let (train_yolo, val_yolo) = match &opts.yolo_dir {
+        Some(dir) => split_yolo_train_val(load_yolo_dataset(dir)?, &mut split_rng),
+        None => (Vec::new(), Vec::new()),
+    };
     let mut net = TrainVisionNet::new(cfg.clone(), &mut rng);
     if let Some(resume) = &opts.resume {
         net.load_from_existing(resume)?;
     }
     let params = net.param_count();
     eprintln!(
-        "[nncoss vision train] 纯 Rust 多任务训练：参数 {}（{:.2} MB f32），输入 {}×{}，步数 {}，批大小 {}（训练 好果 {}/坏果 {}/纹理 {}，独立验证 好果 {}/坏果 {}/纹理 {}）",
+        "[nncoss vision train] 纯 Rust 多任务训练：参数 {}（{:.2} MB f32），输入 {}×{}，步数 {}，批大小 {}（YOLO 真实框 {}/{}，贴图训练 好{}/坏{}/纹{}，验证 好{}/坏{}/纹{}）",
         params,
         params as f64 * 4.0 / 1e6,
         cfg.input_size,
         cfg.input_size,
         opts.steps,
         opts.batch_size,
+        train_yolo.len(),
+        val_yolo.len(),
         train_pool.good.len(),
         train_pool.bad.len(),
         train_pool.raw_crops.len(),
@@ -2382,7 +2577,12 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
     for step in 1..=opts.steps {
         let progress = (step - 1) as f32 / opts.steps.max(1) as f32;
         let lr = min_lr + 0.5 * (opts.lr - min_lr) * (1.0 + (PI * progress).cos());
-        let (imgs, targets) = build_paired_batch(&mut rng, &train_pool, &cfg, opts.batch_size);
+        let (imgs, targets) =
+            if !train_yolo.is_empty() && (opts.dataset_dir.is_none() || rng.f32() < 0.8) {
+                build_yolo_batch(&mut rng, &train_yolo, &cfg, opts.batch_size)
+            } else {
+                build_paired_batch(&mut rng, &train_pool, &cfg, opts.batch_size)
+            };
         net.zero_grad();
         let (loss, _) = net.forward_and_backward(&imgs, opts.batch_size, &targets, true);
         net.optimizer_step(lr, 1e-4, 5.0, step);
@@ -2404,11 +2604,15 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
         }
     }
 
-    // 独立验证集评估（使用未参与训练的留出样本；若真实样本不足 2 张则仅用合成样本）
+    // 独立验证集评估（优先使用留出的 YOLO 真实框，其次留出贴图样本；均为空时退回合成样本）
     let mut eval_rng = Rng::new(opts.seed.wrapping_add(999));
     let mut eval = EvalBatchStats::default();
     for _ in 0..10 {
-        let (imgs, targets) = build_paired_batch(&mut eval_rng, &val_pool, &cfg, 8);
+        let (imgs, targets) = if !val_yolo.is_empty() {
+            build_yolo_batch(&mut eval_rng, &val_yolo, &cfg, 8)
+        } else {
+            build_paired_batch(&mut eval_rng, &val_pool, &cfg, 8)
+        };
         let (_, batch_stats) = net.forward_and_backward(&imgs, 8, &targets, false);
         eval.add(&batch_stats);
     }
@@ -2606,5 +2810,43 @@ mod tests {
         // 不足 2 张时全部留在训练集。
         assert_eq!(tr.raw_crops.len(), 1);
         assert!(va.raw_crops.is_empty());
+    }
+
+    #[test]
+    fn yolo_dataset_loads_splits_and_builds_paired_batches() {
+        let root = std::env::temp_dir().join(format!("nncoss-yolo-test-{}", std::process::id()));
+        let img_dir = root.join("images");
+        let lbl_dir = root.join("labels");
+        fs::create_dir_all(&img_dir).unwrap();
+        fs::create_dir_all(&lbl_dir).unwrap();
+        let img = RgbImage::new(64, 48, vec![160; 64 * 48 * 3]).unwrap();
+        let png = img.encode_png().unwrap();
+        for i in 0..6 {
+            fs::write(img_dir.join(format!("s{i}.png")), &png).unwrap();
+            // 类 0 为好果，类 4（>= good_types.len()=4）映射为坏果缺陷 0。
+            fs::write(
+                lbl_dir.join(format!("s{i}.txt")),
+                "0 0.30 0.40 0.25 0.30\n4 0.72 0.65 0.20 0.22\n",
+            )
+            .unwrap();
+        }
+        let samples = load_yolo_dataset(&root).unwrap();
+        assert_eq!(samples.len(), 6);
+        let mut rng = Rng::new(9);
+        let (tr, va) = split_yolo_train_val(samples, &mut rng);
+        assert_eq!(tr.len(), 5);
+        assert_eq!(va.len(), 1);
+        let cfg = VisionConfig {
+            input_size: 128,
+            ..VisionConfig::chestnut_default()
+        };
+        let (tensor, targets) = build_yolo_batch(&mut rng, &tr, &cfg, 3);
+        assert_eq!(targets.len(), 3);
+        assert_eq!(tensor.len(), 3 * 128 * 128 * 3);
+        assert_eq!(targets[0].len(), 2);
+        assert_eq!(targets[0][0].is_bad, 0.0);
+        assert_eq!(targets[0][1].is_bad, 1.0);
+        assert_eq!(targets[0][1].defects, vec![0]);
+        let _ = fs::remove_dir_all(&root);
     }
 }

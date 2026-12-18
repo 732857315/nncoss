@@ -428,16 +428,16 @@ fn choose_first(
     if penalty != 1.0 {
         let mut seen = vec![false; codes];
         for code in history {
-            if let Some(flag) = seen.get_mut(*code as usize) {
-                if !*flag {
-                    *flag = true;
-                    let value = &mut candidates[*code as usize];
-                    *value = if *value < 0.0 {
-                        *value * penalty
-                    } else {
-                        *value / penalty
-                    };
-                }
+            if let Some(flag) = seen.get_mut(*code as usize)
+                && !*flag
+            {
+                *flag = true;
+                let value = &mut candidates[*code as usize];
+                *value = if *value < 0.0 {
+                    *value * penalty
+                } else {
+                    *value / penalty
+                };
             }
         }
     }

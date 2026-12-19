@@ -19,27 +19,31 @@ pub use nncoss_core::gguf::discover_gguf_shards;
 use nncoss_core::gguf::{GgmlType, Gguf, GgufMatrix};
 use nncoss_core::{RopeMode, Weight};
 use nncoss_nn::layers::{
-    Activation, CausalDepthwiseConv1d, DeltaNetConfig, GatedDeltaNet, GgufNgramTable,
-    GroupedRmsNorm, HeadGrouping, HyperConnection, Linear, LinearPrecision, Mlp, NgramPle,
-    PagedExpertCache, PagedQuantExperts, PartialRope, PleConfig, QsaAttention, QsaConfig,
-    QsaIndexer, RmsNorm, RmsNormGated, SparseMoe,
+    Activation, CausalDepthwiseConv1d, CausalGatedAttention, CausalGatedAttnConfig, DeltaNetConfig,
+    GatedDeltaNet, GgufNgramTable, GroupedRmsNorm, HeadGrouping, HyperConnection, Linear,
+    LinearPrecision, Mlp, NgramPle, PagedExpertCache, PagedQuantExperts, PartialRope, PleConfig,
+    QsaAttention, QsaConfig, QsaIndexer, RmsNorm, RmsNormGated, SparseMoe,
 };
 
 use crate::decoder::Decoder;
 use crate::model::{LayerWeights, Model};
 use crate::modular::{
-    EmbeddingLookup, Ffn, FinalMixer, LayerKind, ModularConfig, ModularLayer, ModularModel,
-    ModularParts, Residual, SeqMixer,
+    EmbeddingLookup, Ffn, FinalMixer, LayerKind, LayerSlot, LmHead, ModularConfig, ModularLayer,
+    ModularModel, ModularParts, Residual, SeqMixer, SeqStateSpec,
 };
 use crate::sparse::ColumnWeights;
 
-/// 从已打开的 [`Gguf`] 加载统一 [`Decoder`]（自动分派 `qwen4exp`/`qwen4moe` 与标准稠密架构）。
+/// 从已打开的 [`Gguf`] 加载统一 [`Decoder`]（自动分派 `qwen4exp`/`qwen4moe`、`muse-glimmer` 与标准稠密架构）。
 pub fn load_gguf_decoder(gguf: Arc<Gguf>) -> Result<Decoder, String> {
-    let budget = env_expert_cache_budget();
+    let budget = if matches!(gguf.architecture(), Some("muse-glimmer")) {
+        env_layer_cache_budget()
+    } else {
+        env_expert_cache_budget()
+    };
     load_gguf_decoder_with_budget(gguf, budget)
 }
 
-/// 同 [`load_gguf_decoder`]，允许显式指定 MoE 按需页缓存的字节上限。
+/// 同 [`load_gguf_decoder`]，允许显式指定 MoE 专家页缓存或超大稠密层缓存的字节上限。
 pub fn load_gguf_decoder_with_budget(
     gguf: Arc<Gguf>,
     expert_cache_budget: usize,
@@ -58,12 +62,16 @@ pub fn load_gguf_decoder_with_budget(
             let model = load_qwen4_gguf(gguf, &arch, expert_cache_budget)?;
             Ok(Decoder::from(model))
         }
+        "muse-glimmer" => {
+            let model = load_modular_dense_gguf(gguf, &arch, expert_cache_budget)?;
+            Ok(Decoder::from(model))
+        }
         "llama" | "qwen2" | "qwen3" | "mistral" => {
             let model = load_dense_gguf(&gguf, &arch)?;
             Ok(Decoder::from(model))
         }
         other => Err(format!(
-            "GGUF {} 的架构 {other} 暂不支持（支持：qwen4exp、qwen4moe、llama、qwen2、qwen3、mistral）",
+            "GGUF {} 的架构 {other} 暂不支持（支持：qwen4exp、qwen4moe、muse-glimmer、llama、qwen2、qwen3、mistral）",
             gguf.path().display()
         )),
     }
@@ -82,8 +90,26 @@ pub fn inspect_gguf_config(gguf: &Gguf) -> Result<Config, String> {
             let parsed = parse_qwen4_config(gguf, arch)?;
             Ok(parsed.modular.summary_config(LinearPrecision::Q4))
         }
+        "muse-glimmer" => {
+            let parsed = parse_modular_dense_config(gguf, arch)?;
+            Ok(parsed.modular.summary_config(LinearPrecision::Q4))
+        }
         _ => parse_dense_config(gguf, arch),
     }
+}
+
+/// 当 GGUF 显式声明 `tokenizer.ggml.add_bos_token` 为真时返回 `bos_token_id`。
+pub fn gguf_bos_id_if_requested(gguf: &Gguf) -> Option<u32> {
+    let add_bos = gguf
+        .meta("tokenizer.ggml.add_bos_token")
+        .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+        .unwrap_or(false);
+    if !add_bos {
+        return None;
+    }
+    gguf.meta("tokenizer.ggml.bos_token_id")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
 }
 
 /// 从 GGUF 元数据提取生成停止用的 EOS / EOT token 列表。
@@ -118,6 +144,26 @@ pub(crate) fn env_expert_cache_budget() -> usize {
     {
         PagedExpertCache::DEFAULT_BUDGET_BYTES
     }
+}
+
+fn env_layer_cache_budget() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(raw) = std::env::var("NNCOSS_LAYER_CACHE_MB")
+        && let Ok(mb) = raw.trim().parse::<usize>()
+    {
+        return mb.saturating_mul(1024 * 1024);
+    }
+    env_expert_cache_budget()
+}
+
+fn env_gpu_layers() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(raw) = std::env::var("NNCOSS_GPU_LAYERS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+    {
+        return n;
+    }
+    0
 }
 
 // ============================================================================
@@ -444,6 +490,7 @@ pub(crate) fn parse_qwen4_config(gguf: &Gguf, arch: &str) -> Result<ParsedQwen4,
         rms_norm_eps,
         rope_theta,
         partial_rotary_factor,
+        rope_mode: RopeMode::HalfSplit,
         tie_word_embeddings,
         hc_count,
         layer_types,
@@ -841,10 +888,13 @@ fn load_qwen4_gguf(
                 true,
             )?))
         } else {
-            Residual::PreNorm(RmsNorm::new(
-                gguf_checked_vec(&gguf, &format!("{blk}.attn_norm.weight"), cfg.hidden_size)?,
-                cfg.rms_norm_eps,
-            )?)
+            Residual::PreNorm {
+                pre: RmsNorm::new(
+                    gguf_checked_vec(&gguf, &format!("{blk}.attn_norm.weight"), cfg.hidden_size)?,
+                    cfg.rms_norm_eps,
+                )?,
+                post: None,
+            }
         };
 
         let seq_mixer = match kind {
@@ -860,6 +910,9 @@ fn load_qwen4_gguf(
                     .ok_or_else(|| "缺少 full_attention 配置".to_string())?;
                 SeqMixer::Qsa(Box::new(load_qsa_gguf(&gguf, &blk, qsa_cfg)?))
             }
+            LayerKind::GatedAttention => {
+                return Err("qwen4 加载器不支持 GatedAttention 层".into());
+            }
         };
 
         let ffn_residual = if cfg.hc_count > 1 {
@@ -873,10 +926,13 @@ fn load_qwen4_gguf(
                 true,
             )?))
         } else {
-            Residual::PreNorm(RmsNorm::new(
-                gguf_checked_vec(&gguf, &format!("{blk}.ffn_norm.weight"), cfg.hidden_size)?,
-                cfg.rms_norm_eps,
-            )?)
+            Residual::PreNorm {
+                pre: RmsNorm::new(
+                    gguf_checked_vec(&gguf, &format!("{blk}.ffn_norm.weight"), cfg.hidden_size)?,
+                    cfg.rms_norm_eps,
+                )?,
+                post: None,
+            }
         };
 
         let ffn = if cfg.num_experts > 0 {
@@ -991,11 +1047,463 @@ fn load_qwen4_gguf(
         precision: LinearPrecision::Q4,
         format_label: Some("gguf".to_string()),
         embed_tokens,
+        embed_norm: None,
+        layers: layers.into_iter().map(LayerSlot::resident).collect(),
+        final_mixer,
+        lm_head: LmHead::Resident(lm_head),
+        logit_scale: 1.0,
+        final_logit_softcap: None,
+        rope,
+        expert_cache,
+    }))
+}
+
+// ============================================================================
+// 1b. 通用模块化稠密 GGUF 加载器（门控注意力 + SWA/NoPE + post-norm + 分页流式）
+// ============================================================================
+
+struct ParsedModularDense {
+    modular: ModularConfig,
+    rope_theta_swa: f64,
+    sliding_window: Option<usize>,
+    is_swa: Vec<bool>,
+    post_norm_eps: f32,
+    embed_rms_norm: bool,
+    logit_scale: f32,
+    final_logit_softcap: Option<f32>,
+    swa_only_rope: bool,
+}
+
+fn parse_modular_dense_config(gguf: &Gguf, arch: &str) -> Result<ParsedModularDense, String> {
+    let k = |suffix: &str| format!("{arch}.{suffix}");
+    let num_layers = gguf.meta_usize(&k("block_count"))?;
+    let hidden_size = gguf.meta_usize(&k("embedding_length"))?;
+    let intermediate_size = gguf.meta_usize(&k("feed_forward_length"))?;
+    let emb_info = gguf.tensor_info("token_embd.weight")?;
+    let [emb_cols, vocab_size] = emb_info.dims[..] else {
+        return Err(format!(
+            "token_embd.weight 形状 {:?} 不是二维",
+            emb_info.dims
+        ));
+    };
+    if emb_cols != hidden_size {
+        return Err(format!(
+            "token_embd.weight 列宽 {emb_cols} 与 embedding_length={hidden_size} 不符"
+        ));
+    }
+    let num_heads = gguf.meta_usize(&k("attention.head_count"))?;
+    let num_kv_heads = gguf
+        .meta(&k("attention.head_count_kv"))
+        .and_then(|v| v.as_usize())
+        .unwrap_or(num_heads);
+    let head_dim = gguf
+        .meta(&k("attention.key_length"))
+        .and_then(|v| v.as_usize())
+        .unwrap_or(hidden_size / num_heads.max(1));
+    let max_context = gguf
+        .meta(&k("context_length"))
+        .and_then(|v| v.as_usize())
+        .unwrap_or(32_768);
+    let rms_norm_eps = gguf
+        .meta(&k("attention.layer_norm_rms_epsilon"))
+        .and_then(|v| v.as_f32())
+        .unwrap_or(1e-5);
+    let rope_theta = gguf
+        .meta(&k("rope.freq_base"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(500_000.0);
+    let rope_theta_swa = gguf
+        .meta(&k("rope.freq_base_swa"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(rope_theta);
+    let rotary_dim = gguf
+        .meta(&k("rope.dimension_count"))
+        .and_then(|v| v.as_usize())
+        .unwrap_or(head_dim);
+    let partial_rotary_factor = rotary_dim as f64 / head_dim.max(1) as f64;
+    let sliding_window = gguf
+        .meta(&k("attention.sliding_window"))
+        .and_then(|v| v.as_usize())
+        .filter(|&w| w > 0);
+    let is_swa = if let Some(val) = gguf.meta(&k("attention.sliding_window_pattern")) {
+        if let Some(flags) = val.as_bool_vec() {
+            flags
+        } else if let Some(nums) = val.as_i64_vec() {
+            nums.into_iter().map(|n| n != 0).collect()
+        } else {
+            return Err("attention.sliding_window_pattern 类型无效".into());
+        }
+    } else if sliding_window.is_some() {
+        (0..num_layers).map(|i| i % 4 != 3).collect()
+    } else {
+        vec![false; num_layers]
+    };
+    if is_swa.len() < num_layers {
+        return Err(format!(
+            "attention.sliding_window_pattern 长度 {} 小于 block_count={num_layers}",
+            is_swa.len()
+        ));
+    }
+    let logit_scale = gguf
+        .meta(&k("logit_scale"))
+        .and_then(|v| v.as_f32())
+        .unwrap_or(1.0);
+    let final_logit_softcap = gguf
+        .meta(&k("final_logit_softcapping"))
+        .and_then(|v| v.as_f32())
+        .filter(|&c| c > 0.0);
+    let is_muse = arch == "muse-glimmer";
+    let rope_mode = if is_muse {
+        RopeMode::Interleaved
+    } else {
+        RopeMode::HalfSplit
+    };
+    let tie_word_embeddings = !gguf.contains("output.weight");
+    let eos_token_ids = gguf_eos_ids(gguf);
+
+    let modular = ModularConfig {
+        vocab_size,
+        hidden_size,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        intermediate_size,
+        max_context,
+        rms_norm_eps,
+        rope_theta,
+        partial_rotary_factor,
+        rope_mode,
+        tie_word_embeddings,
+        hc_count: 1,
+        layer_types: vec![LayerKind::GatedAttention; num_layers],
+        delta_net: None,
+        qsa: None,
+        num_experts: 0,
+        num_experts_per_tok: 0,
+        norm_topk_prob: false,
+        ple_layer_ids: Vec::new(),
+        ple_embed_dim: 0,
+        ple_conv_kernel_size: 0,
+        ngram_size: 0,
+        heads_per_ngram: 0,
+        ngram_vocab_size_base: 0,
+        seed: 0,
+        eos_token_ids,
+        native_bf16: emb_info.ty == GgmlType::BF16,
+    };
+
+    Ok(ParsedModularDense {
+        modular,
+        rope_theta_swa,
+        sliding_window,
+        is_swa: is_swa[..num_layers].to_vec(),
+        post_norm_eps: if is_muse { 1e-8 } else { rms_norm_eps },
+        embed_rms_norm: is_muse,
+        logit_scale,
+        final_logit_softcap,
+        swa_only_rope: is_muse,
+    })
+}
+
+#[derive(Clone)]
+struct ModularDenseLayerSpec {
+    hidden_size: usize,
+    intermediate_size: usize,
+    rms_norm_eps: f32,
+    post_norm_eps: f32,
+    attn: CausalGatedAttnConfig,
+    rope: Option<PartialRope>,
+}
+
+fn load_modular_dense_layer(
+    gguf: &Gguf,
+    layer_idx: usize,
+    spec: &ModularDenseLayerSpec,
+) -> Result<ModularLayer, String> {
+    let blk = format!("blk.{layer_idx}");
+    let h = spec.hidden_size;
+    let q_dim = spec.attn.num_heads * spec.attn.head_dim;
+    let kv_dim = spec.attn.num_kv_heads * spec.attn.head_dim;
+
+    let attn_pre = RmsNorm::new(
+        gguf_checked_vec(gguf, &format!("{blk}.attn_norm.weight"), h)?,
+        spec.rms_norm_eps,
+    )?;
+    let post_attn_name = format!("{blk}.post_attention_norm.weight");
+    let attn_post = if gguf.contains(&post_attn_name) {
+        Some(RmsNorm::new(
+            gguf_checked_vec(gguf, &post_attn_name, h)?,
+            spec.post_norm_eps,
+        )?)
+    } else {
+        None
+    };
+
+    let q_proj = gguf_linear(gguf, &format!("{blk}.attn_q.weight"), q_dim, h)?;
+    let k_proj = gguf_linear(gguf, &format!("{blk}.attn_k.weight"), kv_dim, h)?;
+    let v_proj = gguf_linear(gguf, &format!("{blk}.attn_v.weight"), kv_dim, h)?;
+    let gate_name = format!("{blk}.attn_gate.weight");
+    let gate_proj = if gguf.contains(&gate_name) {
+        Some(gguf_linear(gguf, &gate_name, q_dim, h)?)
+    } else {
+        None
+    };
+    let o_proj = gguf_linear(gguf, &format!("{blk}.attn_output.weight"), h, q_dim)?;
+    let qn_name = format!("{blk}.attn_q_norm.weight");
+    let q_norm = if gguf.contains(&qn_name) {
+        Some(RmsNorm::new(
+            gguf_checked_vec(gguf, &qn_name, spec.attn.head_dim)?,
+            spec.rms_norm_eps,
+        )?)
+    } else {
+        None
+    };
+    let kn_name = format!("{blk}.attn_k_norm.weight");
+    let k_norm = if gguf.contains(&kn_name) {
+        Some(RmsNorm::new(
+            gguf_checked_vec(gguf, &kn_name, spec.attn.head_dim)?,
+            spec.rms_norm_eps,
+        )?)
+    } else {
+        None
+    };
+    let attn = CausalGatedAttention::new(
+        spec.attn,
+        q_proj,
+        k_proj,
+        v_proj,
+        gate_proj,
+        o_proj,
+        q_norm,
+        k_norm,
+        spec.rope.clone(),
+    )?;
+
+    let ffn_pre = RmsNorm::new(
+        gguf_checked_vec(gguf, &format!("{blk}.ffn_norm.weight"), h)?,
+        spec.rms_norm_eps,
+    )?;
+    let post_ffn_name = format!("{blk}.post_ffw_norm.weight");
+    let ffn_post = if gguf.contains(&post_ffn_name) {
+        Some(RmsNorm::new(
+            gguf_checked_vec(gguf, &post_ffn_name, h)?,
+            spec.post_norm_eps,
+        )?)
+    } else {
+        None
+    };
+    let mlp = Mlp::Gated {
+        gate: gguf_linear(
+            gguf,
+            &format!("{blk}.ffn_gate.weight"),
+            spec.intermediate_size,
+            h,
+        )?,
+        up: gguf_linear(
+            gguf,
+            &format!("{blk}.ffn_up.weight"),
+            spec.intermediate_size,
+            h,
+        )?,
+        down: gguf_linear(
+            gguf,
+            &format!("{blk}.ffn_down.weight"),
+            h,
+            spec.intermediate_size,
+        )?,
+        activation: Activation::Silu,
+    };
+
+    Ok(ModularLayer {
+        ple: None,
+        seq_residual: Residual::PreNorm {
+            pre: attn_pre,
+            post: attn_post,
+        },
+        seq_mixer: SeqMixer::GatedAttn(Box::new(attn)),
+        ffn_residual: Residual::PreNorm {
+            pre: ffn_pre,
+            post: ffn_post,
+        },
+        ffn: Ffn::Dense(Box::new(mlp)),
+    })
+}
+
+fn estimate_layer_bytes(gguf: &Gguf, layer_idx: usize) -> usize {
+    let prefix = format!("blk.{layer_idx}.");
+    gguf.tensor_names()
+        .filter(|name| name.starts_with(&prefix))
+        .filter_map(|name| gguf.tensor_info(name).ok())
+        .filter_map(|info| info.ty.tensor_bytes(&info.dims))
+        .sum()
+}
+
+fn load_modular_dense_gguf(
+    gguf: Arc<Gguf>,
+    arch: &str,
+    layer_cache_budget: usize,
+) -> Result<ModularModel, String> {
+    let parsed = parse_modular_dense_config(&gguf, arch)?;
+    let cfg = &parsed.modular;
+    let rope_global = PartialRope::new(cfg.head_dim, cfg.partial_rotary_factor, cfg.rope_theta)?;
+    let rope_swa = PartialRope::new(
+        cfg.head_dim,
+        cfg.partial_rotary_factor,
+        parsed.rope_theta_swa,
+    )?;
+
+    let mut remaining = layer_cache_budget;
+    let (embed_tokens, lm_head, head_disk) = if gguf.contains("output.weight") {
+        let head_bytes = gguf
+            .tensor_info("output.weight")
+            .ok()
+            .and_then(|info| info.ty.tensor_bytes(&info.dims))
+            .unwrap_or(0);
+        let emb = EmbeddingLookup::DiskGguf {
+            gguf: Arc::clone(&gguf),
+            tensor: "token_embd.weight".to_string(),
+        };
+        if head_bytes <= remaining / 2 && remaining > 0 {
+            remaining = remaining.saturating_sub(head_bytes);
+            let head = Arc::new(gguf_linear(
+                &gguf,
+                "output.weight",
+                cfg.vocab_size,
+                cfg.hidden_size,
+            )?);
+            (emb, LmHead::Resident(head), false)
+        } else {
+            (
+                emb,
+                LmHead::DiskGguf {
+                    gguf: Arc::clone(&gguf),
+                    tensor: "output.weight".to_string(),
+                    vocab_size: cfg.vocab_size,
+                    hidden_size: cfg.hidden_size,
+                },
+                true,
+            )
+        }
+    } else {
+        let emb = Arc::new(gguf_linear(
+            &gguf,
+            "token_embd.weight",
+            cfg.vocab_size,
+            cfg.hidden_size,
+        )?);
+        (
+            EmbeddingLookup::Resident(Arc::clone(&emb)),
+            LmHead::Resident(emb),
+            false,
+        )
+    };
+
+    let embed_norm = if parsed.embed_rms_norm {
+        Some(RmsNorm::new(vec![1.0; cfg.hidden_size], cfg.rms_norm_eps)?)
+    } else {
+        None
+    };
+
+    let layer_bytes = estimate_layer_bytes(&gguf, 0).max(1);
+    let total_layer_bytes = layer_bytes.saturating_mul(cfg.num_layers);
+    let gpu_layers = if total_layer_bytes > remaining || head_disk {
+        env_gpu_layers().min(cfg.num_layers)
+    } else {
+        0
+    };
+
+    let mut layers = Vec::with_capacity(cfg.num_layers);
+    let mut resident_count = 0usize;
+    let mut gpu_candidate_count = 0usize;
+    let mut disk_count = 0usize;
+
+    for layer_idx in 0..cfg.num_layers {
+        let is_swa = parsed.is_swa[layer_idx];
+        let rope = if is_swa {
+            Some(rope_swa.clone())
+        } else if parsed.swa_only_rope {
+            None
+        } else {
+            Some(rope_global.clone())
+        };
+        let spec = ModularDenseLayerSpec {
+            hidden_size: cfg.hidden_size,
+            intermediate_size: cfg.intermediate_size,
+            rms_norm_eps: cfg.rms_norm_eps,
+            post_norm_eps: parsed.post_norm_eps,
+            attn: CausalGatedAttnConfig {
+                hidden_size: cfg.hidden_size,
+                num_heads: cfg.num_heads,
+                num_kv_heads: cfg.num_kv_heads,
+                head_dim: cfg.head_dim,
+                rope_mode: cfg.rope_mode,
+                sliding_window: is_swa.then_some(parsed.sliding_window).flatten(),
+            },
+            rope,
+        };
+        let state_spec = SeqStateSpec::GatedAttn {
+            num_kv_heads: cfg.num_kv_heads,
+            head_dim: cfg.head_dim,
+        };
+
+        if layer_idx < gpu_layers {
+            let gguf_clone = Arc::clone(&gguf);
+            layers.push(LayerSlot::paged(
+                state_spec,
+                Arc::new(move || load_modular_dense_layer(&gguf_clone, layer_idx, &spec)),
+                true,
+            ));
+            gpu_candidate_count += 1;
+        } else if remaining >= layer_bytes {
+            remaining -= layer_bytes;
+            layers.push(LayerSlot::resident(load_modular_dense_layer(
+                &gguf, layer_idx, &spec,
+            )?));
+            resident_count += 1;
+        } else {
+            let gguf_clone = Arc::clone(&gguf);
+            layers.push(LayerSlot::paged(
+                state_spec,
+                Arc::new(move || load_modular_dense_layer(&gguf_clone, layer_idx, &spec)),
+                false,
+            ));
+            disk_count += 1;
+        }
+    }
+
+    if (gpu_candidate_count > 0 || disk_count > 0 || head_disk) && layer_bytes >= 16 * 1024 * 1024 {
+        eprintln!(
+            "[nncoss] {arch} 分页加载：共 {} 层（单层约 {:.1} MiB），主机常驻 {} 层，待 GPU 卸载 {} 层，磁盘流式 {} 层，lm_head={}（可用 NNCOSS_LAYER_CACHE_MB / NNCOSS_GPU_LAYERS 调整）",
+            cfg.num_layers,
+            layer_bytes as f64 / (1024.0 * 1024.0),
+            resident_count,
+            gpu_candidate_count,
+            disk_count,
+            if head_disk { "磁盘分块" } else { "常驻" },
+        );
+    }
+
+    let final_mixer = FinalMixer::Norm(RmsNorm::new(
+        gguf_checked_vec(&gguf, "output_norm.weight", cfg.hidden_size)?,
+        cfg.rms_norm_eps,
+    )?);
+
+    let summary = cfg.summary_config(LinearPrecision::Q4);
+    Ok(ModularModel::from_parts(ModularParts {
+        config: parsed.modular,
+        summary,
+        precision: LinearPrecision::Q4,
+        format_label: Some("gguf".to_string()),
+        embed_tokens,
+        embed_norm,
         layers,
         final_mixer,
         lm_head,
-        rope,
-        expert_cache,
+        logit_scale: parsed.logit_scale,
+        final_logit_softcap: parsed.final_logit_softcap,
+        rope: rope_global,
+        expert_cache: None,
     }))
 }
 
@@ -2263,5 +2771,232 @@ mod tests {
         let logits = session.last_logits().unwrap();
         assert_eq!(logits.len(), vocab);
         assert!(logits.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn muse_glimmer_gguf_resident_matches_paged_and_incremental() {
+        let vocab = 16usize;
+        let hidden = 16usize;
+        let inter = 32usize;
+        let num_layers = 4usize;
+        let num_heads = 4usize;
+        let num_kv_heads = 2usize;
+        let head_dim = 4usize;
+        let q_dim = num_heads * head_dim;
+        let kv_dim = num_kv_heads * head_dim;
+        let softcap = 20.0_f32;
+        let mut seed = 0x51a7_u64;
+        let mut next = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    ((seed >> 33) as f32 / (u32::MAX as f32) - 0.5) * 0.4
+                })
+                .collect()
+        };
+        let tokens: Vec<MetaValue> = (0..vocab)
+            .map(|i| MetaValue::String(format!("t{i}")))
+            .collect();
+        let pattern: Vec<MetaValue> = [1i32, 1, 1, 0].into_iter().map(MetaValue::I32).collect();
+
+        let mut builder = GgufBuilder::new()
+            .meta(
+                "general.architecture",
+                MetaValue::String("muse-glimmer".into()),
+            )
+            .meta(
+                "muse-glimmer.block_count",
+                MetaValue::U32(num_layers as u32),
+            )
+            .meta(
+                "muse-glimmer.embedding_length",
+                MetaValue::U32(hidden as u32),
+            )
+            .meta(
+                "muse-glimmer.feed_forward_length",
+                MetaValue::U32(inter as u32),
+            )
+            .meta(
+                "muse-glimmer.attention.head_count",
+                MetaValue::U32(num_heads as u32),
+            )
+            .meta(
+                "muse-glimmer.attention.head_count_kv",
+                MetaValue::U32(num_kv_heads as u32),
+            )
+            .meta(
+                "muse-glimmer.attention.key_length",
+                MetaValue::U32(head_dim as u32),
+            )
+            .meta(
+                "muse-glimmer.attention.layer_norm_rms_epsilon",
+                MetaValue::F32(1e-5),
+            )
+            .meta("muse-glimmer.attention.sliding_window", MetaValue::U32(3))
+            .meta(
+                "muse-glimmer.attention.sliding_window_pattern",
+                MetaValue::Array(pattern),
+            )
+            .meta("muse-glimmer.rope.freq_base", MetaValue::F32(500_000.0))
+            .meta("muse-glimmer.rope.freq_base_swa", MetaValue::F32(500_000.0))
+            .meta(
+                "muse-glimmer.rope.dimension_count",
+                MetaValue::U32(head_dim as u32),
+            )
+            .meta("muse-glimmer.logit_scale", MetaValue::F32(0.25))
+            .meta(
+                "muse-glimmer.final_logit_softcapping",
+                MetaValue::F32(softcap),
+            )
+            .meta("muse-glimmer.context_length", MetaValue::U32(64))
+            .meta("tokenizer.ggml.model", MetaValue::String("gpt2".into()))
+            .meta("tokenizer.ggml.pre", MetaValue::String("inkling2".into()))
+            .meta("tokenizer.ggml.tokens", MetaValue::Array(tokens))
+            .meta("tokenizer.ggml.merges", MetaValue::Array(Vec::new()))
+            .meta("tokenizer.ggml.bos_token_id", MetaValue::U32(0))
+            .meta("tokenizer.ggml.eos_token_id", MetaValue::U32(1))
+            .meta("tokenizer.ggml.eot_token_id", MetaValue::U32(2))
+            .meta("tokenizer.ggml.add_bos_token", MetaValue::U8(1))
+            .tensor(
+                "token_embd.weight",
+                vec![hidden, vocab],
+                GgmlType::F32,
+                f32_bytes(&next(vocab * hidden)),
+            )
+            .tensor(
+                "output.weight",
+                vec![hidden, vocab],
+                GgmlType::F32,
+                f32_bytes(&next(vocab * hidden)),
+            )
+            .tensor(
+                "output_norm.weight",
+                vec![hidden],
+                GgmlType::F32,
+                f32_bytes(&vec![1.0; hidden]),
+            );
+
+        for i in 0..num_layers {
+            let b = format!("blk.{i}");
+            builder = builder
+                .tensor(
+                    format!("{b}.attn_norm.weight"),
+                    vec![hidden],
+                    GgmlType::F32,
+                    f32_bytes(&vec![1.0; hidden]),
+                )
+                .tensor(
+                    format!("{b}.post_attention_norm.weight"),
+                    vec![hidden],
+                    GgmlType::F32,
+                    f32_bytes(&next(hidden)),
+                )
+                .tensor(
+                    format!("{b}.attn_q.weight"),
+                    vec![hidden, q_dim],
+                    GgmlType::F32,
+                    f32_bytes(&next(q_dim * hidden)),
+                )
+                .tensor(
+                    format!("{b}.attn_k.weight"),
+                    vec![hidden, kv_dim],
+                    GgmlType::F32,
+                    f32_bytes(&next(kv_dim * hidden)),
+                )
+                .tensor(
+                    format!("{b}.attn_v.weight"),
+                    vec![hidden, kv_dim],
+                    GgmlType::F32,
+                    f32_bytes(&next(kv_dim * hidden)),
+                )
+                .tensor(
+                    format!("{b}.attn_gate.weight"),
+                    vec![hidden, q_dim],
+                    GgmlType::F32,
+                    f32_bytes(&next(q_dim * hidden)),
+                )
+                .tensor(
+                    format!("{b}.attn_output.weight"),
+                    vec![q_dim, hidden],
+                    GgmlType::F32,
+                    f32_bytes(&next(hidden * q_dim)),
+                )
+                .tensor(
+                    format!("{b}.attn_q_norm.weight"),
+                    vec![head_dim],
+                    GgmlType::F32,
+                    f32_bytes(&vec![1.2; head_dim]),
+                )
+                .tensor(
+                    format!("{b}.attn_k_norm.weight"),
+                    vec![head_dim],
+                    GgmlType::F32,
+                    f32_bytes(&vec![1.0; head_dim]),
+                )
+                .tensor(
+                    format!("{b}.ffn_norm.weight"),
+                    vec![hidden],
+                    GgmlType::F32,
+                    f32_bytes(&vec![1.0; hidden]),
+                )
+                .tensor(
+                    format!("{b}.post_ffw_norm.weight"),
+                    vec![hidden],
+                    GgmlType::F32,
+                    f32_bytes(&next(hidden)),
+                )
+                .tensor(
+                    format!("{b}.ffn_gate.weight"),
+                    vec![hidden, inter],
+                    GgmlType::F32,
+                    f32_bytes(&next(inter * hidden)),
+                )
+                .tensor(
+                    format!("{b}.ffn_up.weight"),
+                    vec![hidden, inter],
+                    GgmlType::F32,
+                    f32_bytes(&next(inter * hidden)),
+                )
+                .tensor(
+                    format!("{b}.ffn_down.weight"),
+                    vec![inter, hidden],
+                    GgmlType::F32,
+                    f32_bytes(&next(hidden * inter)),
+                );
+        }
+        let bytes = builder.finish();
+        let gguf = Arc::new(
+            Gguf::from_storage(Arc::new(MemoryStorage::new("tiny-muse.gguf", bytes))).unwrap(),
+        );
+        let summary = inspect_gguf_config(&gguf).unwrap();
+        assert_eq!(summary.layer_count, num_layers);
+        assert_eq!(summary.rope_mode, RopeMode::Interleaved);
+        assert_eq!(gguf_bos_id_if_requested(&gguf), Some(0));
+        assert_eq!(gguf_eos_ids(&gguf), vec![1, 2]);
+
+        let seq = [0u32, 3, 5, 7, 9, 11];
+        let resident =
+            load_modular_dense_gguf(Arc::clone(&gguf), "muse-glimmer", usize::MAX).unwrap();
+        let paged = load_modular_dense_gguf(Arc::clone(&gguf), "muse-glimmer", 0).unwrap();
+        let mut s_res = Arc::new(resident).session(&Device::Cpu, 32).unwrap();
+        let mut s_pag = Arc::new(paged).session(&Device::Cpu, 32).unwrap();
+        let l_res = s_res.prefill_all_logits(&seq).unwrap();
+        let l_pag = s_pag.prefill_all_logits(&seq).unwrap();
+        assert_eq!(l_res, l_pag);
+        assert!(l_res.iter().all(|v| v.is_finite() && v.abs() < softcap));
+
+        // 逐 token 增量解码跨 SWA 窗口（window=3, seq=6）与整段 prefill 一致
+        s_pag.reset();
+        let mut stepped = Vec::with_capacity(l_res.len());
+        for &tok in &seq {
+            s_pag.decode(tok).unwrap();
+            stepped.extend_from_slice(s_pag.last_logits().unwrap());
+        }
+        for (i, (a, b)) in l_res.iter().zip(&stepped).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5 * (1.0 + a.abs()),
+                "第 {i} 个 logit 不一致：{a} vs {b}"
+            );
+        }
     }
 }

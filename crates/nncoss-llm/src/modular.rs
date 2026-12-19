@@ -10,6 +10,8 @@
 //! 通过 `nncoss_nn::Array` 与量化感知 [`Linear`]（`F32` / `BF16` / `Q8` / `Q4`），同一份前向
 //! 代码天然在 CPU、GPU（Vulkan/MoltenVK）与 WASM 上运行。
 
+#[cfg(nncoss_gpu)]
+use std::sync::Mutex;
 use std::sync::{Arc, OnceLock};
 
 use nncoss_nn::clock::Stopwatch;
@@ -27,9 +29,10 @@ use nncoss_core::Gguf;
 use nncoss_nn::config::{Value, f32_of, usize_of};
 use nncoss_nn::device::{Array, Device};
 use nncoss_nn::layers::{
-    Activation, DeltaNetConfig, DeltaNetState, ExpertCacheStats, GatedDeltaNet, HeadGrouping,
-    HyperConnection, Linear, LinearPrecision, Mlp, NgramPle, PagedExpertCache, PartialRope,
-    PleConfig, PleState, QsaAttention, QsaCache, QsaConfig, RmsNorm, SparseMoe,
+    Activation, CausalGatedAttention, CausalGatedAttnCache, DeltaNetConfig, DeltaNetState,
+    ExpertCacheStats, GatedDeltaNet, HeadGrouping, HyperConnection, Linear, LinearPrecision, Mlp,
+    NgramPle, PagedExpertCache, PartialRope, PleConfig, PleState, QsaAttention, QsaCache,
+    QsaConfig, RmsNorm, SparseMoe,
 };
 use nncoss_nn::source::Source;
 
@@ -106,6 +109,7 @@ fn text_section(root: &Value) -> &Value {
 pub enum LayerKind {
     LinearAttention,
     FullAttention,
+    GatedAttention,
 }
 
 /// 模块化因果语言模型配置（由 `config.json` 解析）。
@@ -122,6 +126,7 @@ pub struct ModularConfig {
     pub rms_norm_eps: f32,
     pub rope_theta: f64,
     pub partial_rotary_factor: f64,
+    pub rope_mode: RopeMode,
     pub tie_word_embeddings: bool,
     pub hc_count: usize,
     pub layer_types: Vec<LayerKind>,
@@ -286,6 +291,7 @@ impl ModularConfig {
             rms_norm_eps,
             rope_theta,
             partial_rotary_factor,
+            rope_mode: RopeMode::HalfSplit,
             tie_word_embeddings,
             hc_count,
             layer_types,
@@ -325,7 +331,7 @@ impl ModularConfig {
             max_context: self.max_context,
             norm_eps: self.rms_norm_eps,
             rope_theta: self.rope_theta as f32,
-            rope_mode: RopeMode::HalfSplit,
+            rope_mode: self.rope_mode,
             tied_embeddings: self.tie_word_embeddings,
             qkv_bias: false,
             qk_norm: true,
@@ -340,12 +346,191 @@ impl ModularConfig {
 
 pub(crate) enum Residual {
     Hyper(Box<HyperConnection>),
-    PreNorm(RmsNorm),
+    PreNorm { pre: RmsNorm, post: Option<RmsNorm> },
 }
 
 pub(crate) enum SeqMixer {
     DeltaNet(Box<GatedDeltaNet>),
     Qsa(Box<QsaAttention>),
+    GatedAttn(Box<CausalGatedAttention>),
+}
+
+/// 磁盘流式层尚未加载前用于初始化会话缓存的轻量规格。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SeqStateSpec {
+    GatedAttn {
+        num_kv_heads: usize,
+        head_dim: usize,
+    },
+}
+
+pub(crate) type LayerLoaderFn = dyn Fn() -> Result<ModularLayer, String> + Send + Sync;
+
+/// 层槽位：常驻主机内存，或按需从磁盘流式加载（可配合 GPU 卸载并释放主机副本）。
+pub(crate) enum LayerSlot {
+    Resident(Arc<ModularLayer>),
+    Paged {
+        spec: SeqStateSpec,
+        loader: Arc<LayerLoaderFn>,
+        #[cfg_attr(not(nncoss_gpu), allow(dead_code))]
+        gpu_candidate: bool,
+        #[cfg(nncoss_gpu)]
+        gpu: Mutex<Option<(u64, Arc<ModularLayer>)>>,
+    },
+}
+
+impl LayerSlot {
+    pub(crate) fn resident(layer: ModularLayer) -> Self {
+        Self::Resident(Arc::new(layer))
+    }
+
+    pub(crate) fn paged(
+        spec: SeqStateSpec,
+        loader: Arc<LayerLoaderFn>,
+        gpu_candidate: bool,
+    ) -> Self {
+        Self::Paged {
+            spec,
+            loader,
+            gpu_candidate,
+            #[cfg(nncoss_gpu)]
+            gpu: Mutex::new(None),
+        }
+    }
+
+    fn is_paged(&self) -> bool {
+        matches!(self, Self::Paged { .. })
+    }
+
+    fn new_state(&self) -> LayerState {
+        match self {
+            Self::Resident(layer) => LayerState {
+                ple: layer.ple.as_ref().map(NgramPle::new_state),
+                seq: match &layer.seq_mixer {
+                    SeqMixer::DeltaNet(dn) => SeqState::DeltaNet(dn.new_state()),
+                    SeqMixer::Qsa(qsa) => SeqState::Qsa(qsa.new_cache()),
+                    SeqMixer::GatedAttn(ga) => SeqState::GatedAttn(ga.new_cache()),
+                },
+            },
+            Self::Paged { spec, .. } => LayerState {
+                ple: None,
+                seq: match *spec {
+                    SeqStateSpec::GatedAttn {
+                        num_kv_heads,
+                        head_dim,
+                    } => SeqState::GatedAttn(CausalGatedAttnCache::new(num_kv_heads, head_dim)),
+                },
+            },
+        }
+    }
+
+    #[cfg_attr(not(nncoss_gpu), allow(unused_variables))]
+    fn acquire(&self, device: &Device) -> Result<(Arc<ModularLayer>, bool), String> {
+        match self {
+            Self::Resident(layer) => Ok((Arc::clone(layer), false)),
+            Self::Paged {
+                loader,
+                #[cfg(nncoss_gpu)]
+                gpu,
+                ..
+            } => {
+                #[cfg(nncoss_gpu)]
+                if let Some(ctx) = device.gpu_context() {
+                    let guard = gpu.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((id, cached)) = guard.as_ref()
+                        && *id == ctx.id()
+                    {
+                        return Ok((Arc::clone(cached), true));
+                    }
+                }
+                Ok((Arc::new(loader()?), false))
+            }
+        }
+    }
+}
+
+/// 输出投影头：常驻主机/显存，或按行分块从 GGUF 磁盘流式计算（算完即释）。
+pub(crate) enum LmHead {
+    Resident(Arc<Linear>),
+    DiskGguf {
+        gguf: Arc<Gguf>,
+        tensor: String,
+        vocab_size: usize,
+        hidden_size: usize,
+    },
+}
+
+impl LmHead {
+    fn forward_disk(
+        gguf: &Gguf,
+        tensor: &str,
+        vocab_size: usize,
+        hidden_size: usize,
+        hidden: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        const CHUNK_ROWS: usize = 16_384;
+        let seq_len = hidden.len() / hidden_size.max(1);
+        let mut logits = vec![0.0_f32; seq_len * vocab_size];
+        let mut start = 0usize;
+        while start < vocab_size {
+            let count = (vocab_size - start).min(CHUNK_ROWS);
+            let (weight, rows, cols) = gguf.read_weight_rows(tensor, start, count)?;
+            let linear = Linear::from_weight(weight, None, rows, cols)?;
+            let chunk = linear.forward(hidden);
+            for t in 0..seq_len {
+                let dst = &mut logits[t * vocab_size + start..t * vocab_size + start + count];
+                let src = &chunk[t * count..(t + 1) * count];
+                dst.copy_from_slice(src);
+            }
+            start += count;
+        }
+        Ok(logits)
+    }
+
+    fn forward_all(&self, final_hidden: &Array) -> Result<Vec<f32>, String> {
+        match self {
+            Self::Resident(linear) => linear.run(final_hidden)?.into_vec(),
+            Self::DiskGguf {
+                gguf,
+                tensor,
+                vocab_size,
+                hidden_size,
+            } => {
+                let host = final_hidden.to_vec()?;
+                Self::forward_disk(gguf, tensor, *vocab_size, *hidden_size, &host)
+            }
+        }
+    }
+
+    #[cfg_attr(not(nncoss_gpu), allow(unused_variables))]
+    fn forward_last(
+        &self,
+        last_hidden: &[f32],
+        last_slice: &Array,
+        device: &Device,
+        host_stream_on_gpu: bool,
+        allow_gpu: bool,
+    ) -> Result<Vec<f32>, String> {
+        match self {
+            Self::Resident(linear) => {
+                #[cfg(nncoss_gpu)]
+                if allow_gpu {
+                    if let Some(gpu) = device.hybrid_gpu() {
+                        return linear.forward_hybrid_split(last_hidden, gpu, 0.28);
+                    } else if host_stream_on_gpu && let Some(gpu) = device.gpu_context() {
+                        return linear.forward_on_gpu_from_host(last_hidden, gpu);
+                    }
+                }
+                linear.run(last_slice)?.into_vec()
+            }
+            Self::DiskGguf {
+                gguf,
+                tensor,
+                vocab_size,
+                hidden_size,
+            } => Self::forward_disk(gguf, tensor, *vocab_size, *hidden_size, last_hidden),
+        }
+    }
 }
 
 pub(crate) enum Ffn {
@@ -395,15 +580,35 @@ pub(crate) struct ModularLayer {
     pub(crate) ffn: Ffn,
 }
 
+impl ModularLayer {
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn offload_to_gpu(
+        &mut self,
+        context: &Arc<nncoss_nn::device::Context>,
+    ) -> Result<bool, String> {
+        let mut ok = true;
+        if let SeqMixer::GatedAttn(ga) = &mut self.seq_mixer {
+            ok &= ga.offload_to_gpu(context)?;
+        }
+        if let Ffn::Dense(mlp) = &mut self.ffn {
+            ok &= mlp.offload_to_gpu(context)?;
+        }
+        Ok(ok)
+    }
+}
+
 pub(crate) struct ModularParts {
     pub(crate) config: ModularConfig,
     pub(crate) summary: Config,
     pub(crate) precision: LinearPrecision,
     pub(crate) format_label: Option<String>,
     pub(crate) embed_tokens: EmbeddingLookup,
-    pub(crate) layers: Vec<ModularLayer>,
+    pub(crate) embed_norm: Option<RmsNorm>,
+    pub(crate) layers: Vec<LayerSlot>,
     pub(crate) final_mixer: FinalMixer,
-    pub(crate) lm_head: Arc<Linear>,
+    pub(crate) lm_head: LmHead,
+    pub(crate) logit_scale: f32,
+    pub(crate) final_logit_softcap: Option<f32>,
     pub(crate) rope: PartialRope,
     pub(crate) expert_cache: Option<Arc<PagedExpertCache>>,
 }
@@ -415,9 +620,13 @@ pub struct ModularModel {
     precision: LinearPrecision,
     format_label: Option<String>,
     embed_tokens: EmbeddingLookup,
-    layers: Vec<ModularLayer>,
+    embed_norm: Option<RmsNorm>,
+    layers: Vec<LayerSlot>,
+    has_paged_layers: bool,
     final_mixer: FinalMixer,
-    lm_head: Arc<Linear>,
+    lm_head: LmHead,
+    logit_scale: f32,
+    final_logit_softcap: Option<f32>,
     rope: PartialRope,
     expert_cache: Option<Arc<PagedExpertCache>>,
 }
@@ -533,11 +742,10 @@ impl ModularModel {
                     precision,
                 )?))
             } else {
-                Residual::PreNorm(RmsNorm::load(
-                    &scope,
-                    "input_layernorm",
-                    config.rms_norm_eps,
-                )?)
+                Residual::PreNorm {
+                    pre: RmsNorm::load(&scope, "input_layernorm", config.rms_norm_eps)?,
+                    post: None,
+                }
             };
 
             let seq_mixer = match kind {
@@ -563,6 +771,9 @@ impl ModularModel {
                         precision,
                     )?))
                 }
+                LayerKind::GatedAttention => {
+                    return Err("GatedAttention 请通过 GGUF 架构加载器构造".into());
+                }
             };
 
             let ffn_residual = if config.hc_count > 1 {
@@ -576,11 +787,10 @@ impl ModularModel {
                     precision,
                 )?))
             } else {
-                Residual::PreNorm(RmsNorm::load(
-                    &scope,
-                    "post_attention_layernorm",
-                    config.rms_norm_eps,
-                )?)
+                Residual::PreNorm {
+                    pre: RmsNorm::load(&scope, "post_attention_layernorm", config.rms_norm_eps)?,
+                    post: None,
+                }
             };
 
             let ffn = if config.num_experts > 0 {
@@ -629,26 +839,85 @@ impl ModularModel {
             precision,
             format_label: None,
             embed_tokens: EmbeddingLookup::Resident(embed_tokens),
-            layers,
+            embed_norm: None,
+            layers: layers.into_iter().map(LayerSlot::resident).collect(),
             final_mixer,
-            lm_head,
+            lm_head: LmHead::Resident(lm_head),
+            logit_scale: 1.0,
+            final_logit_softcap: None,
             rope,
             expert_cache: None,
         }))
     }
 
     pub(crate) fn from_parts(parts: ModularParts) -> Self {
+        let has_paged_layers = parts.layers.iter().any(LayerSlot::is_paged);
         Self {
             config: parts.config,
             summary: parts.summary,
             precision: parts.precision,
             format_label: parts.format_label,
             embed_tokens: parts.embed_tokens,
+            embed_norm: parts.embed_norm,
             layers: parts.layers,
+            has_paged_layers,
             final_mixer: parts.final_mixer,
             lm_head: parts.lm_head,
+            logit_scale: parts.logit_scale,
+            final_logit_softcap: parts.final_logit_softcap,
             rope: parts.rope,
             expert_cache: parts.expert_cache,
+        }
+    }
+
+    /// 预热指定设备：对标记为 GPU 卸载的分页层逐层读入、上传至显存并立即释放主机副本。
+    /// 若中途显存不足，安全中止后续卸载并退回磁盘流式执行。
+    #[cfg_attr(not(nncoss_gpu), allow(unused_variables))]
+    pub fn prepare(&self, device: &Device) {
+        #[cfg(nncoss_gpu)]
+        if let Some(ctx) = device.gpu_context()
+            && self.has_paged_layers
+        {
+            let mut uploaded = 0usize;
+            for (idx, slot) in self.layers.iter().enumerate() {
+                let LayerSlot::Paged {
+                    loader,
+                    gpu_candidate: true,
+                    gpu,
+                    ..
+                } = slot
+                else {
+                    continue;
+                };
+                let mut guard = gpu.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|(id, _)| *id == ctx.id()) {
+                    uploaded += 1;
+                    continue;
+                }
+                match loader() {
+                    Ok(mut layer) => match layer.offload_to_gpu(ctx) {
+                        Ok(true) => {
+                            *guard = Some((ctx.id(), Arc::new(layer)));
+                            uploaded += 1;
+                        }
+                        Ok(false) => {
+                            eprintln!(
+                                "[nncoss] 第 {idx} 层含不支持整块显存驻留的投影，保留主机/磁盘路径"
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[nncoss] 第 {idx} 层显存卸载中止（已卸载 {uploaded} 层），其余层回退磁盘流式：{err}"
+                            );
+                            break;
+                        }
+                    },
+                    Err(err) => {
+                        eprintln!("[nncoss] 第 {idx} 层读取失败，跳过显存卸载：{err}");
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -696,17 +965,7 @@ impl ModularModel {
         } else {
             max_context.min(self.config.max_context)
         };
-        let layer_states = self
-            .layers
-            .iter()
-            .map(|layer| LayerState {
-                ple: layer.ple.as_ref().map(NgramPle::new_state),
-                seq: match &layer.seq_mixer {
-                    SeqMixer::DeltaNet(dn) => SeqState::DeltaNet(dn.new_state()),
-                    SeqMixer::Qsa(qsa) => SeqState::Qsa(qsa.new_cache()),
-                },
-            })
-            .collect();
+        let layer_states = self.layers.iter().map(LayerSlot::new_state).collect();
         Ok(ModularSession {
             model: Arc::clone(self),
             device: device.clone(),
@@ -724,6 +983,7 @@ impl ModularModel {
 enum SeqState {
     DeltaNet(DeltaNetState),
     Qsa(QsaCache),
+    GatedAttn(CausalGatedAttnCache),
 }
 
 struct LayerState {
@@ -778,6 +1038,7 @@ impl ModularSession {
             match &mut state.seq {
                 SeqState::DeltaNet(dn) => dn.reset(),
                 SeqState::Qsa(qsa) => qsa.reset(),
+                SeqState::GatedAttn(ga) => ga.reset(),
             }
         }
     }
@@ -888,12 +1149,18 @@ impl ModularSession {
         // 分页 MoE 大模型（35B+ 专家驻留磁盘/主机）在 `--gpu` 下保留轻量的残差流在主机内存，
         // 避免每层 HyperConnection（cols=8192）触发上百次 8 KiB PCIe 往返，同时把全部重型稠密
         // 投影（DeltaNet/QSA/SharedExpert/LM Head）直接派发到 GPU 预录制运行器。
+        let mut initial_embeds = embeds.to_vec();
+        if let Some(norm) = self.model.embed_norm.as_ref() {
+            norm.forward_in_place(&mut initial_embeds);
+        }
         let initial = if cfg.hc_count > 1 {
-            HyperConnection::expand_streams(embeds, cfg.hc_count, h)
+            HyperConnection::expand_streams(&initial_embeds, cfg.hc_count, h)
         } else {
-            embeds.to_vec()
+            initial_embeds
         };
-        let host_stream_on_gpu = self.device.is_gpu() && self.model.expert_cache.is_some();
+        let paged_model = self.model.has_paged_layers;
+        let host_stream_on_gpu =
+            self.device.is_gpu() && (self.model.expert_cache.is_some() || paged_model);
         let mut hidden: Array = if host_stream_on_gpu {
             Array::Host(initial)
         } else {
@@ -902,7 +1169,18 @@ impl ModularSession {
 
         // 进入层状态更新前先标为 corrupted，全部层完成后再清除，防出错后静默使用半更新状态。
         self.corrupted = true;
-        for (layer, state) in self.model.layers.iter().zip(self.layer_states.iter_mut()) {
+        for (slot, state) in self.model.layers.iter().zip(self.layer_states.iter_mut()) {
+            let (layer, layer_on_gpu) = slot.acquire(&self.device)?;
+            let mixer_device = if paged_model {
+                if layer_on_gpu {
+                    &self.device
+                } else {
+                    &Device::Cpu
+                }
+            } else {
+                &self.device
+            };
+
             // 1. 可选 PLE 注入
             if let (Some(ple), Some(ple_state)) = (&layer.ple, state.ple.as_mut()) {
                 let t0 = if prof { Some(Stopwatch::start()) } else { None };
@@ -914,17 +1192,20 @@ impl ModularSession {
                 }
             }
 
-            // 2. 序列混合子层（DeltaNet / QSA）+ 残差
+            // 2. 序列混合子层（DeltaNet / QSA / GatedAttn）+ 残差
             let t_seq0 = if prof { Some(Stopwatch::start()) } else { None };
             let is_dn = matches!(layer.seq_mixer, SeqMixer::DeltaNet(_));
             hidden = run_sublayer(&layer.seq_residual, hidden, |sub_in| {
                 let t_mix = if prof { Some(Stopwatch::start()) } else { None };
                 let out = match (&layer.seq_mixer, &mut state.seq) {
                     (SeqMixer::DeltaNet(dn), SeqState::DeltaNet(dn_state)) => {
-                        dn.run_on(&sub_in, dn_state, &self.device)
+                        dn.run_on(&sub_in, dn_state, mixer_device)
                     }
                     (SeqMixer::Qsa(qsa), SeqState::Qsa(qsa_cache)) => {
-                        qsa.run_on(&sub_in, &self.model.rope, qsa_cache, &self.device)
+                        qsa.run_on(&sub_in, &self.model.rope, qsa_cache, mixer_device)
+                    }
+                    (SeqMixer::GatedAttn(ga), SeqState::GatedAttn(ga_cache)) => {
+                        ga.run_on(&sub_in, ga_cache, mixer_device)
                     }
                     _ => unreachable!("层类型与状态类型始终匹配"),
                 };
@@ -944,7 +1225,12 @@ impl ModularSession {
             // 3. 前馈子层（SparseMoE / Dense MLP）+ 残差
             let t_ffn0 = if prof { Some(Stopwatch::start()) } else { None };
             hidden = run_sublayer(&layer.ffn_residual, hidden, |sub_in| match &layer.ffn {
-                Ffn::SparseMoe(moe) => moe.run_on(&sub_in, &self.device),
+                Ffn::SparseMoe(moe) => moe.run_on(&sub_in, mixer_device),
+                Ffn::Dense(mlp) if paged_model && layer_on_gpu => {
+                    let gpu_in = self.device.array(sub_in.into_vec()?)?;
+                    let gpu_out = mlp.run(&gpu_in)?;
+                    Ok(Array::Host(gpu_out.into_vec()?))
+                }
                 Ffn::Dense(mlp) => mlp.run(&sub_in),
             })?;
             if let Some(t_ffn0) = t_ffn0 {
@@ -969,31 +1255,24 @@ impl ModularSession {
         self.corrupted = false;
 
         let t_head0 = if prof { Some(Stopwatch::start()) } else { None };
+        let scale = self.model.logit_scale;
+        let softcap = self.model.final_logit_softcap;
         let result = if all_logits {
-            let logits = self.model.lm_head.run(&final_hidden)?.into_vec()?;
+            let mut logits = self.model.lm_head.forward_all(&final_hidden)?;
+            apply_logit_post(&mut logits, scale, softcap);
             let vocab = cfg.vocab_size;
             self.last_logits = logits[(seq_len - 1) * vocab..].to_vec();
             Ok(logits)
         } else if self.compute_logits {
-            #[cfg(nncoss_gpu)]
-            if let Some(gpu) = self.device.hybrid_gpu() {
-                self.last_logits =
-                    self.model
-                        .lm_head
-                        .forward_hybrid_split(&self.last_hidden, gpu, 0.28)?;
-            } else if host_stream_on_gpu && let Some(gpu) = self.device.gpu_context() {
-                self.last_logits = self
-                    .model
-                    .lm_head
-                    .forward_on_gpu_from_host(&self.last_hidden, gpu)?;
-            } else {
-                self.last_logits = self.model.lm_head.run(&last_slice)?.into_vec()?;
-            }
-            #[cfg(not(nncoss_gpu))]
-            {
-                let _ = host_stream_on_gpu;
-                self.last_logits = self.model.lm_head.run(&last_slice)?.into_vec()?;
-            }
+            let mut logits = self.model.lm_head.forward_last(
+                &self.last_hidden,
+                &last_slice,
+                &self.device,
+                host_stream_on_gpu,
+                !paged_model,
+            )?;
+            apply_logit_post(&mut logits, scale, softcap);
+            self.last_logits = logits;
             Ok(Vec::new())
         } else {
             self.last_logits.clear();
@@ -1046,10 +1325,29 @@ fn run_sublayer(
             let inj = inj.ok_or_else(|| "子层 HyperConnection 缺少注回权重".to_string())?;
             hc.combine(&hidden, &out, &inj)
         }
-        Residual::PreNorm(norm) => {
-            let normed = norm.run(hidden.clone())?;
-            let out = body(normed)?;
+        Residual::PreNorm { pre, post } => {
+            let normed = pre.run(hidden.clone())?;
+            let mut out = body(normed)?;
+            if let Some(post_norm) = post {
+                out = post_norm.run(out)?;
+            }
             hidden.add(&out)
+        }
+    }
+}
+
+fn apply_logit_post(logits: &mut [f32], scale: f32, softcap: Option<f32>) {
+    if (scale - 1.0).abs() > 0.0 {
+        for v in logits.iter_mut() {
+            *v *= scale;
+        }
+    }
+    if let Some(cap) = softcap
+        && cap > 0.0
+    {
+        let inv = 1.0 / cap;
+        for v in logits.iter_mut() {
+            *v = cap * (*v * inv).tanh();
         }
     }
 }

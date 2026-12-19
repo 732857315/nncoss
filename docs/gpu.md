@@ -353,7 +353,23 @@ Q4 模型（12-02，555X，256 个 token 的 prefill 与 64 步贪心 decode，�
 | Qwen3-0.6B Q4 | 201.6 | 86.3 | 52.0 | 37.2 |
 | Qwen3-1.7B Q4 | 64.0 | 27.4 | 21.0 | 18.9 |
 
-555X 上 Q4 都慢于 6 核 CPU：它没有整数点积指令，Q4 每字节权重的整数点积是 INT8 的两倍，用移位与乘法模拟。临时把点积换成不计算的占位运算，Qwen3-0.6B Q4 每个 token 的 GPU 时间从约 30 ms 降到约 16.5 ms，约一半花在模拟点积上。有整数点积指令的设备（RTX 4060、Iris Xe）默认用 `_dot` 内核，Windows 上尚未测量。UHD 630 上 MNN-Pocket-0.3B-qat Q4 prefill 6.7、decode 2.6 tokens/s。
+555X 上 Q4 都慢于 6 核 CPU：它没有整数点积指令，Q4 每字节权重的整数点积是 INT8 的两倍，用移位与乘法模拟。临时把点积换成不计算的占位运算，Qwen3-0.6B Q4 每个 token 的 GPU 时间从约 30 ms 降到约 16.5 ms，约一半花在模拟点积上。有整数点积指令的设备（RTX 4060、Iris Xe）默认用 `_dot` 内核。UHD 630 上 MNN-Pocket-0.3B-qat Q4 prefill 6.7、decode 2.6 tokens/s。
+
+Windows 实测（12-19，[#29](https://github.com/732857315/nncoss/issues/29)，`MSI2024`，提交 `47faad7`；RTX 4060 Laptop 驱动 `610.78` / Vulkan `1.4.341`，Intel Iris Xe 驱动 `31.0.101.4255` / Vulkan `1.3.240`；256 个 token 的 prefill 与 64 步贪心 decode，3 次取中位数，`--compare` 全部 0 位差、最大相对误差 `0.00e0`，无 TDR；单位 tokens/s，括号内为 decode 单步 GPU 时间 ms）：
+
+| 设备 | 模型 | prefill | decode（GPU 时间） |
+|---|---|---:|---:|
+| RTX 4060 Laptop | MNN-Pocket-0.3B-qat Q4 | 3080.5 | 445.5（2.17） |
+| RTX 4060 Laptop | Qwen3-0.6B Q4 | 1551.3 | 307.2（3.10） |
+| RTX 4060 Laptop | Qwen3-1.7B Q4 | 1112.4 | 170.8（5.63） |
+| RTX 4060 Laptop | Qwen3-0.6B Q8_0 | 2641.5 | 233.9（4.05） |
+| Iris Xe | MNN-Pocket-0.3B-qat Q4 | 1040.7 | 109.6（8.97） |
+| Iris Xe | Qwen3-0.6B Q4 | 626.1 | 77.1（12.82） |
+| Iris Xe | Qwen3-1.7B Q4 | 226.4 | 35.3（28.16） |
+| Iris Xe | Qwen3-0.6B Q8_0 | 1120.3 | 41.4（23.95） |
+
+- 两块显卡均报告 `与 CPU 逐位相同：true（NoContraction：true，修正除法与开方：true，整数点积：true）`，4 个 `greedy_checksum` 跨设备完全一致；RTX 4060 上 `--release` 单元测试（`NNCOSS_GPU_REQUIRED=1 -- --test-threads=1`：`nncoss-gpu` 8+14、`nncoss-nn` 10、`nncoss-diffusion` 4、`nncoss-vision` 11）全部通过。
+- 在具备硬件整数点积指令的设备上，Q4 在 decode 阶段明显快于 Q8_0（RTX 4060 快 31.3%，Iris Xe 快 86.2%），但在 prefill 阶段仍慢于 Q8_0（`Qwen3-0.6B Q4` 的 `--profile` 运行测得 RTX 4060 为 `2244.9 / 317.8`，2.94 ms；Iris Xe 为 `604.2 / 76.1`，12.94 ms）。
 
 ## 为什么不更快
 

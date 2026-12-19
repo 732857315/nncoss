@@ -35,8 +35,8 @@ use crate::gguf::{
 };
 use crate::model::{LayerWeights, Model, ModelWriter};
 use crate::modular::{
-    EmbeddingLookup, Ffn, FinalMixer, LayerKind, ModularConfig, ModularLayer, ModularModel,
-    ModularParts, Residual, SeqMixer,
+    EmbeddingLookup, Ffn, FinalMixer, LayerKind, LayerSlot, LmHead, ModularConfig, ModularLayer,
+    ModularModel, ModularParts, Residual, SeqMixer,
 };
 use crate::sparse::ColumnWeights;
 use crate::task::{DECODER, KIND, TOKENIZER, WEIGHTS};
@@ -420,6 +420,7 @@ fn build_qwen4_config_json(
         .map(|k| match k {
             LayerKind::LinearAttention => "linear_attention",
             LayerKind::FullAttention => "full_attention",
+            LayerKind::GatedAttention => "gated_attention",
         })
         .collect();
     let mut obj = serde_json::Map::new();
@@ -883,6 +884,11 @@ fn pack_qwen4_gguf(
                     &format!("{blk}.indexer.k_norm.weight"),
                     qsa.indexer_head_dim,
                 )?;
+            }
+            LayerKind::GatedAttention => {
+                return Err(
+                    "GatedAttention 暂不支持打包为 Qwen4 量化模型包，请直接使用 GGUF".into(),
+                );
             }
         }
 
@@ -1958,14 +1964,17 @@ fn load_modular_quant_package(
                 true,
             )?))
         } else {
-            Residual::PreNorm(RmsNorm::new(
-                pkg_vec(
-                    &package,
-                    &format!("{blk}.attn_norm.weight"),
-                    cfg.hidden_size,
+            Residual::PreNorm {
+                pre: RmsNorm::new(
+                    pkg_vec(
+                        &package,
+                        &format!("{blk}.attn_norm.weight"),
+                        cfg.hidden_size,
+                    )?,
+                    cfg.rms_norm_eps,
                 )?,
-                cfg.rms_norm_eps,
-            )?)
+                post: None,
+            }
         };
 
         let seq_mixer = match kind {
@@ -2101,6 +2110,9 @@ fn load_modular_quant_package(
                     qsa, q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, indexer,
                 )?))
             }
+            LayerKind::GatedAttention => {
+                return Err("量化模型包暂不支持 GatedAttention 层，请直接使用 GGUF".into());
+            }
         };
 
         let ffn_residual = if cfg.hc_count > 1 {
@@ -2114,10 +2126,13 @@ fn load_modular_quant_package(
                 true,
             )?))
         } else {
-            Residual::PreNorm(RmsNorm::new(
-                pkg_vec(&package, &format!("{blk}.ffn_norm.weight"), cfg.hidden_size)?,
-                cfg.rms_norm_eps,
-            )?)
+            Residual::PreNorm {
+                pre: RmsNorm::new(
+                    pkg_vec(&package, &format!("{blk}.ffn_norm.weight"), cfg.hidden_size)?,
+                    cfg.rms_norm_eps,
+                )?,
+                post: None,
+            }
         };
 
         let ffn = if cfg.num_experts > 0 {
@@ -2245,9 +2260,12 @@ fn load_modular_quant_package(
         precision,
         format_label,
         embed_tokens,
-        layers,
+        embed_norm: None,
+        layers: layers.into_iter().map(LayerSlot::resident).collect(),
         final_mixer,
-        lm_head,
+        lm_head: LmHead::Resident(lm_head),
+        logit_scale: 1.0,
+        final_logit_softcap: None,
         rope,
         expert_cache,
     }))

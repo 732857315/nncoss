@@ -72,6 +72,35 @@ impl PartialRope {
             head[i + half] = x2 * c + x1 * s;
         }
     }
+
+    /// 对单个头向量（长 ≥ `rotary_dim`）原地做 Interleaved（相邻偶奇对）局部旋转，后段原样保留。
+    #[inline]
+    pub fn apply_interleaved_in_place(&self, head: &mut [f32], cos: &[f32], sin: &[f32]) {
+        let half = self.rotary_dim / 2;
+        for i in 0..half {
+            let x0 = head[2 * i];
+            let x1 = head[2 * i + 1];
+            let c = cos[i];
+            let s = sin[i];
+            head[2 * i] = x0 * c - x1 * s;
+            head[2 * i + 1] = x0 * s + x1 * c;
+        }
+    }
+
+    /// 按指定 [`nncoss_core::RopeMode`] 对单个头向量原地做局部旋转。
+    #[inline]
+    pub fn apply_mode_in_place(
+        &self,
+        head: &mut [f32],
+        cos: &[f32],
+        sin: &[f32],
+        mode: nncoss_core::RopeMode,
+    ) {
+        match mode {
+            nncoss_core::RopeMode::HalfSplit => self.apply_in_place(head, cos, sin),
+            nncoss_core::RopeMode::Interleaved => self.apply_interleaved_in_place(head, cos, sin),
+        }
+    }
 }
 
 /// QSA 层的配置。

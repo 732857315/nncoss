@@ -147,6 +147,27 @@ impl Mlp {
         }
     }
 
+    /// 将前馈层内全部线性权重上传至指定 GPU 并释放主机内存副本。
+    #[cfg(nncoss_gpu)]
+    pub fn offload_to_gpu(
+        &mut self,
+        context: &std::sync::Arc<crate::device::Context>,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Gated { gate, up, down, .. } => {
+                let a = gate.offload_to_gpu(context)?;
+                let b = up.offload_to_gpu(context)?;
+                let c = down.offload_to_gpu(context)?;
+                Ok(a && b && c)
+            }
+            Self::Plain { first, second, .. } => {
+                let a = first.offload_to_gpu(context)?;
+                let b = second.offload_to_gpu(context)?;
+                Ok(a && b)
+            }
+        }
+    }
+
     /// 同 [`forward`](Self::forward)，在 `x` 所在的设备上计算。
     pub fn run(&self, x: &Array) -> Result<Array, String> {
         match x {

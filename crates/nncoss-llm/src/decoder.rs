@@ -143,6 +143,13 @@ impl Decoder {
                     .map_err(|_| "模型仍被其他引用持有，无法转入纯 GPU 模式".to_string())?;
                 Self::into_gpu_only(owned, device)
             }
+            Backend::Modular(ref model) => {
+                model.prepare(device);
+                Ok(Self {
+                    config: self.config,
+                    backend: self.backend,
+                })
+            }
             backend => Ok(Self {
                 config: self.config,
                 backend,
@@ -230,8 +237,11 @@ impl Decoder {
         result
     }
 
-    /// 准备在 `device` 上运行：稠密模型在 GPU 上提前上传权重。
+    /// 准备在 `device` 上运行：稠密模型上传全部权重，模块化模型卸载待 GPU 驻留层并释放主机副本。
     pub fn prepare(&self, device: &Device) {
+        if let Backend::Modular(model) = &self.backend {
+            model.prepare(device);
+        }
         let _ = self.gpu_unsupported(device);
     }
 

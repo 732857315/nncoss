@@ -250,6 +250,19 @@ impl Linear {
         self.bias.as_deref()
     }
 
+    pub fn is_host_released(&self) -> bool {
+        self.weight.is_host_released()
+    }
+
+    /// 将权重（及可选偏置）上传至指定 GPU 并在支持全精度/量化路径时释放主机内存副本。
+    #[cfg(nncoss_gpu)]
+    pub fn offload_to_gpu(&mut self, context: &Arc<Context>) -> Result<bool, String> {
+        if let Some(bias) = self.bias.as_ref() {
+            let _ = bias.on(context)?;
+        }
+        self.weight.offload_to_gpu(context)
+    }
+
     /// 重排输入：新的第 j 个输入是原来的第 `order[j]` 个（输入向量的排列方式改变时，
     /// 在加载时调整权重的列，计算时就不必重排激活）。
     pub fn permute_inputs(&mut self, order: &[usize]) -> Result<(), String> {
@@ -301,7 +314,12 @@ impl Linear {
     /// 同 [`forward`](Self::forward)，在 `x` 所在的设备上计算。
     pub fn run(&self, x: &Array) -> Result<Array, String> {
         match x {
-            Array::Host(x) => Ok(Array::Host(self.forward(x))),
+            Array::Host(x) => {
+                if self.is_host_released() {
+                    return Err("线性层权重已卸载至显存并释放主机副本，无法在主机上执行".into());
+                }
+                Ok(Array::Host(self.forward(x)))
+            }
             #[cfg(nncoss_gpu)]
             Array::Gpu(x) => self.gpu(x).map(Array::Gpu),
         }

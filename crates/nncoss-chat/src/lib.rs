@@ -260,7 +260,8 @@ impl Engine {
         }
         let think_start = id("<think>");
         let think_end = id("</think>");
-        let has_thinking_tag = template == ChatFormat::ChatMl && think_end.is_some();
+        let has_thinking_tag = template == ChatFormat::Harmony
+            || (template == ChatFormat::ChatMl && think_end.is_some());
         let special = Special {
             eos,
             think_start,

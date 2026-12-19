@@ -16,6 +16,9 @@ pub const QWEN2_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\
 /// 英文缩写。Qwen3-TTS 与 Qwen3-ASR 的官方包都这样加载，推理与微调用的都是它。
 pub const MISTRAL_FIXED_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// GPT-4o / o200k / Llama 4 / Inkling2（Muse Glimmer 等）通用的预分词正则。
+pub const GPT4O_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 /// 由 `vocab.json` + `merges.txt` 组装时用的预分词正则。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreTokenizer {
@@ -23,6 +26,8 @@ pub enum PreTokenizer {
     Qwen2,
     /// [`MISTRAL_FIXED_REGEX`]。
     MistralFixed,
+    /// [`GPT4O_REGEX`]。
+    Gpt4o,
     /// 自定义的正则。
     Regex(String),
 }
@@ -32,6 +37,7 @@ impl PreTokenizer {
         match self {
             Self::Qwen2 => QWEN2_REGEX,
             Self::MistralFixed => MISTRAL_FIXED_REGEX,
+            Self::Gpt4o => GPT4O_REGEX,
             Self::Regex(regex) => regex,
         }
     }
@@ -132,7 +138,15 @@ pub fn gguf_tokenizer_json(gguf: &Gguf) -> Result<Vec<u8>, String> {
         .meta("tokenizer.ggml.model")
         .and_then(|v| v.as_str())
         .unwrap_or("gpt2");
-    let ignore_merges = gguf.meta("tokenizer.ggml.pre").and_then(|v| v.as_str()) == Some("qwen4");
+    let pre_kind = gguf.meta("tokenizer.ggml.pre").and_then(|v| v.as_str());
+    let is_gpt4o_pre = matches!(
+        pre_kind,
+        Some("gpt-4o" | "llama4" | "inkling2" | "kanana2" | "talkie")
+    );
+    let ignore_merges = matches!(
+        pre_kind,
+        Some("qwen4" | "inkling2" | "granite-embed-multi-97m")
+    );
     let tokens = gguf
         .meta("tokenizer.ggml.tokens")
         .and_then(|v| v.as_str_vec())
@@ -167,6 +181,16 @@ pub fn gguf_tokenizer_json(gguf: &Gguf) -> Result<Vec<u8>, String> {
 
     let definition = match model_kind {
         "gpt2" => {
+            let split_regex = if is_gpt4o_pre {
+                GPT4O_REGEX
+            } else {
+                QWEN2_REGEX
+            };
+            let normalizer = if is_gpt4o_pre {
+                Value::Null
+            } else {
+                json!({"type": "NFC"})
+            };
             let byte_level = json!({
                 "type": "ByteLevel",
                 "add_prefix_space": false,
@@ -178,9 +202,9 @@ pub fn gguf_tokenizer_json(gguf: &Gguf) -> Result<Vec<u8>, String> {
                 "truncation": null,
                 "padding": null,
                 "added_tokens": added,
-                "normalizer": {"type": "NFC"},
+                "normalizer": normalizer,
                 "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-                    {"type": "Split", "pattern": {"Regex": QWEN2_REGEX},
+                    {"type": "Split", "pattern": {"Regex": split_regex},
                      "behavior": "Isolated", "invert": false},
                     byte_level,
                 ]},

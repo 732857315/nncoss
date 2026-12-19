@@ -18,7 +18,10 @@ use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
 use crate::decoder::Decoder;
-use crate::gguf::{env_expert_cache_budget, gguf_eos_ids, inspect_gguf_config, load_gguf_decoder};
+use crate::gguf::{
+    env_expert_cache_budget, gguf_bos_id_if_requested, gguf_eos_ids, inspect_gguf_config,
+    load_gguf_decoder,
+};
 use crate::hf::{DecoderShape, build_causal_lm, prebuilt_decoder};
 use crate::modular::{ModularModel, config_eos_ids, is_modular_config};
 use crate::package_io::{inspect_quant_package, load_quant_package_decoder};
@@ -159,6 +162,7 @@ pub struct TextModel {
     tokenizer: Tokenizer,
     template: ChatFormat,
     has_thinking_tag: bool,
+    bos_token: Option<u32>,
     eos: Vec<u32>,
 }
 
@@ -167,7 +171,11 @@ impl TextModel {
         let device = Device::open_with(&options.device_options())?;
         let (decoder, tokenizer, config_eos) = load_any(source, options.precision)?;
         let template = ChatFormat::detect(&tokenizer);
-        let has_thinking_tag = tokenizer.token_to_id("</think>").is_some();
+        let has_thinking_tag =
+            template == ChatFormat::Harmony || tokenizer.token_to_id("</think>").is_some();
+        let bos_token = source
+            .gguf()
+            .and_then(|gguf| gguf_bos_id_if_requested(gguf));
         let mut eos = template.eos_ids(&tokenizer);
         for id in config_eos {
             if !eos.contains(&id) {
@@ -181,6 +189,7 @@ impl TextModel {
             tokenizer,
             template,
             has_thinking_tag,
+            bos_token,
             eos,
         })
     }
@@ -202,12 +211,21 @@ impl TextModel {
             return Err("prompt、tokens 与 messages 只能给一个".into());
         }
         let prompt = match (raw_prompt, raw_tokens, raw_messages) {
-            (Some(text), None, None) => self
-                .tokenizer
-                .encode(text, false)
-                .map_err(|error| format!("分词失败：{error}"))?
-                .get_ids()
-                .to_vec(),
+            (Some(text), None, None) => {
+                let mut ids = self
+                    .tokenizer
+                    .encode(text, false)
+                    .map_err(|error| format!("分词失败：{error}"))?
+                    .get_ids()
+                    .to_vec();
+                if let Some(bos) = self.bos_token
+                    && !ids.is_empty()
+                    && ids.first() != Some(&bos)
+                {
+                    ids.insert(0, bos);
+                }
+                ids
+            }
             (None, Some(tokens), None) => tokens,
             (None, None, Some(messages)) => {
                 let thinking = request.bool("thinking")?.unwrap_or(false);

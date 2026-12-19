@@ -28,9 +28,10 @@ use std::time::Instant;
 
 use nncoss_core::sha256::sha256_bytes;
 use nncoss_llm::{Model, Session};
+use nncoss_nn::tokenizer::Tokenizer;
 use serde::{Deserialize, Serialize};
 
-use crate::{Edit, ModelFile, Sublayer, Target};
+use crate::{Edit, ModelFile, Sublayer, Target, splitmix_next};
 
 /// 一次猜测式编辑提案。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -640,9 +641,61 @@ pub fn build_reflection_prompt(ctx: &ProposalContext<'_>) -> String {
     s.push_str(
         "请只输出一个 JSON 对象，可用 <edit>...</edit> 或 ```json ... ``` 包裹：\n\
          {\"hypothesis\": \"一句话原因\", \"edits\": [{\"op\": \"scale\", \"target\": \"ffn_norm\", \"layer\": 0, \"factor\": 1.02}]}\n\
-         允许的 op：scale / drop_layers / drop_sublayer / duplicate_layer / swap_layers。\n",
+         允许的 op：scale / perturb（含 std、seed）/ drop_layers / drop_sublayer / duplicate_layer / swap_layers。\n",
     );
     s
+}
+
+/// 用指定 LLM 与分词器对反思提示词执行确定性贪心生成（遇到 `</edit>` 或达到 `max_tokens` 即停）。
+pub fn generate_reflection_text(
+    model: &Arc<Model>,
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    max_tokens: usize,
+    max_context: usize,
+) -> Result<String, String> {
+    let enc = tokenizer
+        .encode(prompt, false)
+        .map_err(|e| format!("反思提示词分词失败：{e}"))?;
+    let vocab = model.config().vocab_size as u32;
+    let ctx = max_context.min(model.config().max_context).max(16);
+    let keep = ctx.saturating_sub(max_tokens.min(ctx / 2).max(1)).max(1);
+    let ids = enc.get_ids();
+    let tail = if ids.len() > keep {
+        &ids[ids.len() - keep..]
+    } else {
+        ids
+    };
+    let input: Vec<u32> = tail.iter().map(|&t| t % vocab).collect();
+    let mut session =
+        Session::new(Arc::clone(model), ctx).map_err(|e| format!("创建反思会话失败：{e}"))?;
+    session
+        .prefill(&input)
+        .map_err(|e| format!("反思 prefill 失败：{e}"))?;
+    let budget = max_tokens.min(ctx.saturating_sub(input.len()).max(1));
+    let mut out_ids = Vec::with_capacity(budget);
+    for _ in 0..budget {
+        let logits = session
+            .last_logits()
+            .map_err(|e| format!("读取反思 logits 失败：{e}"))?;
+        let next = argmax(logits) as u32;
+        out_ids.push(next);
+        if out_ids.len() >= 4
+            && out_ids.len().is_multiple_of(8)
+            && let Ok(text) = tokenizer.decode(&out_ids, false)
+            && (text.contains("</edit>") || text.matches("```").count() >= 2)
+        {
+            return Ok(text);
+        }
+        if out_ids.len() < budget {
+            session
+                .decode(next)
+                .map_err(|e| format!("反思 decode 失败：{e}"))?;
+        }
+    }
+    tokenizer
+        .decode(&out_ids, false)
+        .map_err(|e| format!("反思输出解码失败：{e}"))
 }
 
 /// 从 LLM 输出文本中容错提取 [`Proposal`]（支持 `<edit>`、` ```json ` 或裸 JSON）。
@@ -689,11 +742,7 @@ impl StochasticMutator {
     }
 
     fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        splitmix_next(&mut self.state)
     }
 
     fn next_f32(&mut self) -> f32 {
@@ -737,6 +786,36 @@ impl Proposer for StochasticMutator {
                 edits: vec![Edit::SwapLayers {
                     first: layer,
                     second: other,
+                }],
+            });
+        }
+        if (3..=6).contains(&roll) {
+            let ptargets = [
+                Target::AttnNorm,
+                Target::FfnNorm,
+                Target::FinalNorm,
+                Target::Mlp,
+                Target::Gate,
+            ];
+            let target = ptargets[(self.next_u64() as usize) % ptargets.len()];
+            let (layer_opt, index) = match target {
+                Target::FinalNorm => (None, Vec::new()),
+                Target::Mlp | Target::Gate if ctx.intermediate_size >= 4 => (
+                    Some(layer),
+                    vec![(self.next_u64() as usize) % ctx.intermediate_size],
+                ),
+                _ => (Some(layer), Vec::new()),
+            };
+            let std = (self.scale_step * 0.25).clamp(1e-5, 0.2);
+            let seed = self.next_u64().max(1);
+            return Ok(Proposal {
+                hypothesis: format!("精细扰动 {target:?} (layer={layer_opt:?}) std={std:.5}"),
+                edits: vec![Edit::Perturb {
+                    target,
+                    layer: layer_opt,
+                    index,
+                    std,
+                    seed,
                 }],
             });
         }
@@ -787,6 +866,10 @@ impl<F: FnMut(&str) -> Result<String, String>> ReflectProposer<F> {
             generate,
             fallback: StochasticMutator::new(fallback_seed),
         }
+    }
+
+    pub fn fallback_mut(&mut self) -> &mut StochasticMutator {
+        &mut self.fallback
     }
 }
 
@@ -901,24 +984,27 @@ impl EvolutionEngine {
         let generation = self.generation;
 
         let parsed = ModelFile::parse(self.ring.champion_bytes().to_vec())?;
-        let cfg = parsed.config();
-        let win_start = self.records.len().saturating_sub(self.config.memory_window);
-        let pctx = ProposalContext {
-            generation,
-            goal: &self.config.goal,
-            layer_count: cfg.layer_count,
-            hidden_size: cfg.hidden_size,
-            intermediate_size: cfg.intermediate_size,
-            head_count: cfg.head_count,
-            kv_head_count: cfg.kv_head_count,
-            quantized: cfg.quantized,
-            champion_score: self.ring.champion_score(),
-            recent_records: &self.records[win_start..],
+        let proposal = {
+            let cfg = parsed.config();
+            let win_start = self.records.len().saturating_sub(self.config.memory_window);
+            let pctx = ProposalContext {
+                generation,
+                goal: &self.config.goal,
+                layer_count: cfg.layer_count,
+                hidden_size: cfg.hidden_size,
+                intermediate_size: cfg.intermediate_size,
+                head_count: cfg.head_count,
+                kv_head_count: cfg.kv_head_count,
+                quantized: cfg.quantized,
+                champion_score: self.ring.champion_score(),
+                recent_records: &self.records[win_start..],
+            };
+            proposer.propose(&pctx)?
         };
-        let proposal = proposer.propose(&pctx)?;
 
+        let mut candidate = Some(parsed);
         let apply_res = catch_unwind(AssertUnwindSafe(|| -> Result<(Vec<u8>, usize), String> {
-            let mut candidate = ModelFile::parse(self.ring.champion_bytes().to_vec())?;
+            let mut candidate = candidate.take().expect("single call");
             for edit in &proposal.edits {
                 candidate.apply(edit)?;
             }
@@ -1047,7 +1133,70 @@ fn load_ledger(path: &Path) -> Vec<GenerationRecord> {
         .collect()
 }
 
+/// `ledger.jsonl` 汇总统计（供 CLI 与 `/train` 工作台展示）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LedgerSummary {
+    pub generations: usize,
+    pub promoted: usize,
+    pub rejected: usize,
+    pub rolled_back: usize,
+    pub champion_score: Option<f64>,
+    pub layers: Option<usize>,
+    pub recent: Vec<GenerationRecord>,
+}
+
+/// 读取 `ledger.jsonl` 并返回总体统计与最近 `tail` 条记录。
+pub fn summarize_ledger(path: &Path, tail: usize) -> Option<LedgerSummary> {
+    let records = load_ledger(path);
+    if records.is_empty() {
+        return None;
+    }
+    let mut promoted = 0usize;
+    let mut rejected = 0usize;
+    let mut rolled_back = 0usize;
+    for r in &records {
+        match r.verdict {
+            Verdict::Promoted => promoted += 1,
+            Verdict::Rejected => rejected += 1,
+            Verdict::RolledBack => rolled_back += 1,
+        }
+    }
+    let last = records.last();
+    let keep_from = records.len().saturating_sub(tail);
+    Some(LedgerSummary {
+        generations: last.map_or(records.len(), |r| r.generation),
+        promoted,
+        rejected,
+        rolled_back,
+        champion_score: last.map(|r| r.champion_score),
+        layers: last.map(|r| r.layers),
+        recent: records[keep_from..].to_vec(),
+    })
+}
+
+#[derive(Deserialize)]
+struct RawProbe {
+    #[serde(default)]
+    prompt: Option<Vec<u32>>,
+    #[serde(default)]
+    target: Option<Vec<u32>>,
+    #[serde(default)]
+    prompt_text: Option<String>,
+    #[serde(default)]
+    target_text: Option<String>,
+    #[serde(default = "default_weight")]
+    weight: f64,
+}
+
 pub fn load_probes(path: &Path) -> Result<Vec<Probe>, String> {
+    load_probes_with_tokenizer(path, None)
+}
+
+/// 读取探针 JSONL：支持 token ID（`prompt`/`target`）或文本（`prompt_text`/`target_text`，需提供分词器）。
+pub fn load_probes_with_tokenizer(
+    path: &Path,
+    tokenizer: Option<&Tokenizer>,
+) -> Result<Vec<Probe>, String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("读取探针文件 {} 失败：{e}", path.display()))?;
     let mut probes = Vec::new();
@@ -1056,9 +1205,53 @@ pub fn load_probes(path: &Path) -> Result<Vec<Probe>, String> {
         if trimmed.is_empty() {
             continue;
         }
-        let probe: Probe = serde_json::from_str(trimmed)
+        let raw: RawProbe = serde_json::from_str(trimmed)
             .map_err(|e| format!("{} 第 {} 行无效：{e}", path.display(), idx + 1))?;
-        probes.push(probe);
+        let prompt = match (raw.prompt, raw.prompt_text) {
+            (Some(ids), _) => ids,
+            (None, Some(txt)) => {
+                let tok = tokenizer.ok_or_else(|| {
+                    format!(
+                        "{} 第 {} 行使用了 prompt_text，但模型未包含分词器（请用 --tokenizer 指定）",
+                        path.display(),
+                        idx + 1
+                    )
+                })?;
+                tok.encode(txt.as_str(), false)
+                    .map_err(|e| format!("第 {} 行 prompt_text 分词失败：{e}", idx + 1))?
+                    .get_ids()
+                    .to_vec()
+            }
+            (None, None) => {
+                return Err(format!(
+                    "{} 第 {} 行缺少 prompt 或 prompt_text",
+                    path.display(),
+                    idx + 1
+                ));
+            }
+        };
+        let target = match (raw.target, raw.target_text) {
+            (Some(ids), _) => ids,
+            (None, Some(txt)) => {
+                let tok = tokenizer.ok_or_else(|| {
+                    format!(
+                        "{} 第 {} 行使用了 target_text，但模型未包含分词器（请用 --tokenizer 指定）",
+                        path.display(),
+                        idx + 1
+                    )
+                })?;
+                tok.encode(txt.as_str(), false)
+                    .map_err(|e| format!("第 {} 行 target_text 分词失败：{e}", idx + 1))?
+                    .get_ids()
+                    .to_vec()
+            }
+            (None, None) => Vec::new(),
+        };
+        probes.push(Probe {
+            prompt,
+            target,
+            weight: raw.weight,
+        });
     }
     if probes.is_empty() {
         return Err("探针文件为空".into());
@@ -1192,5 +1385,128 @@ mod tests {
         assert_eq!(resumed.generation(), 3);
         assert_eq!(resumed.champion_sha(), orig_sha);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn perturb_edit_is_deterministic_and_modifies_weights() {
+        let bytes = tiny_bytes();
+        let mut a = ModelFile::parse(bytes.clone()).unwrap();
+        let mut b = ModelFile::parse(bytes.clone()).unwrap();
+        let edit = Edit::Perturb {
+            target: Target::FinalNorm,
+            layer: None,
+            index: vec![],
+            std: 0.01,
+            seed: 99,
+        };
+        let ca = a.apply(&edit).unwrap();
+        let cb = b.apply(&edit).unwrap();
+        assert_eq!(ca, 16);
+        assert_eq!(ca, cb);
+        assert_eq!(a.bytes(), b.bytes());
+        assert_ne!(a.bytes(), bytes.as_slice());
+        assert!(Model::from_bytes(a.bytes()).is_ok());
+    }
+
+    #[test]
+    fn reflect_proposer_parses_valid_and_falls_back() {
+        let mut calls = 0usize;
+        let mut proposer = ReflectProposer::new(
+            move |_prompt| {
+                calls += 1;
+                if calls == 1 {
+                    Ok("<edit>{\"hypothesis\":\"微调 norm\",\"edits\":[{\"op\":\"perturb\",\"target\":\"final_norm\",\"std\":0.005,\"seed\":7}]}</edit>".into())
+                } else {
+                    Ok("这不是合法 JSON".into())
+                }
+            },
+            42,
+        );
+        let ctx = ProposalContext {
+            generation: 1,
+            goal: "测试",
+            layer_count: 2,
+            hidden_size: 16,
+            intermediate_size: 32,
+            head_count: 2,
+            kv_head_count: 2,
+            quantized: false,
+            champion_score: -1.0,
+            recent_records: &[],
+        };
+        let p1 = proposer.propose(&ctx).unwrap();
+        assert_eq!(p1.hypothesis, "微调 norm");
+        assert!(matches!(p1.edits[0], Edit::Perturb { .. }));
+        let p2 = proposer.propose(&ctx).unwrap();
+        assert!(p2.hypothesis.contains("反思回退"));
+        assert!(!p2.edits.is_empty());
+    }
+
+    #[test]
+    fn evolve_promotes_fitter_candidate_and_summarizes_ledger() {
+        struct CountingEval(f64);
+        impl Evaluator for CountingEval {
+            fn evaluate(
+                &mut self,
+                _model: &Arc<Model>,
+                _max_context: usize,
+            ) -> Result<EvalScore, String> {
+                self.0 += 0.25;
+                Ok(EvalScore {
+                    score: self.0,
+                    mean_ce: 1.0,
+                    exact_rate: 0.5,
+                    details: format!("score={:.2}", self.0),
+                })
+            }
+        }
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp"))
+            .join(format!("nncoss-evolve-promote-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bytes = tiny_bytes();
+        let probes = vec![Probe {
+            prompt: vec![1, 2],
+            target: vec![3],
+            weight: 1.0,
+        }];
+        let mut cfg = EvolutionConfig {
+            workdir: dir.clone(),
+            ..EvolutionConfig::default()
+        };
+        cfg.health.loop_check_steps = 0;
+        let mut eval = CountingEval(0.0);
+        let mut engine = EvolutionEngine::start(cfg, &bytes, probes, &mut eval).unwrap();
+        let orig_sha = engine.champion_sha().to_string();
+        let mut proposer = FixedProposer(VecDeque::from([Proposal {
+            hypothesis: "温和缩放".into(),
+            edits: vec![Edit::Scale {
+                target: Target::FinalNorm,
+                layer: None,
+                index: vec![],
+                factor: 1.05,
+            }],
+        }]));
+        let rec = engine.step(&mut proposer, &mut eval).unwrap();
+        assert_eq!(rec.verdict, Verdict::Promoted);
+        assert_ne!(engine.champion_sha(), orig_sha);
+        let summary = summarize_ledger(&dir.join("ledger.jsonl"), 5).unwrap();
+        assert_eq!(summary.generations, 1);
+        assert_eq!(summary.promoted, 1);
+        assert_eq!(summary.rolled_back, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_probe_requires_tokenizer() {
+        let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp"))
+            .join(format!("nncoss-text-probe-{}.jsonl", std::process::id()));
+        fs::write(
+            &path,
+            "{\"prompt_text\":\"你好\",\"target_text\":\"世界\"}\n",
+        )
+        .unwrap();
+        let err = load_probes(&path).unwrap_err();
+        assert!(err.contains("分词器"));
+        let _ = fs::remove_file(&path);
     }
 }

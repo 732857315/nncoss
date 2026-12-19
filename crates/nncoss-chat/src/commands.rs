@@ -40,6 +40,8 @@ pub enum Command {
     Speak(Speak),
     /// 语音输入：识别音频文件，作为消息发出（参数为文件，未去引号与转义）。
     Listen(String),
+    /// 训练与自治进化快捷引导或查看进化账本状态（`/train [status [目录]]`）。
+    Train(Option<String>),
 }
 
 /// `/speak` 的参数。
@@ -64,6 +66,7 @@ pub const HELP: &str = "\
   /set [项 值]          查看或修改采样设置（temperature、top-k、top-p、decode、seed）
   /speak [on|off|list|说话人] 朗读回答（Qwen3-TTS，list 列出说话人）
   /listen <音频文件>    语音输入：识别文件里的话（Qwen3-ASR），作为消息发出
+  /train [status [目录]] 查看训练／自治进化命令模板，或读取 ledger.jsonl 进度
   /save [文件(.md|.json)] 保存对话或 JSON 快照  /load <文件.json>  从快照继续对话
   /info                 当前的模型、上下文与设置 /stats [on|off]    每轮后的统计
   /help                 显示命令                /exit              退出";
@@ -118,6 +121,7 @@ pub fn parse(line: &str) -> Option<Result<Command, String>> {
             Err("用法：/listen <音频文件>，例如 /listen ~/录音.m4a".into())
         }
         "listen" | "hear" => Ok(Command::Listen(argument.to_string())),
+        "train" | "evolve" => Ok(Command::Train(optional(argument))),
         "set" if argument.is_empty() => Ok(Command::Set(None)),
         "set" => match argument.split_once(char::is_whitespace) {
             Some((key, value)) => Ok(Command::Set(Some((
@@ -229,6 +233,60 @@ pub fn save_conversation(
     }
 }
 
+/// 生成 `/train` 与 `/evolve` 命令的快捷引导，或读取 `ledger.jsonl` 汇报自治进化进度。
+pub fn train_summary(current_model: Option<&str>, argument: Option<&str>) -> String {
+    let model = current_model.unwrap_or("model/<模型>.nncoss");
+    if let Some(arg) = argument
+        && let Some(rest) = arg.strip_prefix("status")
+    {
+        let dir = rest.trim();
+        let dir = if dir.is_empty() { "tmp/evolve" } else { dir };
+        let ledger = std::path::Path::new(dir).join("ledger.jsonl");
+        let Ok(text) = std::fs::read_to_string(&ledger) else {
+            return format!(
+                "未找到进化账本 {}。\n可先运行：nncoss evolve --model {model} --probes tmp/probes.jsonl --workdir {dir} --proposer self",
+                ledger.display()
+            );
+        };
+        let (mut total, mut promoted, mut rejected, mut rolled_back) = (0usize, 0, 0, 0);
+        let mut last_gen = 0usize;
+        let mut last_score: Option<f64> = None;
+        let mut last_layers: Option<u64> = None;
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                continue;
+            };
+            total += 1;
+            if let Some(g) = v["generation"].as_u64() {
+                last_gen = g as usize;
+            }
+            last_score = v["champion_score"].as_f64();
+            last_layers = v["layers"].as_u64();
+            match v["verdict"].as_str() {
+                Some("promoted") => promoted += 1,
+                Some("rejected") => rejected += 1,
+                Some("rolled_back") => rolled_back += 1,
+                _ => {}
+            }
+        }
+        return format!(
+            "进化账本：{}（共 {total} 条记录，最新世代 {last_gen}）\n  晋升：{promoted} | 淘汰：{rejected} | 宕机回滚：{rolled_back} | 当前最优分：{} | 层数：{}",
+            ledger.display(),
+            last_score.map_or_else(|| "-".into(), |s| format!("{s:.5}")),
+            last_layers.map_or_else(|| "-".into(), |l| l.to_string()),
+        );
+    }
+    format!(
+        "训练与自治进化命令（当前模型：{model}）：\n\
+         • 自治自我进化（无反向传播）：nncoss evolve --model {model} --probes tmp/probes.jsonl --proposer self --generations 50 --out tmp/evolved.nncoss\n\
+         • LLM LoRA/SFT 微调：       nncoss train --model {model} --data tmp/sft.jsonl --method lora --device gpu --steps 100 --out tmp/sft.nncoss\n\
+         • LLM DPO 偏好对齐：        nncoss train dpo --model {model} --data tmp/dpo.jsonl --method lora --device gpu --steps 50 --out tmp/dpo.nncoss\n\
+         • 视觉质检模型训练：        nncoss vision train --dataset tmp/chestnut --steps 200 --out tmp/vision.nncoss\n\
+         • 查看进化进度：            /train status [workdir]（默认 tmp/evolve）\n\
+         • 浏览器可视化工作台：      运行 `nncoss web` 后打开 /train"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +340,11 @@ mod tests {
             Some(Ok(Command::Listen("'My Voice.m4a'".into())))
         );
         assert!(matches!(parse("/listen"), Some(Err(_))));
+        assert_eq!(parse("/train"), Some(Ok(Command::Train(None))));
+        assert_eq!(
+            parse("/evolve status tmp/ev"),
+            Some(Ok(Command::Train(Some("status tmp/ev".into()))))
+        );
         assert!(matches!(parse("/bogus"), Some(Err(_))));
     }
 

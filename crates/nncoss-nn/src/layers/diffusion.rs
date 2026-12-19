@@ -11,7 +11,7 @@
 //! - [`patchify_3d`] / [`unpatchify_3d`]：三维视频潜空间时空块切分与还原（`[T][H][W][C]` ↔ `[N_p][pt·ph·pw·C]`）；
 //! - [`VaeResBlock2d`] 与 [`VaeDecoderStage2d`]：VAE 解码器通用残差块（GroupNorm → SiLU → Conv2d）。
 
-use crate::device::Array;
+use crate::device::{Array, Param};
 use crate::layers::{Activation, Conv2d, GroupNorm, LayerNorm, Linear, Upsample2d};
 use crate::math;
 
@@ -63,15 +63,13 @@ impl FlowMatchEulerScheduler {
             ));
         }
         let dt = self.sigmas[step_index + 1] - self.sigmas[step_index];
-        let mut out = sample.to_vec()?;
-        let v = velocity.to_vec()?;
-        if out.len() != v.len() {
+        if sample.len() != velocity.len() {
             return Err("sample 与 velocity 长度不符".into());
         }
-        for (x, &vel) in out.iter_mut().zip(&v) {
-            *x += dt * vel;
+        if sample.is_empty() {
+            return Ok(sample.clone());
         }
-        sample.device().array(out)
+        sample.clone().add_scaled(velocity, &Param::from(vec![dt]))
     }
 
     /// Classifier-Free Guidance 合成：`uncond + scale * (cond - uncond)`。
@@ -167,32 +165,29 @@ impl AdaLayerNormZero {
         })
     }
 
-    /// 对 `x [rows][hidden]` 执行 `norm(x) * (1 + scale) + shift`。
+    /// 对 `x [rows][hidden]` 执行 `norm(x) * (1 + scale) + shift`（在 `x` 所在设备上直接计算）。
     pub fn apply(&self, x: &Array, shift: &[f32], scale: &[f32]) -> Result<Array, String> {
         let hidden = self.norm.width();
-        let mut normed = self.norm.run(x.clone())?.to_vec()?;
-        for row in normed.chunks_exact_mut(hidden) {
-            for c in 0..hidden {
-                row[c] = row[c] * (1.0 + scale[c]) + shift[c];
-            }
+        if shift.len() != hidden || scale.len() != hidden {
+            return Err("AdaLayerNormZero 调制向量长度与 hidden 不符".into());
         }
-        x.device().array(normed)
+        let normed = self.norm.run(x.clone())?;
+        let one_plus = Param::from(scale.iter().map(|&s| 1.0 + s).collect::<Vec<f32>>());
+        let zeros = x.device().array(vec![0.0; normed.len()])?;
+        let scaled = zeros.add_scaled(&normed, &one_plus)?;
+        let shift_arr = x.device().array(shift.to_vec())?;
+        scaled.add(&shift_arr)
     }
 
-    /// 门控残差：`residual + gate * branch`。
+    /// 门控残差：`residual + gate * branch`（在 `residual` 所在设备上直接计算）。
     pub fn gate_add(residual: &Array, branch: &Array, gate: &[f32]) -> Result<Array, String> {
         let hidden = gate.len();
-        let mut out = residual.to_vec()?;
-        let br = branch.to_vec()?;
-        if out.len() != br.len() || !out.len().is_multiple_of(hidden) {
+        if hidden == 0 || residual.len() != branch.len() || !residual.len().is_multiple_of(hidden) {
             return Err("AdaLayerNormZero 门控残差尺寸不符".into());
         }
-        for (r_row, b_row) in out.chunks_exact_mut(hidden).zip(br.chunks_exact(hidden)) {
-            for c in 0..hidden {
-                r_row[c] += gate[c] * b_row[c];
-            }
-        }
-        residual.device().array(out)
+        residual
+            .clone()
+            .add_scaled(branch, &Param::from(gate.to_vec()))
     }
 }
 
@@ -361,11 +356,7 @@ impl VaeResBlock2d {
             Some(conv) => conv.run(x, height, width)?.0,
             None => x.clone(),
         };
-        let mut out = h.to_vec()?;
-        for (d, s) in out.iter_mut().zip(skip.to_vec()?) {
-            *d += s;
-        }
-        x.device().array(out)
+        h.add(&skip)
     }
 }
 

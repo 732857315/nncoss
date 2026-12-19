@@ -45,5 +45,5 @@
 
 ## 当前阶段与验证
 
-- 当前仓库处于早期实现阶段（共 17 个 crate）：`nncoss-core` 提供零依赖基础与量化核；`nncoss-gpu`、`nncoss-gpuc` 与 `nncoss-gpu-kernels` 提供 Vulkan SPIR-V 编译器与 GPU 运行时；`nncoss-nn` 与 `nncoss-audio` 是各模型共用的通用部件；`nncoss-llm` 提供已经过原生与 WASM 对拍的 f32／INT8／Q4、分片 GGUF 与 Qwen4-MoE 统一因果语言模型引擎；`nncoss-vision`、`nncoss-tts`、`nncoss-asr` 实现实时视觉质检与语音能力，经 `nncoss-runtime` 在命令行、原生 C ABI 与 WASM 上统一运行；`nncoss-cli`、`nncoss-chat`、`nncoss-web`（统一多模态零 JS 浏览器工作台）、`nncoss-train`、`nncoss-knowledge` 与 `nncoss-edit` 是基于它们的工具与实验原型。其余未实现的 API、命令、绑定与平台支持仍应标为草案或规划，不描述为已经可用。
+- 当前仓库处于早期实现阶段（共 18 个 crate）：`nncoss-core` 提供零依赖基础与量化核；`nncoss-gpu`、`nncoss-gpuc`（含标量数值核 WASM→LLVM IR 前端 `nncoss-gpuc wasm`）与 `nncoss-gpu-kernels` 提供 Vulkan SPIR-V 编译器与 GPU 运行时；`nncoss-nn` 与 `nncoss-audio` 是各模型共用的通用部件；`nncoss-llm` 提供已经过原生与 WASM 对拍的 f32／INT8／Q4、分片 GGUF 与 Qwen4-MoE 统一因果语言模型引擎；`nncoss-vision`、`nncoss-diffusion`、`nncoss-tts`、`nncoss-asr` 实现实时视觉质检、配置驱动扩散／流匹配生成与语音能力，经 `nncoss-runtime` 在命令行、原生 C ABI 与 WASM 上统一运行；`nncoss-cli`、`nncoss-chat`、`nncoss-web`（统一多模态零 JS 浏览器工作台）、`nncoss-train`、`nncoss-knowledge` 与 `nncoss-edit`（含 `evolve` 自治自我进化引擎）是基于它们的工具与实验原型。其余未实现的 API、命令、绑定与平台支持仍应标为草案或规划，不描述为已经可用。
 - 文档变更检查术语、内部链接和示例的一致性。对变更涉及的 WASM 与原生目标执行相应验证；具体模型、平台专用实现只承诺其已声明并验证的支持范围。

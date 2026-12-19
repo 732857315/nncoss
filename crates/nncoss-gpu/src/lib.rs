@@ -152,6 +152,7 @@ kernels! {
     NN_SLICE_CHANNELS = "nn_slice_channels", 256, 3;
     NN_SCATTER_CHANNELS = "nn_scatter_channels", 256, 3;
     NN_GROUP_NORM = "nn_group_norm", 64, 5;
+    NN_DELTANET_STEP = "nn_deltanet_step", 64, 5;
     QUANTIZE_ROWS_Q8K = "quantize_rows_q8k", 64, 5;
     NN_MATVEC_Q4K = "nn_matvec_q4k", 64, 7;
     NN_MATVEC_Q5K = "nn_matvec_q5k", 64, 7;

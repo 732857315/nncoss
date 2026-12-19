@@ -78,7 +78,7 @@ NNCOSS_LLVM_BIN=/path/to/llvm-23/bin NNCOSS_SPIRV_TOOLS_BIN=/path/to/spirv-tools
 cargo run -p nncoss-gpuc -- build --check    # 只核对哈希，不需要 LLVM（CI 用）
 ```
 
-LLVM 23 与 SPIRV-Tools 的取得方式不限，需要 `llc --version` 列出 `spirv` 目标。当前入库的 109 个 SPIR-V 内核由 conda-forge 的 LLVM 23.1.6 与 spirv-tools 2026.4 生成（未安装 conda 时可用单文件 `micromamba` 直接安装到 `tmp/llvm23`：`micromamba create -y -p tmp/llvm23 -c conda-forge --override-channels llvm=23.1.6 llvm-tools=23.1.6 spirv-tools=2026.4`）。给内核名作参数时只编译这些内核（调试用），不更新清单。
+LLVM 23 与 SPIRV-Tools 的取得方式不限，需要 `llc --version` 列出 `spirv` 目标。当前入库的 110 个 SPIR-V 内核由 conda-forge 的 LLVM 23.1.6 与 spirv-tools 2026.4 生成（未安装 conda 时可用单文件 `micromamba` 直接安装到 `tmp/llvm23`：`micromamba create -y -p tmp/llvm23 -c conda-forge --override-channels llvm=23.1.6 llvm-tools=23.1.6 spirv-tools=2026.4`）。给内核名作参数时只编译这些内核（调试用），不更新清单。
 
 ### LLVM 23 SPIR-V 后端的问题与绕开方法
 
@@ -176,7 +176,7 @@ f32 模型每层 9 次调度：RMSNorm、Q/K/V、RoPE、注意力、各段合并
 | `nncoss_nn::Param`／`WeightParam` | 权重：主机上的 f32 或量化权重（`F32`／`BF16`／`Q8`／`Q4`／`Gguf`），第一次在某块 GPU 上用到时上传并缓存（BF16／Q8／Q4 直接复用预编译量化核）。 |
 | `nncoss_llm::Decoder`／`DecoderSession` | 统一因果语言模型解码器：稠密模型在 GPU 支持范围内用 `GpuSession`，混合／MoE 架构（如 Qwen4-MoE）由 `ModularModel` 经 `nncoss-nn` 通用层在 CPU／GPU／WASM 上运行，对外共享同一套会话接口。 |
 
-各层的内核在 `nncoss-gpu-kernels` 的 `nn` 与 `kquant` 模块（共 39 个，含 `quantize_rows_q8k` 与 3 个原生 K-Quant 核）：
+各层的内核在 `nncoss-gpu-kernels` 的 `nn` 与 `kquant` 模块（共 40 个，含 `quantize_rows_q8k` 与 3 个原生 K-Quant 核）：
 
 | 层 | 内核 | 在 CPU 上计算的情况 |
 |---|---|---|
@@ -190,7 +190,7 @@ f32 模型每层 9 次调度：RMSNorm、Q/K/V、RoPE、注意力、各段合并
 | `ConvTranspose1d` | 分块用 `nn_gemm` 算出每个输入时刻的贡献，再由 `nn_overlap_add` 重叠相加 | — |
 | `Conv2d` | `nn_gemm_conv2d`、`nn_depthwise2d`；分组卷积复用 `nn_slice_channels` + `nn_scatter_channels` | — |
 | `MaxPool2d`、`AvgPool2d`、`GlobalAvgPool2d`、`Upsample2d`、`concat_channels`、`roi_align2d` | `nn_max_pool2d`、`nn_avg_pool2d`、`nn_global_avg_pool2d`、`nn_upsample2d`、`nn_scatter_channels`、`nn_roi_align2d` | — |
-| `GatedDeltaNet` | 投影与 `RmsNormGated` 在 GPU（当 `z` 在 GPU 时） | 线性注意力核心递推暂在 CPU |
+| `GatedDeltaNet` | 投影、全 GPU 路径的 `nn_deltanet_step`（常驻显存递推，与 CPU 0-ULP 逐位一致）与 `RmsNormGated` 均在 GPU | `head_k_dim > 256` 或单 token GGUF/Q4/Q8 主机重叠路径 |
 | `Array` 的相加、缩放相加、限幅、切片、拼接、截断 | `nn_add`、`nn_add_scaled`、`nn_clamp`；切片与拼接是显存内的复制 | — |
 
 在 CPU 上计算时读回输入，用 CPU 的实现算完再上传，结果相同，只是慢。
@@ -240,7 +240,7 @@ f32 模型每层 9 次调度：RMSNorm、Q/K/V、RoPE、注意力、各段合并
 - **各种层的 f32 矩阵乘**（编码器、声码器）：只有约 100 GFLOPS，约为 555X 峰值的 8%。为了与 CPU 逐位相同，乘与加是两条指令，可用的峰值本来就只有一半。51 秒的语音，编码在 CPU 上 4.05 s，GPU 上 4.76 s。
 - **硬件的上限**：本机内存是 DDR4-2400 双通道（约 38 GB/s），555X 的显存带宽约是它的 2 倍。一次只处理一个 token 的 decode 受带宽限制，即使内核读满带宽，这台机器上的 GPU 也最多比 CPU 快约 2 倍。有整数点积指令、带宽更高的显卡上，同样的内核快得多：RTX 4060 Laptop 上 MNN-Pocket-0.3B Q8_0 的 decode 为 384 tokens/s，8 线程 CPU 为 40.8（见下文）。
 - **可以继续做的**：
-  - ~~没有整数点积指令的设备上，Q4 的矩阵乘向量改用 f32 乘加（部分和都是小于 2^24 的整数，结果不变）~~（已于 `feat/complete-backlog` 合入，覆盖全部非 `_dot` Q4 matvec 与 GEMM，在 555X 上 0-ULP 逐位通过）；
+  - ~~没有整数点积指令的设备上，Q4 的矩阵乘向量改用 f32 乘加（部分和都是小于 2^24 的整数，结果不变）~~（已于 PR #54 合入，覆盖全部非 `_dot` Q4 matvec 与 GEMM；INT8 `Expanded::dot4` 亦已于 `feat/wave2-complete` 改为 0-ULP 逐位一致的 f32 FMA，4 项和 ∈ `[-65536, 65536] ≪ 2^24`）；
   - 各种层的 GEMM 用更大的寄存器分块；
   - 减少每层的调度次数。
 

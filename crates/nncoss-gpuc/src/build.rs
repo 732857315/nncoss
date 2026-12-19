@@ -124,6 +124,7 @@ const KERNELS: &[(&str, u32)] = &[
     ("nn_slice_channels", 256),
     ("nn_scatter_channels", 256),
     ("nn_group_norm", 64),
+    ("nn_deltanet_step", 64),
     ("quantize_rows_q8k", 64),
     ("nn_matvec_q4k", 64),
     ("nn_matvec_q5k", 64),

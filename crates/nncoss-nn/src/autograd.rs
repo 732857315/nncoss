@@ -801,6 +801,60 @@ impl Sgd {
     }
 }
 
+/// 解耦权重衰减的 AdamW 优化器（带一阶／二阶矩偏差修正，适用于通用 `Tape` 训练）。
+#[derive(Clone, Debug)]
+pub struct AdamW {
+    pub lr: f32,
+    pub beta1: f32,
+    pub beta2: f32,
+    pub eps: f32,
+    pub weight_decay: f32,
+    pub step_count: u64,
+    m: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+}
+
+impl AdamW {
+    pub fn new(lr: f32, weight_decay: f32) -> Self {
+        Self {
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay,
+            step_count: 0,
+            m: Vec::new(),
+            v: Vec::new(),
+        }
+    }
+
+    pub fn step(&mut self, params: &mut [&mut Vec<f32>], grads: &[&[f32]]) {
+        assert_eq!(params.len(), grads.len());
+        if self.m.is_empty() {
+            self.m = params.iter().map(|p| vec![0.0; p.len()]).collect();
+            self.v = params.iter().map(|p| vec![0.0; p.len()]).collect();
+        }
+        self.step_count += 1;
+        let t = self.step_count as i32;
+        let bc1 = 1.0 - self.beta1.powi(t);
+        let bc2 = 1.0 - self.beta2.powi(t);
+        let step_size = self.lr / bc1;
+        for (i, (param, grad)) in params.iter_mut().zip(grads).enumerate() {
+            for (j, (p, &g)) in param.iter_mut().zip(*grad).enumerate() {
+                if self.weight_decay != 0.0 {
+                    *p *= 1.0 - self.lr * self.weight_decay;
+                }
+                let mi = &mut self.m[i][j];
+                let vi = &mut self.v[i][j];
+                *mi = self.beta1 * *mi + (1.0 - self.beta1) * g;
+                *vi = self.beta2 * *vi + (1.0 - self.beta2) * g * g;
+                let denom = (*vi / bc2).sqrt() + self.eps;
+                *p -= step_size * (*mi / denom);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,5 +983,31 @@ mod tests {
             );
         }
         assert!(last_loss < 0.05, "XOR 训练未收敛，loss={last_loss}");
+    }
+
+    #[test]
+    fn adamw_trains_linear_regression() {
+        let x = vec![1.0, 2.0, -1.0, 3.0, 0.5, -2.0, 4.0, 1.0];
+        let y_true = vec![5.0, 2.0, 0.0, 10.0]; // 2*x0 + 1*x1 + 1
+        let mut w = vec![0.0, 0.0];
+        let mut b = vec![0.0];
+        let mut opt = AdamW::new(0.2, 0.0);
+        let mut loss_val = f32::INFINITY;
+        for _ in 0..300 {
+            let mut t = Tape::new();
+            let xv = t.constant(x.clone(), vec![4, 2]);
+            let wv = t.param(w.clone(), vec![1, 2]);
+            let bv = t.param(b.clone(), vec![1]);
+            let yv = t.constant(y_true.clone(), vec![4, 1]);
+            let pred = t.linear(xv, wv, Some(bv));
+            let loss = t.mse_loss(pred, yv);
+            loss_val = t.item(loss);
+            let g = t.backward(loss);
+            opt.step(&mut [&mut w, &mut b], &[g.require(wv), g.require(bv)]);
+        }
+        assert!(loss_val < 1e-4, "AdamW 线性回归未收敛，loss={loss_val}");
+        assert!(
+            (w[0] - 2.0).abs() < 0.02 && (w[1] - 1.0).abs() < 0.02 && (b[0] - 1.0).abs() < 0.02
+        );
     }
 }

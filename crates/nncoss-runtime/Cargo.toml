@@ -12,6 +12,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
 nncoss-asr = { path = "../nncoss-asr" }
+nncoss-diffusion = { path = "../nncoss-diffusion" }
 nncoss-llm = { path = "../nncoss-llm" }
 nncoss-nn = { path = "../nncoss-nn" }
 nncoss-tts = { path = "../nncoss-tts" }

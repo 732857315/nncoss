@@ -191,6 +191,47 @@ pub struct Attention {
 }
 
 impl Attention {
+    /// 由已构造好的 Q/K/V/O 投影与可选 QK-norm 直接组装注意力层（供扩散 DiT 与合成测试复用）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        query: Linear,
+        key: Linear,
+        value: Linear,
+        output: Linear,
+        query_norm: Option<RmsNorm>,
+        key_norm: Option<RmsNorm>,
+        heads: usize,
+        kv_heads: usize,
+    ) -> Result<Self, String> {
+        if heads == 0
+            || kv_heads == 0
+            || !heads.is_multiple_of(kv_heads)
+            || !query.outputs().is_multiple_of(heads)
+        {
+            return Err("Attention：头数无效".into());
+        }
+        let head_dim = query.outputs() / heads;
+        if key.outputs() != kv_heads * head_dim
+            || value.outputs() != kv_heads * head_dim
+            || output.inputs() != heads * head_dim
+            || key.inputs() != query.inputs()
+            || value.inputs() != query.inputs()
+        {
+            return Err("Attention：投影形状不一致".into());
+        }
+        Ok(Self {
+            query,
+            key,
+            value,
+            output,
+            query_norm,
+            key_norm,
+            heads,
+            kv_heads,
+            head_dim,
+        })
+    }
+
     /// `heads` 为 Q 的头数，`kv_heads` 为 K/V 的头数；头的维数由 Q 投影的输出个数算出。
     /// `norm_eps` 用于 QK-norm（有 q_norm、k_norm 张量时）。
     pub fn load(

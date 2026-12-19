@@ -1,3 +1,4 @@
+pub mod cli;
 pub mod evolve;
 pub mod package;
 pub use package::{
@@ -63,10 +64,41 @@ pub enum Edit {
     },
     /// 逐字节交换两层的位置（结构重排）。
     SwapLayers { first: usize, second: usize },
+    /// 确定性微小扰动（`splitmix64` 三均匀叠加，均值 0、标准差约 `std`、严格可复现）：
+    /// f32/bf16 直接加噪；Q4/INT8 乘性微调行/块缩放系数 `(1 + delta)`，不破坏打包码字。
+    Perturb {
+        target: Target,
+        #[serde(default)]
+        layer: Option<usize>,
+        #[serde(default)]
+        index: Vec<usize>,
+        std: f32,
+        #[serde(default = "default_seed")]
+        seed: u64,
+    },
 }
 
 fn default_one() -> f32 {
     1.0
+}
+
+fn default_seed() -> u64 {
+    1
+}
+
+/// 跨平台确定性 `splitmix64` 伪随机数步进。
+pub(crate) fn splitmix_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// 均值 0、标准差 1、有界在 `[-3, 3]` 内的确定性近似正态采样（Irwin-Hall n=3）。
+pub(crate) fn unit_noise(state: &mut u64) -> f32 {
+    let u = |s: &mut u64| ((splitmix_next(s) >> 40) as f32) / ((1u32 << 24) as f32);
+    (u(state) + u(state) + u(state) - 1.5) * 2.0
 }
 
 pub struct ModelFile {
@@ -394,6 +426,107 @@ impl ModelFile {
         Ok(indices.len())
     }
 
+    fn perturb_rows(
+        &mut self,
+        tensor: &TensorLayout,
+        rows: &[usize],
+        std: f32,
+        seed: u64,
+    ) -> Result<usize, String> {
+        check_unique(rows, tensor.kind)?;
+        if let Some(row) = rows.iter().find(|&&row| row >= tensor.rows) {
+            return Err(format!(
+                "{} 只有 {} 行，第 {row} 行越界",
+                tensor.kind, tensor.rows
+            ));
+        }
+        let mut rng = seed.max(1);
+        if tensor.quantized {
+            for &row in rows {
+                let off = tensor.offset + row * 4;
+                let factor = (1.0 + unit_noise(&mut rng) * std).max(1e-6);
+                let val = read_f32(&self.bytes, off) * factor;
+                if !val.is_finite() {
+                    return Err(format!("{} 第 {row} 行扰动后溢出", tensor.kind));
+                }
+                write_f32(&mut self.bytes, off, val);
+            }
+            return Ok(rows.len());
+        }
+        if tensor.int8 {
+            let blocks = tensor.columns.div_ceil(self.config.int8_block);
+            let mut changed = 0usize;
+            for &row in rows {
+                for b in 0..blocks {
+                    let off = tensor.offset + (row * blocks + b) * 4;
+                    let factor = (1.0 + unit_noise(&mut rng) * std).max(1e-6);
+                    let val = read_f32(&self.bytes, off) * factor;
+                    if !val.is_finite() {
+                        return Err(format!("{} 第 {row} 行第 {b} 块扰动后溢出", tensor.kind));
+                    }
+                    write_f32(&mut self.bytes, off, val);
+                    changed += 1;
+                }
+            }
+            return Ok(changed);
+        }
+        if tensor.bf16 {
+            let mut changed = 0usize;
+            for &row in rows {
+                for col in 0..tensor.columns {
+                    let off = tensor.offset + (row * tensor.columns + col) * 2;
+                    let val = read_bf16(&self.bytes, off) + unit_noise(&mut rng) * std;
+                    if !val.is_finite() {
+                        return Err(format!("{} 第 {row} 行 bf16 扰动后溢出", tensor.kind));
+                    }
+                    write_bf16(&mut self.bytes, off, val);
+                }
+                changed += tensor.columns;
+            }
+            return Ok(changed);
+        }
+        let mut changed = 0usize;
+        for &row in rows {
+            for col in 0..tensor.columns {
+                let off = tensor.offset + (row * tensor.columns + col) * 4;
+                let val = read_f32(&self.bytes, off) + unit_noise(&mut rng) * std;
+                if !val.is_finite() {
+                    return Err(format!("{} 第 {row} 行扰动后溢出", tensor.kind));
+                }
+                write_f32(&mut self.bytes, off, val);
+            }
+            changed += tensor.columns;
+        }
+        Ok(changed)
+    }
+
+    fn perturb_elements(
+        &mut self,
+        tensor: &TensorLayout,
+        indices: &[usize],
+        std: f32,
+        seed: u64,
+    ) -> Result<usize, String> {
+        check_unique(indices, tensor.kind)?;
+        let length = tensor.rows * tensor.columns;
+        if let Some(index) = indices.iter().find(|&&index| index >= length) {
+            return Err(format!(
+                "{} 只有 {length} 个元素，第 {index} 个越界",
+                tensor.kind
+            ));
+        }
+        let mut rng = seed.max(1);
+        for &index in indices {
+            let off = tensor.offset + index * 4;
+            let val = read_f32(&self.bytes, off) + unit_noise(&mut rng) * std;
+            if !val.is_finite() {
+                return Err(format!("{} 第 {index} 个元素扰动后溢出", tensor.kind));
+            }
+            write_f32(&mut self.bytes, off, val);
+        }
+        Ok(indices.len())
+    }
+
     /// 删除指定的层，返回被删除的数值个数。
     fn drop_layers(&mut self, layers: &[usize]) -> Result<usize, String> {
         let count = self.config.layer_count;
@@ -561,6 +694,13 @@ impl ModelFile {
                 output_scale,
             } => return self.duplicate_layer(*source, *insert_at, *output_scale),
             Edit::SwapLayers { first, second } => return self.swap_layers(*first, *second),
+            Edit::Perturb {
+                target,
+                layer,
+                index,
+                std,
+                seed,
+            } => return self.apply_perturb(*target, *layer, index, *std, *seed),
             Edit::Scale {
                 target,
                 layer,
@@ -661,6 +801,102 @@ impl ModelFile {
             Target::FinalNorm => {
                 let tensor = self.find("norm", None)?;
                 self.scale_elements(&tensor, &all(tensor.rows * tensor.columns), factor)
+            }
+        }
+    }
+
+    fn apply_perturb(
+        &mut self,
+        target: Target,
+        layer: Option<usize>,
+        index: &[usize],
+        std: f32,
+        seed: u64,
+    ) -> Result<usize, String> {
+        if !std.is_finite() || std < 0.0 {
+            return Err("扰动标准差 std 必须是非负有限数".to_string());
+        }
+        if std == 0.0 {
+            return Ok(0);
+        }
+        let layered = || layer.ok_or_else(|| format!("{target:?} 需要指定 layer"));
+        let all = |count: usize| -> Vec<usize> {
+            if index.is_empty() {
+                (0..count).collect()
+            } else {
+                index.to_vec()
+            }
+        };
+        match target {
+            Target::Mlp => {
+                let t = self.find("up_proj", Some(layered()?))?;
+                self.perturb_rows(&t, &all(t.rows), std, seed)
+            }
+            Target::Gate => {
+                let t = self.find("gate_proj", Some(layered()?))?;
+                self.perturb_rows(&t, &all(t.rows), std, seed)
+            }
+            Target::KvHead => {
+                let t = self.find("v_proj", Some(layered()?))?;
+                let width = self.config.head_dim;
+                let heads = all(self.config.kv_head_count);
+                check_unique(&heads, "kv_head")?;
+                if let Some(h) = heads.iter().find(|&&h| h >= self.config.kv_head_count) {
+                    return Err(format!("KV 头 {h} 越界"));
+                }
+                let rows: Vec<usize> = heads
+                    .iter()
+                    .flat_map(|h| h * width..(h + 1) * width)
+                    .collect();
+                self.perturb_rows(&t, &rows, std, seed)
+            }
+            Target::QHead => {
+                let t = self.find("q_proj", Some(layered()?))?;
+                let width = self.config.head_dim;
+                let heads = all(self.config.head_count);
+                check_unique(&heads, "q_head")?;
+                if let Some(h) = heads.iter().find(|&&h| h >= self.config.head_count) {
+                    return Err(format!("Q 头 {h} 越界"));
+                }
+                let rows: Vec<usize> = heads
+                    .iter()
+                    .flat_map(|h| h * width..(h + 1) * width)
+                    .collect();
+                self.perturb_rows(&t, &rows, std, seed)
+            }
+            Target::Token => {
+                let t = self.find("embed_tokens", None)?;
+                self.perturb_rows(&t, &all(t.rows), std, seed)
+            }
+            Target::LmHead => {
+                if self.config.tied_embeddings {
+                    return Err("共享嵌入模型请改用 target=\"token\"".into());
+                }
+                let t = self.find("lm_head", None)?;
+                self.perturb_rows(&t, &all(t.rows), std, seed)
+            }
+            Target::QNorm
+            | Target::KNorm
+            | Target::AttnNorm
+            | Target::FfnNorm
+            | Target::QBias
+            | Target::KBias
+            | Target::VBias => {
+                let kind = match target {
+                    Target::QNorm => "q_norm",
+                    Target::KNorm => "k_norm",
+                    Target::AttnNorm => "input_layernorm",
+                    Target::FfnNorm => "post_attention_layernorm",
+                    Target::QBias => "q_bias",
+                    Target::KBias => "k_bias",
+                    _ => "v_bias",
+                };
+                let t = self.find(kind, Some(layered()?))?;
+                self.perturb_elements(&t, &all(t.rows * t.columns), std, seed)
+            }
+            Target::FinalNorm => {
+                let t = self.find("norm", None)?;
+                self.perturb_elements(&t, &all(t.rows * t.columns), std, seed)
             }
         }
     }

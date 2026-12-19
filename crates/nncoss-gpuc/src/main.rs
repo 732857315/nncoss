@@ -3,7 +3,8 @@
 //! - `nncoss-gpuc build [--check | 内核名…]`：编译全部或指定 SPIR-V 内核并校验／更新 `manifest.json`；
 //! - `nncoss-gpuc kernel <rustc 的 .ll> <内核名> <每组线程数> <输出.ll>`：opt 之前的改写；
 //! - `nncoss-gpuc shared <opt 之后的 .ll> <输出.ll>`：opt 之后改写共享内存访问；
-//! - `nncoss-gpuc merges <llc 输出的 .spv> <输出.spv>`：把合并指令移到分支之前。
+//! - `nncoss-gpuc merges <llc 输出的 .spv> <输出.spv>`：把合并指令移到分支之前；
+//! - `nncoss-gpuc wasm <输入.wasm> <输出.ll>`：把标量数值核 WebAssembly 二进制编译为 LLVM IR。
 //!
 //! `nncoss_gpuc::forbid_contraction` 给浮点乘、加、减加上 NoContraction，`nncoss_gpuc::correct_rounding` 把
 //! 除法与开方换成正确舍入的实现；两者都由 nncoss-gpu 在运行时按设备决定是否使用（见 docs/gpu.md）。
@@ -38,7 +39,11 @@ fn run(arguments: &[String]) -> Result<(), String> {
                 .collect();
             std::fs::write(output, fixed).map_err(|error| format!("写入 {output}：{error}"))
         }
-        _ => Err("用法：nncoss-gpuc build [--check | 内核名…]\n      nncoss-gpuc kernel <输入.ll> <内核名> <每组线程数> <输出.ll>\n      nncoss-gpuc shared <输入.ll> <输出.ll>\n      nncoss-gpuc merges <输入.spv> <输出.spv>".into()),
+        [command, input, output] if command == "wasm" => {
+            let bytes = std::fs::read(input).map_err(|error| format!("读取 {input}：{error}"))?;
+            write(output, nncoss_gpuc::lower_wasm(&bytes)?)
+        }
+        _ => Err("用法：nncoss-gpuc build [--check | 内核名…]\n      nncoss-gpuc kernel <输入.ll> <内核名> <每组线程数> <输出.ll>\n      nncoss-gpuc shared <输入.ll> <输出.ll>\n      nncoss-gpuc merges <输入.spv> <输出.spv>\n      nncoss-gpuc wasm <输入.wasm> <输出.ll>".into()),
     }
 }
 

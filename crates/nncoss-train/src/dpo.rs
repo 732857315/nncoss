@@ -512,4 +512,55 @@ mod tests {
             "DPO 未收敛：first={first:?}, last={last:?}"
         );
     }
+
+    #[test]
+    fn lora_dpo_increases_preference_margin_and_merges() {
+        let shape = Shape {
+            hidden: 16,
+            layers: 1,
+            heads: 2,
+            kv_heads: 2,
+            head_dim: 8,
+            intermediate: 32,
+        };
+        let params = Params::init(shape.config(32, 32), 11);
+        let pair = PreferencePair {
+            chosen: Example {
+                tokens: vec![2, 3, 4, 5],
+                weights: vec![0.0, 0.0, 1.0, 1.0],
+            },
+            rejected: Example {
+                tokens: vec![2, 3, 6, 7],
+                weights: vec![0.0, 0.0, 1.0, 1.0],
+            },
+        };
+        let opts = DpoOptions {
+            beta: 0.5,
+            train: TrainOptions {
+                method: Method::Lora {
+                    rank: 4,
+                    alpha: 8.0,
+                    targets: [true; 7],
+                },
+                learning_rate: 2e-2,
+                warmup: 1,
+                steps: 12,
+                clip: 1.0,
+                seed: 11,
+                ..TrainOptions::default()
+            },
+        };
+        let mut trainer = DpoTrainer::new(params, opts, 16, Device::Cpu);
+        let first = trainer.dpo_step(&[&pair]);
+        let mut last = first;
+        for _ in 0..11 {
+            last = trainer.dpo_step(&[&pair]);
+        }
+        assert!(
+            last.loss < first.loss && last.reward_margin > first.reward_margin,
+            "LoRA DPO 未收敛：first={first:?}, last={last:?}"
+        );
+        let merged = trainer.into_merged();
+        assert_eq!(merged.layers.len(), 1);
+    }
 }

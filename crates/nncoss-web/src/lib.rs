@@ -12,6 +12,7 @@
 
 mod audio_hub;
 mod form;
+mod http;
 mod listen;
 mod markdown;
 mod models_view;
@@ -24,9 +25,7 @@ mod vision_hub;
 mod worker;
 
 use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -40,6 +39,8 @@ use nncoss_nn::{DeviceKind, DeviceOptions};
 
 use audio_hub::AudioStudio;
 use form::Form;
+pub use http::Request;
+use http::*;
 pub use listen::Hearing;
 pub use markdown::escape_html;
 use models_view::ModelVerifier;
@@ -1561,6 +1562,7 @@ impl App {
             &field("out"),
             &field("device"),
             &field("method"),
+            &field("proposer"),
             &field("steps"),
             &field("extra"),
         );
@@ -1881,17 +1883,73 @@ impl App {
             return Response::text(413, "提示词超过 4096 字节").write(out);
         }
         let (id, set_cookie, client) = self.client(cookie);
-        let cookie_header = set_cookie.then(|| set_cookie_header(&id));
+        let mut cookie_header = set_cookie.then(|| set_cookie_header(&id));
         let serial = serial.and_then(|serial| serial.parse::<u64>().ok());
         let mut prompt = prompt.unwrap_or_default().trim().to_string();
-        // 语音：识别出的话接在输入的文字之后（旧页面重新提交时不识别）。
+        // 语音：若已加载 ASR，立即先发出流式响应头与“正在识别语音…”提示，避免浏览器在长音频转写期间白屏等待。
         let mut heard_notice = None;
+        let mut stream_started = false;
+        let mut stream_alive = true;
         if let Some(audio) = form.file("audio")
             && serial.is_none_or(|serial| serial == client.lock().serial)
         {
             let name = audio.filename.as_deref().unwrap_or("");
             let heard = match self.hearing_arc() {
-                Some(hearing) => hearing.transcribe(name, &audio.value),
+                Some(hearing) => {
+                    let mut pre = {
+                        let st = client.lock();
+                        let thinking = if serial.is_some() {
+                            think.is_some()
+                        } else {
+                            st.thinking.unwrap_or(self.options.thinking)
+                        };
+                        let search_on = if serial.is_some() {
+                            search.is_some()
+                        } else {
+                            st.search.unwrap_or(self.search)
+                        };
+                        let tools_on = if serial.is_some() {
+                            tools.is_some()
+                        } else {
+                            st.tools.unwrap_or(self.tools)
+                        };
+                        let mut h = self.head(&st, theme, true);
+                        h.push_str(&page::composer(
+                            st.serial + 1,
+                            thinking,
+                            search_on,
+                            tools_on,
+                            true,
+                            true,
+                            !st.turns.is_empty(),
+                        ));
+                        h.push_str(page::CONVERSATION_START);
+                        for (index, turn) in st.turns.iter().enumerate() {
+                            h.push_str(&page::turn(turn, &self.audio(index, turn, false)));
+                        }
+                        h
+                    };
+                    pre.push_str(&page::notice("正在识别语音，请稍候…"));
+                    stream_started = true;
+                    stream_alive = Response::stream_head(cookie_header.take())
+                        .write_head(out)
+                        .and_then(|()| out.write_all(pre.as_bytes()))
+                        .and_then(|()| out.flush())
+                        .is_ok();
+                    if !stream_alive {
+                        return Ok(());
+                    }
+                    let audio_bytes = audio.value.clone();
+                    let name_owned = name.to_string();
+                    let (tx, rx) = channel();
+                    let _ = std::thread::Builder::new()
+                        .name("nncoss-chat-asr".into())
+                        .spawn(move || {
+                            let _ = tx.send(hearing.transcribe(&name_owned, &audio_bytes));
+                        });
+                    rx.recv()
+                        .unwrap_or_else(|_| Err("语音识别线程意外退出".into()))
+                }
                 None => Err("没有语音识别模型（下载方法见 docs/models.md）".into()),
             };
             match heard {
@@ -1901,14 +1959,32 @@ impl App {
                     }
                     prompt.push_str(&heard.text);
                     if prompt.len() > MAX_PROMPT_BYTES {
+                        if stream_started {
+                            let _ = out.write_all(
+                                page::notice(
+                                    "合并语音转写后的提示词超过 4096 字节，请缩短后重试。",
+                                )
+                                .as_bytes(),
+                            );
+                            let _ = out.write_all(page::PAGE_END.as_bytes());
+                            let _ = out.flush();
+                            return Ok(());
+                        }
                         return Response::text(413, "合并语音转写后的提示词超过 4096 字节")
                             .write(out);
                     }
                     heard_notice = Some(heard.notice);
                 }
                 Err(error) => {
+                    let msg = format!("语音识别失败：{error}");
+                    if stream_started {
+                        let _ = out.write_all(page::notice(&msg).as_bytes());
+                        let _ = out.write_all(page::PAGE_END.as_bytes());
+                        let _ = out.flush();
+                        return Ok(());
+                    }
                     let mut state = client.lock();
-                    state.notice = Some(format!("语音识别失败：{error}"));
+                    state.notice = Some(msg);
                     let html = self.page(&mut state, theme);
                     return Response::html(200, html, cookie_header).write(out);
                 }
@@ -1918,6 +1994,12 @@ impl App {
         let mut state = client.lock();
         // 空消息，或旧页面（刷新时重新提交）：只显示当前的对话。
         if prompt.is_empty() || serial.is_some_and(|serial| serial != state.serial) {
+            if stream_started {
+                let _ = out.write_all(page::notice("未识别到有效语音内容。").as_bytes());
+                let _ = out.write_all(page::PAGE_END.as_bytes());
+                let _ = out.flush();
+                return Ok(());
+            }
             let html = self.page(&mut state, theme);
             return Response::html(200, html, cookie_header).write(out);
         }
@@ -1927,12 +2009,26 @@ impl App {
             state = match client.stop_and_wait() {
                 Ok(s) => s,
                 Err(mut s) => {
+                    if stream_started {
+                        let _ = out.write_all(
+                            page::notice("上一个任务仍在执行中，请稍后再发送。").as_bytes(),
+                        );
+                        let _ = out.write_all(page::PAGE_END.as_bytes());
+                        let _ = out.flush();
+                        return Ok(());
+                    }
                     s.notice = Some("上一个任务仍在执行中，请稍后再发送。".into());
                     let html = self.page(&mut s, theme);
                     return Response::html(200, html, cookie_header).write(out);
                 }
             };
             if serial.is_some_and(|serial| serial != state.serial) {
+                if stream_started {
+                    let _ = out.write_all(page::notice("页面已过期，请刷新后重试。").as_bytes());
+                    let _ = out.write_all(page::PAGE_END.as_bytes());
+                    let _ = out.flush();
+                    return Ok(());
+                }
                 let html = self.page(&mut state, theme);
                 return Response::html(200, html, cookie_header).write(out);
             }
@@ -1965,20 +2061,25 @@ impl App {
         let device = state.requested_device;
         let system = state.system_prompt.clone();
         let options = self.effective_options(&state, thinking);
-        let mut html = self.head(&state, theme, true);
-        html.push_str(&page::composer(
-            state.serial,
-            thinking,
-            search,
-            tools,
-            true,
-            self.hearing_arc().is_some(),
-            !state.turns.is_empty(),
-        ));
-        html.push_str(page::CONVERSATION_START);
-        for (index, turn) in state.turns.iter().enumerate() {
-            html.push_str(&page::turn(turn, &self.audio(index, turn, false)));
-        }
+        let mut html = if stream_started {
+            String::new()
+        } else {
+            let mut h = self.head(&state, theme, true);
+            h.push_str(&page::composer(
+                state.serial,
+                thinking,
+                search,
+                tools,
+                true,
+                self.hearing_arc().is_some(),
+                !state.turns.is_empty(),
+            ));
+            h.push_str(page::CONVERSATION_START);
+            for (index, turn) in state.turns.iter().enumerate() {
+                h.push_str(&page::turn(turn, &self.audio(index, turn, false)));
+            }
+            h
+        };
         let index = state.turns.len();
         drop(state);
         if let Some(notice) = &heard_notice {
@@ -2006,11 +2107,19 @@ impl App {
             return Response::text(500, "推理线程已退出").write(out);
         }
         // 浏览器断开后不再写，但仍等这一轮结束，把它记进历史。
-        let mut alive = Response::stream_head(cookie_header)
-            .write_head(out)
-            .and_then(|()| out.write_all(html.as_bytes()))
-            .and_then(|()| out.flush())
-            .is_ok();
+        let mut alive = if stream_started {
+            stream_alive
+                && out
+                    .write_all(html.as_bytes())
+                    .and_then(|()| out.flush())
+                    .is_ok()
+        } else {
+            Response::stream_head(cookie_header)
+                .write_head(out)
+                .and_then(|()| out.write_all(html.as_bytes()))
+                .and_then(|()| out.flush())
+                .is_ok()
+        };
         if !alive {
             stop.store(true, Ordering::SeqCst);
         }
@@ -2065,443 +2174,6 @@ impl App {
             }
         }
         Ok(())
-    }
-}
-
-fn valid_session_id(value: &str) -> Option<String> {
-    let valid = !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
-    valid.then(|| value.to_string())
-}
-
-fn set_cookie_header(id: &str) -> String {
-    format!("{COOKIE_NAME}={id}; Path=/; HttpOnly; SameSite=Lax")
-}
-
-fn set_theme_cookie(theme: Theme) -> String {
-    format!(
-        "{THEME_COOKIE}={}; Path=/; Max-Age=31536000; SameSite=Lax",
-        theme.as_str()
-    )
-}
-
-fn request_theme(headers: &[(String, String)]) -> Theme {
-    headers
-        .iter()
-        .filter(|(name, _)| name == "cookie")
-        .flat_map(|(_, value)| value.split(';'))
-        .filter_map(|part| part.trim().split_once('='))
-        .find_map(|(name, value)| {
-            if name.trim() == THEME_COOKIE {
-                Some(Theme::parse(value))
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default()
-}
-
-/// 白名单校验站内跳转地址，彻底杜绝开放重定向。
-fn safe_next_path(raw: Option<&str>) -> &'static str {
-    match raw.map(str::trim) {
-        Some("/vision") => "/vision",
-        Some("/vision?tab=stream") => "/vision?tab=stream",
-        Some("/vision?tab=archive") => "/vision?tab=archive",
-        Some("/audio") => "/audio",
-        Some("/train") => "/train",
-        Some("/models") => "/models",
-        _ => "/",
-    }
-}
-
-fn vision_tab_from_path(path: &str) -> VisionTab {
-    match path {
-        "/vision?tab=stream" => VisionTab::Stream,
-        "/vision?tab=archive" => VisionTab::Archive,
-        _ => VisionTab::Inspect,
-    }
-}
-
-fn parse_device_name(raw: &str) -> Option<Device> {
-    match raw.trim() {
-        "gpu" => Some(Device::Gpu),
-        "hybrid" => Some(Device::Hybrid),
-        "cpu" => Some(Device::Cpu),
-        _ => None,
-    }
-}
-
-fn device_display_name(device: Device) -> &'static str {
-    match device {
-        Device::Gpu => "GPU",
-        Device::Hybrid => "CPU+GPU 协同",
-        Device::Cpu => "CPU",
-    }
-}
-
-/// 请求头的值（名字已是小写）。
-fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value.as_str())
-}
-
-fn request_cookie(headers: &[(String, String)]) -> Option<String> {
-    headers
-        .iter()
-        .filter(|(name, _)| name == "cookie")
-        .flat_map(|(_, value)| value.split(';'))
-        .filter_map(|part| part.trim().split_once('='))
-        .find_map(|(name, value)| {
-            if name.trim() == COOKIE_NAME {
-                valid_session_id(value.trim())
-            } else {
-                None
-            }
-        })
-}
-
-fn form_value(body: &[u8], key: &str) -> Result<Option<String>, ()> {
-    Form::parse(None, body)?.text(key)
-}
-
-pub struct Request {
-    pub method: String,
-    pub target: String,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-}
-
-struct Response {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl Response {
-    fn new(status: u16, content_type: &str, body: Vec<u8>) -> Self {
-        Self {
-            status,
-            headers: vec![
-                ("Content-Type".to_string(), content_type.to_string()),
-                ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
-                ("Referrer-Policy".to_string(), "no-referrer".to_string()),
-                (
-                    "Content-Security-Policy".to_string(),
-                    CONTENT_SECURITY_POLICY.to_string(),
-                ),
-                ("X-Frame-Options".to_string(), "DENY".to_string()),
-            ],
-            body,
-        }
-    }
-
-    fn text(status: u16, body: &str) -> Self {
-        Self::new(
-            status,
-            "text/plain; charset=utf-8",
-            body.as_bytes().to_vec(),
-        )
-    }
-
-    fn html(status: u16, body: String, cookie: Option<String>) -> Self {
-        Self::html_with_policy(status, body, cookie, CONTENT_SECURITY_POLICY, "DENY")
-    }
-
-    fn html_with_policy(
-        status: u16,
-        body: String,
-        cookie: Option<String>,
-        csp: &str,
-        frame_options: &str,
-    ) -> Self {
-        let mut response = Self::new(status, "text/html; charset=utf-8", body.into_bytes());
-        for (name, value) in &mut response.headers {
-            if name == "Content-Security-Policy" {
-                *value = csp.to_string();
-            } else if name == "X-Frame-Options" {
-                *value = frame_options.to_string();
-            }
-        }
-        response
-            .headers
-            .push(("Cache-Control".to_string(), "no-store".to_string()));
-        if let Some(cookie) = cookie {
-            response.headers.push(("Set-Cookie".to_string(), cookie));
-        }
-        response
-    }
-
-    /// WAV 语音；`range` 为请求的 Range 头（只返回其中第一段）。
-    fn audio(wav: &[u8], range: Option<&str>) -> Self {
-        let total = wav.len();
-        let (status, body, content_range) =
-            match range.map(|range| speech::byte_range(range, total)) {
-                None => (200, wav.to_vec(), None),
-                Some(Ok((start, end))) => (
-                    206,
-                    wav[start..=end].to_vec(),
-                    Some(format!("bytes {start}-{end}/{total}")),
-                ),
-                Some(Err(())) => (416, Vec::new(), Some(format!("bytes */{total}"))),
-            };
-        let mut response = Self::new(status, "audio/wav", body);
-        response
-            .headers
-            .push(("Accept-Ranges".to_string(), "bytes".to_string()));
-        // 地址中带着内容的摘要，同一个地址的内容不变。
-        response.headers.push((
-            "Cache-Control".to_string(),
-            "private, max-age=86400".to_string(),
-        ));
-        if let Some(content_range) = content_range {
-            response
-                .headers
-                .push(("Content-Range".to_string(), content_range));
-        }
-        response
-    }
-
-    /// 边生成边发的页面：响应头之后的内容由调用方写，以关闭连接结束。
-    fn stream_head(cookie: Option<String>) -> Self {
-        Self::html(200, String::new(), cookie)
-    }
-
-    fn redirect(location: &str, cookie: Option<String>) -> Self {
-        let mut response = Self::new(303, "text/plain; charset=utf-8", Vec::new());
-        response
-            .headers
-            .push(("Location".to_string(), location.to_string()));
-        if let Some(cookie) = cookie {
-            response.headers.push(("Set-Cookie".to_string(), cookie));
-        }
-        response
-    }
-
-    fn with_allow(mut self, allow: &str) -> Self {
-        self.headers.push(("Allow".to_string(), allow.to_string()));
-        self
-    }
-
-    fn status_line(&self) -> String {
-        format!("HTTP/1.1 {} {}\r\n", self.status, reason(self.status))
-    }
-
-    fn header_block(&self) -> String {
-        let mut head = self.status_line();
-        for (name, value) in &self.headers {
-            head.push_str(name);
-            head.push_str(": ");
-            head.push_str(value);
-            head.push_str("\r\n");
-        }
-        head
-    }
-
-    /// 只写响应头（没有 Content-Length，以关闭连接结束）。
-    fn write_head(&self, out: &mut dyn Write) -> io::Result<()> {
-        let mut head = self.header_block();
-        head.push_str("Connection: close\r\n\r\n");
-        out.write_all(head.as_bytes())
-    }
-
-    fn write(&self, out: &mut dyn Write) -> io::Result<()> {
-        let mut head = self.header_block();
-        head.push_str(&format!(
-            "Content-Length: {}\r\nConnection: close\r\n\r\n",
-            self.body.len()
-        ));
-        out.write_all(head.as_bytes())?;
-        out.write_all(&self.body)?;
-        out.flush()
-    }
-}
-
-fn reason(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        204 => "No Content",
-        206 => "Partial Content",
-        303 => "See Other",
-        400 => "Bad Request",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        408 => "Request Timeout",
-        413 => "Payload Too Large",
-        416 => "Range Not Satisfiable",
-        431 => "Request Header Fields Too Large",
-        501 => "Not Implemented",
-        503 => "Service Unavailable",
-        _ => "Internal Server Error",
-    }
-}
-
-fn read_line_bounded<R: BufRead>(
-    reader: &mut R,
-    limit: usize,
-) -> Result<Option<Vec<u8>>, (u16, &'static str)> {
-    let mut buffer = Vec::new();
-    let read = reader
-        .by_ref()
-        .take(limit as u64 + 1)
-        .read_until(b'\n', &mut buffer)
-        .map_err(|err| {
-            if err.kind() == io::ErrorKind::TimedOut {
-                (408, "请求读取超时")
-            } else {
-                (400, "请求读取失败")
-            }
-        })?;
-    if read == 0 {
-        return Ok(None);
-    }
-    if buffer.len() > limit {
-        return Err((431, "请求行或请求头过长"));
-    }
-    Ok(Some(buffer))
-}
-
-fn read_request(stream: impl Read) -> Result<Request, (u16, &'static str)> {
-    let mut reader = BufReader::new(stream);
-    let request_line =
-        read_line_bounded(&mut reader, MAX_REQUEST_LINE)?.ok_or((400, "请求为空"))?;
-    let request_line = std::str::from_utf8(&request_line).map_err(|_| (400, "请求行编码无效"))?;
-    let mut header_bytes = request_line.len();
-    let mut parts = request_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or((400, "请求行无效"))?
-        .to_ascii_uppercase();
-    let target = parts.next().ok_or((400, "请求行无效"))?.to_string();
-    let version = parts.next().ok_or((400, "请求行无效"))?.to_string();
-    if !version.starts_with("HTTP/1.") {
-        return Err((400, "HTTP 版本无效"));
-    }
-
-    let mut headers = Vec::new();
-    let mut content_length: Option<usize> = None;
-    loop {
-        let header =
-            read_line_bounded(&mut reader, MAX_HEADER_LINE)?.ok_or((400, "请求头不完整"))?;
-        header_bytes += header.len();
-        if header_bytes > MAX_HEADERS {
-            return Err((431, "请求头超过 16 KiB"));
-        }
-        let header = std::str::from_utf8(&header).map_err(|_| (400, "请求头编码无效"))?;
-        let header = header.trim_end_matches(['\r', '\n']);
-        if header.is_empty() {
-            break;
-        }
-        let (name, value) = header.split_once(':').ok_or((400, "请求头无效"))?;
-        let name = name.trim().to_ascii_lowercase();
-        let value = value.trim().to_string();
-        if name == "transfer-encoding" {
-            return Err((501, "暂不支持 Transfer-Encoding"));
-        }
-        if name == "content-length" {
-            let parsed = value
-                .parse::<usize>()
-                .map_err(|_| (400, "Content-Length 无效"))?;
-            if content_length.is_some() {
-                return Err((400, "重复的 Content-Length 请求头"));
-            }
-            content_length = Some(parsed);
-        }
-        headers.push((name, value));
-    }
-    let content_length = content_length.unwrap_or(0);
-
-    // 只允许带文件上传的 multipart 表单（语音输入、视觉质检图像、ASR 音频）超出 64 KiB。
-    let route = target.split('?').next();
-    let upload = method == "POST"
-        && matches!(
-            route,
-            Some("/chat" | "/vision/inspect" | "/vision/archive/import" | "/audio/asr")
-        )
-        && header(&headers, "content-type").is_some_and(|value| {
-            value
-                .to_ascii_lowercase()
-                .starts_with("multipart/form-data")
-        });
-    if upload && content_length > MAX_UPLOAD {
-        return Err((413, "上传文件超过 32 MiB"));
-    }
-    if !upload && content_length > MAX_BODY {
-        return Err((413, "请求体超过 64 KiB"));
-    }
-    // 按需增量读取请求体，避免仅凭头部 Content-Length 就预分配 32 MiB 内存。
-    let mut body = Vec::with_capacity(content_length.min(MAX_BODY));
-    reader
-        .take(content_length as u64)
-        .read_to_end(&mut body)
-        .map_err(|err| {
-            if err.kind() == io::ErrorKind::TimedOut {
-                (408, "请求体读取超时")
-            } else {
-                (400, "请求体读取失败")
-            }
-        })?;
-    if body.len() != content_length {
-        return Err((400, "请求体读取不完整"));
-    }
-    Ok(Request {
-        method,
-        target,
-        headers,
-        body,
-    })
-}
-
-struct DeadlineReader<'a> {
-    stream: &'a mut TcpStream,
-    deadline: Instant,
-}
-
-impl Read for DeadlineReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let Some(remaining) = self.deadline.checked_duration_since(Instant::now()) else {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "请求总读取超时"));
-        };
-        let _ = self
-            .stream
-            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
-        self.stream.read(buf)
-    }
-}
-
-fn generate_session_secret() -> [u8; 32] {
-    let mut hasher = nncoss_core::sha256::Sha256::new();
-    #[cfg(unix)]
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let mut raw = [0u8; 32];
-        if f.read_exact(&mut raw).is_ok() {
-            hasher.update(&raw);
-        }
-    }
-    for _ in 0..4 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u32(std::process::id());
-        hasher.update(&h.finish().to_le_bytes());
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    hasher.update(&nanos.to_le_bytes());
-    hasher.finalize()
-}
-
-fn strip_host_port(authority: &str) -> &str {
-    let trimmed = authority.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        trimmed.split(':').next().unwrap_or("")
     }
 }
 

@@ -16,6 +16,7 @@ members = [
     "crates/nncoss-tts",
     "crates/nncoss-asr",
     "crates/nncoss-vision",
+    "crates/nncoss-diffusion",
     "crates/nncoss-runtime",
 ]
 resolver = "3"

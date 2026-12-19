@@ -23,6 +23,7 @@ pub mod q8;
 pub mod sampler;
 pub mod sha256;
 pub mod storage;
+pub mod verified;
 
 pub use error::{Error, Result};
 pub use format::{KvPrecision, RopeMode, WritePrecision};

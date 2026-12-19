@@ -1,6 +1,6 @@
 # CI/CD 验收
 
-当前仓库包含设计文档与 17 个 Rust crate：零依赖底层底座 `nncoss-core`、Vulkan GPU 编译器与运行时（`nncoss-gpu-kernels`、`nncoss-gpuc`、`nncoss-gpu`）、通用部件 `nncoss-nn` 与 `nncoss-audio`、统一因果语言模型引擎 `nncoss-llm`（稠密快路径、混合／MoE 模块化路径与纯 Rust GGUF 加载），以及基于它们的 `nncoss-chat`、`nncoss-cli`、`nncoss-train`、`nncoss-tts`、`nncoss-asr`、`nncoss-vision`、`nncoss-runtime`、`nncoss-web`、`nncoss-knowledge` 与 `nncoss-edit`。验收由 [CI 工作流](../.github/workflows/ci.yml) 中的 `docs-acceptance`、`llm-acceptance` 与 `gpu-acceptance` 三个必需检查完成。工作流在 PR 更新、`main` 推送及手动触发（`workflow_dispatch`）时运行，不按修改路径跳过检查，并通过 `concurrency` 在 PR 连续推送时自动取消过期的在途任务；Cargo 依赖与构建产物通过按 commit SHA 固定的 `Swatinem/rust-cache` 缓存加速。多平台发布由 [Release 工作流](../.github/workflows/release.yml) 承担。
+当前仓库包含设计文档、2 个 Rattle 形式化可信微核（`verified/`）与 18 个 Rust crate：零依赖底层底座 `nncoss-core`、Vulkan GPU 编译器与运行时（`nncoss-gpu-kernels`、`nncoss-gpuc`、`nncoss-gpu`）、通用部件 `nncoss-nn` 与 `nncoss-audio`、统一因果语言模型引擎 `nncoss-llm`（稠密快路径、混合／MoE 模块化路径与纯 Rust GGUF 加载），以及基于它们的 `nncoss-chat`、`nncoss-cli`、`nncoss-train`、`nncoss-tts`、`nncoss-asr`、`nncoss-vision`、`nncoss-diffusion`、`nncoss-runtime`、`nncoss-web`、`nncoss-knowledge` 与 `nncoss-edit`。验收由 [CI 工作流](../.github/workflows/ci.yml) 中的 `docs-acceptance`、`llm-acceptance` 与 `gpu-acceptance` 三个必需检查完成。工作流在 PR 更新、`main` 推送及手动触发（`workflow_dispatch`）时运行，不按修改路径跳过检查，并通过 `concurrency` 在 PR 连续推送时自动取消过期的在途任务；Cargo 依赖与构建产物通过按 commit SHA 固定的 `Swatinem/rust-cache` 缓存加速。多平台发布由 [Release 工作流](../.github/workflows/release.yml) 承担。
 
 ## 文档检查
 
@@ -13,6 +13,8 @@
 
 脚本处理当前文档使用的 `#` 标题、行内链接及围栏代码块；外部链接可用性、引用式链接、HTML 锚点和代码草案的可执行性不在自动检查范围内。新增其他 Markdown 语法时需同步扩展校验。框架定位、术语、示例与 [开发约定](../AGENTS.md)的一致性还需在 PR 中人工或 AI 审阅。
 
+`docs-acceptance` 同时运行 [形式化可信微核校验脚本](../tools/check_verified_kernels.py)（`python3 tools/check_verified_kernels.py`），逐提交核对 `verified/` 下每个 Rattle 微核的 `MODULE.bazel` / `BUILD.bazel` / `specs/Lib.antt` / `src/lib.rt` 完整性、`#![no_std]`/`#![total]`/`#![never_panics]` 声明、零 `unsafe`、零 `extern` FFI、形式化 `requires`/`ensures` 契约，以及与 `crates/nncoss-core/src/verified.rs` 的 100% 函数名同步。
+
 文档验收不代表框架能力已经实现。其他框架模块实现就绪后，需继续增加适用的 Rust 构建、测试、WASM 与原生目标验证、数值对拍及发布或部署检查。
 
 ## LLM 原型检查
@@ -20,7 +22,7 @@
 `llm-acceptance` 执行以下检查：
 
 - `cargo fmt --all --check`。
-- `cargo clippy --workspace --exclude nncoss-gpu --exclude nncoss-gpuc --exclude nncoss-gpu-kernels --all-targets -- -D warnings`；全部 8 个 WASM 目标 crate（`nncoss-core`、`nncoss-nn`、`nncoss-audio`、`nncoss-llm`、`nncoss-asr`、`nncoss-tts`、`nncoss-vision` 与 `nncoss-runtime`）另在 `wasm32-unknown-unknown` 目标上直接执行 Clippy。
+- `cargo clippy --workspace --exclude nncoss-gpu --exclude nncoss-gpuc --exclude nncoss-gpu-kernels --all-targets -- -D warnings`；全部 9 个 WASM 目标 crate（`nncoss-core`、`nncoss-nn`、`nncoss-audio`、`nncoss-llm`、`nncoss-asr`、`nncoss-tts`、`nncoss-vision`、`nncoss-diffusion` 与 `nncoss-runtime`）另在 `wasm32-unknown-unknown` 目标上直接执行 Clippy。
 - 执行单次并行的 `cargo test --workspace --exclude nncoss-gpu --exclude nncoss-gpu-kernels` 与 `cargo test -p nncoss-llm --release`，覆盖全部非 GPU crate 的单元测试与集成测试：
 - 执行 `cargo test -p nncoss-core`，覆盖零依赖数学近似（exp/tanh/erf/sin）、FIPS 180-4 SHA-256、采样器、统一线程池、分片 GGUF 解析与 K-Quant／Q4 最小二乘／GPTQ 编码核（标量与 AVX2 逐位一致）。
 - 执行 `cargo test -p nncoss-vision`，覆盖多尺度视觉前向与 Conv+BN 折叠、有限差分梯度校验、纯 Rust 导出 `.nncoss` 闭环、椭圆体积／重量标定、跨图 Re-ID、不可逆坏果锁存状态机与持久档案校验。

@@ -9,3 +9,6 @@ description = "吻灵枢（nncoss）零依赖底层计算与存储底座：确�
 [lib]
 name = "nncoss_core"
 path = "src/lib.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

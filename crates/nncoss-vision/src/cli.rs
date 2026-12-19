@@ -83,6 +83,9 @@ const TRAIN_USAGE: &str = "\
   --val-yolo-dir <目录>         可选外部 YOLO 验证集目录（传入时 --yolo-dir 100% 用于训练，不再随机切分）
   --crops <目录>                实拍板栗壳面裁剪目录（用于融合真实壳面纹理）
   --resume <模型.nncoss>        从已有 .nncoss 模型包加载权重继续微调
+  --gpu                         启用 Vulkan GPU 矩阵乘卸载（0-ULP 逐位一致）
+  --device <cpu|gpu|hybrid>     指定训练计算设备（默认 cpu）
+  --gpu-preference <策略>       GPU 选卡策略（discrete|integrated|any）
   -h, --help                    显示帮助";
 
 const VERIFY_USAGE: &str = "\
@@ -359,6 +362,23 @@ fn run_train_cli(arguments: Vec<String>) -> Result<(), String> {
             "--val-yolo-dir" => opts.val_yolo_dir = Some(PathBuf::from(val("--val-yolo-dir")?)),
             "--crops" => opts.crops_dir = Some(PathBuf::from(val("--crops")?)),
             "--resume" => opts.resume = Some(PathBuf::from(val("--resume")?)),
+            "--gpu" => opts.device.kind = DeviceKind::Gpu,
+            "--device" => {
+                let d = val("--device")?;
+                opts.device.kind = match d.as_str() {
+                    "cpu" => DeviceKind::Cpu,
+                    "gpu" => DeviceKind::Gpu,
+                    "hybrid" => DeviceKind::Hybrid,
+                    other => {
+                        return Err(format!(
+                            "不支持的训练设备 {other}（可用：cpu、gpu、hybrid）"
+                        ));
+                    }
+                };
+            }
+            "--gpu-preference" => {
+                opts.device.preference = GpuPreference::parse(&val("--gpu-preference")?)?;
+            }
             other => return Err(format!("vision train 未知选项：{other}")),
         }
     }

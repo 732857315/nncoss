@@ -16,6 +16,7 @@ const USAGE: &str = "\
 
 选项:
   --model <路径>          nncoss 模型包（.nncoss）、GGUF 文件或 Hugging Face 目录（目录需给 --kind）
+  --mmproj <路径>         可选多模态视觉投影器（mmproj*.gguf）；配合 --input 图片使用（同目录唯一时自动发现）
   --kind <种类>           模型的种类：llm、asr、tts、vision
   --precision <int8|f32>  由 Hugging Face 目录加载时解码器的精度
   --device <cpu|gpu|hybrid> 在哪里计算，默认 cpu；--gpu / --hybrid 为快捷方式
@@ -58,6 +59,10 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
         match argument.as_str() {
             "-h" | "--help" => return Ok(None),
             "--model" => args.model = Some(PathBuf::from(value("--model")?)),
+            "--mmproj" => {
+                args.options
+                    .insert("mmproj".into(), Value::String(value("--mmproj")?));
+            }
             "--kind" => {
                 args.options
                     .insert("kind".into(), Value::String(value("--kind")?));

@@ -23,6 +23,9 @@ use crate::gguf::{
     load_gguf_decoder,
 };
 use crate::hf::{DecoderShape, build_causal_lm, prebuilt_decoder};
+use crate::mmproj::VisionProjector;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::mmproj::discover_sibling_mmproj;
 use crate::modular::{ModularModel, config_eos_ids, is_modular_config};
 use crate::package_io::{inspect_quant_package, load_quant_package_decoder};
 use crate::{Config, Model, Sampler, SamplingConfig, WritePrecision};
@@ -139,7 +142,7 @@ fn check_vocab(source: &Source, tokenizer: &Tokenizer, model_vocab: usize) -> Re
 }
 
 /// 请求的字段。
-const FIELDS: [(&str, &str); 10] = [
+const FIELDS: [(&str, &str); 11] = [
     ("prompt", "要续写的文本（与 tokens、messages 三选一）"),
     ("tokens", "提示的 token 编号"),
     (
@@ -147,6 +150,10 @@ const FIELDS: [(&str, &str); 10] = [
         "对话消息数组 [{\"role\": \"user\", \"content\": \"...\"}]，自动套用模型的聊天模板",
     ),
     ("thinking", "messages 模式下是否允许思考过程，默认 false"),
+    (
+        "max_image_tokens",
+        "传入图像（--input）时的最大视觉 token 数，默认 256（上限 4096）",
+    ),
     ("max_tokens", "最多生成的 token 数，默认 64"),
     ("temperature", "温度，默认 0（贪心）"),
     ("top_k", "只在概率最高的 k 个中采样，默认 0（不限）"),
@@ -155,7 +162,9 @@ const FIELDS: [(&str, &str); 10] = [
     ("stop", "生成结束符时停止，默认 true"),
 ];
 
-/// 对话模型作为 [`Task`]：续写文本（或 token、对话消息），支持流式回调。
+const IMAGE_SENTINEL: &str = "\u{E000}NNCOSS_IMAGE\u{E000}";
+
+/// 对话模型作为 [`Task`]：续写文本（或 token、对话消息、可选图像），支持流式回调。
 pub struct TextModel {
     decoder: Decoder,
     device: Device,
@@ -164,6 +173,7 @@ pub struct TextModel {
     has_thinking_tag: bool,
     bos_token: Option<u32>,
     eos: Vec<u32>,
+    mmproj: Option<VisionProjector>,
 }
 
 impl TextModel {
@@ -182,6 +192,7 @@ impl TextModel {
                 eos.push(id);
             }
         }
+        let mmproj = load_optional_mmproj(source, options, decoder.config().hidden_size)?;
         decoder.prepare(&device);
         Ok(Self {
             decoder,
@@ -191,12 +202,14 @@ impl TextModel {
             has_thinking_tag,
             bos_token,
             eos,
+            mmproj,
         })
     }
 
     fn execute(
         &self,
         request: &Value,
+        input: &[u8],
         mut on_chunk: Option<&mut dyn FnMut(&StreamChunk) -> bool>,
     ) -> Result<Output, String> {
         let names = FIELDS.map(|(name, _)| name);
@@ -210,41 +223,149 @@ impl TextModel {
         if provided > 1 {
             return Err("prompt、tokens 与 messages 只能给一个".into());
         }
-        let prompt = match (raw_prompt, raw_tokens, raw_messages) {
-            (Some(text), None, None) => {
-                let mut ids = self
-                    .tokenizer
-                    .encode(text, false)
-                    .map_err(|error| format!("分词失败：{error}"))?
-                    .get_ids()
-                    .to_vec();
-                if let Some(bos) = self.bos_token
-                    && !ids.is_empty()
-                    && ids.first() != Some(&bos)
-                {
-                    ids.insert(0, bos);
-                }
-                ids
-            }
-            (None, Some(tokens), None) => tokens,
-            (None, None, Some(messages)) => {
-                let thinking = request.bool("thinking")?.unwrap_or(false);
-                let rendered =
-                    self.template
-                        .render(&messages, true, !thinking && self.has_thinking_tag);
-                self.tokenizer
-                    .encode(rendered.as_str(), false)
-                    .map_err(|error| format!("分词失败：{error}"))?
-                    .get_ids()
-                    .to_vec()
-            }
-            _ => return Err("缺少 prompt、tokens 或 messages".into()),
-        };
-        if prompt.is_empty() {
-            return Err("提示为空".into());
-        }
-        let error = |error: crate::Error| error.to_string();
         let max_tokens = request.usize("max_tokens")?.unwrap_or(64);
+        let max_image_tokens = request.usize("max_image_tokens")?.unwrap_or(256);
+        let max_ctx = self.decoder.config().max_context;
+        let (mut session, prompt_len, visual_tokens) = if !input.is_empty() {
+            let mmproj = self.mmproj.as_ref().ok_or_else(|| {
+                "当前模型未配备视觉投影器（mmproj），无法处理图像输入；请用 --mmproj <路径> 指定或将 mmproj*.gguf 放在模型同目录".to_string()
+            })?;
+            let (rendered, is_raw_prompt) = match (raw_prompt, raw_tokens, raw_messages) {
+                (Some(text), None, None) => (inject_image_placeholder(text), true),
+                (None, Some(_), None) => {
+                    return Err("传入图像时请使用 prompt 或 messages，而不是原始 tokens".into());
+                }
+                (None, None, Some(mut messages)) => {
+                    let thinking = request.bool("thinking")?.unwrap_or(false);
+                    let mut placed = false;
+                    for msg in &mut messages {
+                        if contains_image_marker(&msg.content) {
+                            msg.content = inject_image_placeholder(&msg.content);
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if !placed {
+                        if let Some(last_user) =
+                            messages.iter_mut().rev().find(|m| m.role == "user")
+                        {
+                            last_user.content = format!("{IMAGE_SENTINEL}{}", last_user.content);
+                        } else if let Some(last) = messages.last_mut() {
+                            last.content = format!("{IMAGE_SENTINEL}{}", last.content);
+                        }
+                    }
+                    (
+                        self.template
+                            .render(&messages, true, !thinking && self.has_thinking_tag),
+                        false,
+                    )
+                }
+                _ => return Err("缺少 prompt 或 messages".into()),
+            };
+            let (before, after) = rendered
+                .split_once(IMAGE_SENTINEL)
+                .ok_or_else(|| "插入图像占位符失败".to_string())?;
+            let encode_str = |s: &str| -> Result<Vec<u32>, String> {
+                if s.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Ok(self
+                    .tokenizer
+                    .encode(s, false)
+                    .map_err(|error| format!("分词失败：{error}"))?
+                    .get_ids()
+                    .to_vec())
+            };
+            let mut before_ids = encode_str(before)?;
+            if is_raw_prompt
+                && let Some(bos) = self.bos_token
+                && before_ids.first() != Some(&bos)
+            {
+                before_ids.insert(0, bos);
+            }
+            let (img_beg, img_end) = mmproj.image_markers();
+            let beg_ids = self
+                .tokenizer
+                .token_to_id(img_beg)
+                .map_or_else(Vec::new, |id| vec![id]);
+            let end_ids = self
+                .tokenizer
+                .token_to_id(img_end)
+                .map_or_else(Vec::new, |id| vec![id]);
+            let after_ids = encode_str(after)?;
+
+            let encoded = mmproj.encode_image_bytes(input, max_image_tokens, &self.device)?;
+            let hidden = self.decoder.config().hidden_size;
+            let total_tokens = before_ids.len()
+                + beg_ids.len()
+                + encoded.num_tokens
+                + end_ids.len()
+                + after_ids.len();
+            if total_tokens > max_ctx {
+                return Err(format!(
+                    "图文提示长度 {total_tokens} 超出模型上下文上限 {max_ctx}"
+                ));
+            }
+            let mut embeds = vec![0.0_f32; total_tokens * hidden];
+            let mut cursor = 0usize;
+            for &tok in before_ids.iter().chain(&beg_ids) {
+                self.decoder
+                    .embedding_into(tok, &mut embeds[cursor * hidden..(cursor + 1) * hidden])?;
+                cursor += 1;
+            }
+            let vis_elems = encoded.num_tokens * hidden;
+            embeds[cursor * hidden..cursor * hidden + vis_elems]
+                .copy_from_slice(&encoded.embeddings);
+            cursor += encoded.num_tokens;
+            for &tok in end_ids.iter().chain(&after_ids) {
+                self.decoder
+                    .embedding_into(tok, &mut embeds[cursor * hidden..(cursor + 1) * hidden])?;
+                cursor += 1;
+            }
+            let needed = total_tokens.saturating_add(max_tokens).min(max_ctx);
+            let mut session = self.decoder.session(&self.device, needed)?;
+            session.prefill_embeddings(&embeds)?;
+            (session, total_tokens, Some(encoded.num_tokens))
+        } else {
+            let prompt = match (raw_prompt, raw_tokens, raw_messages) {
+                (Some(text), None, None) => {
+                    let mut ids = self
+                        .tokenizer
+                        .encode(text, false)
+                        .map_err(|error| format!("分词失败：{error}"))?
+                        .get_ids()
+                        .to_vec();
+                    if let Some(bos) = self.bos_token
+                        && !ids.is_empty()
+                        && ids.first() != Some(&bos)
+                    {
+                        ids.insert(0, bos);
+                    }
+                    ids
+                }
+                (None, Some(tokens), None) => tokens,
+                (None, None, Some(messages)) => {
+                    let thinking = request.bool("thinking")?.unwrap_or(false);
+                    let rendered =
+                        self.template
+                            .render(&messages, true, !thinking && self.has_thinking_tag);
+                    self.tokenizer
+                        .encode(rendered.as_str(), false)
+                        .map_err(|error| format!("分词失败：{error}"))?
+                        .get_ids()
+                        .to_vec()
+                }
+                _ => return Err("缺少 prompt、tokens 或 messages".into()),
+            };
+            if prompt.is_empty() {
+                return Err("提示为空".into());
+            }
+            let needed = prompt.len().saturating_add(max_tokens).min(max_ctx);
+            let mut session = self.decoder.session(&self.device, needed)?;
+            session.prefill(&prompt)?;
+            (session, prompt.len(), None)
+        };
+        let error = |error: crate::Error| error.to_string();
         let config = SamplingConfig {
             temperature: request.f32("temperature")?.unwrap_or(0.0),
             top_k: request.usize("top_k")?.unwrap_or(0),
@@ -252,11 +373,7 @@ impl TextModel {
         };
         let mut sampler = Sampler::new(config, request.u64("seed")?.unwrap_or(0)).map_err(error)?;
         let stop = request.bool("stop")?.unwrap_or(true);
-        let needed =
-            (prompt.len().saturating_add(max_tokens)).min(self.decoder.config().max_context);
-        let mut session = self.decoder.session(&self.device, needed)?;
-        let cap_tokens = max_tokens.min(session.capacity().saturating_sub(prompt.len()));
-        session.prefill(&prompt)?;
+        let cap_tokens = max_tokens.min(session.capacity().saturating_sub(prompt_len));
         let mut tokens = Vec::new();
         let mut finish = "length";
         // 用固定 4-token 上下文窗口做 O(1) 增量解码，避免每生成 1 个 token 重解整段序列 O(N²)。
@@ -320,12 +437,81 @@ impl TextModel {
                 let _ = callback(&chunk);
             }
         }
-        Ok(Output::json(json!({
+        let mut payload = json!({
             "text": text,
             "tokens": tokens,
-            "prompt_tokens": prompt.len(),
+            "prompt_tokens": prompt_len,
             "finish": finish,
-        })))
+        });
+        if let Some(n_vis) = visual_tokens {
+            payload["image_tokens"] = json!(n_vis);
+        }
+        Ok(Output::json(payload))
+    }
+}
+
+fn contains_image_marker(text: &str) -> bool {
+    text.contains("<|image|>") || text.contains("<image>") || text.contains("<|patch|>")
+}
+
+fn inject_image_placeholder(text: &str) -> String {
+    for marker in ["<|image|>", "<image>", "<|patch|>"] {
+        if let Some((head, tail)) = text.split_once(marker) {
+            return format!("{head}{IMAGE_SENTINEL}{tail}");
+        }
+    }
+    format!("{IMAGE_SENTINEL}{text}")
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn load_optional_mmproj(
+    source: &Source,
+    options: &Options,
+    expected_hidden: usize,
+) -> Result<Option<VisionProjector>, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if options.mmproj.is_some() {
+            return Err("WASM 目标暂不支持按路径加载外部 mmproj 文件".into());
+        }
+        Ok(None)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (path, explicit) = if let Some(raw) = options.mmproj.as_deref() {
+            (std::path::PathBuf::from(raw), true)
+        } else if source.gguf().is_some()
+            && let Some(found) = discover_sibling_mmproj(source.path())
+        {
+            (found, false)
+        } else {
+            return Ok(None);
+        };
+        match VisionProjector::open(&path) {
+            Ok(proj) => {
+                if proj.config().projection_dim != expected_hidden {
+                    let msg = format!(
+                        "mmproj {} 输出维 {} 与语言模型 hidden_size={expected_hidden} 不符",
+                        path.display(),
+                        proj.config().projection_dim
+                    );
+                    if explicit {
+                        return Err(msg);
+                    }
+                    eprintln!("[nncoss] 忽略同目录不匹配的 mmproj：{msg}");
+                    return Ok(None);
+                }
+                Ok(Some(proj))
+            }
+            Err(err) => {
+                if explicit {
+                    Err(err)
+                } else {
+                    eprintln!("[nncoss] 忽略同目录未支持的 mmproj：{err}");
+                    Ok(None)
+                }
+            }
+        }
     }
 }
 
@@ -359,24 +545,29 @@ impl Task for TextModel {
             "layers": config.layer_count,
             "hidden": config.hidden_size,
             "max_context": config.max_context,
+            "mmproj": self.mmproj.is_some(),
             "request": describe_fields(&FIELDS),
-            "input": "不用",
+            "input": if self.mmproj.is_some() {
+                "可选图像字节（PNG/JPEG/BMP），配合 prompt 或 messages 使用"
+            } else {
+                "不用"
+            },
             "output": {"text": "生成的文本", "tokens": "生成的 token", "prompt_tokens": "提示的 token 数",
                        "finish": "eos（生成了结束符）、length（达到 max_tokens）或 stopped（流式回调停止）"},
         })
     }
 
-    fn run(&self, request: &Value, _input: &[u8]) -> Result<Output, String> {
-        self.execute(request, None)
+    fn run(&self, request: &Value, input: &[u8]) -> Result<Output, String> {
+        self.execute(request, input, None)
     }
 
     fn run_stream(
         &self,
         request: &Value,
-        _input: &[u8],
+        input: &[u8],
         on_chunk: &mut dyn FnMut(&StreamChunk) -> bool,
     ) -> Result<Output, String> {
-        self.execute(request, Some(on_chunk))
+        self.execute(request, input, Some(on_chunk))
     }
 }
 

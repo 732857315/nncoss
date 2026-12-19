@@ -79,6 +79,8 @@ pub struct Options {
     pub gpu_precision: GpuPrecision,
     /// GPU 设备偏好：默认优先独立显卡。
     pub gpu_preference: GpuPreference,
+    /// 可选伴随多模态投影器（如 GGUF `mmproj*.gguf`）路径。
+    pub mmproj: Option<String>,
 }
 
 impl Options {
@@ -124,6 +126,10 @@ impl Options {
                     } else {
                         GpuPrecision::Exact
                     };
+                }
+                "mmproj" => {
+                    let path = field.as_str().ok_or("mmproj 必须是字符串")?;
+                    options.mmproj = Some(path.to_string());
                 }
                 other => return Err(format!("未知的加载选项 {other}")),
             }

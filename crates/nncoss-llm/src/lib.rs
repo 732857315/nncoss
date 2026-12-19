@@ -17,6 +17,7 @@ pub mod gguf;
 pub mod gptq;
 pub mod hf;
 mod matrix;
+pub mod mmproj;
 mod model;
 pub mod modular;
 #[cfg(not(target_arch = "wasm32"))]
@@ -39,6 +40,7 @@ pub use gguf::{
 };
 pub use hf::{DecoderShape, DecoderSpec, Embedding, Head, build_causal_lm, build_decoder};
 pub use matrix::Matrix;
+pub use mmproj::{EncodedImage, VisionProjector, VisionProjectorConfig};
 pub use model::{
     Config, F32Layer, HEADER_BYTES, INTERMEDIATE_SIZE_OFFSET, LAYER_COUNT_OFFSET,
     MODEL_FORMAT_VERSION, Model, ModelLoader, ModelWriter, TensorLayout, read_header,

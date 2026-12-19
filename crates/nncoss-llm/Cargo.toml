@@ -10,6 +10,7 @@ description = "吻灵枢（nncoss）统一因果语言模型引擎：稠密融�
 crate-type = ["rlib"]
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "pnm"] }
 nncoss-core = { path = "../nncoss-core" }
 nncoss-nn = { path = "../nncoss-nn" }
 serde_json = "1"

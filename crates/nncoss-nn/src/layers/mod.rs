@@ -6,6 +6,7 @@ mod attention;
 mod block;
 mod causal_conv;
 mod conv;
+pub mod deformable;
 mod deltanet;
 pub mod diffusion;
 mod embedding;
@@ -21,12 +22,17 @@ mod ple;
 mod pool;
 mod position;
 mod qsa;
+pub mod vit;
 
 pub use activation::{Activation, Snake, erf, gelu, silu, sin_squared};
 pub use attention::{Attention, AttentionNames, Mask, Rope, RopeTable};
 pub use block::{Block, BlockConfig, BlockNames};
 pub use causal_conv::{CausalConvState, CausalDepthwiseConv1d};
 pub use conv::{Conv1d, Conv2d, ConvTranspose1d, Padding};
+pub use deformable::{
+    MultiScaleDeformAttn, box_sine_embed, hungarian_assign, ms_deform_attn_backward,
+    ms_deform_attn_forward, sine_pos_embed_2d,
+};
 pub use deltanet::{DeltaNetConfig, DeltaNetState, GatedDeltaNet, HeadGrouping};
 pub use embedding::Embedding;
 pub use gated_attn::{CausalGatedAttention, CausalGatedAttnCache, CausalGatedAttnConfig};
@@ -47,6 +53,10 @@ pub use pool::{
 };
 pub use position::sinusoids;
 pub use qsa::{PartialRope, QsaAttention, QsaCache, QsaConfig, QsaIndexer};
+pub use vit::{
+    IMAGENET_MEAN, IMAGENET_STD, VitBackbone, VitConfig, VitFeatures, interpolate_pos_embed_2d,
+    normalize_imagenet_hwc,
+};
 
 /// 一次 im2col 或逐行运算的目标大小（f32 个数）：约 1 MB，留在 L2／L3 中。
 const TILE_VALUES: usize = 1 << 18;

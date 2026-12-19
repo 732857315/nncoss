@@ -362,7 +362,9 @@ unsafe fn kernel_avx2(kc: usize, a: &[f32], b: &[f32], block: &mut [f32; MR * NR
     }
 }
 
-#[cfg(nncoss_gpu)]
+#[cfg(all(nncoss_gpu, not(test)))]
+const GPU_GEMM_WORK: usize = 1 << 25;
+#[cfg(all(nncoss_gpu, test))]
 const GPU_GEMM_WORK: usize = 1 << 16;
 
 #[cfg(nncoss_gpu)]
@@ -402,10 +404,18 @@ pub fn with_device<R>(device: &crate::device::Device, f: impl FnOnce() -> R) -> 
 #[cfg(nncoss_gpu)]
 fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut dst = vec![0.0f32; rows * cols];
-    for r in 0..rows {
-        let row = &src[r * cols..(r + 1) * cols];
-        for c in 0..cols {
-            dst[c * rows + r] = row[c];
+    if rows * cols >= 1 << 16 {
+        nncoss_core::pool::parallel_chunks_mut(&mut dst, rows, rows * 4, &|c, dst_col| {
+            for (r, d) in dst_col.iter_mut().enumerate() {
+                *d = src[r * cols + c];
+            }
+        });
+    } else {
+        for r in 0..rows {
+            let row = &src[r * cols..(r + 1) * cols];
+            for c in 0..cols {
+                dst[c * rows + r] = row[c];
+            }
         }
     }
     dst

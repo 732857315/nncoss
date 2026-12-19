@@ -7,15 +7,16 @@ use std::path::Path;
 
 use nncoss_nn::clock::Stopwatch;
 use nncoss_nn::layers::{
-    Activation, Conv2d, GlobalAvgPool2d, Linear, MaxPool2d, RoiBox, Upsample2d, concat_channels,
-    roi_align2d_array,
+    Activation, Conv2d, GlobalAvgPool2d, Linear, MaxPool2d, RoiBox, Upsample2d, VitBackbone,
+    concat_channels, normalize_imagenet_hwc, roi_align2d_array,
 };
 use nncoss_nn::math::exp;
 use nncoss_nn::{Array, Device, Packed, Scope, Source};
 
 use crate::KIND;
-use crate::config::VisionConfig;
+use crate::config::{CropArch, DetectorArch, VisionConfig};
 use crate::image::RgbImage;
+use crate::rfdetr::{DinoCropClassifier, RfDetrDetector};
 use crate::tracker::{BBox, DetectionObservation, l2_normalize};
 
 /// 4 阶段残差下采样块：`down(3×3 s=2) → SiLU → res1(3×3) → SiLU → res2(3×3) + skip → SiLU`。
@@ -80,11 +81,11 @@ impl DetHead {
 ///
 /// 全部算子复用 `nncoss-nn` 通用层，在 CPU AVX2、Vulkan GPU 与 WASM 上逐位一致；
 /// `MaxPool` 直接保留 2mm 级局域虫眼/裂纹峰值响应，`AvgPool` 保留全局表皮色泽与风干褶皱特征。
-struct CropPrediction {
-    bad_prob: f32,
-    good_type_probs: Vec<(String, f32)>,
-    bad_type_probs: Vec<(String, f32)>,
-    embedding: Vec<f32>,
+pub(crate) struct CropPrediction {
+    pub(crate) bad_prob: f32,
+    pub(crate) good_type_probs: Vec<(String, f32)>,
+    pub(crate) bad_type_probs: Vec<(String, f32)>,
+    pub(crate) embedding: Vec<f32>,
 }
 
 struct CropClassifier {
@@ -192,10 +193,8 @@ impl CropClassifier {
     }
 }
 
-/// 统一视觉质检模型（支持 `.nncoss` 模型包或含 `config.json` + `model.safetensors` 的目录）。
-pub struct VisionModel {
-    config: VisionConfig,
-    device: Device,
+/// 轻量 CNN+FPN 检测后端（约 6 MB，端侧 CPU/WASM 极轻）。
+struct CnnFpnBackend {
     stages: [ResStage; 4],
     lat4: Conv2d,
     lat3: Conv2d,
@@ -208,7 +207,26 @@ pub struct VisionModel {
     good_type_head: Option<Linear>,
     bad_type_head: Option<Linear>,
     embed_head: Linear,
-    crop_net: Option<CropClassifier>,
+}
+
+enum DetectorBackend {
+    CnnFpn(Box<CnnFpnBackend>),
+    RfDetr(Box<RfDetrDetector>),
+}
+
+enum CropBackend {
+    Cnn(Box<CropClassifier>),
+    Dinov2(Box<DinoCropClassifier>),
+}
+
+/// 统一视觉质检模型（支持 `.nncoss` 模型包或含 `config.json` + `model.safetensors` 的目录；
+/// 同时原生支持轻量 `cnn_fpn` 与共享 DINOv2 主干的 `rf_detr` + 补丁 MIL 精判级联）。
+pub struct VisionModel {
+    config: VisionConfig,
+    device: Device,
+    dino: Option<VitBackbone>,
+    detector: DetectorBackend,
+    crop_net: Option<CropBackend>,
 }
 
 /// 金字塔特征与双尺度原始检测图（供 `detect` 与跨目标数值对拍共用）。
@@ -240,50 +258,92 @@ impl VisionModel {
         let weights = source.weights("model.safetensors")?;
         let scope = weights.scope("");
 
-        let stages = [
-            ResStage::load(&scope, "backbone.s1")?,
-            ResStage::load(&scope, "backbone.s2")?,
-            ResStage::load(&scope, "backbone.s3")?,
-            ResStage::load(&scope, "backbone.s4")?,
-        ];
-        let lat4 = Conv2d::load(&scope, "neck.lat4")?;
-        let lat3 = Conv2d::load(&scope, "neck.lat3")?;
-        let p3_fuse = Conv2d::load(&scope, "neck.p3_fuse")?.padding((1, 1));
-        let det_p3 = DetHead::load(&scope, "det.p3")?;
-        let det_p4 = DetHead::load(&scope, "det.p4")?;
-        let roi_conv = Conv2d::load(&scope, "roi.conv")?.padding((1, 1));
-        let head_fc = Linear::load(&scope, "roi.fc")?;
-        let quality_head = Linear::load(&scope, "roi.quality")?;
-        if quality_head.outputs() != 1 {
-            return Err(format!(
-                "roi.quality 输出维度必须为 1（当前 {}）",
-                quality_head.outputs()
-            ));
-        }
-        let good_type_head = if config.good_types.is_empty() {
-            None
+        let dino = if config.detector_arch == DetectorArch::RfDetr
+            || config.crop_arch == CropArch::Dinov2
+        {
+            let vit_cfg = config
+                .dino
+                .as_ref()
+                .ok_or("config.dino 缺失")?
+                .to_vit_config();
+            Some(VitBackbone::load(&scope.scope("dino"), &vit_cfg)?)
         } else {
-            let head = Linear::load(&scope, "roi.good_types")?;
-            if head.outputs() != config.good_types.len() {
-                return Err("roi.good_types 输出维度与 config.good_types 数量不符".into());
-            }
-            Some(head)
-        };
-        let bad_type_head = if config.bad_types.is_empty() {
             None
-        } else {
-            let head = Linear::load(&scope, "roi.bad_types")?;
-            if head.outputs() != config.bad_types.len() {
-                return Err("roi.bad_types 输出维度与 config.bad_types 数量不符".into());
-            }
-            Some(head)
         };
-        let embed_head = Linear::load(&scope, "roi.embed")?;
-        if embed_head.outputs() != config.embed_dim {
-            return Err("roi.embed 输出维度与 config.embed_dim 不符".into());
-        }
+
+        let detector = match config.detector_arch {
+            DetectorArch::CnnFpn => {
+                let stages = [
+                    ResStage::load(&scope, "backbone.s1")?,
+                    ResStage::load(&scope, "backbone.s2")?,
+                    ResStage::load(&scope, "backbone.s3")?,
+                    ResStage::load(&scope, "backbone.s4")?,
+                ];
+                let lat4 = Conv2d::load(&scope, "neck.lat4")?;
+                let lat3 = Conv2d::load(&scope, "neck.lat3")?;
+                let p3_fuse = Conv2d::load(&scope, "neck.p3_fuse")?.padding((1, 1));
+                let det_p3 = DetHead::load(&scope, "det.p3")?;
+                let det_p4 = DetHead::load(&scope, "det.p4")?;
+                let roi_conv = Conv2d::load(&scope, "roi.conv")?.padding((1, 1));
+                let head_fc = Linear::load(&scope, "roi.fc")?;
+                let quality_head = Linear::load(&scope, "roi.quality")?;
+                if quality_head.outputs() != 1 {
+                    return Err(format!(
+                        "roi.quality 输出维度必须为 1（当前 {}）",
+                        quality_head.outputs()
+                    ));
+                }
+                let good_type_head = if config.good_types.is_empty() {
+                    None
+                } else {
+                    let head = Linear::load(&scope, "roi.good_types")?;
+                    if head.outputs() != config.good_types.len() {
+                        return Err("roi.good_types 输出维度与 config.good_types 数量不符".into());
+                    }
+                    Some(head)
+                };
+                let bad_type_head = if config.bad_types.is_empty() {
+                    None
+                } else {
+                    let head = Linear::load(&scope, "roi.bad_types")?;
+                    if head.outputs() != config.bad_types.len() {
+                        return Err("roi.bad_types 输出维度与 config.bad_types 数量不符".into());
+                    }
+                    Some(head)
+                };
+                let embed_head = Linear::load(&scope, "roi.embed")?;
+                if embed_head.outputs() != config.embed_dim {
+                    return Err("roi.embed 输出维度与 config.embed_dim 不符".into());
+                }
+                DetectorBackend::CnnFpn(Box::new(CnnFpnBackend {
+                    stages,
+                    lat4,
+                    lat3,
+                    p3_fuse,
+                    det_p3,
+                    det_p4,
+                    roi_conv,
+                    head_fc,
+                    quality_head,
+                    good_type_head,
+                    bad_type_head,
+                    embed_head,
+                }))
+            }
+            DetectorArch::RfDetr => {
+                DetectorBackend::RfDetr(Box::new(RfDetrDetector::load(&scope, &config)?))
+            }
+        };
+
         let crop_net = if config.crop_size > 0 {
-            Some(CropClassifier::load(&scope, &config)?)
+            match config.crop_arch {
+                CropArch::Cnn => Some(CropBackend::Cnn(Box::new(CropClassifier::load(
+                    &scope, &config,
+                )?))),
+                CropArch::Dinov2 => Some(CropBackend::Dinov2(Box::new(DinoCropClassifier::load(
+                    &scope, &config,
+                )?))),
+            }
         } else {
             None
         };
@@ -291,18 +351,8 @@ impl VisionModel {
         Ok(Self {
             config,
             device: Device::Cpu,
-            stages,
-            lat4,
-            lat3,
-            p3_fuse,
-            det_p3,
-            det_p4,
-            roi_conv,
-            head_fc,
-            quality_head,
-            good_type_head,
-            bad_type_head,
-            embed_head,
+            dino,
+            detector,
             crop_net,
         })
     }
@@ -320,18 +370,21 @@ impl VisionModel {
         &self.config
     }
 
-    /// 供数值对拍（PyTorch ↔ CPU ↔ GPU ↔ WASM）直接暴露 P3/P4 原始检测图与首特征张量。
+    /// 供数值对拍（PyTorch ↔ CPU ↔ GPU ↔ WASM）直接暴露 `cnn_fpn` P3/P4 原始检测图与首特征张量。
     pub fn forward_pyramid(&self, letterbox_rgb: &[f32]) -> Result<PyramidOutput, String> {
+        let DetectorBackend::CnnFpn(cnn) = &self.detector else {
+            return Err("forward_pyramid 仅适用于 cnn_fpn 检测架构；rf_detr 请调用 detect".into());
+        };
         let s = self.config.input_size;
         let x = self.device.array(letterbox_rgb.to_vec())?;
-        let (x1, h1, w1) = self.stages[0].run(&x, s, s)?;
-        let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
-        let (c3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
-        let (c4, h4, w4) = self.stages[3].run(&c3, h3, w3)?;
+        let (x1, h1, w1) = cnn.stages[0].run(&x, s, s)?;
+        let (x2, h2, w2) = cnn.stages[1].run(&x1, h1, w1)?;
+        let (c3, h3, w3) = cnn.stages[2].run(&x2, h2, w2)?;
+        let (c4, h4, w4) = cnn.stages[3].run(&c3, h3, w3)?;
 
-        let (p4, p4_h, p4_w) = self.lat4.run(&c4, h4, w4)?;
+        let (p4, p4_h, p4_w) = cnn.lat4.run(&c4, h4, w4)?;
         let p4 = Activation::Silu.run(p4)?;
-        let (p3_lat, p3_h, p3_w) = self.lat3.run(&c3, h3, w3)?;
+        let (p3_lat, p3_h, p3_w) = cnn.lat3.run(&c3, h3, w3)?;
         let p3_lat = Activation::Silu.run(p3_lat)?;
         let (p4_up, up_h, up_w) =
             Upsample2d::new((2, 2)).run(&p4, p4_h, p4_w, self.config.fpn_channels)?;
@@ -341,11 +394,11 @@ impl VisionModel {
             ));
         }
         let p3_sum = p3_lat.add(&p4_up)?;
-        let (p3, _, _) = self.p3_fuse.run(&p3_sum, p3_h, p3_w)?;
+        let (p3, _, _) = cnn.p3_fuse.run(&p3_sum, p3_h, p3_w)?;
         let p3 = Activation::Silu.run(p3)?;
 
-        let pred_p3 = self.det_p3.run(&p3, p3_h, p3_w)?;
-        let pred_p4 = self.det_p4.run(&p4, p4_h, p4_w)?;
+        let pred_p3 = cnn.det_p3.run(&p3, p3_h, p3_w)?;
+        let pred_p4 = cnn.det_p4.run(&p4, p4_h, p4_w)?;
         Ok(PyramidOutput {
             p3,
             p3_h,
@@ -355,7 +408,57 @@ impl VisionModel {
         })
     }
 
-    /// 执行整张 RGB 图像的检测 + RoIAlign 多任务质检 + 轮廓椭圆拟合 + 组合外观嵌入。
+    fn refine_with_crop_backend(
+        &self,
+        image: &RgbImage,
+        boxes: &[BBox],
+        scores: &[f32],
+    ) -> Result<Vec<DetectionObservation>, String> {
+        let Some(crop_net) = &self.crop_net else {
+            return Err("未配置二阶段精分类子网".into());
+        };
+        let preds: Vec<CropPrediction> = match crop_net {
+            CropBackend::Cnn(net) => {
+                let csz = self.config.crop_size;
+                let mut out = Vec::with_capacity(boxes.len());
+                for &orig_box in boxes {
+                    let crop_img = crop_box_with_margin(image, orig_box, 0.02);
+                    let crop_tensor = letterbox_crop_for_classifier(&crop_img, csz);
+                    out.push(net.run(&self.device, &crop_tensor, csz, &self.config)?);
+                }
+                out
+            }
+            CropBackend::Dinov2(net) => {
+                let dino = self.dino.as_ref().ok_or("DINOv2 主干缺失")?;
+                net.run_batch(&self.device, dino, image, boxes, &self.config)?
+            }
+        };
+
+        let mut observations = Vec::with_capacity(boxes.len());
+        for ((&orig_box, &score), pred) in boxes.iter().zip(scores).zip(preds) {
+            let ellipse = image.extract_foreground_ellipse(orig_box);
+            let shell = image.shell_descriptor(orig_box);
+            let mut combined = Vec::with_capacity(pred.embedding.len() + shell.len());
+            for v in pred.embedding {
+                combined.push(v * 0.72);
+            }
+            for v in shell {
+                combined.push(v * 0.28);
+            }
+            observations.push(DetectionObservation {
+                bbox: orig_box,
+                det_score: score,
+                ellipse,
+                bad_prob: pred.bad_prob,
+                good_type_probs: pred.good_type_probs,
+                bad_type_probs: pred.bad_type_probs,
+                embedding: l2_normalize(&combined),
+            });
+        }
+        Ok(observations)
+    }
+
+    /// 执行整张 RGB 图像的检测 + 多任务质检 + 轮廓椭圆拟合 + 组合外观嵌入（统一支持 `cnn_fpn` 与 `rf_detr`）。
     pub fn detect(
         &self,
         image: &RgbImage,
@@ -363,157 +466,183 @@ impl VisionModel {
     ) -> Result<DetectOutput, String> {
         let timer = Stopwatch::start();
         let lb = image.letterbox(self.config.input_size);
-        let PyramidOutput {
-            p3,
-            p3_h,
-            p3_w,
-            pred_p3,
-            pred_p4,
-        } = self.forward_pyramid(&lb.tensor)?;
-
         let score_thr = score_override.unwrap_or(self.config.score_threshold);
-        let mut candidates = Vec::new();
-        decode_scale(&pred_p3, p3_h, p3_w, 8.0, score_thr, &mut candidates);
-        decode_scale(
-            &pred_p4,
-            p3_h / 2,
-            p3_w / 2,
-            16.0,
-            score_thr,
-            &mut candidates,
-        );
-        let kept = nms(&mut candidates, self.config.nms_iou_threshold, 160);
 
-        let mut observations = Vec::with_capacity(kept.len());
-        if !kept.is_empty() {
-            if let Some(crop_net) = &self.crop_net {
-                let csz = self.config.crop_size;
-                for cand in &kept {
-                    let orig_box = lb.unmap_box(
-                        cand.lb_box.x1,
-                        cand.lb_box.y1,
-                        cand.lb_box.x2,
-                        cand.lb_box.y2,
-                    );
-                    let ellipse = image.extract_foreground_ellipse(orig_box);
-                    let crop_img = crop_box_with_margin(image, orig_box, 0.02);
-                    let crop_tensor = letterbox_crop_for_classifier(&crop_img, csz);
-                    let pred = crop_net.run(&self.device, &crop_tensor, csz, &self.config)?;
-                    let shell = image.shell_descriptor(orig_box);
-                    let mut combined = Vec::with_capacity(pred.embedding.len() + shell.len());
-                    for v in pred.embedding {
-                        combined.push(v * 0.72);
-                    }
-                    for v in shell {
-                        combined.push(v * 0.28);
-                    }
-                    observations.push(DetectionObservation {
-                        bbox: orig_box,
-                        det_score: cand.score,
-                        ellipse,
-                        bad_prob: pred.bad_prob,
-                        good_type_probs: pred.good_type_probs,
-                        bad_type_probs: pred.bad_type_probs,
-                        embedding: l2_normalize(&combined),
-                    });
-                }
-            } else {
-                let rois: Vec<RoiBox> = kept
-                    .iter()
-                    .map(|c| RoiBox {
-                        x1: c.lb_box.x1 / 8.0,
-                        y1: c.lb_box.y1 / 8.0,
-                        x2: c.lb_box.x2 / 8.0,
-                        y2: c.lb_box.y2 / 8.0,
-                    })
-                    .collect();
-
-                let rs = self.config.roi_size;
-                let fpn_c = self.config.fpn_channels;
-                let pooled = roi_align2d_array(&p3, p3_h, p3_w, fpn_c, &rois, rs, rs, 2)?;
-                let pooled_host = pooled.to_vec()?;
-                let per_roi = rs * rs * fpn_c;
-
-                // 逐 RoI 通过共享卷积头 + GAP，合并成批矩阵送入全连接多任务头
-                let mut roi_vecs = Vec::with_capacity(kept.len() * fpn_c);
-                for i in 0..kept.len() {
-                    let slice = self
-                        .device
-                        .array(pooled_host[i * per_roi..(i + 1) * per_roi].to_vec())?;
-                    let (conv_out, ch, cw) = self.roi_conv.run(&slice, rs, rs)?;
-                    let conv_out = Activation::Silu.run(conv_out)?;
-                    let gap = GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?;
-                    roi_vecs.extend_from_slice(&gap.into_vec()?);
-                }
-                let batch_feat = self.device.array(roi_vecs)?;
-                let hidden = Activation::Silu.run(self.head_fc.run(&batch_feat)?)?;
-
-                let qual_logits = self.quality_head.run(&hidden)?.into_vec()?;
-                let good_logits = match &self.good_type_head {
-                    Some(h) => Some(h.run(&hidden)?.into_vec()?),
-                    None => None,
-                };
-                let bad_logits = match &self.bad_type_head {
-                    Some(h) => Some(h.run(&hidden)?.into_vec()?),
-                    None => None,
-                };
-                let embeds = self.embed_head.run(&hidden)?.into_vec()?;
-                let edim = self.config.embed_dim;
-
-                for (i, cand) in kept.iter().enumerate() {
-                    let orig_box = lb.unmap_box(
-                        cand.lb_box.x1,
-                        cand.lb_box.y1,
-                        cand.lb_box.x2,
-                        cand.lb_box.y2,
-                    );
-                    let ellipse = image.extract_foreground_ellipse(orig_box);
-                    let bad_prob = sigmoid(qual_logits[i]);
-
-                    let good_type_probs = if let Some(gl) = &good_logits {
-                        let k = self.config.good_types.len();
-                        let probs = softmax(&gl[i * k..(i + 1) * k]);
-                        self.config.good_types.iter().cloned().zip(probs).collect()
-                    } else {
-                        Vec::new()
-                    };
-
-                    let bad_type_probs = if let Some(bl) = &bad_logits {
-                        let k = self.config.bad_types.len();
-                        self.config
-                            .bad_types
-                            .iter()
-                            .cloned()
-                            .zip(bl[i * k..(i + 1) * k].iter().map(|&v| sigmoid(v)))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-
-                    // 组合外观嵌入：神经 Re-ID 特征（权重 0.72）+ 表皮色泽纹理描述子（权重 0.28）
-                    let neural = l2_normalize(&embeds[i * edim..(i + 1) * edim]);
-                    let shell = image.shell_descriptor(orig_box);
-                    let mut combined = Vec::with_capacity(edim + shell.len());
-                    for v in neural {
-                        combined.push(v * 0.72);
-                    }
-                    for v in shell {
-                        combined.push(v * 0.28);
-                    }
-                    let embedding = l2_normalize(&combined);
-
-                    observations.push(DetectionObservation {
-                        bbox: orig_box,
-                        det_score: cand.score,
-                        ellipse,
-                        bad_prob,
-                        good_type_probs,
-                        bad_type_probs,
-                        embedding,
-                    });
+        let observations = match &self.detector {
+            DetectorBackend::RfDetr(det) => {
+                let dino = self.dino.as_ref().ok_or("RF-DETR 缺少共享 DINOv2 主干")?;
+                let normed = normalize_imagenet_hwc(&lb.tensor);
+                let vit_feat = dino.forward(
+                    &self.device,
+                    &normed,
+                    self.config.input_size,
+                    self.config.input_size,
+                )?;
+                let raw = det.run(&self.device, &vit_feat, &self.config, score_thr)?;
+                if raw.is_empty() {
+                    Vec::new()
+                } else if self.crop_net.is_some() {
+                    let boxes: Vec<BBox> = raw
+                        .iter()
+                        .map(|d| lb.unmap_box(d.lb_box.x1, d.lb_box.y1, d.lb_box.x2, d.lb_box.y2))
+                        .collect();
+                    let scores: Vec<f32> = raw.iter().map(|d| d.score).collect();
+                    self.refine_with_crop_backend(image, &boxes, &scores)?
+                } else {
+                    raw.into_iter()
+                        .map(|d| {
+                            let orig_box =
+                                lb.unmap_box(d.lb_box.x1, d.lb_box.y1, d.lb_box.x2, d.lb_box.y2);
+                            let ellipse = image.extract_foreground_ellipse(orig_box);
+                            let shell = image.shell_descriptor(orig_box);
+                            let mut combined = Vec::with_capacity(d.embedding.len() + shell.len());
+                            for v in d.embedding {
+                                combined.push(v * 0.72);
+                            }
+                            for v in shell {
+                                combined.push(v * 0.28);
+                            }
+                            DetectionObservation {
+                                bbox: orig_box,
+                                det_score: d.score,
+                                ellipse,
+                                bad_prob: d.bad_prob,
+                                good_type_probs: d.good_type_probs,
+                                bad_type_probs: d.bad_type_probs,
+                                embedding: l2_normalize(&combined),
+                            }
+                        })
+                        .collect()
                 }
             }
-        }
+            DetectorBackend::CnnFpn(cnn) => {
+                let PyramidOutput {
+                    p3,
+                    p3_h,
+                    p3_w,
+                    pred_p3,
+                    pred_p4,
+                } = self.forward_pyramid(&lb.tensor)?;
+
+                let mut candidates = Vec::new();
+                decode_scale(&pred_p3, p3_h, p3_w, 8.0, score_thr, &mut candidates);
+                decode_scale(
+                    &pred_p4,
+                    p3_h / 2,
+                    p3_w / 2,
+                    16.0,
+                    score_thr,
+                    &mut candidates,
+                );
+                let kept = nms(&mut candidates, self.config.nms_iou_threshold, 160);
+
+                if kept.is_empty() {
+                    Vec::new()
+                } else if self.crop_net.is_some() {
+                    let boxes: Vec<BBox> = kept
+                        .iter()
+                        .map(|c| lb.unmap_box(c.lb_box.x1, c.lb_box.y1, c.lb_box.x2, c.lb_box.y2))
+                        .collect();
+                    let scores: Vec<f32> = kept.iter().map(|c| c.score).collect();
+                    self.refine_with_crop_backend(image, &boxes, &scores)?
+                } else {
+                    let rois: Vec<RoiBox> = kept
+                        .iter()
+                        .map(|c| RoiBox {
+                            x1: c.lb_box.x1 / 8.0,
+                            y1: c.lb_box.y1 / 8.0,
+                            x2: c.lb_box.x2 / 8.0,
+                            y2: c.lb_box.y2 / 8.0,
+                        })
+                        .collect();
+
+                    let rs = self.config.roi_size;
+                    let fpn_c = self.config.fpn_channels;
+                    let pooled = roi_align2d_array(&p3, p3_h, p3_w, fpn_c, &rois, rs, rs, 2)?;
+                    let pooled_host = pooled.to_vec()?;
+                    let per_roi = rs * rs * fpn_c;
+
+                    let mut roi_vecs = Vec::with_capacity(kept.len() * fpn_c);
+                    for i in 0..kept.len() {
+                        let slice = self
+                            .device
+                            .array(pooled_host[i * per_roi..(i + 1) * per_roi].to_vec())?;
+                        let (conv_out, ch, cw) = cnn.roi_conv.run(&slice, rs, rs)?;
+                        let conv_out = Activation::Silu.run(conv_out)?;
+                        let gap = GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?;
+                        roi_vecs.extend_from_slice(&gap.into_vec()?);
+                    }
+                    let batch_feat = self.device.array(roi_vecs)?;
+                    let hidden = Activation::Silu.run(cnn.head_fc.run(&batch_feat)?)?;
+
+                    let qual_logits = cnn.quality_head.run(&hidden)?.into_vec()?;
+                    let good_logits = match &cnn.good_type_head {
+                        Some(h) => Some(h.run(&hidden)?.into_vec()?),
+                        None => None,
+                    };
+                    let bad_logits = match &cnn.bad_type_head {
+                        Some(h) => Some(h.run(&hidden)?.into_vec()?),
+                        None => None,
+                    };
+                    let embeds = cnn.embed_head.run(&hidden)?.into_vec()?;
+                    let edim = self.config.embed_dim;
+
+                    let mut observations = Vec::with_capacity(kept.len());
+                    for (i, cand) in kept.iter().enumerate() {
+                        let orig_box = lb.unmap_box(
+                            cand.lb_box.x1,
+                            cand.lb_box.y1,
+                            cand.lb_box.x2,
+                            cand.lb_box.y2,
+                        );
+                        let ellipse = image.extract_foreground_ellipse(orig_box);
+                        let bad_prob = sigmoid(qual_logits[i]);
+
+                        let good_type_probs = if let Some(gl) = &good_logits {
+                            let k = self.config.good_types.len();
+                            let probs = softmax(&gl[i * k..(i + 1) * k]);
+                            self.config.good_types.iter().cloned().zip(probs).collect()
+                        } else {
+                            Vec::new()
+                        };
+
+                        let bad_type_probs = if let Some(bl) = &bad_logits {
+                            let k = self.config.bad_types.len();
+                            self.config
+                                .bad_types
+                                .iter()
+                                .cloned()
+                                .zip(bl[i * k..(i + 1) * k].iter().map(|&v| sigmoid(v)))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+
+                        let neural = l2_normalize(&embeds[i * edim..(i + 1) * edim]);
+                        let shell = image.shell_descriptor(orig_box);
+                        let mut combined = Vec::with_capacity(edim + shell.len());
+                        for v in neural {
+                            combined.push(v * 0.72);
+                        }
+                        for v in shell {
+                            combined.push(v * 0.28);
+                        }
+                        let embedding = l2_normalize(&combined);
+
+                        observations.push(DetectionObservation {
+                            bbox: orig_box,
+                            det_score: cand.score,
+                            ellipse,
+                            bad_prob,
+                            good_type_probs,
+                            bad_type_probs,
+                            embedding,
+                        });
+                    }
+                    observations
+                }
+            }
+        };
 
         Ok(DetectOutput {
             observations,
@@ -531,7 +660,7 @@ pub fn pack(
     nncoss_nn::pack(directory, output, KIND, VisionModel::from_source)
 }
 
-fn crop_box_with_margin(image: &RgbImage, bbox: BBox, margin: f32) -> RgbImage {
+pub(crate) fn crop_box_with_margin(image: &RgbImage, bbox: BBox, margin: f32) -> RgbImage {
     let bw = bbox.width().max(2.0);
     let bh = bbox.height().max(2.0);
     let pad_x = bw * margin;
@@ -608,12 +737,12 @@ struct Candidate {
     score: f32,
 }
 
-fn sigmoid(x: f32) -> f32 {
+pub(crate) fn sigmoid(x: f32) -> f32 {
     let clamped = x.clamp(-30.0, 30.0);
     1.0 / (1.0 + exp(-clamped))
 }
 
-fn softmax(logits: &[f32]) -> Vec<f32> {
+pub(crate) fn softmax(logits: &[f32]) -> Vec<f32> {
     if logits.is_empty() {
         return Vec::new();
     }

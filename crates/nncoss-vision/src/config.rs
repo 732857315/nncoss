@@ -3,10 +3,148 @@
 
 use std::collections::BTreeMap;
 
+use nncoss_nn::layers::VitConfig;
 use serde::{Deserialize, Serialize};
 
 /// 模型类型标识（写入 `config.json` 的 `model_type`，供 `nncoss pack` 识别）。
 pub const MODEL_TYPE: &str = "nncoss_vision";
+
+/// 一阶段目标检测主干与解码器架构。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectorArch {
+    /// 轻量 4 阶段残差 CNN + FPN 无锚框检测器（约 6 MB，端侧 CPU/WASM 极轻）。
+    #[default]
+    CnnFpn,
+    /// DINOv2 主干 + 多尺度空间投影 + 两阶段提议 + Deformable DETR 无 NMS 集合预测（RF-DETR 架构）。
+    RfDetr,
+}
+
+/// 二阶段原图高分裁剪精分类子网架构。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CropArch {
+    /// 轻量 4 阶段残差双池化（Avg ‖ Max）CNN 裁剪分类器。
+    #[default]
+    Cnn,
+    /// 共享 DINOv2 主干 + 门控补丁 MIL 注意力池化（CLS ‖ Avg ‖ Max ‖ MIL）精判分类器。
+    Dinov2,
+}
+
+fn default_dino_eps() -> f32 {
+    1e-6
+}
+fn default_dino_num_windows() -> usize {
+    1
+}
+
+/// 可序列化的 DINOv2 / ViT 主干配置（与 `nncoss_nn::layers::VitConfig` 一一对应）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DinoBackboneConfig {
+    pub hidden_size: usize,
+    pub num_attention_heads: usize,
+    pub num_hidden_layers: usize,
+    pub patch_size: usize,
+    pub image_size: usize,
+    #[serde(default)]
+    pub num_register_tokens: usize,
+    #[serde(default = "default_dino_eps")]
+    pub layer_norm_eps: f32,
+    #[serde(default)]
+    pub window_block_indexes: Vec<usize>,
+    #[serde(default = "default_dino_num_windows")]
+    pub num_windows: usize,
+    #[serde(default)]
+    pub out_indices: Vec<usize>,
+}
+
+impl DinoBackboneConfig {
+    pub fn to_vit_config(&self) -> VitConfig {
+        VitConfig {
+            hidden_size: self.hidden_size,
+            num_attention_heads: self.num_attention_heads,
+            num_hidden_layers: self.num_hidden_layers,
+            patch_size: self.patch_size,
+            image_size: self.image_size,
+            num_register_tokens: self.num_register_tokens,
+            layer_norm_eps: self.layer_norm_eps,
+            window_block_indexes: self.window_block_indexes.clone(),
+            num_windows: self.num_windows,
+            out_indices: self.out_indices.clone(),
+        }
+    }
+
+    pub fn from_vit_config(v: &VitConfig) -> Self {
+        Self {
+            hidden_size: v.hidden_size,
+            num_attention_heads: v.num_attention_heads,
+            num_hidden_layers: v.num_hidden_layers,
+            patch_size: v.patch_size,
+            image_size: v.image_size,
+            num_register_tokens: v.num_register_tokens,
+            layer_norm_eps: v.layer_norm_eps,
+            window_block_indexes: v.window_block_indexes.clone(),
+            num_windows: v.num_windows,
+            out_indices: v.out_indices.clone(),
+        }
+    }
+}
+
+fn default_rfdetr_d_model() -> usize {
+    256
+}
+fn default_rfdetr_heads() -> usize {
+    8
+}
+fn default_rfdetr_dec_layers() -> usize {
+    3
+}
+fn default_rfdetr_points() -> usize {
+    4
+}
+fn default_rfdetr_queries() -> usize {
+    100
+}
+fn default_rfdetr_ffn() -> usize {
+    1024
+}
+fn default_rfdetr_mil_dim() -> usize {
+    128
+}
+
+/// RF-DETR 多尺度投影与 Deformable DETR 解码器超参数。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RfDetrConfig {
+    #[serde(default = "default_rfdetr_d_model")]
+    pub d_model: usize,
+    #[serde(default = "default_rfdetr_heads")]
+    pub n_heads: usize,
+    #[serde(default = "default_rfdetr_dec_layers")]
+    pub n_dec_layers: usize,
+    #[serde(default = "default_rfdetr_points")]
+    pub n_points: usize,
+    #[serde(default = "default_rfdetr_queries")]
+    pub num_queries: usize,
+    #[serde(default = "default_rfdetr_ffn")]
+    pub ffn_dim: usize,
+    /// Stage-2 DINOv2 门控补丁 MIL 隐藏维度。
+    #[serde(default = "default_rfdetr_mil_dim")]
+    pub mil_dim: usize,
+}
+
+impl Default for RfDetrConfig {
+    fn default() -> Self {
+        Self {
+            d_model: default_rfdetr_d_model(),
+            n_heads: default_rfdetr_heads(),
+            n_dec_layers: default_rfdetr_dec_layers(),
+            n_points: default_rfdetr_points(),
+            num_queries: default_rfdetr_queries(),
+            ffn_dim: default_rfdetr_ffn(),
+            mil_dim: default_rfdetr_mil_dim(),
+        }
+    }
+}
 
 /// 单果尺寸／理论重量分级规则（按最小等效横径或最小理论重量从高到低匹配）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -157,7 +295,19 @@ pub struct VisionConfig {
     pub model_type: String,
     #[serde(default = "default_task_name")]
     pub task_name: String,
-    /// 正方形 Letterbox 输入边长（需为 16 的倍数，默认 320）。
+    /// 一阶段检测架构（默认 `cnn_fpn`，向后兼容既有模型；可选 `rf_detr`）。
+    #[serde(default)]
+    pub detector_arch: DetectorArch,
+    /// 二阶段裁剪精判架构（默认 `cnn`；可选 `dinov2` 共享主干补丁 MIL 精判）。
+    #[serde(default)]
+    pub crop_arch: CropArch,
+    /// 可选共享 DINOv2 / ViT 主干配置（`detector_arch == RfDetr` 或 `crop_arch == Dinov2` 时必填）。
+    #[serde(default)]
+    pub dino: Option<DinoBackboneConfig>,
+    /// 可选 RF-DETR 多尺度投影与 Deformable DETR 解码器配置。
+    #[serde(default)]
+    pub rfdetr: Option<RfDetrConfig>,
+    /// 正方形 Letterbox 输入边长（CNN 需为 16 的倍数；RF-DETR 需为 `2 * patch_size` 的倍数）。
     #[serde(default = "default_input_size")]
     pub input_size: usize,
     /// 4 阶段主干网络输出通道 `[s1, s2, s3, s4]`（步长 2 / 4 / 8 / 16）。
@@ -233,6 +383,10 @@ impl VisionConfig {
         Self {
             model_type: MODEL_TYPE.into(),
             task_name: "chestnut_quality".into(),
+            detector_arch: DetectorArch::CnnFpn,
+            crop_arch: CropArch::Cnn,
+            dino: None,
+            rfdetr: None,
             input_size: 320,
             channels: [24, 48, 96, 128],
             fpn_channels: 64,
@@ -281,11 +435,53 @@ impl VisionConfig {
                 self.model_type
             ));
         }
-        if self.input_size < 32 || self.input_size > 2048 || !self.input_size.is_multiple_of(16) {
-            return Err(format!(
-                "input_size={} 必须在 [32, 2048] 且是 16 的倍数",
-                self.input_size
-            ));
+        if self.detector_arch == DetectorArch::RfDetr || self.crop_arch == CropArch::Dinov2 {
+            let dino = self
+                .dino
+                .as_ref()
+                .ok_or("启用 RF-DETR 或 DINOv2 精判时必须提供 config.dino")?;
+            dino.to_vit_config().validate()?;
+        }
+        match self.detector_arch {
+            DetectorArch::CnnFpn => {
+                if self.input_size < 32
+                    || self.input_size > 2048
+                    || !self.input_size.is_multiple_of(16)
+                {
+                    return Err(format!(
+                        "input_size={} 必须在 [32, 2048] 且是 16 的倍数",
+                        self.input_size
+                    ));
+                }
+            }
+            DetectorArch::RfDetr => {
+                let dino = self.dino.as_ref().unwrap();
+                let unit = dino.patch_size * 2;
+                if self.input_size < unit
+                    || self.input_size > 2048
+                    || !self.input_size.is_multiple_of(unit)
+                {
+                    return Err(format!(
+                        "RF-DETR input_size={} 必须在 [{unit}, 2048] 且是 2×patch_size={unit} 的倍数",
+                        self.input_size
+                    ));
+                }
+                let rf = self
+                    .rfdetr
+                    .as_ref()
+                    .ok_or("detector_arch=rf_detr 时必须提供 config.rfdetr")?;
+                if rf.d_model == 0
+                    || !rf.d_model.is_multiple_of(8)
+                    || rf.n_heads == 0
+                    || !rf.d_model.is_multiple_of(rf.n_heads)
+                    || rf.n_dec_layers == 0
+                    || rf.n_points == 0
+                    || rf.num_queries == 0
+                    || rf.ffn_dim == 0
+                {
+                    return Err("RF-DETR 配置参数无效（d_model 须为 8 与 n_heads 的公倍数）".into());
+                }
+            }
         }
         if self.channels.contains(&0)
             || self.channels.iter().any(|&c| c > 2048)
@@ -296,13 +492,32 @@ impl VisionConfig {
         {
             return Err("视觉网络通道数或 roi_size 超出有效范围".into());
         }
-        if self.crop_size != 0
-            && (self.crop_size < 32 || self.crop_size > 256 || !self.crop_size.is_multiple_of(16))
-        {
-            return Err(format!(
-                "crop_size={} 必须为 0 或 [32, 256] 内 16 的倍数",
-                self.crop_size
-            ));
+        if self.crop_size != 0 {
+            match self.crop_arch {
+                CropArch::Cnn => {
+                    if self.crop_size < 32
+                        || self.crop_size > 256
+                        || !self.crop_size.is_multiple_of(16)
+                    {
+                        return Err(format!(
+                            "crop_size={} 必须为 0 或 [32, 256] 内 16 的倍数",
+                            self.crop_size
+                        ));
+                    }
+                }
+                CropArch::Dinov2 => {
+                    let ps = self.dino.as_ref().unwrap().patch_size;
+                    if self.crop_size < ps
+                        || self.crop_size > 518
+                        || !self.crop_size.is_multiple_of(ps)
+                    {
+                        return Err(format!(
+                            "DINOv2 crop_size={} 必须为 0 或 [{ps}, 518] 内 patch_size={ps} 的倍数",
+                            self.crop_size
+                        ));
+                    }
+                }
+            }
         }
         if self.embed_dim == 0 || self.embed_dim > 2048 {
             return Err("embed_dim 必须在 [1, 2048] 内".into());

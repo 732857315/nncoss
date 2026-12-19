@@ -429,4 +429,25 @@ NNCOSS_THREADS=6 target/release/nncoss vision verify --model model/chestnut-visi
 
 # 6. 统一 WASM / 原生 CPU / Vulkan GPU 对拍（复用统一宿主 check_wasm.py）
 python3 tools/check_wasm.py models --model model/chestnut-vision/chestnut-vision-v1.nncoss --gpu
+
+# 7. 可选：导入 Apache-2.0 预训练 DINOv2-with-Registers-Small 权重，100% 纯 Rust + Vulkan GPU 原生训练
+#    v8-dinocrop（轻量 CNN 检测级 + 共享 DINOv2 门控补丁 MIL 精判）或全栈 RF-DETR（无 NMS 集合检测 + 共享 DINOv2 精判）
+mkdir -p model/dinov2-with-registers-small
+curl -sSL -o model/dinov2-with-registers-small/config.json \
+  https://huggingface.co/facebook/dinov2-with-registers-small/resolve/main/config.json
+curl -sSL -o model/dinov2-with-registers-small/model.safetensors \
+  https://huggingface.co/facebook/dinov2-with-registers-small/resolve/main/model.safetensors
+
+# 7a. 混合高速冠军（v8-dinocrop：12.7 FPS @ RTX 4060，93 图 F1=82.0%，WhiteAUC=0.980）
+target/release/nncoss vision train --arch cnn-fpn --crop-arch dinov2 \
+  --dinov2 model/dinov2-with-registers-small --resume model/chestnut-vision/chestnut-vision-real-v6.nncoss \
+  --out model/chestnut-vision/chestnut-vision-v8-dinocrop.nncoss \
+  --steps 0 --crop-size 140 --crop-steps 1600 --batch 16 --lr 0.0015 --gpu --dataset <单果训练集> --val-dataset <单果验证集>
+
+# 7b. 端到端无 NMS RF-DETR + 共享 DINOv2 补丁 MIL（v8-rfdetr：mIoU=0.783，单果 51/52，WhiteAUC=0.985）
+target/release/nncoss vision train --arch rf-detr --crop-arch dinov2 \
+  --dinov2 model/dinov2-with-registers-small --out model/chestnut-vision/chestnut-vision-v8-rfdetr.nncoss \
+  --d-model 192 --input-size 336 --crop-size 140 --queries 96 --dec-layers 3 \
+  --steps 800 --crop-steps 1600 --batch 4 --lr 0.0010 --gpu \
+  --yolo-dir <YOLO训练集> --val-yolo-dir <YOLO验证集> --dataset <单果训练集> --val-dataset <单果验证集>
 ```

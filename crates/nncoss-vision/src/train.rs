@@ -18,7 +18,7 @@ use nncoss_nn::tensor::permute;
 use nncoss_nn::{Device, DeviceOptions, Packed, Source};
 
 use crate::KIND;
-use crate::config::VisionConfig;
+use crate::config::{CropArch, DetectorArch, VisionConfig};
 use crate::image::RgbImage;
 use crate::model::{apply_ellipse_corner_mask, letterbox_crop_for_classifier};
 use crate::tracker::BBox;
@@ -61,7 +61,7 @@ impl Rng {
     }
 
     /// Box-Muller 标准正态采样。
-    fn normal(&mut self) -> f32 {
+    pub(crate) fn normal(&mut self) -> f32 {
         let u1 = self.f32().max(1e-7);
         let u2 = self.f32();
         (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()
@@ -113,15 +113,15 @@ impl Param {
 }
 
 #[inline]
-fn sigmoid_f32(x: f32) -> f32 {
+pub(crate) fn sigmoid_f32(x: f32) -> f32 {
     1.0 / (1.0 + exp(-x.clamp(-30.0, 30.0)))
 }
 
-fn silu_forward(x: &[f32]) -> Vec<f32> {
+pub(crate) fn silu_forward(x: &[f32]) -> Vec<f32> {
     x.iter().map(|&v| v * sigmoid_f32(v)).collect()
 }
 
-fn silu_backward(x: &[f32], dy: &[f32]) -> Vec<f32> {
+pub(crate) fn silu_backward(x: &[f32], dy: &[f32]) -> Vec<f32> {
     x.iter()
         .zip(dy)
         .map(|(&v, &g)| {
@@ -558,7 +558,13 @@ impl TrainConv1x1 {
     }
 }
 
-fn upsample2x_forward(x: &[f32], batch: usize, h: usize, w: usize, c: usize) -> Vec<f32> {
+pub(crate) fn upsample2x_forward(
+    x: &[f32],
+    batch: usize,
+    h: usize,
+    w: usize,
+    c: usize,
+) -> Vec<f32> {
     let (oh, ow) = (h * 2, w * 2);
     let mut out = vec![0.0f32; batch * oh * ow * c];
     for b in 0..batch {
@@ -576,7 +582,13 @@ fn upsample2x_forward(x: &[f32], batch: usize, h: usize, w: usize, c: usize) -> 
     out
 }
 
-fn upsample2x_backward(dy: &[f32], batch: usize, h: usize, w: usize, c: usize) -> Vec<f32> {
+pub(crate) fn upsample2x_backward(
+    dy: &[f32],
+    batch: usize,
+    h: usize,
+    w: usize,
+    c: usize,
+) -> Vec<f32> {
     let (oh, ow) = (h * 2, w * 2);
     let mut dx = vec![0.0f32; batch * h * w * c];
     for b in 0..batch {
@@ -1442,7 +1454,7 @@ fn gaussian_focal_obj_loss_grad(
 }
 
 /// GIoU 框回归损失 `1 - GIoU = 2 - I/U - U/C` 及对 `[px1, py1, px2, py2]` 的精确解析梯度。
-fn giou_box_loss_grad(pred: [f32; 4], gt: [f32; 4]) -> (f32, [f32; 4]) {
+pub(crate) fn giou_box_loss_grad(pred: [f32; 4], gt: [f32; 4]) -> (f32, [f32; 4]) {
     let [px1, py1, px2, py2] = pred;
     let [gx1, gy1, gx2, gy2] = gt;
     let pw = (px2 - px1).max(1e-4);
@@ -1658,7 +1670,7 @@ fn det_scale_loss_grad(
     (loss_obj + box_weight * loss_box, d_pred)
 }
 
-fn ce_good_loss_grad(
+pub(crate) fn ce_good_loss_grad(
     logits: &[f32],
     nc: usize,
     y_good: &[usize],
@@ -1696,7 +1708,7 @@ fn ce_good_loss_grad(
 
 /// 坏果多标签缺陷 BCE（与 `ce_good_loss_grad` 对偶）：
 /// 坏果上以 `pos_weight = 2.5` 平衡正负缺陷比例，好果上施以 0.85 对称负压制，防止光滑果壳/果尖误报虫眼。
-fn bce_bad_defects_loss_grad(
+pub(crate) fn bce_bad_defects_loss_grad(
     logits: &[f32],
     nd: usize,
     y_def: &[Vec<usize>],
@@ -1744,7 +1756,7 @@ fn bce_bad_defects_loss_grad(
     (loss, grad)
 }
 
-fn reid_contrastive_loss_grad(
+pub(crate) fn reid_contrastive_loss_grad(
     emb: &[f32],
     n: usize,
     dim: usize,
@@ -2067,13 +2079,13 @@ pub(crate) fn render_chestnut_sprite(
 
 /// 用户实拍分类目录样本池（支持 `<dir>/good/<细类>/*.jpg` 与 `<dir>/bad/<缺陷>/*.jpg`）。
 #[derive(Clone)]
-struct YoloSample {
-    image: RgbImage,
+pub(crate) struct YoloSample {
+    pub(crate) image: RgbImage,
     /// `(class_id, [cx, cy, w, h])`，归一化坐标 `[0, 1]`。
-    boxes: Vec<(usize, [f32; 4])>,
+    pub(crate) boxes: Vec<(usize, [f32; 4])>,
 }
 
-fn load_yolo_dataset(dir: &Path) -> Result<Vec<YoloSample>, String> {
+pub(crate) fn load_yolo_dataset(dir: &Path) -> Result<Vec<YoloSample>, String> {
     let img_dir = if dir.join("images").is_dir() {
         dir.join("images")
     } else {
@@ -2149,7 +2161,7 @@ fn load_yolo_dataset(dir: &Path) -> Result<Vec<YoloSample>, String> {
     Ok(samples)
 }
 
-fn split_yolo_train_val(
+pub(crate) fn split_yolo_train_val(
     mut samples: Vec<YoloSample>,
     rng: &mut Rng,
 ) -> (Vec<YoloSample>, Vec<YoloSample>) {
@@ -2497,7 +2509,7 @@ fn push_mosaic_view(
     targets.push(items);
 }
 
-fn build_yolo_batch(
+pub(crate) fn build_yolo_batch(
     rng: &mut Rng,
     samples: &[YoloSample],
     cfg: &VisionConfig,
@@ -2577,7 +2589,7 @@ fn build_yolo_batch(
     (tensor, targets)
 }
 
-fn build_yolo_eval_batch(
+pub(crate) fn build_yolo_eval_batch(
     samples: &[YoloSample],
     cfg: &VisionConfig,
 ) -> (Vec<f32>, Vec<Vec<TargetItem>>) {
@@ -2597,16 +2609,16 @@ fn build_yolo_eval_batch(
 }
 
 #[derive(Default)]
-struct CustomPool {
-    good: Vec<(RgbImage, usize)>,
-    bad: Vec<(RgbImage, Vec<usize>)>,
-    raw_crops: Vec<RgbImage>,
+pub(crate) struct CustomPool {
+    pub(crate) good: Vec<(RgbImage, usize)>,
+    pub(crate) bad: Vec<(RgbImage, Vec<usize>)>,
+    pub(crate) raw_crops: Vec<RgbImage>,
 }
 
 impl CustomPool {
     /// 按确定性随机顺序把真实样本按约 85%/15% 切分为训练集与独立验证集，防止验证集泄漏。
     /// 当某类样本不足 2 张时全部留在训练集（验证阶段自动退化为合成样本评估）。
-    fn split_train_val(self, rng: &mut Rng) -> (Self, Self) {
+    pub(crate) fn split_train_val(self, rng: &mut Rng) -> (Self, Self) {
         fn split_vec<T>(mut items: Vec<T>, rng: &mut Rng) -> (Vec<T>, Vec<T>) {
             for i in (1..items.len()).rev() {
                 let j = rng.usize(i + 1);
@@ -2635,7 +2647,7 @@ impl CustomPool {
             },
         )
     }
-    fn load(
+    pub(crate) fn load(
         cfg: &VisionConfig,
         dataset_dir: Option<&Path>,
         crops_dir: Option<&Path>,
@@ -2740,7 +2752,7 @@ fn sprite_from_real_photo(im: &RgbImage, w: usize, h: usize) -> Sprite {
     Sprite { w, h, rgba }
 }
 
-fn build_paired_batch(
+pub(crate) fn build_paired_batch(
     rng: &mut Rng,
     pool: &CustomPool,
     cfg: &VisionConfig,
@@ -3440,6 +3452,12 @@ impl EvalBatchStats {
 #[derive(Debug, Clone)]
 pub struct TrainOptions {
     pub output: PathBuf,
+    pub detector_arch: DetectorArch,
+    pub crop_arch: CropArch,
+    pub dinov2_dir: Option<PathBuf>,
+    pub d_model: usize,
+    pub num_queries: usize,
+    pub dec_layers: usize,
     pub input_size: usize,
     pub crop_size: usize,
     pub crop_steps: u32,
@@ -3460,6 +3478,12 @@ impl Default for TrainOptions {
     fn default() -> Self {
         Self {
             output: PathBuf::from("model/chestnut-vision/chestnut-vision-v1.nncoss"),
+            detector_arch: DetectorArch::CnnFpn,
+            crop_arch: CropArch::Cnn,
+            dinov2_dir: None,
+            d_model: 192,
+            num_queries: 100,
+            dec_layers: 3,
             input_size: 256,
             crop_size: 0,
             crop_steps: 0,
@@ -3493,6 +3517,9 @@ pub struct TrainReport {
 
 /// 在纯 Rust 中执行多任务视觉训练／微调并直接写出原生 `.nncoss` 模型包。
 pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
+    if opts.detector_arch == DetectorArch::RfDetr || opts.crop_arch == CropArch::Dinov2 {
+        return crate::dino_train::train_dino_vision(opts);
+    }
     if opts.batch_size == 0 {
         return Err("batch_size 必须大于 0".into());
     }

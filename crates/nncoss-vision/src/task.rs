@@ -186,6 +186,9 @@ impl Task for VisionTask {
         json!({
             "kind": KIND,
             "task_name": cfg.task_name,
+            "detector_arch": cfg.detector_arch,
+            "crop_arch": cfg.crop_arch,
+            "crop_size": cfg.crop_size,
             "device": self.model.device().name(),
             "bit_exact": self.model.device().bit_exact(),
             "input_size": cfg.input_size,

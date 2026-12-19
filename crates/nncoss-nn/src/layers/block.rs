@@ -51,6 +51,21 @@ impl BlockNames {
             mlp_scale: "mlp_layer_scale.scale".into(),
         }
     }
+
+    /// Hugging Face DINOv2 / DINOv2-with-Registers：
+    /// `norm1`、`attention`（`attention.{query,key,value}` + `output.dense`）、
+    /// `layer_scale1.lambda1`、`norm2`、`mlp`（`fc1`/`fc2`）、`layer_scale2.lambda1`。
+    pub fn dinov2() -> Self {
+        Self {
+            attention_norm: "norm1".into(),
+            attention: "attention".into(),
+            attention_names: AttentionNames::dinov2(),
+            attention_scale: "layer_scale1.lambda1".into(),
+            mlp_norm: "norm2".into(),
+            mlp: "mlp".into(),
+            mlp_scale: "layer_scale2.lambda1".into(),
+        }
+    }
 }
 
 /// 块的超参数。

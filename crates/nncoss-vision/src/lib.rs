@@ -13,9 +13,12 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cli;
 pub mod config;
+#[cfg(not(target_arch = "wasm32"))]
+mod dino_train;
 pub mod geometry;
 pub mod image;
 pub mod model;
+pub mod rfdetr;
 mod task;
 pub mod tracker;
 #[cfg(not(target_arch = "wasm32"))]
@@ -23,7 +26,10 @@ pub mod train;
 
 use std::path::{Path, PathBuf};
 
-pub use config::{LatchPolicy, MODEL_TYPE, PhysicalPrior, SizeGradeRule, VisionConfig};
+pub use config::{
+    CropArch, DetectorArch, DinoBackboneConfig, LatchPolicy, MODEL_TYPE, PhysicalPrior,
+    RfDetrConfig, SizeGradeRule, VisionConfig,
+};
 pub use geometry::{
     ContourEllipse, MultiViewGeometry, PhysicalEstimate, ScaleCalibration,
     annotate_batch_comparison,

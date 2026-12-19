@@ -175,6 +175,19 @@ impl AttentionNames {
             ..Self::llama()
         }
     }
+
+    /// Hugging Face DINOv2 / DINOv2-with-Registers：
+    /// `attention.{query,key,value}` 与 `output.dense`。
+    pub fn dinov2() -> Self {
+        Self {
+            query: "attention.query".into(),
+            key: "attention.key".into(),
+            value: "attention.value".into(),
+            output: "output.dense".into(),
+            query_norm: "q_norm".into(),
+            key_norm: "k_norm".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

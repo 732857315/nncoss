@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use nncoss_nn::{Device, DeviceKind, DeviceOptions, GpuPrecision, GpuPreference};
 
+use crate::config::{CropArch, DetectorArch};
 use crate::geometry::ScaleCalibration;
 use crate::image::RgbImage;
 use crate::model::VisionModel;
@@ -70,7 +71,12 @@ const TRAIN_USAGE: &str = "\
 
 选项:
   --out <文件>                  输出 .nncoss 路径（默认 model/chestnut-vision/chestnut-vision-v1.nncoss）
-  --input-size <像素>           一阶段检测输入正方形边长，需为 16 的倍数（默认 256）
+  --arch <cnn-fpn|rf-detr>      一阶段检测架构（默认 cnn-fpn；可选 rf-detr 无 NMS DINOv2+Deformable DETR）
+  --crop-arch <cnn|dinov2>      二阶段高分精分类架构（默认 cnn；可选 dinov2 共享主干补丁 MIL）
+  --dinov2 <目录>               预训练 Apache-2.0 DINOv2 权重目录（如 facebook/dinov2-with-registers-small）
+  --queries <数量>              RF-DETR 解码器目标查询数（默认 100）
+  --dec-layers <层数>           RF-DETR Deformable DETR 解码层数（默认 3）
+  --input-size <像素>           一阶段检测输入正方形边长（CNN 需为 16 倍数，RF-DETR 需为 2×patch_size 倍数）
   --crop-size <像素>            可选内置二阶段原图高分裁剪精分类输入边长（0 关闭，如 96 开启双池化精分类级）
   --crop-steps <步数>           二阶段高分精分类训练步数（默认 0，开启 --crop-size 时自动 600 步）
   --steps <步数>                一阶段检测训练步数（默认 240）
@@ -325,6 +331,39 @@ fn run_train_cli(arguments: Vec<String>) -> Result<(), String> {
                 return Ok(());
             }
             "--out" => opts.output = PathBuf::from(val("--out")?),
+            "--arch" => {
+                let a = val("--arch")?;
+                opts.detector_arch = match a.as_str() {
+                    "cnn-fpn" | "cnn_fpn" | "cnn" => DetectorArch::CnnFpn,
+                    "rf-detr" | "rf_detr" | "rfdetr" => DetectorArch::RfDetr,
+                    other => {
+                        return Err(format!(
+                            "不支持的检测架构 {other}（可用：cnn-fpn、rf-detr）"
+                        ));
+                    }
+                };
+            }
+            "--crop-arch" => {
+                let a = val("--crop-arch")?;
+                opts.crop_arch = match a.as_str() {
+                    "cnn" => CropArch::Cnn,
+                    "dinov2" | "dino" => CropArch::Dinov2,
+                    other => {
+                        return Err(format!("不支持的精分类架构 {other}（可用：cnn、dinov2）"));
+                    }
+                };
+            }
+            "--dinov2" => opts.dinov2_dir = Some(PathBuf::from(val("--dinov2")?)),
+            "--queries" => {
+                opts.num_queries = val("--queries")?
+                    .parse()
+                    .map_err(|_| "--queries 必须是正整数")?;
+            }
+            "--dec-layers" => {
+                opts.dec_layers = val("--dec-layers")?
+                    .parse()
+                    .map_err(|_| "--dec-layers 必须是正整数")?;
+            }
             "--input-size" => {
                 opts.input_size = val("--input-size")?
                     .parse()

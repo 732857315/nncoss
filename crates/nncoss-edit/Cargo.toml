@@ -14,6 +14,7 @@ name = "nncoss-edit"
 path = "src/main.rs"
 
 [dependencies]
+nncoss-core = { path = "../nncoss-core" }
 nncoss-llm = { path = "../nncoss-llm" }
 nncoss-nn = { path = "../nncoss-nn" }
 serde = { version = "1", features = ["derive"] }

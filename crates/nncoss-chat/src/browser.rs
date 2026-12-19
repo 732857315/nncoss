@@ -136,14 +136,28 @@ impl Browser {
             }
             if started.elapsed() > Duration::from_secs(20) {
                 let _ = child.kill();
+                let _ = child.wait();
                 return Err("浏览器没有在 20 秒内打开调试端口".into());
             }
             std::thread::sleep(Duration::from_millis(100));
         };
-        let stream = TcpStream::connect(("127.0.0.1", port))
-            .map_err(|error| format!("无法连接浏览器：{error}"))?;
-        let (socket, _) = tungstenite::client(format!("ws://127.0.0.1:{port}{path}"), stream)
-            .map_err(|error| format!("无法连接浏览器：{error}"))?;
+        let stream = match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("无法连接浏览器：{error}"));
+            }
+        };
+        let (socket, _) = match tungstenite::client(format!("ws://127.0.0.1:{port}{path}"), stream)
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("无法连接浏览器：{error}"));
+            }
+        };
         Ok(Self {
             child,
             socket,
@@ -205,6 +219,9 @@ impl Browser {
                 return Ok(value["result"].clone());
             }
             if value.get("method").is_some() {
+                if self.events.len() >= 256 {
+                    self.events.pop_front();
+                }
                 self.events.push_back(value);
             }
         }
@@ -292,6 +309,12 @@ impl Browser {
             .ok_or("浏览器没有返回会话")?
             .to_string();
         self.call(Some(&session), "Page.enable", json!({}), step)?;
+        let _ = self.call(
+            Some(&session),
+            "Emulation.setScriptExecutionDisabled",
+            json!({ "value": true }),
+            step,
+        );
         let navigated = self.call(Some(&session), "Page.navigate", json!({ "url": url }), step)?;
         if let Some(error) = navigated["errorText"]
             .as_str()
@@ -314,6 +337,12 @@ impl Browser {
             json!({ "nodeId": node }),
             step,
         )?;
+        if html["outerHTML"]
+            .as_str()
+            .is_some_and(|s| s.len() > (4 << 20))
+        {
+            return Err("网页 DOM 超过 4 MiB 上限".into());
+        }
         let info = self.call(
             None,
             "Target.getTargetInfo",

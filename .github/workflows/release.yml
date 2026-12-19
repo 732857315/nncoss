@@ -41,7 +41,7 @@ jobs:
         with:
           shared-key: "release-${{ matrix.label }}"
       - name: Build native release artifacts
-        run: cargo build --release -p nncoss-cli -p nncoss-llm -p nncoss-runtime
+        run: cargo build --release -p nncoss-cli -p nncoss-runtime
       - name: Verify native CLI smoke check
         shell: bash
         run: |
@@ -60,16 +60,13 @@ jobs:
           STAGE="nncoss-${TAG}-${{ matrix.label }}"
           mkdir -p "dist/${STAGE}"
           if [ "${{ runner.os }}" = "Linux" ]; then
-            cp target/release/nncoss target/release/libnncoss_llm.so target/release/libnncoss_runtime.so target/release/libnncoss_runtime.a "dist/${STAGE}/"
+            cp target/release/nncoss target/release/libnncoss_runtime.so target/release/libnncoss_runtime.a "dist/${STAGE}/"
             tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           elif [ "${{ runner.os }}" = "macOS" ]; then
-            cp target/release/nncoss target/release/libnncoss_llm.dylib target/release/libnncoss_runtime.dylib target/release/libnncoss_runtime.a "dist/${STAGE}/"
+            cp target/release/nncoss target/release/libnncoss_runtime.dylib target/release/libnncoss_runtime.a "dist/${STAGE}/"
             tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           else
-            cp target/release/nncoss.exe target/release/nncoss_llm.dll target/release/nncoss_runtime.dll target/release/nncoss_runtime.lib "dist/${STAGE}/"
-            if [ -f target/release/nncoss_llm.dll.lib ]; then
-              cp target/release/nncoss_llm.dll.lib "dist/${STAGE}/"
-            fi
+            cp target/release/nncoss.exe target/release/nncoss_runtime.dll target/release/nncoss_runtime.lib "dist/${STAGE}/"
             if [ -f target/release/nncoss_runtime.dll.lib ]; then
               cp target/release/nncoss_runtime.dll.lib "dist/${STAGE}/"
             fi
@@ -98,15 +95,15 @@ jobs:
         with:
           shared-key: "release-wasm32"
       - name: Build WASM release artifacts
-        run: cargo build --release -p nncoss-llm -p nncoss-runtime --target wasm32-unknown-unknown
+        run: cargo build --release -p nncoss-runtime --target wasm32-unknown-unknown
       - name: Verify WASM artifact headers
         run: |
           python3 -c '
           from pathlib import Path
-          for p in ["target/wasm32-unknown-unknown/release/nncoss_llm.wasm", "target/wasm32-unknown-unknown/release/nncoss_runtime.wasm"]:
-              data = Path(p).read_bytes()
-              assert len(data) > 1024 and data[:4] == b"\x00asm", f"invalid wasm: {p} ({len(data)} bytes)"
-              print(f"OK {p}: {len(data)} bytes")
+          p = "target/wasm32-unknown-unknown/release/nncoss_runtime.wasm"
+          data = Path(p).read_bytes()
+          assert len(data) > 1024 and data[:4] == b"\x00asm", f"invalid wasm: {p} ({len(data)} bytes)"
+          print(f"OK {p}: {len(data)} bytes")
           '
       - name: Package WASM archive
         run: |
@@ -116,7 +113,7 @@ jobs:
           fi
           STAGE="nncoss-${TAG}-wasm32"
           mkdir -p "dist/${STAGE}"
-          cp target/wasm32-unknown-unknown/release/nncoss_llm.wasm target/wasm32-unknown-unknown/release/nncoss_runtime.wasm "dist/${STAGE}/"
+          cp target/wasm32-unknown-unknown/release/nncoss_runtime.wasm "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
       - name: Upload WASM artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

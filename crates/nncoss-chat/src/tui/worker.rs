@@ -134,10 +134,10 @@ pub fn spawn(
     knowledge: Option<PathBuf>,
     resume: Option<PathBuf>,
     stop: Arc<AtomicBool>,
-) -> (Sender<Command>, Receiver<Event>) {
+) -> (Sender<Command>, Receiver<Event>, thread::JoinHandle<()>) {
     let (commands, inbox) = channel::<Command>();
     let (outbox, events) = channel::<Event>();
-    thread::Builder::new()
+    let handle = thread::Builder::new()
         .name("nncoss-chat".into())
         .spawn(move || {
             run(
@@ -145,7 +145,7 @@ pub fn spawn(
             )
         })
         .expect("无法创建后台线程");
-    (commands, events)
+    (commands, events, handle)
 }
 
 #[allow(clippy::too_many_arguments)]

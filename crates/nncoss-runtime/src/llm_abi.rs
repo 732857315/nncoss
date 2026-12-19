@@ -1,30 +1,23 @@
-use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::cell::RefCell;
+//! 兼容层：将原有 `nncoss_llm_*` 低层 C/WASM ABI 收口到统一的 `nncoss-runtime` 动态库、静态库与
+//! `.wasm` 产物中，复用 [`crate::abi`] 的线程局部错误槽与内存分配器，只发布一份运行时二进制。
+
+use std::alloc::Layout;
 use std::ffi::c_char;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use crate::{ABI_VERSION, Error, Model, ModelLoader, Result, SamplingConfig, Session};
+use nncoss_llm::{ABI_VERSION, Error, Model, ModelLoader, Result, SamplingConfig, Session};
 
-thread_local! {
-    static LAST_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
+use crate::abi::{
+    clear_error, nncoss_runtime_alloc, nncoss_runtime_free, nncoss_runtime_last_error, set_error,
+};
 
 pub struct ModelHandle(Arc<Model>);
 
 pub struct ModelLoaderHandle(Option<ModelLoader>);
 
-fn clear_error() {
-    LAST_ERROR.with(|error| error.borrow_mut().clear());
-}
-
-fn set_error(error: Error) {
-    LAST_ERROR.with(|last| {
-        let mut last = last.borrow_mut();
-        last.clear();
-        last.extend_from_slice(error.to_string().as_bytes());
-        last.push(0);
-    });
+fn set_llm_error(error: Error) {
+    set_error(&error.to_string());
 }
 
 fn ffi_status(function: impl FnOnce() -> Result<()>) -> i32 {
@@ -35,11 +28,11 @@ fn ffi_status(function: impl FnOnce() -> Result<()>) -> i32 {
         }
         Ok(Err(error)) => {
             let code = error.code();
-            set_error(error);
+            set_llm_error(error);
             code
         }
         Err(_) => {
-            set_error(Error::Panic);
+            set_llm_error(Error::Panic);
             Error::Panic.code()
         }
     }
@@ -52,11 +45,11 @@ fn ffi_ptr<T>(function: impl FnOnce() -> Result<*mut T>) -> *mut T {
             pointer
         }
         Ok(Err(error)) => {
-            set_error(error);
+            set_llm_error(error);
             std::ptr::null_mut()
         }
         Err(_) => {
-            set_error(Error::Panic);
+            set_llm_error(Error::Panic);
             std::ptr::null_mut()
         }
     }
@@ -69,11 +62,11 @@ fn ffi_value<T: Copy>(function: impl FnOnce() -> Result<T>, fallback: T) -> T {
             value
         }
         Ok(Err(error)) => {
-            set_error(error);
+            set_llm_error(error);
             fallback
         }
         Err(_) => {
-            set_error(Error::Panic);
+            set_llm_error(Error::Panic);
             fallback
         }
     }
@@ -122,28 +115,12 @@ pub extern "C" fn nncoss_llm_abi_version() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nncoss_llm_last_error() -> *const c_char {
-    LAST_ERROR.with(|error| {
-        let mut error = error.borrow_mut();
-        if error.is_empty() {
-            error.push(0);
-        }
-        error.as_ptr().cast()
-    })
+    nncoss_runtime_last_error()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nncoss_llm_alloc(length: usize) -> *mut u8 {
-    ffi_ptr(|| {
-        let layout = Layout::array::<u8>(length).map_err(|_| Error::Allocation)?;
-        if length == 0 {
-            return Ok(std::ptr::NonNull::<u8>::dangling().as_ptr());
-        }
-        let pointer = unsafe { alloc_zeroed(layout) };
-        if pointer.is_null() {
-            return Err(Error::Allocation);
-        }
-        Ok(pointer)
-    })
+    nncoss_runtime_alloc(length)
 }
 
 #[unsafe(no_mangle)]
@@ -155,8 +132,8 @@ pub unsafe extern "C" fn nncoss_llm_dealloc(pointer: *mut u8, length: usize) -> 
         if pointer.is_null() {
             return Err(Error::InvalidArgument("空指针"));
         }
-        let layout = Layout::array::<u8>(length).map_err(|_| Error::Allocation)?;
-        unsafe { dealloc(pointer, layout) };
+        let _ = Layout::array::<u8>(length).map_err(|_| Error::Allocation)?;
+        unsafe { nncoss_runtime_free(pointer, length) };
         Ok(())
     })
 }
@@ -168,8 +145,7 @@ pub unsafe extern "C" fn nncoss_llm_model_load(
 ) -> *mut ModelHandle {
     ffi_ptr(|| {
         let model = Model::from_bytes(unsafe { raw_bytes(pointer, length) }?)?;
-        let handle = Box::new(ModelHandle(Arc::new(model)));
-        Ok(Box::into_raw(handle))
+        Ok(Box::into_raw(Box::new(ModelHandle(Arc::new(model)))))
     })
 }
 
@@ -212,8 +188,7 @@ pub unsafe extern "C" fn nncoss_llm_model_loader_finish(
             .take()
             .ok_or(Error::InvalidArgument("模型加载器已结束"))?;
         let model = loader.finish()?;
-        let handle = Box::new(ModelHandle(Arc::new(model)));
-        Ok(Box::into_raw(handle))
+        Ok(Box::into_raw(Box::new(ModelHandle(Arc::new(model)))))
     })
 }
 
@@ -395,7 +370,10 @@ pub unsafe extern "C" fn nncoss_llm_copy_logits(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::tiny_model_bytes;
+
+    fn tiny_model_bytes() -> &'static [u8] {
+        include_bytes!("../../nncoss-llm/tests/fixtures/tiny_v1.nncossllm")
+    }
 
     #[test]
     fn wasm_c_abi_drives_a_complete_session() {
@@ -437,10 +415,11 @@ mod tests {
     }
 
     #[test]
-    fn wasm_c_abi_reports_errors_without_panicking() {
+    fn wasm_c_abi_reports_errors_and_shares_runtime_error_slot() {
         unsafe {
             assert!(nncoss_llm_model_load(std::ptr::null(), 10).is_null());
             let error = nncoss_llm_last_error();
+            assert_eq!(error, nncoss_runtime_last_error());
             assert!(!error.is_null());
             assert_ne!(*error, 0);
             assert_eq!(
@@ -498,7 +477,7 @@ mod tests {
             let expected = prefill_logits(whole);
             nncoss_llm_model_free(whole);
             for chunk in [1, 7, 64, 4096] {
-                let model = stream_model(&bytes, chunk);
+                let model = stream_model(bytes, chunk);
                 assert!(!model.is_null());
                 assert_eq!(nncoss_llm_model_max_context(model), 16);
                 assert_eq!(prefill_logits(model), expected);

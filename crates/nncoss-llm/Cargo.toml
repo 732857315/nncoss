@@ -7,7 +7,7 @@ publish = false
 description = "吻灵枢（nncoss）统一因果语言模型引擎：稠密融合快路径（Llama/Qwen2/Qwen3）与架构驱动混合／MoE 路径（Qwen4-MoE 等）共用同一 Decoder/Session/Task 接口"
 
 [lib]
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib"]
 
 [dependencies]
 nncoss-core = { path = "../nncoss-core" }

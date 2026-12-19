@@ -8,6 +8,7 @@
 //! 加一行，就在所有目标上可用。
 
 pub mod abi;
+mod llm_abi;
 
 use std::path::Path;
 

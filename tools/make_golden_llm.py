@@ -435,7 +435,7 @@ def compare_committed(built, directory, versions):
 def main():
     parser = argparse.ArgumentParser(description="用本地生成的 tiny Hugging Face 模型生成并校验 PyTorch 黄金数据")
     parser.add_argument("--native", type=Path, default=ROOT / "target" / "release" / native_library_name())
-    parser.add_argument("--wasm", type=Path, default=ROOT / "target" / "wasm32-unknown-unknown" / "release" / "nncoss_llm.wasm")
+    parser.add_argument("--wasm", type=Path, default=ROOT / "target" / "wasm32-unknown-unknown" / "release" / "nncoss_runtime.wasm")
     parser.add_argument("--fixtures", type=Path, default=GOLDEN_DIR, help="黄金夹具目录")
     parser.add_argument("--write", action="store_true", help="全部对拍通过后覆盖写入夹具，而不是与已提交夹具比较")
     args = parser.parse_args()

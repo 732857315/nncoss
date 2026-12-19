@@ -433,8 +433,13 @@ impl GatedDeltaNet {
             return device.array(out);
         }
 
-        let core_arr = device.array(core_out)?;
-        let normed = self.norm.run(&core_arr, &z)?;
+        // RmsNormGated 始终在 CPU 计算：保持 Host 避免先上传再立刻下载回 CPU 的无效往返。
+        let normed_host = self.norm.run(&Array::Host(core_out), &z)?;
+        let normed = if device.is_gpu() {
+            device.array(normed_host.into_vec()?)?
+        } else {
+            normed_host
+        };
         self.out_proj.run(&normed)
     }
 }

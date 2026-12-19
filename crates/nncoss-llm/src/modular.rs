@@ -11,7 +11,8 @@
 //! 代码天然在 CPU、GPU（Vulkan/MoltenVK）与 WASM 上运行。
 
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+
+use nncoss_nn::clock::Stopwatch;
 
 fn profile_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -715,6 +716,7 @@ impl ModularModel {
             layer_states,
             last_hidden: Vec::new(),
             last_logits: Vec::new(),
+            corrupted: false,
         })
     }
 }
@@ -739,6 +741,8 @@ pub struct ModularSession {
     layer_states: Vec<LayerState>,
     last_hidden: Vec<f32>,
     last_logits: Vec<f32>,
+    /// 若某次前向在层中途出错，DeltaNet/QSA/PLE 状态可能处于半更新态；需 `reset()` 后再继续。
+    corrupted: bool,
 }
 
 impl ModularSession {
@@ -764,6 +768,7 @@ impl ModularSession {
 
     pub fn reset(&mut self) {
         self.position = 0;
+        self.corrupted = false;
         self.last_hidden.clear();
         self.last_logits.clear();
         for state in &mut self.layer_states {
@@ -830,6 +835,9 @@ impl ModularSession {
         if tokens.is_empty() {
             return Err("输入 token 序列不能为空".into());
         }
+        if self.corrupted {
+            return Err("会话上次前向在层中途失败，内部状态可能不一致，请先 reset() 后重试".into());
+        }
         let cfg = &self.model.config;
         let mut embeds = vec![0.0f32; tokens.len() * cfg.hidden_size];
         for (idx, &token) in tokens.iter().enumerate() {
@@ -860,11 +868,14 @@ impl ModularSession {
                 self.position, self.max_context
             ));
         }
+        if self.corrupted {
+            return Err("会话上次前向在层中途失败，内部状态可能不一致，请先 reset() 后重试".into());
+        }
         let cfg = &self.model.config;
         let h = cfg.hidden_size;
 
         let prof = profile_enabled();
-        let t_all = if prof { Some(Instant::now()) } else { None };
+        let t_all = if prof { Some(Stopwatch::start()) } else { None };
         let stats_before = if prof {
             self.model.expert_cache_stats()
         } else {
@@ -889,10 +900,12 @@ impl ModularSession {
             self.device.array(initial)?
         };
 
+        // 进入层状态更新前先标为 corrupted，全部层完成后再清除，防出错后静默使用半更新状态。
+        self.corrupted = true;
         for (layer, state) in self.model.layers.iter().zip(self.layer_states.iter_mut()) {
             // 1. 可选 PLE 注入
             if let (Some(ple), Some(ple_state)) = (&layer.ple, state.ple.as_mut()) {
-                let t0 = if prof { Some(Instant::now()) } else { None };
+                let t0 = if prof { Some(Stopwatch::start()) } else { None };
                 let ids = token_ids.ok_or_else(|| "PLE 层需要 token id".to_string())?;
                 let delta = ple.run(&hidden, ids, ple_state)?;
                 hidden = hidden.add(&delta)?;
@@ -902,10 +915,10 @@ impl ModularSession {
             }
 
             // 2. 序列混合子层（DeltaNet / QSA）+ 残差
-            let t_seq0 = if prof { Some(Instant::now()) } else { None };
+            let t_seq0 = if prof { Some(Stopwatch::start()) } else { None };
             let is_dn = matches!(layer.seq_mixer, SeqMixer::DeltaNet(_));
             hidden = run_sublayer(&layer.seq_residual, hidden, |sub_in| {
-                let t_mix = if prof { Some(Instant::now()) } else { None };
+                let t_mix = if prof { Some(Stopwatch::start()) } else { None };
                 let out = match (&layer.seq_mixer, &mut state.seq) {
                     (SeqMixer::DeltaNet(dn), SeqState::DeltaNet(dn_state)) => {
                         dn.run_on(&sub_in, dn_state, &self.device)
@@ -929,7 +942,7 @@ impl ModularSession {
             }
 
             // 3. 前馈子层（SparseMoE / Dense MLP）+ 残差
-            let t_ffn0 = if prof { Some(Instant::now()) } else { None };
+            let t_ffn0 = if prof { Some(Stopwatch::start()) } else { None };
             hidden = run_sublayer(&layer.ffn_residual, hidden, |sub_in| match &layer.ffn {
                 Ffn::SparseMoe(moe) => moe.run_on(&sub_in, &self.device),
                 Ffn::Dense(mlp) => mlp.run(&sub_in),
@@ -940,7 +953,7 @@ impl ModularSession {
         }
 
         // 4. 最终汇聚（HyperConnection mixer 或标准 RmsNorm）
-        let t_fin0 = if prof { Some(Instant::now()) } else { None };
+        let t_fin0 = if prof { Some(Stopwatch::start()) } else { None };
         let final_hidden = match &self.model.final_mixer {
             FinalMixer::Hyper(hc) => hc.mix(&hidden)?.0,
             FinalMixer::Norm(norm) => norm.run(hidden)?,
@@ -953,8 +966,9 @@ impl ModularSession {
         let last_slice = final_hidden.slice(last_offset, h)?;
         self.last_hidden = last_slice.to_vec()?;
         self.position += seq_len;
+        self.corrupted = false;
 
-        let t_head0 = if prof { Some(Instant::now()) } else { None };
+        let t_head0 = if prof { Some(Stopwatch::start()) } else { None };
         let result = if all_logits {
             let logits = self.model.lm_head.run(&final_hidden)?.into_vec()?;
             let vocab = cfg.vocab_size;

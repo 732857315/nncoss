@@ -1,3 +1,8 @@
+pub mod package;
+pub use package::{
+    PackageTensorEdit, format_package_summary, resolve_tensor_group, scale_package_tensors,
+};
+
 use std::collections::{BTreeSet, HashSet};
 
 use nncoss_llm::export::{F32Layer, WritePrecision, write_model};
@@ -55,28 +60,28 @@ pub struct ModelFile {
     tensors: Vec<TensorLayout>,
 }
 
-fn read_f32(bytes: &[u8], offset: usize) -> f32 {
+pub(crate) fn read_f32(bytes: &[u8], offset: usize) -> f32 {
     f32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four bytes"))
 }
 
-fn write_f32(bytes: &mut [u8], offset: usize, value: f32) {
+pub(crate) fn write_f32(bytes: &mut [u8], offset: usize, value: f32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-fn read_bf16(bytes: &[u8], offset: usize) -> f32 {
+pub(crate) fn read_bf16(bytes: &[u8], offset: usize) -> f32 {
     let bits = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
     f32::from_bits(u32::from(bits) << 16)
 }
 
 /// IEEE 754 就近舍入到偶数（f32 → bf16）。
-fn f32_to_bf16(value: f32) -> u16 {
+pub(crate) fn f32_to_bf16(value: f32) -> u16 {
     let bits = value.to_bits();
     let lsb = (bits >> 16) & 1;
     let rounded = bits.wrapping_add(0x7fff + lsb);
     (rounded >> 16) as u16
 }
 
-fn write_bf16(bytes: &mut [u8], offset: usize, value: f32) {
+pub(crate) fn write_bf16(bytes: &mut [u8], offset: usize, value: f32) {
     bytes[offset..offset + 2].copy_from_slice(&f32_to_bf16(value).to_le_bytes());
 }
 

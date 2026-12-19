@@ -477,7 +477,7 @@ fn streaming_closes_steps_and_tool_blocks_in_order() {
 
 #[test]
 fn replies_get_audio_players_that_fetch_their_own_speech() {
-    let mut app = app();
+    let app = app();
     // 没有语音模型：没有播放器，/speech 为 404。
     let plain = chat(&app, None, "你好");
     assert!(!plain.body.contains("<audio"));
@@ -487,10 +487,10 @@ fn replies_get_audio_players_that_fetch_their_own_speech() {
     );
 
     // 模型目录不存在：页面照样有播放器（第一次播放时才加载），合成时报错。
-    app.speech = Some(Speech::new(
+    *app.speech.lock().unwrap() = Some(Arc::new(Speech::new(
         std::path::Path::new("model/没有这个模型"),
         true,
-    ));
+    )));
     let streamed = chat(&app, None, "你好");
     let session = streamed.session().unwrap();
     let policy = streamed.header("Content-Security-Policy").unwrap();
@@ -605,7 +605,7 @@ fn voice_chat(app: &App, session: Option<&str>, prompt: &str, audio: &[u8]) -> R
 
 #[test]
 fn voice_input_uploads_with_the_form_and_reports_failures() {
-    let mut app = app();
+    let app = app();
     // 没有识别模型：普通的表单，文字必填，没有文件输入。
     let page = call(&app, "GET", "/", None, "");
     assert!(page.body.contains(" required ") && !page.body.contains("type=\"file\""));
@@ -619,7 +619,9 @@ fn voice_input_uploads_with_the_form_and_reports_failures() {
     assert!(typed.body.contains("MOCK_REPLY:你好"), "{}", typed.body);
 
     // 有识别模型（目录不存在，上传时才加载）：表单改为 multipart，带文件输入，文字可以不填。
-    app.hearing = Some(Hearing::new(std::path::Path::new("model/没有这个模型")));
+    *app.hearing.lock().unwrap() = Some(Arc::new(Hearing::new(std::path::Path::new(
+        "model/没有这个模型",
+    ))));
     let page = call(&app, "GET", "/", None, "");
     assert!(page.body.contains("enctype=\"multipart/form-data\""));
     assert!(

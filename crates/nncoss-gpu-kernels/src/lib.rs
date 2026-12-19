@@ -23,6 +23,7 @@
 
 mod dense;
 pub mod gpu;
+mod kquant;
 mod llm;
 pub mod math;
 mod nn;

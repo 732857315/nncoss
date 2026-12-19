@@ -6,9 +6,9 @@
 use nncoss_core::pool::parallel_chunks_mut;
 
 use super::Activation;
-use crate::device::Array;
+use crate::device::{Array, Param};
 #[cfg(nncoss_gpu)]
-use crate::device::gpu_error;
+use crate::device::{gpu_error, optional_on};
 use crate::weights::Scope;
 
 /// 因果深度卷积的增量历史状态：保存最近 `(kernel_size - 1) * dilation` 个时间步，
@@ -50,9 +50,12 @@ impl CausalConvState {
 /// 因果深度可分离一维卷积：`groups = channels`，权重形状 `[channels, kernel_size]`。
 #[derive(Debug, Clone)]
 pub struct CausalDepthwiseConv1d {
-    /// 权重按 `[channels][kernel_size]` 存放。
+    /// 权重按 `[channels][kernel_size]` 存放（CPU 缓存友好布局）。
     weight: Vec<f32>,
-    bias: Option<Vec<f32>>,
+    /// 转置权重 `[kernel_size][channels]`，供 GPU `nn_depthwise1d` 复用。
+    #[cfg_attr(not(nncoss_gpu), allow(dead_code))]
+    weight_gpu: Param,
+    bias: Option<Param>,
     channels: usize,
     kernel_size: usize,
     dilation: usize,
@@ -80,9 +83,16 @@ impl CausalDepthwiseConv1d {
         if bias.as_ref().is_some_and(|b| b.len() != channels) {
             return Err("CausalDepthwiseConv1d 偏置长度与通道数不符".into());
         }
+        let mut weight_t = vec![0.0f32; channels * kernel_size];
+        for ch in 0..channels {
+            for k in 0..kernel_size {
+                weight_t[k * channels + ch] = weight[ch * kernel_size + k];
+            }
+        }
         Ok(Self {
             weight,
-            bias,
+            weight_gpu: Param::from(weight_t),
+            bias: bias.map(Param::from),
             channels,
             kernel_size,
             dilation,
@@ -201,16 +211,64 @@ impl CausalDepthwiseConv1d {
         Ok(output)
     }
 
-    /// 在 `input` 所在的设备上执行（带状态因果卷积暂无独立 GPU 内核，在 GPU 上时回退 CPU 计算并写回）。
+    /// 在 `input` 所在的设备上执行（GPU 复用 `nn_depthwise1d` 与激活内核，与 CPU 逐位一致）。
     pub fn run(&self, input: &Array, state: Option<&mut CausalConvState>) -> Result<Array, String> {
         match input {
             Array::Host(x) => self.forward(x, state).map(Array::Host),
             #[cfg(nncoss_gpu)]
             Array::Gpu(x) => {
+                let c = self.channels;
+                if !x.len().is_multiple_of(c) {
+                    return Err(format!(
+                        "CausalDepthwiseConv1d 输入长度 {} 不能整除通道数 {c}",
+                        x.len()
+                    ));
+                }
+                let seq_len = x.len() / c;
+                let state_len = (self.kernel_size - 1) * self.dilation;
+                if let Some(ref s) = state
+                    && (s.channels != c || s.state_len != state_len)
+                {
+                    return Err(format!(
+                        "CausalDepthwiseConv1d 状态尺寸 ({}, {}) 与层要求 ({c}, {state_len}) 不符",
+                        s.channels, s.state_len
+                    ));
+                }
                 let context = x.context();
-                let host = x.download().map_err(gpu_error)?;
-                let out = self.forward(&host, state)?;
-                context.upload(&out).map(Array::Gpu).map_err(gpu_error)
+                if seq_len == 0 {
+                    return context.upload(&[]).map(Array::Gpu).map_err(gpu_error);
+                }
+                let combined = if state_len > 0 {
+                    let prefix = match &state {
+                        Some(s) => context.upload(&s.data).map_err(gpu_error)?,
+                        None => context
+                            .upload(&vec![0.0f32; state_len * c])
+                            .map_err(gpu_error)?,
+                    };
+                    context.concat(&[&prefix, x]).map_err(gpu_error)?
+                } else {
+                    x.clone()
+                };
+                let conv = context
+                    .depthwise1d(
+                        &combined,
+                        &self.weight_gpu.on(context)?,
+                        optional_on(self.bias.as_ref(), context)?.as_ref(),
+                        (state_len + seq_len, c, self.kernel_size),
+                        (1, self.dilation, 0),
+                        seq_len,
+                    )
+                    .map_err(gpu_error)?;
+                let out = self.activation.run(Array::Gpu(conv))?;
+                if let Some(s) = state
+                    && state_len > 0
+                {
+                    let tail = context
+                        .slice(&combined, seq_len * c, state_len * c)
+                        .map_err(gpu_error)?;
+                    s.data = tail.download().map_err(gpu_error)?;
+                }
+                Ok(out)
             }
         }
     }

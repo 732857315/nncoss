@@ -558,3 +558,220 @@ fn q8_quant_linear_and_grouped_gated_norms_match_the_cpu() {
         );
     }
 }
+
+#[test]
+fn vision_kquant_group_norm_and_causal_conv_match_cpu() {
+    let Some((device, exact)) = gpu() else {
+        return;
+    };
+    // Depthwise & Grouped Conv2d
+    let (h, w, c) = (7, 9, 6);
+    let x2 = test_values(h * w * c, 61);
+    let x2_gpu = device.array(x2.clone()).unwrap();
+    let dw_w = test_values(c * 3 * 3, 62);
+    let dw_b = test_values(c, 63);
+    let dw = Conv2d::new_grouped(&dw_w, Some(dw_b), c, c, (3, 3), c)
+        .unwrap()
+        .stride((1, 2))
+        .padding((1, 1));
+    let (dw_cpu, _, _) = dw.forward(&x2, h, w);
+    let (dw_gpu, _, _) = dw.run(&x2_gpu, h, w).unwrap();
+    assert!(matches!(dw_gpu, Array::Gpu(_)));
+    check("Conv2d depthwise", &dw_cpu, &dw_gpu, exact);
+
+    let g_w = test_values(8 * (c / 2) * 3 * 3, 64);
+    let g_b = test_values(8, 65);
+    let gc2 = Conv2d::new_grouped(&g_w, Some(g_b), c, 8, (3, 3), 2)
+        .unwrap()
+        .padding((1, 0));
+    let (gc2_cpu, _, _) = gc2.forward(&x2, h, w);
+    let (gc2_gpu, _, _) = gc2.run(&x2_gpu, h, w).unwrap();
+    assert!(matches!(gc2_gpu, Array::Gpu(_)));
+    check("Conv2d grouped", &gc2_cpu, &gc2_gpu, exact);
+
+    // Grouped Conv1d
+    let (frames, c1_in, c1_out) = (13, 6, 8);
+    let x1 = test_values(frames * c1_in, 66);
+    let x1_gpu = device.array(x1.clone()).unwrap();
+    let c1_w = test_values(c1_out * (c1_in / 2) * 3, 67);
+    let c1_b = test_values(c1_out, 68);
+    let gc1 = Conv1d::new(&c1_w, Some(c1_b), c1_in, c1_out, 3, 2)
+        .unwrap()
+        .padding(Padding::Fixed(1, 1));
+    let gc1_gpu = gc1.run(&x1_gpu).unwrap();
+    assert!(matches!(gc1_gpu, Array::Gpu(_)));
+    check("Conv1d grouped", &gc1.forward(&x1), &gc1_gpu, exact);
+
+    // Pool2d / GlobalAvgPool2d / Upsample2d / concat_channels / RoIAlign2d
+    let mp = MaxPool2d::new((2, 3)).stride((2, 1)).padding((0, 1));
+    let (mp_cpu, _, _) = mp.forward(&x2, h, w, c);
+    let (mp_gpu, _, _) = mp.run(&x2_gpu, h, w, c).unwrap();
+    check("MaxPool2d", &mp_cpu, &mp_gpu, exact);
+
+    for include_pad in [false, true] {
+        let ap = AvgPool2d::new((2, 2))
+            .stride((2, 2))
+            .padding((1, 0))
+            .count_include_pad(include_pad);
+        let (ap_cpu, _, _) = ap.forward(&x2, h, w, c);
+        let (ap_gpu, _, _) = ap.run(&x2_gpu, h, w, c).unwrap();
+        check(
+            &format!("AvgPool2d(pad={include_pad})"),
+            &ap_cpu,
+            &ap_gpu,
+            exact,
+        );
+    }
+    check(
+        "GlobalAvgPool2d",
+        &GlobalAvgPool2d::forward(&x2, h, w, c),
+        &GlobalAvgPool2d::run(&x2_gpu, h, w, c).unwrap(),
+        exact,
+    );
+    let up = Upsample2d::new((2, 3));
+    let (up_cpu, _, _) = up.forward(&x2, h, w, c);
+    let (up_gpu, _, _) = up.run(&x2_gpu, h, w, c).unwrap();
+    check("Upsample2d", &up_cpu, &up_gpu, exact);
+
+    let extra = test_values(h * w * 4, 69);
+    let extra_gpu = device.array(extra.clone()).unwrap();
+    let cc_cpu = concat_channels(
+        &[(&Array::Host(x2.clone()), c), (&Array::Host(extra), 4)],
+        h * w,
+    )
+    .unwrap()
+    .to_vec()
+    .unwrap();
+    let cc_gpu = concat_channels(&[(&x2_gpu, c), (&extra_gpu, 4)], h * w).unwrap();
+    check("concat_channels", &cc_cpu, &cc_gpu, exact);
+
+    let rois = [
+        RoiBox {
+            x1: -0.5,
+            y1: 0.2,
+            x2: 4.7,
+            y2: 5.3,
+        },
+        RoiBox {
+            x1: 2.0,
+            y1: 1.5,
+            x2: 8.8,
+            y2: 6.9,
+        },
+    ];
+    for ratio in [0, 2] {
+        let r_cpu = roi_align2d(&x2, h, w, c, &rois, 3, 2, ratio);
+        let r_gpu = roi_align2d_array(&x2_gpu, h, w, c, &rois, 3, 2, ratio).unwrap();
+        check(
+            &format!("roi_align2d(ratio={ratio})"),
+            &r_cpu,
+            &r_gpu,
+            exact,
+        );
+    }
+
+    // GroupNorm（带/不带权重与偏置，spatial * group_c > 64）
+    let (gn_spatial, gn_c, gn_g) = (19, 12, 3);
+    let gn_x = test_values(gn_spatial * gn_c, 70);
+    for (has_w, has_b) in [(true, true), (true, false), (false, true), (false, false)] {
+        let gn = GroupNorm::new(
+            has_w.then(|| test_values(gn_c, 71)),
+            has_b.then(|| test_values(gn_c, 72)),
+            gn_c,
+            gn_g,
+            1e-5,
+        )
+        .unwrap();
+        let gn_gpu = gn.run(device.array(gn_x.clone()).unwrap()).unwrap();
+        assert!(matches!(gn_gpu, Array::Gpu(_)));
+        check(
+            &format!("GroupNorm(w={has_w},b={has_b})"),
+            &gn.forward(&gn_x),
+            &gn_gpu,
+            exact,
+        );
+    }
+
+    // CausalDepthwiseConv1d（含增量状态与膨胀）
+    for (dilation, act) in [(1, Activation::Silu), (2, Activation::Identity)] {
+        let cc = CausalDepthwiseConv1d::new(
+            test_values(8 * 4, 73),
+            Some(test_values(8, 74)),
+            8,
+            4,
+            dilation,
+            act,
+        )
+        .unwrap();
+        let seq = test_values(5 * 8, 75);
+        let mut s_cpu = cc.new_state();
+        let mut s_gpu = cc.new_state();
+        let o_cpu = cc.forward(&seq, Some(&mut s_cpu)).unwrap();
+        let o_gpu = cc
+            .run(&device.array(seq).unwrap(), Some(&mut s_gpu))
+            .unwrap();
+        check(
+            &format!("CausalDepthwiseConv1d(d={dilation},{act:?})"),
+            &o_cpu,
+            &o_gpu,
+            exact,
+        );
+        assert_eq!(s_cpu.as_slice(), s_gpu.as_slice(), "CausalConvState 应一致");
+    }
+
+    // 原生 GGUF K-Quant（Q4_K / Q5_K / Q6_K）GPU 逐位对拍
+    for ty in [
+        nncoss_core::GgmlType::Q4K,
+        nncoss_core::GgmlType::Q5K,
+        nncoss_core::GgmlType::Q6K,
+    ] {
+        let (rows, cols) = (7, 512);
+        let n_blocks = cols / 256;
+        let blk_bytes = ty.row_bytes(256).unwrap();
+        let mut raw = vec![0u8; rows * n_blocks * blk_bytes];
+        for (i, byte) in raw.iter_mut().enumerate() {
+            *byte = ((i.wrapping_mul(131) ^ (i >> 3) ^ (ty as usize * 17)) & 0xff) as u8;
+        }
+        // 写入有限且非次正规的 f16 缩放系数，避免随机字节命中 NaN/Inf/次正规数。
+        let f16_bits = |k: usize| -> [u8; 2] {
+            let v = if k.is_multiple_of(2) {
+                0.03125_f32
+            } else {
+                0.0625_f32
+            };
+            nncoss_core::math::f32_to_f16(v).to_le_bytes()
+        };
+        for r in 0..rows {
+            for b in 0..n_blocks {
+                let off = (r * n_blocks + b) * blk_bytes;
+                match ty {
+                    nncoss_core::GgmlType::Q4K | nncoss_core::GgmlType::Q5K => {
+                        raw[off..off + 2].copy_from_slice(&f16_bits(r + b));
+                        raw[off + 2..off + 4].copy_from_slice(&f16_bits(r + b + 1));
+                    }
+                    nncoss_core::GgmlType::Q6K => {
+                        raw[off + 208..off + 210].copy_from_slice(&f16_bits(r + b));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let mat = nncoss_core::GgufMatrix::new(ty, rows, cols, raw).unwrap();
+        let bias = Some(test_values(rows, 81));
+        let layer = Linear::from_weight(nncoss_core::Weight::Gguf(mat), bias, rows, cols).unwrap();
+        for tokens in [1, 3] {
+            let x: Vec<f32> = test_values(tokens * cols, 82 + tokens as u32)
+                .into_iter()
+                .map(|v| v * 3.0)
+                .collect();
+            let on_gpu = layer.run(&device.array(x.clone()).unwrap()).unwrap();
+            assert!(matches!(on_gpu, Array::Gpu(_)));
+            check(
+                &format!("{}({tokens}x{cols}->{rows})", ty.name()),
+                &layer.forward(&x),
+                &on_gpu,
+                exact,
+            );
+        }
+    }
+}

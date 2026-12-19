@@ -16,11 +16,11 @@
 //! gate/up 每 16 行交错：前 8 行是 gate 的 8 行，后 8 行是 up 的同样 8 行。
 
 use crate::gpu::{
-    F32Buffer, SharedF32, SharedU32, U32Buffer, barrier, from_bits, group_id, local_id, round_even,
-    thread_id, to_i32,
+    F32Buffer, SharedF32, SharedU32, U32Buffer, barrier, dot4_i8, fma, from_bits, group_id,
+    local_id, round_even, thread_id, to_i32,
 };
 use crate::llm::{
-    CodeScales, Codes, Dot4, Expanded, MATVEC, MIN_PEAK, Merge, Norm, Packed, Prologue, Quantize,
+    CodeScales, Codes, Expanded, MATVEC, MIN_PEAK, Merge, Norm, Packed, Prologue, Quantize,
     Quantizer, RowTotals, Source, min_u32, not_finite,
 };
 use crate::math::{abs, max, min, silu};
@@ -165,16 +165,60 @@ fn group_code(meta: U32Buffer<1>, item: u32, slot: u32) -> f32 {
 /// 一行的 4 个线程各自的两路之和（第 w 个线程为第 w 路与第 w + 4 路）。
 type Pairs = SharedF32<4, 256>;
 
+/// Q4 4×(4-bit × i8) 点积：无整数点积指令的显卡（如 AMD Polaris 555X）改用 f32 FMA。
+///
+/// 单个乘积在 `[-8, 7] × [-128, 127] = [-1024, 1024]`，4 项和在 `[-4096, 4096]`，
+/// 远小于 f32 精确整数上限 `2^24`，因此与整数点积再转 f32 逐位一致，同时省去
+/// `signed_nibbles` 位扩展与 Polaris 上 1/4 速率的 32 位整数乘法。
+trait Q4Dot {
+    fn dot4_low(packed: u32, act: u32) -> f32;
+    fn dot4_high(packed: u32, act: u32) -> f32;
+}
+
+#[inline(always)]
+fn dot4_nibble_fma(nibbles: u32, act: u32) -> f32 {
+    let w0 = (nibbles & 0x0f) as f32 - 8.0;
+    let w1 = ((nibbles >> 8) & 0x0f) as f32 - 8.0;
+    let w2 = ((nibbles >> 16) & 0x0f) as f32 - 8.0;
+    let w3 = ((nibbles >> 24) & 0x0f) as f32 - 8.0;
+    let x0 = (((act << 24) as i32) >> 24) as f32;
+    let x1 = (((act << 16) as i32) >> 24) as f32;
+    let x2 = (((act << 8) as i32) >> 24) as f32;
+    let x3 = ((act as i32) >> 24) as f32;
+    fma(w0, x0, fma(w1, x1, fma(w2, x2, w3 * x3)))
+}
+
+impl Q4Dot for Expanded {
+    #[inline(always)]
+    fn dot4_low(packed: u32, act: u32) -> f32 {
+        dot4_nibble_fma(packed, act)
+    }
+
+    #[inline(always)]
+    fn dot4_high(packed: u32, act: u32) -> f32 {
+        dot4_nibble_fma(packed >> 4, act)
+    }
+}
+
+impl Q4Dot for Packed {
+    #[inline(always)]
+    fn dot4_low(packed: u32, act: u32) -> f32 {
+        dot4_i8(signed_nibbles(packed), act) as f32
+    }
+
+    #[inline(always)]
+    fn dot4_high(packed: u32, act: u32) -> f32 {
+        dot4_i8(signed_nibbles(packed >> 4), act) as f32
+    }
+}
+
 /// 一组的两路：低 4 位为第 word 路、高 4 位为第 word + 4 路，各自累加 整数点积 × weight。
 #[inline(always)]
-fn step<D: Dot4>(sums: (f32, f32), packed: u32, weight: f32, group: u32, word: u32) -> (f32, f32) {
+fn step<D: Q4Dot>(sums: (f32, f32), packed: u32, weight: f32, group: u32, word: u32) -> (f32, f32) {
     let codes = Codes {};
-    let first = D::dot4(signed_nibbles(packed), codes.get(group * 8 + word));
-    let second = D::dot4(signed_nibbles(packed >> 4), codes.get(group * 8 + word + 4));
-    (
-        sums.0 + first as f32 * weight,
-        sums.1 + second as f32 * weight,
-    )
+    let first = D::dot4_low(packed, codes.get(group * 8 + word));
+    let second = D::dot4_high(packed, codes.get(group * 8 + word + 4));
+    (sums.0 + first * weight, sums.1 + second * weight)
 }
 
 /// Q4 权重 × Q4 激活的矩阵乘向量（CPU `Q4Matrix::row_scalar`）。
@@ -188,7 +232,7 @@ fn step<D: Dot4>(sums: (f32, f32), packed: u32, weight: f32, group: u32, word: u
 /// 缓冲区：0 半字节（u32），1 组码与行系数（u32），2 输入，3 范数权重，4 输出，5 偏置，6 参数，
 /// 7 step。参数：[输出个数, scale_offset, 组数, 5, 偏置, n, eps 的位, heads, log2(head_dim)]。
 #[inline(always)]
-fn matvec_q4<D: Dot4, P: Prologue, const EPILOGUE: u32>() {
+fn matvec_q4<D: Q4Dot, P: Prologue, const EPILOGUE: u32>() {
     let params = U32Buffer::<6>;
     P::run(params);
     let (nibbles, meta) = (U32Buffer::<0>, U32Buffer::<1>);
@@ -413,20 +457,14 @@ type TileScales = SharedF32<9, 64>;
 type TokenPairs = SharedF32<10, 1024>;
 type TokenRows = SharedF32<11, 256>;
 
-/// 一路的一项：整数点积 × 系数。
-#[inline(always)]
-fn term<D: Dot4>(nibbles: u32, activation: u32, weight: f32) -> f32 {
-    D::dot4(nibbles, activation) as f32 * weight
-}
-
 /// 对每个 token 累加一组：第 t 个 token 的两路为 $low、$high。
 macro_rules! accumulate {
-    ($stage:expr, $code:expr, $first:expr, $second:expr, $word:expr;
+    ($stage:expr, $code:expr, $packed:expr, $word:expr;
      $($token:literal $low:ident $high:ident),*) => {$(
         let weight = $code * TileScales {}.get($token * STAGE + $stage);
         let at = ($token * STAGE + $stage) * 8 + $word;
-        $low += term::<D>($first, TileWords {}.get(at), weight);
-        $high += term::<D>($second, TileWords {}.get(at + 4), weight);
+        $low += D::dot4_low($packed, TileWords {}.get(at)) * weight;
+        $high += D::dot4_high($packed, TileWords {}.get(at + 4)) * weight;
     )*};
 }
 
@@ -445,7 +483,7 @@ macro_rules! store_pairs {
 /// 缓冲区：0 半字节，1 组码与行系数，2 激活的码（[token][组数 × 8]），3 激活的还原系数，4 输出，
 /// 5 偏置，6 参数 [输出个数, scale_offset, 组数, 偏置, tokens, 输出每行的长度, 空位]。
 #[inline(always)]
-fn gemm<D: Dot4, const MODE: u32>() {
+fn gemm<D: Q4Dot, const MODE: u32>() {
     let (nibbles, meta, params) = (U32Buffer::<0>, U32Buffer::<1>, U32Buffer::<6>);
     let (words, scales) = (U32Buffer::<2>, F32Buffer::<3>);
     let (tile_words, tile_scales) = (TileWords {}, TileScales {});
@@ -488,8 +526,7 @@ fn gemm<D: Dot4, const MODE: u32>() {
             let item = block * groups + first_group + stage;
             let packed = nibbles.get((item * BLOCK_ROWS + within) * 4 + word);
             let code = group_code(meta, item, within);
-            let (first, second) = (signed_nibbles(packed), signed_nibbles(packed >> 4));
-            accumulate!(stage, code, first, second, word;
+            accumulate!(stage, code, packed, word;
                 0 l0 h0, 1 l1 h1, 2 l2 h2, 3 l3 h3, 4 l4 h4, 5 l5 h5, 6 l6 h6, 7 l7 h7,
                 8 l8 h8, 9 l9 h9, 10 l10 h10, 11 l11 h11, 12 l12 h12, 13 l13 h13, 14 l14 h14,
                 15 l15 h15);

@@ -760,9 +760,12 @@ impl WeightParam {
                 .upload_q4(matrix)
                 .map(GpuWeight::Quant)
                 .map_err(gpu_error),
-            Weight::Gguf(_) => {
-                // 原生 GGUF 块量化（Q4_K/Q5_K/Q6_K 等）：在大中型投影上实时对称重定量化为 Q8(32)
-                // 并建立预录制 `MATVEC_LOADED32` 运行器，避免逐层回退 CPU 带来的上百次 PCIe 同步往返。
+            Weight::Gguf(matrix) => {
+                // 优先直接上传原生 GGUF K-Quant（Q4_K / Q5_K / Q6_K）压缩字节，与 CPU Q8_K 路径 0-ULP 逐位一致且免除显存翻倍。
+                if let Some(quant) = context.upload_kquant(matrix).map_err(gpu_error)? {
+                    return Ok(GpuWeight::Quant(quant));
+                }
+                // 其余 GGUF 块量化在大中型投影上实时对称重定量化为 Q8(32) 预录制运行器。
                 if self.rows.saturating_mul(self.columns) >= 262_144
                     && let Some(runner) = build_matvec_runner(
                         self.weight.as_ref(),

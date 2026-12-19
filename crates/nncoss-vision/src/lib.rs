@@ -88,11 +88,12 @@ mod tests {
         std::fs::write(path, out).unwrap();
     }
 
-    /// 构造微型确定性 VisionModel 权重目录，验证打包 `.nncoss`、CPU/GPU 前向逐位一致与完整 Task 闭环。
-    fn build_tiny_model_dir(dir: &Path) -> VisionConfig {
+    /// 构造微型确定性 VisionModel 权重目录，验证打包 `.nncoss`、CPU/GPU 前向一致与完整 Task 闭环。
+    fn build_tiny_model_dir(dir: &Path, crop_size: usize) -> VisionConfig {
         std::fs::create_dir_all(dir).unwrap();
         let cfg = VisionConfig {
             input_size: 64,
+            crop_size,
             channels: [4, 8, 8, 8],
             fpn_channels: 8,
             roi_size: 3,
@@ -244,6 +245,58 @@ mod tests {
         );
         add_linear(&mut tensors, "roi.embed", cfg.embed_dim, f, 90, 0.0);
 
+        if cfg.crop_size > 0 {
+            for s in 0..4 {
+                let p = format!("crop.s{}", s + 1);
+                add_conv(
+                    &mut tensors,
+                    &format!("{p}.down"),
+                    c[s],
+                    in_cs[s],
+                    3,
+                    110 + s as u32 * 10,
+                    0.0,
+                );
+                add_conv(
+                    &mut tensors,
+                    &format!("{p}.res1"),
+                    c[s],
+                    c[s],
+                    3,
+                    112 + s as u32 * 10,
+                    0.0,
+                );
+                add_conv(
+                    &mut tensors,
+                    &format!("{p}.res2"),
+                    c[s],
+                    c[s],
+                    3,
+                    114 + s as u32 * 10,
+                    0.0,
+                );
+            }
+            add_linear(&mut tensors, "crop.fc", f, c[3] * 2, 160, 0.0);
+            add_linear(&mut tensors, "crop.quality", 1, f, 162, -0.3);
+            add_linear(
+                &mut tensors,
+                "crop.good_types",
+                cfg.good_types.len(),
+                f,
+                164,
+                0.0,
+            );
+            add_linear(
+                &mut tensors,
+                "crop.bad_types",
+                cfg.bad_types.len(),
+                f,
+                166,
+                -0.8,
+            );
+            add_linear(&mut tensors, "crop.embed", cfg.embed_dim, f, 168, 0.0);
+        }
+
         let refs: Vec<(&str, &[usize], &[f32])> = tensors
             .iter()
             .map(|(k, (s, d))| (k.as_str(), s.as_slice(), d.as_slice()))
@@ -258,7 +311,7 @@ mod tests {
         let dir = root.join("src");
         let pkg = root.join("tiny-vision.nncoss");
         let _ = std::fs::remove_dir_all(&root);
-        build_tiny_model_dir(&dir);
+        build_tiny_model_dir(&dir, 0);
 
         let packed = pack(&dir, &pkg, nncoss_nn::WritePrecision::F32).unwrap();
         assert!(packed.bytes > 0);
@@ -304,7 +357,7 @@ mod tests {
             std::env::temp_dir().join(format!("nncoss-vision-gpu-test-{}", std::process::id()));
         let dir = root.join("src");
         let _ = std::fs::remove_dir_all(&root);
-        build_tiny_model_dir(&dir);
+        build_tiny_model_dir(&dir, 32);
 
         let cpu_model = VisionModel::from_path(&dir).unwrap();
         let gpu_model = VisionModel::from_path(&dir).unwrap().on_device(gpu);
@@ -321,6 +374,20 @@ mod tests {
         assert_eq!(cpu.p3.into_vec().unwrap(), gpu.p3.into_vec().unwrap());
         assert_eq!(cpu.pred_p3, gpu.pred_p3);
         assert_eq!(cpu.pred_p4, gpu.pred_p4);
+
+        let cpu_det = cpu_model.detect(&img, None).unwrap();
+        let gpu_det = gpu_model.detect(&img, None).unwrap();
+        assert!(!cpu_det.observations.is_empty());
+        assert_eq!(cpu_det.observations.len(), gpu_det.observations.len());
+        for (co, go) in cpu_det.observations.iter().zip(&gpu_det.observations) {
+            assert!((co.bad_prob - go.bad_prob).abs() <= 1e-6);
+            for ((_, cp), (_, gp)) in co.good_type_probs.iter().zip(&go.good_type_probs) {
+                assert!((cp - gp).abs() <= 1e-6);
+            }
+            for ((_, cp), (_, gp)) in co.bad_type_probs.iter().zip(&go.bad_type_probs) {
+                assert!((cp - gp).abs() <= 1e-6);
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

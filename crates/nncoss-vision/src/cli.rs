@@ -70,12 +70,15 @@ const TRAIN_USAGE: &str = "\
 
 选项:
   --out <文件>                  输出 .nncoss 路径（默认 model/chestnut-vision/chestnut-vision-v1.nncoss）
-  --input-size <像素>           输入正方形边长，需为 16 的倍数（默认 256）
-  --steps <步数>                训练步数（默认 240）
+  --input-size <像素>           一阶段检测输入正方形边长，需为 16 的倍数（默认 256）
+  --crop-size <像素>            可选内置二阶段原图高分裁剪精分类输入边长（0 关闭，如 96 开启双池化精分类级）
+  --crop-steps <步数>           二阶段高分精分类训练步数（默认 0，开启 --crop-size 时自动 600 步）
+  --steps <步数>                一阶段检测训练步数（默认 240）
   --batch <大小>                每步批大小（偶数，成对视角对比，默认 8）
   --lr <学习率>                 初始学习率（默认 0.003，余弦退火）
   --seed <种子>                 随机种子（默认 42）
-  --dataset <目录>              用户实拍分类目录（支持 good/<细类>/*.jpg 与 bad/<缺陷>/*.jpg）
+  --dataset <目录>              用户实拍单果分类目录（支持 good/<细类>/*.jpg 与 bad/<缺陷>/*.jpg）
+  --val-dataset <目录>          可选外部单果分类验证集目录（用于二阶段精分类留出评估）
   --yolo-dir <目录>             YOLO 格式真实整图框标注目录（images/*.jpg + labels/*.txt，0..好果类，其余为坏果类）
   --val-yolo-dir <目录>         可选外部 YOLO 验证集目录（传入时 --yolo-dir 100% 用于训练，不再随机切分）
   --crops <目录>                实拍板栗壳面裁剪目录（用于融合真实壳面纹理）
@@ -324,6 +327,16 @@ fn run_train_cli(arguments: Vec<String>) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "--input-size 必须是整数")?;
             }
+            "--crop-size" => {
+                opts.crop_size = val("--crop-size")?
+                    .parse()
+                    .map_err(|_| "--crop-size 必须是整数")?;
+            }
+            "--crop-steps" => {
+                opts.crop_steps = val("--crop-steps")?
+                    .parse()
+                    .map_err(|_| "--crop-steps 必须是整数")?;
+            }
             "--steps" => {
                 opts.steps = val("--steps")?
                     .parse()
@@ -341,6 +354,7 @@ fn run_train_cli(arguments: Vec<String>) -> Result<(), String> {
                 opts.seed = val("--seed")?.parse().map_err(|_| "--seed 必须是整数")?;
             }
             "--dataset" => opts.dataset_dir = Some(PathBuf::from(val("--dataset")?)),
+            "--val-dataset" => opts.val_dataset_dir = Some(PathBuf::from(val("--val-dataset")?)),
             "--yolo-dir" => opts.yolo_dir = Some(PathBuf::from(val("--yolo-dir")?)),
             "--val-yolo-dir" => opts.val_yolo_dir = Some(PathBuf::from(val("--val-yolo-dir")?)),
             "--crops" => opts.crops_dir = Some(PathBuf::from(val("--crops")?)),

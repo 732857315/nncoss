@@ -169,6 +169,9 @@ pub struct VisionConfig {
     /// RoIAlign 池化空间网格边长（默认 5×5）。
     #[serde(default = "default_roi_size")]
     pub roi_size: usize,
+    /// 可选内置二阶段原图高分裁剪精分类输入边长（0 关闭；如 96 表示从原图裁剪每个检出框并送入双池化分类网络）。
+    #[serde(default)]
+    pub crop_size: usize,
     /// Re-ID 神经外观嵌入维度（默认 64，L2 归一化）。
     #[serde(default = "default_embed_dim")]
     pub embed_dim: usize,
@@ -234,6 +237,7 @@ impl VisionConfig {
             channels: [24, 48, 96, 128],
             fpn_channels: 64,
             roi_size: 5,
+            crop_size: 0,
             embed_dim: 64,
             score_threshold: 0.45,
             nms_iou_threshold: 0.45,
@@ -291,6 +295,14 @@ impl VisionConfig {
             || self.roi_size > 64
         {
             return Err("视觉网络通道数或 roi_size 超出有效范围".into());
+        }
+        if self.crop_size != 0
+            && (self.crop_size < 32 || self.crop_size > 256 || !self.crop_size.is_multiple_of(16))
+        {
+            return Err(format!(
+                "crop_size={} 必须为 0 或 [32, 256] 内 16 的倍数",
+                self.crop_size
+            ));
         }
         if self.embed_dim == 0 || self.embed_dim > 2048 {
             return Err("embed_dim 必须在 [1, 2048] 内".into());

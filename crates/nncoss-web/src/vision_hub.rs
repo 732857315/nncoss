@@ -87,7 +87,8 @@ impl Default for VisionState {
     fn default() -> Self {
         Self {
             tracker: None,
-            mm_per_px: 0.5,
+            // 未经参照物标定时默认 0.0（纯像素模式，展示像素尺寸与同批相对大小分级，不虚构物理重量）。
+            mm_per_px: 0.0,
             score_threshold: 0.45,
             demo_step: 0,
             last_frame: None,
@@ -245,6 +246,17 @@ impl VisionStudio {
         archive_before: bool,
         encode_png: bool,
     ) -> Result<FrameInspection, String> {
+        self.process_image_mode(label, img, archive_before, false, encode_png)
+    }
+
+    fn process_image_mode(
+        &self,
+        label: &str,
+        img: &RgbImage,
+        archive_before: bool,
+        independent_photo: bool,
+        encode_png: bool,
+    ) -> Result<FrameInspection, String> {
         let model_guard = self.ensure_model()?;
         let model = model_guard.as_ref().expect("已加载视觉模型");
         let score_threshold = lock(&self.state).score_threshold;
@@ -253,10 +265,27 @@ impl VisionStudio {
         let frame = {
             let mut st = lock(&self.state);
             let tracker = Self::ensure_tracker(&mut st, model);
-            if archive_before {
-                tracker.archive_active_tracks();
+            if independent_photo {
+                // 独立单图上传：重置旧追踪状态，防止无关照片之间错误继承坏果锁存；
+                // 并复用本次检测观测直接完成状态确认（零额外推理开销），立即输出明确好/坏与细类。
+                tracker.reset();
+                let confirm_n = model
+                    .config()
+                    .latch
+                    .good_confirm_frames
+                    .max(model.config().latch.bad_confirm_frames)
+                    .max(1);
+                let mut res = tracker.step(&det.observations, det.inference_ms);
+                for _ in 1..confirm_n {
+                    res = tracker.step(&det.observations, det.inference_ms);
+                }
+                res
+            } else {
+                if archive_before {
+                    tracker.archive_active_tracks();
+                }
+                tracker.step(&det.observations, det.inference_ms)
             }
-            tracker.step(&det.observations, det.inference_ms)
         };
         drop(model_guard);
 
@@ -314,7 +343,8 @@ impl VisionStudio {
                 raw_name
             };
             let is_last = idx + 1 == total;
-            let frame = self.process_image(name, &img, archive_before, is_last)?;
+            let frame =
+                self.process_image_mode(name, &img, archive_before, !archive_before, is_last)?;
             total_reid += frame.summary.reidentified_count;
             total_ms += frame.inference_ms;
             last_frame = Some((name.to_string(), frame));
@@ -1075,7 +1105,7 @@ impl VisionStudio {
                                <input type=\"file\" name=\"image\" accept=\"image/*\" multiple required{disabled}>\n\
                                <button class=\"btn-primary\" type=\"submit\"{disabled}>上传并检测</button>\n\
                              </div>\n\
-                             <label class=\"check-line\"><input type=\"checkbox\" name=\"archive_before\">每张检测前先归档活跃轨迹（检验跨图 Re-ID 是否认出同一颗板栗）</label>\n\
+                             <label class=\"check-line\"><input type=\"checkbox\" name=\"archive_before\">保留跨图身份档案并检验 Re-ID（不勾选则每张上传独立质检，避免跨图误锁存）</label>\n\
                            </form>\n\
                          </section>\n\
                        </div>\n\

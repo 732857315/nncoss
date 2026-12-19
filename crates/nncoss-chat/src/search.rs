@@ -388,16 +388,13 @@ pub fn is_public_url(url: &str) -> bool {
         return is_public_ip(ip);
     }
     // 拒绝非点分十进制的纯数字/十六进制/八进制 IPv4 绕过写法。
-    if host.split('.').all(|part| {
+    !host.split('.').all(|part| {
         !part.is_empty()
             && (part.bytes().all(|b| b.is_ascii_digit())
                 || part.strip_prefix("0x").is_some_and(|hex| {
                     !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
                 }))
-    }) {
-        return false;
-    }
-    true
+    })
 }
 
 fn is_public_ip(ip: std::net::IpAddr) -> bool {

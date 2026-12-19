@@ -25,6 +25,7 @@ use crate::config::{CropArch, DetectorArch};
 use crate::geometry::ScaleCalibration;
 use crate::image::RgbImage;
 use crate::model::VisionModel;
+use crate::self_train::{OnlineSelfTrainConfig, ProductionSelfTrainer};
 use crate::tracker::{
     FrameInspection, InspectionArchive, InspectionTracker, MatchSource, QualityVerdict,
 };
@@ -32,8 +33,9 @@ use crate::train::{TrainOptions, build_verify_frames, train_vision};
 
 const USAGE: &str = "\
 用法:
-  nncoss vision [选项]                         实时质检、持久锁定、跨图 Re-ID 与体积重量估算
-  nncoss vision train [训练选项]               纯 Rust 训练／微调并直接写出原生 .nncoss 模型包
+  nncoss vision [选项]                         实时质检、持久锁定、跨图 Re-ID、JEPA 追踪与产线实时自训练
+  nncoss vision train [训练选项]               纯 Rust 训练／微调（支持 RF-DETR/DINOv2/JEPA/无标注自训练）
+  nncoss vision self-train [自训练选项]        纯 Rust 基于已有模型执行双轨 JEPA 融合与无标注半监督自训练
   nncoss vision verify --model <路径> [--gpu]  纯 Rust 端到端闭环验收（追踪/不可逆锁存/Re-ID/GPU）
 
 质检输入模式（任选其一）:
@@ -61,6 +63,9 @@ const USAGE: &str = "\
   --save-vis <目录>             保存带标注框、拟合椭圆、ID 与好坏锁存状态的 PNG
   --serve <host:port>           启动独立实时监控页（/ 暗色监控页、/stream.mjpg 与 /status.json；
                                 日常多模态使用推荐直接启动统一工作台 `nncoss web`，访问 /vision）
+  --self-train                  开启产线实时后台自训练（无感采集高置信/滚转轨迹 → 影子门控 → 原子热切换）
+  --self-train-dir <目录>       实时自训练快照与账本目录（默认 tmp/vision-selftrain）
+  --self-train-every <样本数>   每累计多少条产线样本自动触发后台进化一轮（默认 24）
   --json                        以 JSON / JSONL 输出每帧完整结构化结果
   -h, --help                    显示帮助";
 
@@ -90,6 +95,11 @@ const TRAIN_USAGE: &str = "\
   --val-yolo-dir <目录>         可选外部 YOLO 验证集目录（传入时 --yolo-dir 100% 用于训练，不再随机切分）
   --crops <目录>                实拍板栗壳面裁剪目录（用于融合真实壳面纹理）
   --resume <模型.nncoss>        从已有 .nncoss 模型包加载权重继续微调
+  --jepa                        启用双轨 JEPA 世界模型融合（空间 Patch-JEPA 异常残差 + 时序 OT-JEPA 追踪预测）
+  --jepa-steps <步数>           JEPA 世界模型训练步数（默认 480）
+  --unlabeled-dir <目录>        无标注产线图像目录（自动执行双向翻转 TTA 伪标签筛选 + 锚定回放 + 影子门控）
+  --seq-dir <目录>              无标注连续视频帧目录（自动提取运动轨迹训练时序 OT-JEPA 世界模型）
+  --self-train-rounds <轮数>    半监督自训练轮数（默认 1）
   --gpu                         启用 Vulkan GPU 矩阵乘卸载（0-ULP 逐位一致）
   --device <cpu|gpu|hybrid>     指定训练计算设备（默认 cpu）
   --gpu-preference <策略>       GPU 选卡策略（discrete|integrated|any）
@@ -134,6 +144,9 @@ struct InspectArgs {
     reid_each_image: bool,
     save_vis: Option<PathBuf>,
     serve: Option<String>,
+    self_train: bool,
+    self_train_dir: PathBuf,
+    self_train_every: usize,
     json: bool,
 }
 
@@ -171,6 +184,9 @@ fn parse_inspect(arguments: Vec<String>) -> Result<Option<InspectArgs>, String> 
     let mut reid_each_image = false;
     let mut save_vis = None;
     let mut serve = None;
+    let mut self_train = false;
+    let mut self_train_dir = PathBuf::from("tmp/vision-selftrain");
+    let mut self_train_every = 24usize;
     let mut json = false;
 
     let mut iter = arguments.into_iter().peekable();
@@ -251,6 +267,18 @@ fn parse_inspect(arguments: Vec<String>) -> Result<Option<InspectArgs>, String> 
             "--reid-each-image" => reid_each_image = true,
             "--save-vis" => save_vis = Some(PathBuf::from(next_val("--save-vis")?)),
             "--serve" => serve = Some(next_val("--serve")?),
+            "--self-train" => self_train = true,
+            "--self-train-dir" => {
+                self_train_dir = PathBuf::from(next_val("--self-train-dir")?);
+                self_train = true;
+            }
+            "--self-train-every" => {
+                self_train_every = next_val("--self-train-every")?
+                    .parse::<usize>()
+                    .map_err(|_| "--self-train-every 必须是正整数")?
+                    .max(4);
+                self_train = true;
+            }
             "--json" => json = true,
             other if other.starts_with('-') => {
                 return Err(format!("未知选项：{other}（--help 查看用法）"));
@@ -317,6 +345,9 @@ fn parse_inspect(arguments: Vec<String>) -> Result<Option<InspectArgs>, String> 
         reid_each_image,
         save_vis,
         serve,
+        self_train,
+        self_train_dir,
+        self_train_every,
         json,
     }))
 }
@@ -407,6 +438,20 @@ fn run_train_cli(arguments: Vec<String>) -> Result<(), String> {
             "--val-yolo-dir" => opts.val_yolo_dir = Some(PathBuf::from(val("--val-yolo-dir")?)),
             "--crops" => opts.crops_dir = Some(PathBuf::from(val("--crops")?)),
             "--resume" => opts.resume = Some(PathBuf::from(val("--resume")?)),
+            "--jepa" => opts.enable_jepa = true,
+            "--jepa-steps" => {
+                opts.jepa_steps = val("--jepa-steps")?
+                    .parse()
+                    .map_err(|_| "--jepa-steps 必须是整数")?;
+                opts.enable_jepa = true;
+            }
+            "--unlabeled-dir" => opts.unlabeled_dir = Some(PathBuf::from(val("--unlabeled-dir")?)),
+            "--seq-dir" => opts.seq_dir = Some(PathBuf::from(val("--seq-dir")?)),
+            "--self-train-rounds" => {
+                opts.self_train_rounds = val("--self-train-rounds")?
+                    .parse()
+                    .map_err(|_| "--self-train-rounds 必须是正整数")?;
+            }
             "--gpu" => opts.device.kind = DeviceKind::Gpu,
             "--device" => {
                 let d = val("--device")?;
@@ -1282,8 +1327,38 @@ fn run_inspect(args: InspectArgs) -> Result<(), String> {
             .ok_or("未指定 --model，且 model/ 下未找到视觉模型包（kind=vision）")?,
     };
     let device = Device::open_with(&args.device)?;
-    let model = VisionModel::from_path(&model_path)?.on_device(device);
-    let cfg = model.config().clone();
+    let self_trainer = if args.self_train {
+        let st_cfg = OnlineSelfTrainConfig {
+            save_dir: args.self_train_dir.clone(),
+            trigger_samples: args.self_train_every,
+            enabled_on_start: true,
+            ..OnlineSelfTrainConfig::default()
+        };
+        let t = ProductionSelfTrainer::start(&model_path, device.clone(), st_cfg)?;
+        eprintln!(
+            "nncoss vision 产线实时自训练已启用：目录={}，每 {} 条新经验自动后台影子门控进化",
+            args.self_train_dir.display(),
+            args.self_train_every,
+        );
+        Some(t)
+    } else {
+        None
+    };
+    let static_model = if self_trainer.is_none() {
+        Some(Arc::new(
+            VisionModel::from_path(&model_path)?.on_device(device),
+        ))
+    } else {
+        None
+    };
+    let get_model = || -> Arc<VisionModel> {
+        if let Some(t) = &self_trainer {
+            t.current_model()
+        } else {
+            Arc::clone(static_model.as_ref().unwrap())
+        }
+    };
+    let cfg = get_model().config().clone();
     let mut tracker = InspectionTracker::new(cfg.latch, cfg.physical, args.calibration);
 
     if let Some(archive_path) = &args.archive
@@ -1311,8 +1386,18 @@ fn run_inspect(args: InspectArgs) -> Result<(), String> {
                          img: RgbImage,
                          save_stem: Option<&str>|
      -> Result<(), String> {
-        let det = model.detect(&img, args.score)?;
-        let frame = tracker.step(&det.observations, det.inference_ms);
+        let model = get_model();
+        let priors = tracker.active_track_priors(&model, img.width, img.height);
+        let det = model.detect_with_tracks(&img, args.score, &priors)?;
+        let frame = tracker.step_with_model(
+            &det.observations,
+            det.inference_ms,
+            (img.width, img.height),
+            Some(&model),
+        );
+        if let Some(t) = &self_trainer {
+            t.observe_frame(&img, &frame, &det.observations);
+        }
         let json_line =
             serde_json::to_string(&frame).map_err(|e| format!("序列化帧结果失败：{e}"))?;
         if args.json {
@@ -1470,6 +1555,18 @@ fn run_inspect(args: InspectArgs) -> Result<(), String> {
     if let Some(archive_path) = &args.archive {
         save_archive(archive_path, &tracker.export_archive())?;
     }
+    if let Some(t) = &self_trainer {
+        let snap = t.status();
+        eprintln!(
+            "[self-train] 会话结束汇总：代次={}，采集样本={}，轨迹转移={}，晋升={}，拦截={} | {}",
+            snap.generation,
+            snap.buffer_crops,
+            snap.buffer_transitions,
+            snap.promoted_count,
+            snap.rejected_count,
+            snap.last_verdict
+        );
+    }
     Ok(())
 }
 
@@ -1480,6 +1577,23 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("nncoss vision train：{err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        if first == "self-train" {
+            let mut forwarded = vec![
+                "--jepa".to_string(),
+                "--steps".to_string(),
+                "0".to_string(),
+                "--crop-steps".to_string(),
+                "0".to_string(),
+            ];
+            forwarded.extend(arguments.into_iter().skip(1));
+            return match run_train_cli(forwarded) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("nncoss vision self-train：{err}");
                     ExitCode::from(2)
                 }
             };

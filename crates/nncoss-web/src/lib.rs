@@ -943,6 +943,15 @@ impl App {
                 Response::redirect(next, None).write(out)
             }
             ("POST", "/vision/config") => self.vision_config(request, out),
+            ("POST", "/vision/self-train/toggle") => {
+                self.vision_self_train_toggle(request, cookie.as_deref(), theme, out)
+            }
+            ("POST", "/vision/self-train/now") => {
+                self.vision_self_train_now(request, cookie.as_deref(), theme, out)
+            }
+            ("POST", "/vision/feedback") => {
+                self.vision_feedback(request, cookie.as_deref(), theme, out)
+            }
             // ---------------- 语音工作台（/audio，按会话隔离） ----------------
             ("GET", "/audio") => {
                 let (id, set_cookie, client) = self.client(cookie.as_deref());
@@ -997,6 +1006,9 @@ impl App {
                 | "/vision/archive/import"
                 | "/vision/reset"
                 | "/vision/config"
+                | "/vision/self-train/toggle"
+                | "/vision/self-train/now"
+                | "/vision/feedback"
                 | "/audio/tts"
                 | "/audio/asr"
                 | "/train/start"
@@ -1458,6 +1470,96 @@ impl App {
             .map(|p| safe_next_path(Some(p)))
             .unwrap_or("/vision");
         self.vision.update_config(mm_per_px, score);
+        Response::redirect(next, None).write(out)
+    }
+
+    fn vision_self_train_toggle(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        theme: Theme,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let enable = matches!(
+            form.text("enable").ok().flatten().as_deref(),
+            Some("on" | "1" | "true")
+        );
+        let next = form
+            .text("next")
+            .ok()
+            .flatten()
+            .as_deref()
+            .map(|p| safe_next_path(Some(p)))
+            .unwrap_or("/vision");
+        let tab = vision_tab_from_path(next);
+        if let Err(err) = self.vision.toggle_self_train(enable) {
+            let html = self.vision_error_page(&err, tab, theme, cookie);
+            return Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out);
+        }
+        Response::redirect(next, None).write(out)
+    }
+
+    fn vision_self_train_now(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        theme: Theme,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let next = form
+            .text("next")
+            .ok()
+            .flatten()
+            .as_deref()
+            .map(|p| safe_next_path(Some(p)))
+            .unwrap_or("/vision");
+        let tab = vision_tab_from_path(next);
+        if let Err(err) = self.vision.trigger_self_train_now() {
+            let html = self.vision_error_page(&err, tab, theme, cookie);
+            return Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out);
+        }
+        Response::redirect(next, None).write(out)
+    }
+
+    fn vision_feedback(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        theme: Theme,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let Ok(Some(raw_id)) = form.text("obj_id") else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let Ok(obj_id) = raw_id.parse::<u64>() else {
+            return Response::text(400, "invalid obj_id").write(out);
+        };
+        let actual_is_bad = match form.text("actual").ok().flatten().as_deref() {
+            Some("bad") => true,
+            Some("good") => false,
+            _ => return Response::text(400, "invalid actual").write(out),
+        };
+        let next = form
+            .text("next")
+            .ok()
+            .flatten()
+            .as_deref()
+            .map(|p| safe_next_path(Some(p)))
+            .unwrap_or("/vision");
+        let tab = vision_tab_from_path(next);
+        if let Err(err) = self.vision.submit_operator_feedback(obj_id, actual_is_bad) {
+            let html = self.vision_error_page(&err, tab, theme, cookie);
+            return Response::html_with_policy(200, html, None, VISION_CSP, "DENY").write(out);
+        }
         Response::redirect(next, None).write(out)
     }
 
@@ -2207,6 +2309,8 @@ pub struct Options {
     pub host: String,
     pub port: u16,
     pub mock: bool,
+    pub vision_model: Option<PathBuf>,
+    pub vision_self_train: bool,
     pub chat: Args,
 }
 
@@ -2229,6 +2333,8 @@ pub fn usage() -> String {
          选项:\n\
          \x20 --host <地址>          监听地址，默认 127.0.0.1\n\
          \x20 --port <端口>          监听端口，默认 8765\n\
+         \x20 --vision-model <路径>  指定视觉质检 `.nncoss` 模型（默认自动发现 model/ 下视觉包）\n\
+         \x20 --vision-self-train    启动时自动开启产线实时视觉自训练（亦可随时在 /vision 网页一键开关）\n\
          \x20 --mock                 不加载模型，回复“MOCK_REPLY:”加上提问（验收用）\n\
          {web_common}"
     )
@@ -2240,6 +2346,7 @@ where
     I: IntoIterator<Item = String>,
 {
     let (mut host, mut port, mut mock) = ("127.0.0.1".to_string(), 8765u16, false);
+    let (mut vision_model, mut vision_self_train) = (None, false);
     let mut rest = Vec::new();
     let mut args = args.into_iter();
     while let Some(argument) = args.next() {
@@ -2251,6 +2358,8 @@ where
                     .parse()
                     .map_err(|_| "--port 必须是有效端口".to_string())?
             }
+            "--vision-model" => vision_model = Some(PathBuf::from(value()?)),
+            "--vision-self-train" => vision_self_train = true,
             "--mock" => mock = true,
             _ => rest.push(argument),
         }
@@ -2262,6 +2371,8 @@ where
         host,
         port,
         mock,
+        vision_model,
+        vision_self_train,
         chat,
     }))
 }
@@ -2312,7 +2423,10 @@ pub fn serve(options: Options) -> Result<(), String> {
             nncoss_nn::Device::gpu_with(device_options.preference, device_options.precision)
                 .ok()
                 .map(|dev| dev.name());
-        let vision_path = nncoss_vision::find_model(Path::new(nncoss_nn::MODEL_ROOT));
+        let vision_path = options
+            .vision_model
+            .clone()
+            .or_else(|| nncoss_vision::find_model(Path::new(nncoss_nn::MODEL_ROOT)));
         if let Some(ref path) = vision_path {
             eprintln!(
                 "nncoss-web 已挂接视觉质检工作台（{}，/vision 首次使用时加载）",
@@ -2322,6 +2436,13 @@ pub fn serve(options: Options) -> Result<(), String> {
         app.audio_device = device_options;
         app.speak = options.chat.speak;
         app.vision = VisionStudio::new(vision_path, device_options);
+        if options.vision_self_train && app.vision.is_ready() {
+            if let Err(err) = app.vision.toggle_self_train(true) {
+                eprintln!("nncoss-web 启动产线实时自训练失败（已回退待机）：{err}");
+            } else {
+                eprintln!("nncoss-web 已开启产线实时视觉自训练（零停机热切换）");
+            }
+        }
         match nncoss_tts::find_model(Path::new(nncoss_tts::cli::MODEL_ROOT)) {
             Some(path) => {
                 eprintln!(

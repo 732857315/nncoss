@@ -15,6 +15,7 @@ use nncoss_core::verified::{
     LatchKernelState, LatchPolicyBp, PHASE_BAD_LOCKED, PHASE_GOOD, PHASE_PENDING, prob_to_bp,
     step_latch,
 };
+use nncoss_nn::layers::hungarian_assign;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{LatchPolicy, PhysicalPrior};
@@ -22,6 +23,8 @@ use crate::geometry::{
     ContourEllipse, MultiViewGeometry, PhysicalEstimate, ScaleCalibration,
     annotate_batch_comparison,
 };
+use crate::jepa::{TrackQueryPrior, bbox_to_norm_cxcywh, norm_cxcywh_to_bbox};
+use crate::model::VisionModel;
 
 /// 图像坐标系中的检测框 `[x1, y1, x2, y2]`（像素）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -78,6 +81,10 @@ pub struct DetectionObservation {
     pub bad_type_probs: Vec<(String, f32)>,
     /// L2 归一化组合外观嵌入（神经 Re-ID 向量 + 表皮色泽纹理描述子）。
     pub embedding: Vec<f32>,
+    /// 可选空间 Patch-JEPA 异常残差 z-score（未启用 JEPA 时为 0.0）。
+    pub patch_anomaly: f32,
+    /// 可选时序 Object-Centric JEPA 轨迹隐状态 `s_t`（未启用 JEPA 时为空）。
+    pub jepa_latent: Vec<f32>,
 }
 
 /// 单种缺陷的累积证据。
@@ -389,6 +396,10 @@ struct BoxFilter {
     h: f32,
     vx: f32,
     vy: f32,
+    #[serde(default)]
+    vw: f32,
+    #[serde(default)]
+    vh: f32,
 }
 
 impl BoxFilter {
@@ -400,6 +411,8 @@ impl BoxFilter {
             h: b.height(),
             vx: 0.0,
             vy: 0.0,
+            vw: 0.0,
+            vh: 0.0,
         }
     }
 
@@ -408,17 +421,34 @@ impl BoxFilter {
         self.cy += self.vy;
         self.vx *= 0.85;
         self.vy *= 0.85;
+        self.vw *= 0.70;
+        self.vh *= 0.70;
         self.bbox()
     }
 
     fn update(&mut self, b: BBox) {
         let (ncx, ncy) = (b.cx(), b.cy());
+        let (nw, nh) = (b.width(), b.height());
         self.vx = 0.55 * self.vx + 0.45 * (ncx - self.cx);
         self.vy = 0.55 * self.vy + 0.45 * (ncy - self.cy);
+        self.vw = 0.55 * self.vw + 0.45 * (nw - self.w);
+        self.vh = 0.55 * self.vh + 0.45 * (nh - self.h);
         self.cx = 0.25 * self.cx + 0.75 * ncx;
         self.cy = 0.25 * self.cy + 0.75 * ncy;
-        self.w = 0.30 * self.w + 0.70 * b.width();
-        self.h = 0.30 * self.h + 0.70 * b.height();
+        self.w = 0.30 * self.w + 0.70 * nw;
+        self.h = 0.30 * self.h + 0.70 * nh;
+    }
+
+    fn motion_norm(&self, img_w: f32, img_h: f32, dt: f32) -> [f32; 5] {
+        let iw = img_w.max(1.0);
+        let ih = img_h.max(1.0);
+        [
+            (self.vx / iw).clamp(-0.5, 0.5),
+            (self.vy / ih).clamp(-0.5, 0.5),
+            (self.vw / iw).clamp(-0.3, 0.3),
+            (self.vh / ih).clamp(-0.3, 0.3),
+            dt.clamp(0.1, 4.0),
+        ]
     }
 
     fn bbox(&self) -> BBox {
@@ -438,6 +468,7 @@ pub struct MultiViewGallery {
 }
 
 const MAX_GALLERY_VIEWS: usize = 8;
+const MAX_JEPA_HISTORY: usize = 16;
 const MAX_EMBEDDING_DIM: usize = 256;
 const MAX_ARCHIVE_RECORDS: usize = 10_000;
 
@@ -507,6 +538,21 @@ pub struct ChestnutRecord {
     pub gallery: MultiViewGallery,
     pub quality: QualityVerdict,
     pub geometry: MultiViewGeometry,
+    /// 时序 OT-JEPA 当前轨迹隐状态 `s_t`。
+    #[serde(default)]
+    pub jepa_state: Vec<f32>,
+    /// 时序 OT-JEPA 预判的下一帧隐状态 `ŝ_{t+1}`（跨翻面/遮挡匹配核心特征）。
+    #[serde(default)]
+    pub jepa_predicted_state: Vec<f32>,
+    /// 滚转多视角隐状态历史（最多保留 16 帧多样化视角，供 Temporal Gated-MIL 聚合）。
+    #[serde(default)]
+    pub jepa_history: Vec<Vec<f32>>,
+    /// 历史峰值空间 Patch-JEPA 异常度 z-score。
+    #[serde(default)]
+    pub peak_anomaly: f32,
+    /// 历史空间 Patch-JEPA 异常度累计和（计算多帧均值）。
+    #[serde(default)]
+    pub anomaly_sum: f32,
 }
 
 /// 单帧输出的单颗板栗实时检测与锁定结果。
@@ -517,6 +563,12 @@ pub struct TrackedObject {
     pub ellipse: ContourEllipse,
     pub det_score: f32,
     pub bad_prob: f32,
+    /// 空间 Patch-JEPA 局部异常残差 z-score（未启用 JEPA 时为 0.0）。
+    #[serde(default)]
+    pub patch_anomaly: f32,
+    /// 时序 Temporal-MIL 多视角聚合坏果概率（启用 JEPA 且累计 ≥2 帧时有值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_bad_prob: Option<f32>,
     /// 是否确认为先前出现过的板栗（连续追踪或跨图 Re-ID 命中）。
     pub is_previous_instance: bool,
     pub match_source: MatchSource,
@@ -631,6 +683,12 @@ impl InspectionTracker {
                     tmpl.truncate(MAX_EMBEDDING_DIM);
                 }
             }
+            rec.jepa_state.truncate(MAX_EMBEDDING_DIM * 4);
+            rec.jepa_predicted_state.truncate(MAX_EMBEDDING_DIM * 4);
+            rec.jepa_history.truncate(MAX_JEPA_HISTORY);
+            for h in &mut rec.jepa_history {
+                h.truncate(MAX_EMBEDDING_DIM * 4);
+            }
             rec.geometry.sanitize_limits();
             true
         });
@@ -665,14 +723,82 @@ impl InspectionTracker {
         &self.records
     }
 
+    /// 生成下一帧 RF-DETR 活跃轨迹 Track Query 先验（利用 OT-JEPA 隐空间预测把运动/半遮挡板栗注入解码器）。
+    pub fn active_track_priors(
+        &self,
+        model: &VisionModel,
+        img_w: usize,
+        img_h: usize,
+    ) -> Vec<TrackQueryPrior> {
+        let Some(jepa) = model.jepa() else {
+            return Vec::new();
+        };
+        if !jepa.has_track_query_bridge() || img_w == 0 || img_h == 0 {
+            return Vec::new();
+        }
+        let (iw, ih) = (img_w as f32, img_h as f32);
+        let sz = model.config().input_size as f32;
+        let scale = (sz / iw).min(sz / ih);
+        let pad_x = 0.5 * (sz - iw * scale);
+        let pad_y = 0.5 * (sz - ih * scale);
+
+        let mut priors = Vec::new();
+        for rec in &self.records {
+            if !rec.active || rec.jepa_state.is_empty() || rec.missed_frames > 6 {
+                continue;
+            }
+            let norm_box = bbox_to_norm_cxcywh(rec.filter.bbox(), iw, ih);
+            let dt = (rec.missed_frames + 1) as f32;
+            let motion = rec.filter.motion_norm(iw, ih, dt);
+            let Ok((pred_s, pred_nb)) =
+                jepa.temporal
+                    .predict_next(model.device(), &rec.jepa_state, norm_box, motion)
+            else {
+                continue;
+            };
+            let pred_px = norm_cxcywh_to_bbox(pred_nb, iw, ih);
+            let lx1 = ((pred_px.x1 * scale + pad_x) / sz).clamp(0.0, 1.0);
+            let ly1 = ((pred_px.y1 * scale + pad_y) / sz).clamp(0.0, 1.0);
+            let lx2 = ((pred_px.x2 * scale + pad_x) / sz).clamp(lx1 + 0.004, 1.0);
+            let ly2 = ((pred_px.y2 * scale + pad_y) / sz).clamp(ly1 + 0.004, 1.0);
+            let lb_cxcywh = [
+                0.5 * (lx1 + lx2),
+                0.5 * (ly1 + ly2),
+                (lx2 - lx1).clamp(0.005, 1.0),
+                (ly2 - ly1).clamp(0.005, 1.0),
+            ];
+            if let Ok(Some(prior)) =
+                jepa.temporal
+                    .project_track_query(model.device(), rec.id, &pred_s, lb_cxcywh)
+            {
+                priors.push(prior);
+            }
+        }
+        priors
+    }
+
     /// 推进一帧：关联追踪 / Re-ID 复检 / 单调坏果锁存 / 多视角体积重量估算 / 同批尺寸对比。
     pub fn step(
         &mut self,
         observations: &[DetectionObservation],
         inference_ms: f64,
     ) -> FrameInspection {
+        self.step_with_model(observations, inference_ms, (0, 0), None)
+    }
+
+    /// 融合时序 OT-JEPA 隐空间预测 + 精确匈牙利匹配 + Temporal-MIL 多视角分类聚合的帧推进入口。
+    pub fn step_with_model(
+        &mut self,
+        observations: &[DetectionObservation],
+        inference_ms: f64,
+        img_dims: (usize, usize),
+        model: Option<&VisionModel>,
+    ) -> FrameInspection {
         self.frame_index = self.frame_index.saturating_add(1);
         let frame = self.frame_index;
+        let jepa_ctx = model.and_then(|m| m.jepa().map(|j| (m.device(), j)));
+        let (img_w, img_h) = ((img_dims.0.max(1)) as f32, (img_dims.1.max(1)) as f32);
+        let has_dims = img_dims.0 > 0 && img_dims.1 > 0;
 
         // 优先用标定后的物理毫米直径做尺寸一致性检验（跨拍摄距离不变），未标定时回退像素直径。
         let obs_diams_mm: Vec<Option<f32>> = observations
@@ -684,50 +810,98 @@ impl InspectionTracker {
             })
             .collect();
 
-        // 1. 预测活跃轨迹下一帧位置
+        // 1. 预测活跃轨迹下一帧位置与 JEPA 滚转隐表征 `ŝ_{t+1}`（遮挡期间持续自回归推演）
         let mut predicted: Vec<(usize, BBox)> = Vec::new();
         for (idx, rec) in self.records.iter_mut().enumerate() {
-            if rec.active {
-                predicted.push((idx, rec.filter.predict()));
+            if !rec.active {
+                continue;
             }
+            let base_box = rec.filter.bbox();
+            let mut pred_box = rec.filter.predict();
+            if let Some((dev, jepa)) = jepa_ctx
+                && has_dims
+                && !rec.jepa_state.is_empty()
+            {
+                let nb = bbox_to_norm_cxcywh(base_box, img_w, img_h);
+                let motion = rec.filter.motion_norm(img_w, img_h, 1.0);
+                if let Ok((pred_s, pred_nb)) =
+                    jepa.temporal.predict_next(dev, &rec.jepa_state, nb, motion)
+                {
+                    rec.jepa_predicted_state = pred_s;
+                    let j_box = norm_cxcywh_to_bbox(pred_nb, img_w, img_h);
+                    // 融合物理常速预测与 JEPA 非线性运动微调（50/50 稳健平滑）
+                    pred_box = BBox {
+                        x1: 0.5 * pred_box.x1 + 0.5 * j_box.x1,
+                        y1: 0.5 * pred_box.y1 + 0.5 * j_box.y1,
+                        x2: 0.5 * pred_box.x2 + 0.5 * j_box.x2,
+                        y2: 0.5 * pred_box.y2 + 0.5 * j_box.y2,
+                    };
+                }
+            }
+            predicted.push((idx, pred_box));
         }
 
         let mut matched_obs = vec![false; observations.len()];
         let mut matched_rec = vec![false; self.records.len()];
         let mut assignments: Vec<(usize, usize, MatchSource)> = Vec::new();
 
-        // 2. 第一阶段：连续活跃轨迹关联（IoU + 外观相似度 + 尺寸一致性综合打分）
-        let mut stage1_pairs: Vec<(f32, usize, usize, f32, f32)> = Vec::new();
-        for &(rec_idx, pred_box) in &predicted {
-            let rec = &self.records[rec_idx];
-            let rec_diam = rec.geometry.robust_diameter_px();
-            let rec_diam_mm = rec.geometry.robust_diameter_mm();
-            for (obs_idx, obs) in observations.iter().enumerate() {
-                let iou = pred_box.iou(obs.bbox);
-                let sim = rec.gallery.max_similarity(&obs.embedding);
-                let size_ok = match (rec_diam_mm, obs_diams_mm[obs_idx]) {
-                    (Some(rm), Some(om)) => size_compatible(rm, om, self.policy.size_tolerance),
-                    _ => {
-                        let obs_diam = (obs.ellipse.major_px * obs.ellipse.minor_px)
-                            .max(0.0)
-                            .sqrt();
-                        size_compatible(rec_diam, obs_diam, self.policy.size_tolerance)
+        // 2. 第一阶段：连续活跃轨迹关联（精确匈牙利全局最优匹配，融合 IoU + 静态多视角 + JEPA 滚转隐预测）
+        if !predicted.is_empty() && !observations.is_empty() {
+            let nr = predicted.len();
+            let no = observations.len();
+            const FORBID_COST: f32 = 1e4;
+            let mut cost = vec![FORBID_COST; nr * no];
+            let mut meta = vec![(0.0f32, 0.0f32, false); nr * no];
+
+            for (ri, &(rec_idx, pred_box)) in predicted.iter().enumerate() {
+                let rec = &self.records[rec_idx];
+                let rec_diam = rec.geometry.robust_diameter_px();
+                let rec_diam_mm = rec.geometry.robust_diameter_mm();
+                for (oi, obs) in observations.iter().enumerate() {
+                    let iou = pred_box.iou(obs.bbox);
+                    let gallery_sim = rec.gallery.max_similarity(&obs.embedding);
+                    let jepa_sim = if !rec.jepa_predicted_state.is_empty()
+                        && rec.jepa_predicted_state.len() == obs.jepa_latent.len()
+                    {
+                        cosine_similarity(&rec.jepa_predicted_state, &obs.jepa_latent)
+                    } else {
+                        -1.0
+                    };
+                    let sim = gallery_sim.max(jepa_sim);
+                    let size_ok = match (rec_diam_mm, obs_diams_mm[oi]) {
+                        (Some(rm), Some(om)) => size_compatible(rm, om, self.policy.size_tolerance),
+                        _ => {
+                            let obs_diam = (obs.ellipse.major_px * obs.ellipse.minor_px)
+                                .max(0.0)
+                                .sqrt();
+                            size_compatible(rec_diam, obs_diam, self.policy.size_tolerance)
+                        }
+                    };
+                    // 启用 JEPA 时在高速滚转/短时遮挡恢复帧放宽 IoU 门限至 0.02（仅当 JEPA 隐预测相似度极高且尺寸相容）
+                    let jepa_relink = jepa_sim >= (self.policy.reid_threshold - 0.04).max(0.68)
+                        && iou >= 0.02
+                        && size_ok;
+                    if iou >= 0.20
+                        || (iou >= 0.05 && sim >= self.policy.reid_threshold && size_ok)
+                        || jepa_relink
+                    {
+                        let score = 0.60 * iou + 0.40 * sim.max(0.0);
+                        cost[ri * no + oi] = 1.0 - score;
+                        meta[ri * no + oi] = (iou, sim, true);
                     }
-                };
-                if iou >= 0.20 || (iou >= 0.05 && sim >= self.policy.reid_threshold && size_ok) {
-                    let score = 0.65 * iou + 0.35 * sim.max(0.0);
-                    stage1_pairs.push((score, rec_idx, obs_idx, iou, sim));
                 }
             }
-        }
-        stage1_pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
-        for (_, rec_idx, obs_idx, iou, sim) in stage1_pairs {
-            if !matched_rec[rec_idx] && !matched_obs[obs_idx] {
+            for (ri, oi) in hungarian_assign(&cost, nr, no) {
+                let (iou, sim, valid) = meta[ri * no + oi];
+                if !valid {
+                    continue;
+                }
+                let rec_idx = predicted[ri].0;
                 matched_rec[rec_idx] = true;
-                matched_obs[obs_idx] = true;
+                matched_obs[oi] = true;
                 assignments.push((
                     rec_idx,
-                    obs_idx,
+                    oi,
                     MatchSource::ContinuousTrack {
                         iou: (iou * 1000.0).round() / 1000.0,
                         similarity: (sim * 1000.0).round() / 1000.0,
@@ -760,7 +934,19 @@ impl InspectionTracker {
                 if !size_ok {
                     continue;
                 }
-                let sim = rec.gallery.max_similarity(&obs.embedding);
+                let gallery_sim = rec.gallery.max_similarity(&obs.embedding);
+                let jepa_sim = if !rec.jepa_predicted_state.is_empty()
+                    && rec.jepa_predicted_state.len() == obs.jepa_latent.len()
+                {
+                    cosine_similarity(&rec.jepa_predicted_state, &obs.jepa_latent)
+                } else if !rec.jepa_state.is_empty()
+                    && rec.jepa_state.len() == obs.jepa_latent.len()
+                {
+                    cosine_similarity(&rec.jepa_state, &obs.jepa_latent)
+                } else {
+                    -1.0
+                };
+                let sim = gallery_sim.max(jepa_sim);
                 if sim >= self.policy.reid_threshold {
                     stage2_pairs.push((sim, rec_idx, obs_idx, sim));
                 }
@@ -783,10 +969,13 @@ impl InspectionTracker {
             }
         }
 
-        // 4. 更新未命中的活跃轨迹丢失计数，超限时转入持久档案
+        // 4. 更新未命中的活跃轨迹丢失计数（遮挡期间由 JEPA 预测态继续滚动），超限时转入持久档案
         for (rec_idx, rec) in self.records.iter_mut().enumerate() {
             if rec.active && !matched_rec[rec_idx] {
                 rec.missed_frames = rec.missed_frames.saturating_add(1);
+                if !rec.jepa_predicted_state.is_empty() {
+                    rec.jepa_state = rec.jepa_predicted_state.clone();
+                }
                 if rec.missed_frames > self.policy.max_missed_frames {
                     rec.active = false;
                 }
@@ -812,11 +1001,16 @@ impl InspectionTracker {
                 gallery: MultiViewGallery::default(),
                 quality: QualityVerdict::new(),
                 geometry: MultiViewGeometry::default(),
+                jepa_state: obs.jepa_latent.clone(),
+                jepa_predicted_state: Vec::new(),
+                jepa_history: Vec::new(),
+                peak_anomaly: obs.patch_anomaly,
+                anomaly_sum: 0.0,
             });
             assignments.push((rec_idx, obs_idx, MatchSource::NewInstance));
         }
 
-        // 6. 吸收观测、推进单调坏果锁存器、更新多视角物理测量
+        // 6. 吸收观测、推进 JEPA 轨迹状态与 Temporal-MIL 聚合、推进单调坏果锁存器、更新物理测量
         let mut objects = Vec::with_capacity(assignments.len());
         let mut estimates = Vec::with_capacity(assignments.len());
         for (rec_idx, obs_idx, match_source) in assignments {
@@ -834,9 +1028,52 @@ impl InspectionTracker {
             rec.seen_count = rec.seen_count.saturating_add(1);
             rec.gallery.absorb(&obs.embedding);
             rec.geometry.observe(&obs.ellipse, &self.calibration);
+            rec.peak_anomaly = rec.peak_anomaly.max(obs.patch_anomaly);
+            rec.anomaly_sum += obs.patch_anomaly;
+
+            if !obs.jepa_latent.is_empty() {
+                // 平滑融合隐状态并按视角多样性追加到 Temporal-MIL 历史环（上限 16 帧）
+                if rec.jepa_state.len() == obs.jepa_latent.len() {
+                    let mut blended = Vec::with_capacity(obs.jepa_latent.len());
+                    for (&prev, &cur) in rec.jepa_state.iter().zip(&obs.jepa_latent) {
+                        blended.push(0.35 * prev + 0.65 * cur);
+                    }
+                    rec.jepa_state = l2_normalize(&blended);
+                } else {
+                    rec.jepa_state = obs.jepa_latent.clone();
+                }
+                let diverse = rec
+                    .jepa_history
+                    .last()
+                    .map(|last| cosine_similarity(last, &obs.jepa_latent) < 0.985)
+                    .unwrap_or(true);
+                if diverse || rec.jepa_history.is_empty() {
+                    if rec.jepa_history.len() >= MAX_JEPA_HISTORY {
+                        rec.jepa_history.remove(0);
+                    }
+                    rec.jepa_history.push(obs.jepa_latent.clone());
+                }
+            }
+
+            let mean_anom = rec.anomaly_sum / rec.seen_count.max(1) as f32;
+            let temporal_bad_prob = if let Some((dev, jepa)) = jepa_ctx
+                && rec.jepa_history.len() >= 2
+            {
+                jepa.temporal
+                    .aggregate_track_quality(dev, &rec.jepa_history, rec.peak_anomaly, mean_anom)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let effective_bad_prob = match temporal_bad_prob {
+                Some(tp) => 0.60 * obs.bad_prob + 0.40 * tp,
+                None => obs.bad_prob,
+            };
+
             rec.quality.update(
                 frame,
-                obs.bad_prob,
+                effective_bad_prob,
                 &obs.good_type_probs,
                 &obs.bad_type_probs,
                 &self.policy,
@@ -853,7 +1090,9 @@ impl InspectionTracker {
                 bbox: obs.bbox,
                 ellipse: obs.ellipse,
                 det_score: obs.det_score,
-                bad_prob: obs.bad_prob,
+                bad_prob: effective_bad_prob,
+                patch_anomaly: obs.patch_anomaly,
+                temporal_bad_prob,
                 is_previous_instance: is_previous,
                 match_source,
                 first_seen_frame: rec.first_seen_frame,
@@ -981,6 +1220,8 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v))
                 .collect(),
             embedding: l2_normalize(&emb),
+            patch_anomaly: 0.0,
+            jepa_latent: Vec::new(),
         }
     }
 
@@ -1119,6 +1360,8 @@ mod tests {
             good_type_probs: vec![("大果".into(), 0.9)],
             bad_type_probs: Vec::new(),
             embedding: vec![1.0, 0.0, 0.0, 0.0],
+            patch_anomaly: 0.0,
+            jepa_latent: Vec::new(),
         };
         let _ = tracker.step(&[obs(60.0)], 1.0); // 30 mm
         assert!((tracker.records()[0].geometry.robust_diameter_mm().unwrap() - 30.0).abs() < 1e-3);

@@ -17,8 +17,13 @@ pub mod config;
 mod dino_train;
 pub mod geometry;
 pub mod image;
+pub mod jepa;
+#[cfg(not(target_arch = "wasm32"))]
+mod jepa_train;
 pub mod model;
 pub mod rfdetr;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod self_train;
 mod task;
 pub mod tracker;
 #[cfg(not(target_arch = "wasm32"))]
@@ -27,7 +32,7 @@ pub mod train;
 use std::path::{Path, PathBuf};
 
 pub use config::{
-    CropArch, DetectorArch, DinoBackboneConfig, LatchPolicy, MODEL_TYPE, PhysicalPrior,
+    CropArch, DetectorArch, DinoBackboneConfig, JepaConfig, LatchPolicy, MODEL_TYPE, PhysicalPrior,
     RfDetrConfig, SizeGradeRule, VisionConfig,
 };
 pub use geometry::{
@@ -35,7 +40,10 @@ pub use geometry::{
     annotate_batch_comparison,
 };
 pub use image::{Letterbox, RgbImage};
+pub use jepa::{JepaWorldModel, PatchAnomalyReport, TrackQueryPrior};
 pub use model::{DetectOutput, PyramidOutput, VisionModel, pack};
+#[cfg(not(target_arch = "wasm32"))]
+pub use self_train::{OnlineSelfTrainConfig, ProductionSelfTrainer, SelfTrainSnapshot};
 pub use task::{VisionTask, load_task};
 pub use tracker::{
     BBox, ChestnutRecord, DefectEvidence, DetectionObservation, FrameInspection, FrameSummary,

@@ -114,7 +114,6 @@ impl VisionTask {
             _ => return Err("raw_width 与 raw_height 必须同时给出".into()),
         };
 
-        let detected = self.model.detect(&image, score_override)?;
         let (frame, archive_opt) = {
             let mut tracker = self
                 .tracker
@@ -150,7 +149,16 @@ impl VisionTask {
             if archive_tracks {
                 tracker.archive_active_tracks();
             }
-            let frame = tracker.step(&detected.observations, detected.inference_ms);
+            let track_priors = tracker.active_track_priors(&self.model, image.width, image.height);
+            let detected = self
+                .model
+                .detect_with_tracks(&image, score_override, &track_priors)?;
+            let frame = tracker.step_with_model(
+                &detected.observations,
+                detected.inference_ms,
+                (image.width, image.height),
+                Some(&self.model),
+            );
             let archive_opt = export_archive.then(|| tracker.export_archive());
             (frame, archive_opt)
         };
@@ -189,6 +197,8 @@ impl Task for VisionTask {
             "detector_arch": cfg.detector_arch,
             "crop_arch": cfg.crop_arch,
             "crop_size": cfg.crop_size,
+            "jepa_enabled": cfg.jepa.is_some(),
+            "jepa": cfg.jepa,
             "device": self.model.device().name(),
             "bit_exact": self.model.device().bit_exact(),
             "input_size": cfg.input_size,

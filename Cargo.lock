@@ -979,6 +979,7 @@ dependencies = [
 name = "nncoss-llm"
 version = "0.1.0"
 dependencies = [
+ "image",
  "nncoss-core",
  "nncoss-gpu",
  "nncoss-nn",

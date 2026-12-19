@@ -146,6 +146,72 @@ impl Default for RfDetrConfig {
     }
 }
 
+/// 可选双轨 JEPA 时空世界模型配置（空间 Patch-JEPA 异常残差 + 时序 Object-Centric Temporal JEPA）。
+///
+/// 全部权重存放于单 `.nncoss` 包的 `jepa.*` 命名空间，复用 `nncoss-nn` 通用层（零新增 GPU 内核、
+/// CPU/GPU/WASM 0-ULP 逐位一致），并可直接在生产环境中无停机后台自训练。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct JepaConfig {
+    /// 空间 Patch-JEPA 邻域掩码预测器隐藏维（默认 192；0 表示仅启用时序 JEPA）。
+    #[serde(default = "default_jepa_patch_hidden")]
+    pub patch_hidden: usize,
+    /// 时序 Object-Centric JEPA 轨迹隐状态维度（默认 128）。
+    #[serde(default = "default_jepa_latent_dim")]
+    pub latent_dim: usize,
+    /// 时序运动条件预测器隐藏维（默认 192）。
+    #[serde(default = "default_jepa_pred_hidden")]
+    pub predictor_hidden: usize,
+    /// 是否启用 RF-DETR 连续帧 Track-Query 注入（由 OT-JEPA 预测的下一帧轨迹隐状态与框引导解码）。
+    #[serde(default = "default_true")]
+    pub enable_track_queries: bool,
+    /// 是否启用多帧 Temporal-MIL 时空分类聚合（联合多角度隐状态抑制运动模糊误杀并放大翻面坏果信号）。
+    #[serde(default = "default_true")]
+    pub enable_temporal_mil: bool,
+    /// 空间 Patch-JEPA 在健康果壳留出集上的基准余弦残差均值（用于 z-score 异常度标定）。
+    #[serde(default)]
+    pub anomaly_mean: f32,
+    /// 空间 Patch-JEPA 在健康果壳留出集上的基准余弦残差标准差（防零除下限 1e-4）。
+    #[serde(default = "default_jepa_anomaly_std")]
+    pub anomaly_std: f32,
+    /// 异常 z-score 融注入单帧坏果概率的标定权重（默认 0.08，经留出验证集校准）。
+    #[serde(default = "default_jepa_anomaly_weight")]
+    pub anomaly_weight: f32,
+}
+
+fn default_jepa_patch_hidden() -> usize {
+    192
+}
+fn default_jepa_latent_dim() -> usize {
+    128
+}
+fn default_jepa_pred_hidden() -> usize {
+    192
+}
+fn default_true() -> bool {
+    true
+}
+fn default_jepa_anomaly_std() -> f32 {
+    0.15
+}
+fn default_jepa_anomaly_weight() -> f32 {
+    0.08
+}
+
+impl Default for JepaConfig {
+    fn default() -> Self {
+        Self {
+            patch_hidden: default_jepa_patch_hidden(),
+            latent_dim: default_jepa_latent_dim(),
+            predictor_hidden: default_jepa_pred_hidden(),
+            enable_track_queries: true,
+            enable_temporal_mil: true,
+            anomaly_mean: 0.15,
+            anomaly_std: default_jepa_anomaly_std(),
+            anomaly_weight: default_jepa_anomaly_weight(),
+        }
+    }
+}
+
 /// 单果尺寸／理论重量分级规则（按最小等效横径或最小理论重量从高到低匹配）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SizeGradeRule {
@@ -307,6 +373,9 @@ pub struct VisionConfig {
     /// 可选 RF-DETR 多尺度投影与 Deformable DETR 解码器配置。
     #[serde(default)]
     pub rfdetr: Option<RfDetrConfig>,
+    /// 可选双轨 JEPA 时空世界模型配置（空间 Patch-JEPA 异常残差 + 时序 OT-JEPA 追踪预测与多帧分类）。
+    #[serde(default)]
+    pub jepa: Option<JepaConfig>,
     /// 正方形 Letterbox 输入边长（CNN 需为 16 的倍数；RF-DETR 需为 `2 * patch_size` 的倍数）。
     #[serde(default = "default_input_size")]
     pub input_size: usize,
@@ -387,6 +456,7 @@ impl VisionConfig {
             crop_arch: CropArch::Cnn,
             dino: None,
             rfdetr: None,
+            jepa: None,
             input_size: 320,
             channels: [24, 48, 96, 128],
             fpn_channels: 64,
@@ -521,6 +591,24 @@ impl VisionConfig {
         }
         if self.embed_dim == 0 || self.embed_dim > 2048 {
             return Err("embed_dim 必须在 [1, 2048] 内".into());
+        }
+        if let Some(jepa) = &self.jepa {
+            if jepa.latent_dim == 0 || jepa.latent_dim > 1024 {
+                return Err("jepa.latent_dim 必须在 [1, 1024] 内".into());
+            }
+            if jepa.predictor_hidden == 0 || jepa.predictor_hidden > 2048 {
+                return Err("jepa.predictor_hidden 必须在 [1, 2048] 内".into());
+            }
+            if jepa.patch_hidden > 2048 {
+                return Err("jepa.patch_hidden 必须在 [0, 2048] 内".into());
+            }
+            if !jepa.anomaly_mean.is_finite()
+                || !jepa.anomaly_std.is_finite()
+                || jepa.anomaly_std <= 0.0
+                || !jepa.anomaly_weight.is_finite()
+            {
+                return Err("jepa 异常标定参数无效".into());
+            }
         }
         if !(0.0 < self.physical.density_g_cm3 && self.physical.density_g_cm3 < 10.0) {
             return Err("物理密度 density_g_cm3 必须在 (0, 10) g/cm³ 内".into());

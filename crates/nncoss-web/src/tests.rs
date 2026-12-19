@@ -939,6 +939,9 @@ fn commercial_switchers_support_theme_threads_device_and_settings() {
         "/chat/delete",
         "/chat/settings",
         "/vision/device",
+        "/vision/self-train/toggle",
+        "/vision/self-train/now",
+        "/vision/feedback",
     ] {
         assert_eq!(
             call(&app, "GET", route, Some(&sid), "").status,
@@ -1119,4 +1122,23 @@ fn security_hardening_blocks_csrf_rebinding_smuggling_and_session_flood() {
         "source=camera&target=http%3A%2F%2F127.0.0.1",
     );
     assert!(bad_cam.body.contains("banner-error"));
+
+    // 产线实时自训练与人工纠偏路由校验（无模型时返回带错误提示的 200 页面，坏参数返回 400）。
+    let vision_page = call(&app, "GET", "/vision", None, "");
+    assert_eq!(vision_page.status, 200);
+    assert!(vision_page.body.contains("产线实时自训练"));
+    assert!(vision_page.body.contains("/vision/self-train/toggle"));
+    let toggle = call(&app, "POST", "/vision/self-train/toggle", None, "enable=on");
+    assert_eq!(toggle.status, 200);
+    assert!(toggle.body.contains("banner-error"));
+    let bad_fb = call(
+        &app,
+        "POST",
+        "/vision/feedback",
+        None,
+        "obj_id=1&actual=unknown",
+    );
+    assert_eq!(bad_fb.status, 400);
+    let train_page = call(&app, "GET", "/train", None, "");
+    assert!(train_page.body.contains("vision-jepa"));
 }

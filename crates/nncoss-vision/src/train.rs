@@ -3472,6 +3472,16 @@ pub struct TrainOptions {
     pub crops_dir: Option<PathBuf>,
     pub resume: Option<PathBuf>,
     pub device: DeviceOptions,
+    /// 启用双轨 JEPA 时空世界模型训练（空间 Patch-JEPA 异常残差 + 时序 OT-JEPA 追踪预测与 Temporal-MIL）。
+    pub enable_jepa: bool,
+    /// 双轨 JEPA 训练步数（0 时按默认 480 步执行）。
+    pub jepa_steps: u32,
+    /// 可选无标注图像目录（启用 TTA 一致性教师-学生半监督自训练与影子验证门控）。
+    pub unlabeled_dir: Option<PathBuf>,
+    /// 可选无标注连续视频帧目录（自动提取运动轨迹训练时序 OT-JEPA 世界模型）。
+    pub seq_dir: Option<PathBuf>,
+    /// 半监督自训练迭代轮数（默认 1）。
+    pub self_train_rounds: usize,
 }
 
 impl Default for TrainOptions {
@@ -3498,6 +3508,11 @@ impl Default for TrainOptions {
             crops_dir: None,
             resume: None,
             device: DeviceOptions::default(),
+            enable_jepa: false,
+            jepa_steps: 0,
+            unlabeled_dir: None,
+            seq_dir: None,
+            self_train_rounds: 1,
         }
     }
 }
@@ -3517,8 +3532,24 @@ pub struct TrainReport {
 
 /// 在纯 Rust 中执行多任务视觉训练／微调并直接写出原生 `.nncoss` 模型包。
 pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
+    // 若仅执行 JEPA 融合或基于已有模型的无标注自训练（steps=0 且 crop_steps=0），直接原地升级基础模型包
+    if (opts.enable_jepa || opts.unlabeled_dir.is_some() || opts.seq_dir.is_some())
+        && opts.resume.is_some()
+        && opts.steps == 0
+        && opts.crop_steps == 0
+    {
+        return crate::jepa_train::train_jepa_and_self_train(opts);
+    }
     if opts.detector_arch == DetectorArch::RfDetr || opts.crop_arch == CropArch::Dinov2 {
-        return crate::dino_train::train_dino_vision(opts);
+        let base_report = crate::dino_train::train_dino_vision(opts)?;
+        if opts.enable_jepa || opts.unlabeled_dir.is_some() || opts.seq_dir.is_some() {
+            let mut jepa_opts = opts.clone();
+            jepa_opts.resume = Some(base_report.packed.path.clone());
+            jepa_opts.steps = 0;
+            jepa_opts.crop_steps = 0;
+            return crate::jepa_train::train_jepa_and_self_train(&jepa_opts);
+        }
+        return Ok(base_report);
     }
     if opts.batch_size == 0 {
         return Err("batch_size 必须大于 0".into());

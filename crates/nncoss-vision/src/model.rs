@@ -16,6 +16,7 @@ use nncoss_nn::{Array, Device, Packed, Scope, Source};
 use crate::KIND;
 use crate::config::{CropArch, DetectorArch, VisionConfig};
 use crate::image::RgbImage;
+use crate::jepa::{JepaWorldModel, TrackQueryPrior, bbox_to_norm_cxcywh};
 use crate::rfdetr::{DinoCropClassifier, RfDetrDetector};
 use crate::tracker::{BBox, DetectionObservation, l2_normalize};
 
@@ -86,6 +87,7 @@ pub(crate) struct CropPrediction {
     pub(crate) good_type_probs: Vec<(String, f32)>,
     pub(crate) bad_type_probs: Vec<(String, f32)>,
     pub(crate) embedding: Vec<f32>,
+    pub(crate) patch_anomaly: f32,
 }
 
 struct CropClassifier {
@@ -189,6 +191,7 @@ impl CropClassifier {
             good_type_probs,
             bad_type_probs,
             embedding: l2_normalize(&emb),
+            patch_anomaly: 0.0,
         })
     }
 }
@@ -227,6 +230,7 @@ pub struct VisionModel {
     dino: Option<VitBackbone>,
     detector: DetectorBackend,
     crop_net: Option<CropBackend>,
+    jepa: Option<JepaWorldModel>,
 }
 
 /// 金字塔特征与双尺度原始检测图（供 `detect` 与跨目标数值对拍共用）。
@@ -348,12 +352,19 @@ impl VisionModel {
             None
         };
 
+        let jepa = if config.jepa.is_some() {
+            Some(JepaWorldModel::load(&scope, &config)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             config,
             device: Device::Cpu,
             dino,
             detector,
             crop_net,
+            jepa,
         })
     }
 
@@ -368,6 +379,15 @@ impl VisionModel {
 
     pub fn config(&self) -> &VisionConfig {
         &self.config
+    }
+
+    pub fn jepa(&self) -> Option<&JepaWorldModel> {
+        self.jepa.as_ref()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn dino(&self) -> Option<&VitBackbone> {
+        self.dino.as_ref()
     }
 
     /// 供数值对拍（PyTorch ↔ CPU ↔ GPU ↔ WASM）直接暴露 `cnn_fpn` P3/P4 原始检测图与首特征张量。
@@ -430,7 +450,14 @@ impl VisionModel {
             }
             CropBackend::Dinov2(net) => {
                 let dino = self.dino.as_ref().ok_or("DINOv2 主干缺失")?;
-                net.run_batch(&self.device, dino, image, boxes, &self.config)?
+                net.run_batch_with_jepa(
+                    &self.device,
+                    dino,
+                    image,
+                    boxes,
+                    &self.config,
+                    self.jepa.as_ref(),
+                )?
             }
         };
 
@@ -445,6 +472,17 @@ impl VisionModel {
             for v in shell {
                 combined.push(v * 0.28);
             }
+            let combined_norm = l2_normalize(&combined);
+            let jepa_latent = if let Some(jepa) = &self.jepa {
+                jepa.temporal.encode_observation(
+                    &self.device,
+                    &combined_norm,
+                    bbox_to_norm_cxcywh(orig_box, image.width as f32, image.height as f32),
+                    pred.patch_anomaly,
+                )?
+            } else {
+                Vec::new()
+            };
             observations.push(DetectionObservation {
                 bbox: orig_box,
                 det_score: score,
@@ -452,7 +490,9 @@ impl VisionModel {
                 bad_prob: pred.bad_prob,
                 good_type_probs: pred.good_type_probs,
                 bad_type_probs: pred.bad_type_probs,
-                embedding: l2_normalize(&combined),
+                embedding: combined_norm,
+                patch_anomaly: pred.patch_anomaly,
+                jepa_latent,
             });
         }
         Ok(observations)
@@ -463,6 +503,16 @@ impl VisionModel {
         &self,
         image: &RgbImage,
         score_override: Option<f32>,
+    ) -> Result<DetectOutput, String> {
+        self.detect_with_tracks(image, score_override, &[])
+    }
+
+    /// 带时序 OT-JEPA 活跃轨迹先验（Track Queries）的整帧推理（连续视频流中由 `InspectionTracker::active_track_priors` 提供）。
+    pub fn detect_with_tracks(
+        &self,
+        image: &RgbImage,
+        score_override: Option<f32>,
+        track_priors: &[TrackQueryPrior],
     ) -> Result<DetectOutput, String> {
         let timer = Stopwatch::start();
         let lb = image.letterbox(self.config.input_size);
@@ -478,7 +528,13 @@ impl VisionModel {
                     self.config.input_size,
                     self.config.input_size,
                 )?;
-                let raw = det.run(&self.device, &vit_feat, &self.config, score_thr)?;
+                let raw = det.run_with_tracks(
+                    &self.device,
+                    &vit_feat,
+                    &self.config,
+                    score_thr,
+                    track_priors,
+                )?;
                 if raw.is_empty() {
                     Vec::new()
                 } else if self.crop_net.is_some() {
@@ -489,30 +545,47 @@ impl VisionModel {
                     let scores: Vec<f32> = raw.iter().map(|d| d.score).collect();
                     self.refine_with_crop_backend(image, &boxes, &scores)?
                 } else {
-                    raw.into_iter()
-                        .map(|d| {
-                            let orig_box =
-                                lb.unmap_box(d.lb_box.x1, d.lb_box.y1, d.lb_box.x2, d.lb_box.y2);
-                            let ellipse = image.extract_foreground_ellipse(orig_box);
-                            let shell = image.shell_descriptor(orig_box);
-                            let mut combined = Vec::with_capacity(d.embedding.len() + shell.len());
-                            for v in d.embedding {
-                                combined.push(v * 0.72);
-                            }
-                            for v in shell {
-                                combined.push(v * 0.28);
-                            }
-                            DetectionObservation {
-                                bbox: orig_box,
-                                det_score: d.score,
-                                ellipse,
-                                bad_prob: d.bad_prob,
-                                good_type_probs: d.good_type_probs,
-                                bad_type_probs: d.bad_type_probs,
-                                embedding: l2_normalize(&combined),
-                            }
-                        })
-                        .collect()
+                    let mut obs_out = Vec::with_capacity(raw.len());
+                    for d in raw {
+                        let orig_box =
+                            lb.unmap_box(d.lb_box.x1, d.lb_box.y1, d.lb_box.x2, d.lb_box.y2);
+                        let ellipse = image.extract_foreground_ellipse(orig_box);
+                        let shell = image.shell_descriptor(orig_box);
+                        let mut combined = Vec::with_capacity(d.embedding.len() + shell.len());
+                        for v in d.embedding {
+                            combined.push(v * 0.72);
+                        }
+                        for v in shell {
+                            combined.push(v * 0.28);
+                        }
+                        let embedding = l2_normalize(&combined);
+                        let jepa_latent = if let Some(jepa) = &self.jepa {
+                            jepa.temporal.encode_observation(
+                                &self.device,
+                                &embedding,
+                                bbox_to_norm_cxcywh(
+                                    orig_box,
+                                    image.width as f32,
+                                    image.height as f32,
+                                ),
+                                0.0,
+                            )?
+                        } else {
+                            Vec::new()
+                        };
+                        obs_out.push(DetectionObservation {
+                            bbox: orig_box,
+                            det_score: d.score,
+                            ellipse,
+                            bad_prob: d.bad_prob,
+                            good_type_probs: d.good_type_probs,
+                            bad_type_probs: d.bad_type_probs,
+                            embedding,
+                            patch_anomaly: 0.0,
+                            jepa_latent,
+                        });
+                    }
+                    obs_out
                 }
             }
             DetectorBackend::CnnFpn(cnn) => {
@@ -628,6 +701,20 @@ impl VisionModel {
                             combined.push(v * 0.28);
                         }
                         let embedding = l2_normalize(&combined);
+                        let jepa_latent = if let Some(jepa) = &self.jepa {
+                            jepa.temporal.encode_observation(
+                                &self.device,
+                                &embedding,
+                                bbox_to_norm_cxcywh(
+                                    orig_box,
+                                    image.width as f32,
+                                    image.height as f32,
+                                ),
+                                0.0,
+                            )?
+                        } else {
+                            Vec::new()
+                        };
 
                         observations.push(DetectionObservation {
                             bbox: orig_box,
@@ -637,6 +724,8 @@ impl VisionModel {
                             good_type_probs,
                             bad_type_probs,
                             embedding,
+                            patch_anomaly: 0.0,
+                            jepa_latent,
                         });
                     }
                     observations

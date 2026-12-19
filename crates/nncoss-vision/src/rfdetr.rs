@@ -15,6 +15,7 @@ use nncoss_nn::{Array, Device, Scope};
 
 use crate::config::{RfDetrConfig, VisionConfig};
 use crate::image::RgbImage;
+use crate::jepa::{JepaWorldModel, TrackQueryPrior, fuse_anomaly_bad_prob};
 use crate::model::{
     CropPrediction, crop_box_with_margin, letterbox_crop_for_classifier, sigmoid, softmax,
 };
@@ -301,13 +302,16 @@ impl RfDetrDetector {
         })
     }
 
-    /// 给定共享 DINOv2 提取的多阶段特征，执行多尺度投影 + 两阶段提议 + Deformable DETR 解码。
-    pub(crate) fn run(
+    /// 带时序 OT-JEPA 活跃轨迹先验（Track Queries）的端到端检测解码：
+    /// 将上一帧预测的运动板栗 `(ŝ_{t+1}, b̂_{t+1})` 与新入场编码器提议并行送入 Deformable DETR 解码器，
+    /// 在运动模糊或短时半遮挡下依然稳稳拉出追踪目标。
+    pub(crate) fn run_with_tracks(
         &self,
         device: &Device,
         vit_feat: &VitFeatures,
         config: &VisionConfig,
         score_thr: f32,
+        track_priors: &[TrackQueryPrior],
     ) -> Result<Vec<RfDetrDetection>, String> {
         let (gh, gw) = vit_feat.grid;
         let concat_stages = concat_vit_stages(&vit_feat.stages, gh * gw)?;
@@ -322,14 +326,21 @@ impl RfDetrDetector {
         debug_assert_eq!(enc_logits.len(), n_mem);
 
         let k = self.cfg.num_queries.min(n_mem);
+        let d = self.cfg.d_model;
+        let valid_tracks: Vec<&TrackQueryPrior> = track_priors
+            .iter()
+            .filter(|t| t.query_feat.len() == d)
+            .take(k / 3)
+            .collect();
+        let enc_k = k.saturating_sub(valid_tracks.len());
         let mut order: Vec<usize> = (0..n_mem).collect();
         order.sort_by(|&a, &b| enc_logits[b].total_cmp(&enc_logits[a]).then(a.cmp(&b)));
-        order.truncate(k);
+        order.truncate(enc_k);
 
         let enc_host = enc_feat.into_vec()?;
-        let d = self.cfg.d_model;
         let mut q_init = Vec::with_capacity(k * d);
         let mut ref_boxes: Vec<[f32; 4]> = Vec::with_capacity(k);
+        // 1) 前 `enc_k` 槽保留给编码器高分新入场提议
         for (qi, &tok_idx) in order.iter().enumerate() {
             let e_row = &enc_host[tok_idx * d..(tok_idx + 1) * d];
             let l_row = &self.query_embed[qi * d..(qi + 1) * d];
@@ -343,6 +354,15 @@ impl RfDetrDetector {
                 enc_deltas[tok_idx * 4 + 3],
             ];
             ref_boxes.push(refine_box(anchors[tok_idx], delta));
+        }
+        // 2) 末尾槽注入时序 JEPA 预测的活跃轨迹 Track Queries（与新提议并行自注意力去重）
+        for (ti, prior) in valid_tracks.iter().enumerate() {
+            let qi = enc_k + ti;
+            let l_row = &self.query_embed[qi * d..(qi + 1) * d];
+            for (&pf, &lr) in prior.query_feat.iter().zip(l_row).take(d) {
+                q_init.push(pf + lr);
+            }
+            ref_boxes.push(prior.ref_box);
         }
 
         // N 层 Deformable DETR 解码器 + 逐层迭代框精修
@@ -502,14 +522,15 @@ impl DinoCropClassifier {
         })
     }
 
-    /// 批量对一组原图检出框执行高分裁剪 + 共享 DINOv2 批量前向 + 门控补丁 MIL 精判。
-    pub(crate) fn run_batch(
+    /// 批量对一组原图检出框执行高分裁剪 + 共享 DINOv2 批量前向 + 门控补丁 MIL 精判（可选叠加空间 Patch-JEPA 异常残差）。
+    pub(crate) fn run_batch_with_jepa(
         &self,
         device: &Device,
         dino: &VitBackbone,
         image: &RgbImage,
         boxes: &[BBox],
         config: &VisionConfig,
+        jepa: Option<&JepaWorldModel>,
     ) -> Result<Vec<CropPrediction>, String> {
         if boxes.is_empty() {
             return Ok(Vec::new());
@@ -525,7 +546,24 @@ impl DinoCropClassifier {
             .collect();
         let crop_refs: Vec<&[f32]> = crops_norm.iter().map(Vec::as_slice).collect();
         let feats = dino.forward_batch(device, &crop_refs, csz, csz)?;
-        self.predict_from_features(device, &feats, config)
+        let mut preds = self.predict_from_features(device, &feats, config)?;
+        if let Some(jepa_world) = jepa
+            && let Some(patch_pred) = &jepa_world.patch
+        {
+            let jcfg = jepa_world.config();
+            for (pred, feat) in preds.iter_mut().zip(&feats) {
+                let rep = patch_pred.score_patches(
+                    device,
+                    &feat.patches,
+                    feat.grid.0,
+                    feat.grid.1,
+                    jcfg,
+                )?;
+                pred.patch_anomaly = rep.z_score;
+                pred.bad_prob = fuse_anomaly_bad_prob(pred.bad_prob, rep.z_score, jcfg);
+            }
+        }
+        Ok(preds)
     }
 
     /// 给定已提取的 DINOv2 特征批执行门控补丁 MIL 池化与多任务分类头（推理与训练验证共用）。
@@ -632,6 +670,7 @@ impl DinoCropClassifier {
                 good_type_probs,
                 bad_type_probs,
                 embedding: l2_normalize(&embeds[i * edim..(i + 1) * edim]),
+                patch_anomaly: 0.0,
             });
         }
         Ok(out)

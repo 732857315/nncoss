@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use nncoss_nn::{Device, DeviceOptions};
 use nncoss_vision::{
     ChestnutRecord, FrameInspection, InspectionArchive, InspectionTracker, MatchSource,
-    QualityVerdict, RgbImage, ScaleCalibration, VisionModel, demo_sequence,
+    OnlineSelfTrainConfig, ProductionSelfTrainer, QualityVerdict, RgbImage, ScaleCalibration,
+    SelfTrainSnapshot, VisionModel, demo_sequence,
 };
 
 use crate::markdown::escape_html;
@@ -72,6 +73,7 @@ struct VisionState {
     /// 当前步进演示位置（0 表示未开始，1..=7 表示已完成第 N 步）。
     demo_step: usize,
     last_frame: Option<FrameInspection>,
+    last_image: Option<RgbImage>,
     last_source: String,
     last_png: Vec<u8>,
     last_jpeg: Vec<u8>,
@@ -94,6 +96,7 @@ impl Default for VisionState {
             score_threshold_customized: false,
             demo_step: 0,
             last_frame: None,
+            last_image: None,
             last_source: String::new(),
             last_png: Vec::new(),
             last_jpeg: Vec::new(),
@@ -141,7 +144,9 @@ pub struct VisionStudio {
     model_path: Mutex<Option<PathBuf>>,
     device: Mutex<DeviceOptions>,
     has_ffmpeg: bool,
-    model: Mutex<Option<VisionModel>>,
+    model: Mutex<Option<Arc<VisionModel>>>,
+    self_trainer: Mutex<Option<Arc<ProductionSelfTrainer>>>,
+    self_train_dir: PathBuf,
     state: Mutex<VisionState>,
     frame_cond: Condvar,
 }
@@ -162,6 +167,8 @@ impl VisionStudio {
             device: Mutex::new(device),
             has_ffmpeg,
             model: Mutex::new(None),
+            self_trainer: Mutex::new(None),
+            self_train_dir: PathBuf::from("tmp/vision-selftrain-studio"),
             state: Mutex::new(VisionState::default()),
             frame_cond: Condvar::new(),
         })
@@ -178,8 +185,15 @@ impl VisionStudio {
         opts.kind = kind;
         // 先试探目标设备可用性，避免切换后首次推理报错。
         let _ = Device::open_with(&opts)?;
+        let was_self_train = lock(&self.self_trainer)
+            .as_ref()
+            .is_some_and(|t| t.is_enabled());
         *lock(&self.device) = opts;
         *lock(&self.model) = None;
+        *lock(&self.self_trainer) = None;
+        if was_self_train && self.is_ready() {
+            let _ = self.ensure_self_trainer(true);
+        }
         let label = match kind {
             nncoss_nn::DeviceKind::Gpu => "Vulkan GPU",
             nncoss_nn::DeviceKind::Hybrid => "CPU+GPU 协同",
@@ -205,11 +219,36 @@ impl VisionStudio {
         lock(&self.state).streaming
     }
 
+    pub fn self_train_snapshot(&self) -> Option<SelfTrainSnapshot> {
+        lock(&self.self_trainer).as_ref().map(|t| t.status())
+    }
+
+    pub fn has_jepa(&self) -> bool {
+        if let Some(t) = lock(&self.self_trainer).as_ref() {
+            return t.current_model().jepa().is_some();
+        }
+        lock(&self.model)
+            .as_ref()
+            .is_some_and(|m| m.jepa().is_some())
+    }
+
     fn set_notice(&self, is_error: bool, message: impl Into<String>) {
         lock(&self.state).notice = Some((is_error, message.into()));
     }
 
-    fn ensure_model(&self) -> Result<MutexGuard<'_, Option<VisionModel>>, String> {
+    fn sync_default_threshold(&self, model: &VisionModel) {
+        let model_thr = model.config().score_threshold;
+        let mut st = lock(&self.state);
+        if !st.score_threshold_customized && model_thr.is_finite() {
+            st.score_threshold = model_thr.clamp(0.05, 0.95);
+        }
+    }
+
+    /// 零阻塞获取当前推理模型：启用产线实时自训练时直接读取原子热切换的冠军模型。
+    fn active_model(&self) -> Result<Arc<VisionModel>, String> {
+        if let Some(trainer) = lock(&self.self_trainer).clone() {
+            return Ok(trainer.current_model());
+        }
         let Some(path) = lock(&self.model_path).clone() else {
             return Err(
                 "未在 model/ 下找到视觉模型包（kind=vision），可运行 `nncoss vision train` 生成。"
@@ -217,20 +256,120 @@ impl VisionStudio {
             );
         };
         let mut guard = lock(&self.model);
-        if guard.is_none() {
-            let opts = *lock(&self.device);
-            let device = Device::open_with(&opts)?;
-            let loaded = VisionModel::from_path(&path)?.on_device(device);
-            let model_thr = loaded.config().score_threshold;
-            {
-                let mut st = lock(&self.state);
-                if !st.score_threshold_customized && model_thr.is_finite() {
-                    st.score_threshold = model_thr.clamp(0.05, 0.95);
-                }
-            }
-            *guard = Some(loaded);
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
         }
-        Ok(guard)
+        let opts = *lock(&self.device);
+        let device = Device::open_with(&opts)?;
+        let loaded = Arc::new(VisionModel::from_path(&path)?.on_device(device));
+        self.sync_default_threshold(&loaded);
+        *guard = Some(Arc::clone(&loaded));
+        Ok(loaded)
+    }
+
+    fn ensure_self_trainer(&self, enable: bool) -> Result<Arc<ProductionSelfTrainer>, String> {
+        {
+            let guard = lock(&self.self_trainer);
+            if let Some(existing) = guard.as_ref() {
+                existing.set_enabled(enable);
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let Some(path) = lock(&self.model_path).clone() else {
+            return Err("未检测到视觉模型包，无法启动产线实时自训练。".into());
+        };
+        let opts = *lock(&self.device);
+        let device = Device::open_with(&opts)?;
+        let cfg = OnlineSelfTrainConfig {
+            save_dir: self.self_train_dir.clone(),
+            enabled_on_start: enable,
+            ..OnlineSelfTrainConfig::default()
+        };
+        let trainer = ProductionSelfTrainer::start(&path, device, cfg)?;
+        self.sync_default_threshold(&trainer.current_model());
+        // 交由 ProductionSelfTrainer 统一持有原子热切换冠军模型，避免双份显存占用。
+        *lock(&self.model) = None;
+        *lock(&self.self_trainer) = Some(Arc::clone(&trainer));
+        Ok(trainer)
+    }
+
+    /// 网页内零停机开启或暂停产线实时自训练。
+    pub fn toggle_self_train(&self, enable: bool) -> Result<(), String> {
+        let trainer = self.ensure_self_trainer(enable)?;
+        let snap = trainer.status();
+        self.set_notice(
+            false,
+            if enable {
+                format!(
+                    "产线实时自训练已开启（第 {} 代，当前累计样本：单果 {} / 轨迹 {} / 纠偏 {}，不阻塞实时推理）。",
+                    snap.generation,
+                    snap.buffer_crops,
+                    snap.buffer_transitions,
+                    snap.operator_feedbacks
+                )
+            } else {
+                format!(
+                    "产线实时自训练已暂停（保留第 {} 代冠军模型继续全速推理）。",
+                    snap.generation
+                )
+            },
+        );
+        Ok(())
+    }
+
+    /// 立即唤醒后台线程执行一轮三道影子门控自适应（异步不阻塞前台）。
+    pub fn trigger_self_train_now(&self) -> Result<(), String> {
+        let trainer = self.ensure_self_trainer(true)?;
+        let snap = trainer.status();
+        if snap.buffer_crops == 0 && snap.buffer_transitions == 0 && snap.buffer_tracklets == 0 {
+            return Err(
+                "当前实时经验池为空：请先上传几张板栗图、运行演示/实时流，或点击检测卡片的「纠偏」按钮后再触发自训练。"
+                    .into(),
+            );
+        }
+        trainer.trigger_now();
+        self.set_notice(
+            false,
+            format!(
+                "已唤醒后台影子自训练（待训经验：单果 {} / 轨迹 {} / 滚转 {} / 人工纠偏 {}），通过三道门控后自动原子热切换冠军模型。",
+                snap.buffer_crops,
+                snap.buffer_transitions,
+                snap.buffer_tracklets,
+                snap.operator_feedbacks
+            ),
+        );
+        Ok(())
+    }
+
+    /// 产线操作员一键纠偏：将指定板栗 ID 的当前帧切片以 3× 权重写入实时自训练经验池并唤醒后台自适应。
+    pub fn submit_operator_feedback(&self, obj_id: u64, actual_is_bad: bool) -> Result<(), String> {
+        let (img, bbox) = {
+            let st = lock(&self.state);
+            let Some(img) = st.last_image.clone() else {
+                return Err("当前画面尚未缓存原图，请先检测一张板栗图像或运行实时流。".into());
+            };
+            let Some(frame) = st.last_frame.as_ref() else {
+                return Err("当前尚无检测结果可供纠偏。".into());
+            };
+            let Some(obj) = frame.objects.iter().find(|o| o.id == obj_id) else {
+                return Err(format!("当前画面中未找到板栗 #{obj_id}。"));
+            };
+            (img, obj.bbox)
+        };
+        let trainer = self.ensure_self_trainer(true)?;
+        trainer.record_operator_feedback(&img, bbox, actual_is_bad, None, true)?;
+        let label = if actual_is_bad {
+            "实为坏果"
+        } else {
+            "实为好果"
+        };
+        self.set_notice(
+            false,
+            format!(
+                "已记录人工纠偏：板栗 #{obj_id} → 「{label}」（3× 优先权重入库并已触发后台影子自训练）。"
+            ),
+        );
+        Ok(())
     }
 
     fn ensure_tracker<'a>(
@@ -267,14 +406,23 @@ impl VisionStudio {
         independent_photo: bool,
         encode_png: bool,
     ) -> Result<FrameInspection, String> {
-        let model_guard = self.ensure_model()?;
-        let model = model_guard.as_ref().expect("已加载视觉模型");
-        let score_threshold = lock(&self.state).score_threshold;
-        let det = model.detect(img, Some(score_threshold))?;
+        let model = self.active_model()?;
+        let (score_threshold, priors) = {
+            let mut st = lock(&self.state);
+            let thr = st.score_threshold;
+            let priors = if independent_photo || archive_before {
+                Vec::new()
+            } else {
+                let tracker = Self::ensure_tracker(&mut st, &model);
+                tracker.active_track_priors(&model, img.width, img.height)
+            };
+            (thr, priors)
+        };
+        let det = model.detect_with_tracks(img, Some(score_threshold), &priors)?;
 
         let frame = {
             let mut st = lock(&self.state);
-            let tracker = Self::ensure_tracker(&mut st, model);
+            let tracker = Self::ensure_tracker(&mut st, &model);
             if independent_photo {
                 // 独立单图上传：重置旧追踪状态，防止无关照片之间错误继承坏果锁存；
                 // 并复用本次检测观测直接完成状态确认（零额外推理开销），立即输出明确好/坏与细类。
@@ -285,19 +433,36 @@ impl VisionStudio {
                     .good_confirm_frames
                     .max(model.config().latch.bad_confirm_frames)
                     .max(1);
-                let mut res = tracker.step(&det.observations, det.inference_ms);
+                let mut res = tracker.step_with_model(
+                    &det.observations,
+                    det.inference_ms,
+                    (img.width, img.height),
+                    Some(&model),
+                );
                 for _ in 1..confirm_n {
-                    res = tracker.step(&det.observations, det.inference_ms);
+                    res = tracker.step_with_model(
+                        &det.observations,
+                        det.inference_ms,
+                        (img.width, img.height),
+                        Some(&model),
+                    );
                 }
                 res
             } else {
                 if archive_before {
                     tracker.archive_active_tracks();
                 }
-                tracker.step(&det.observations, det.inference_ms)
+                tracker.step_with_model(
+                    &det.observations,
+                    det.inference_ms,
+                    (img.width, img.height),
+                    Some(&model),
+                )
             }
         };
-        drop(model_guard);
+        if let Some(trainer) = lock(&self.self_trainer).clone() {
+            trainer.observe_frame(img, &frame, &det.observations);
+        }
 
         let annotated = img.render_overlay(&frame);
         let jpeg = annotated.encode_jpeg(86)?;
@@ -310,6 +475,7 @@ impl VisionStudio {
         {
             let mut st = lock(&self.state);
             st.last_frame = Some(frame.clone());
+            st.last_image = Some(img.clone());
             st.last_source = label.to_string();
             st.last_jpeg = jpeg;
             if encode_png {
@@ -456,10 +622,9 @@ impl VisionStudio {
             .iter()
             .filter(|r| r.quality.is_bad_locked())
             .count();
-        let model_guard = self.ensure_model()?;
-        let model = model_guard.as_ref().expect("已加载视觉模型");
+        let model = self.active_model()?;
         let mut st = lock(&self.state);
-        let tracker = Self::ensure_tracker(&mut st, model);
+        let tracker = Self::ensure_tracker(&mut st, &model);
         tracker.import_archive(archive)?;
         st.demo_step = 0;
         st.notice = Some((
@@ -473,7 +638,7 @@ impl VisionStudio {
 
     /// 启动后台实时流（先做同步前置校验，绝不假成功后再静默报错）。
     pub fn start_stream(self: &Arc<Self>, source: StreamSource) -> Result<(), String> {
-        drop(self.ensure_model()?);
+        let _ = self.active_model()?;
         self.preflight_source(&source)?;
 
         let (desc, stop, gen_id) = {
@@ -728,6 +893,7 @@ impl VisionStudio {
         }
         st.demo_step = 0;
         st.last_frame = None;
+        st.last_image = None;
         st.last_source.clear();
         st.last_png.clear();
         st.last_jpeg.clear();
@@ -784,9 +950,12 @@ impl VisionStudio {
             .map(|t| t.records().to_vec())
             .unwrap_or_default();
         let model_path = lock(&self.model_path).clone();
+        let self_train = self.self_train_snapshot();
         serde_json::to_string_pretty(&serde_json::json!({
             "model_ready": model_path.is_some(),
             "model_path": model_path.as_ref().map(|p| p.display().to_string()),
+            "jepa_enabled": self.has_jepa(),
+            "self_train": self_train,
             "ffmpeg_available": self.has_ffmpeg,
             "streaming": st.streaming,
             "demo_step": st.demo_step,
@@ -871,6 +1040,7 @@ impl VisionStudio {
             last_source,
             frame_seq,
             has_image,
+            has_raw_image,
             demo_step,
             mm_per_px,
             score_threshold,
@@ -890,6 +1060,7 @@ impl VisionStudio {
                 st.last_source.clone(),
                 st.frame_seq,
                 !st.last_png.is_empty() || !st.last_jpeg.is_empty(),
+                st.last_image.is_some(),
                 st.demo_step,
                 st.mm_per_px,
                 st.score_threshold,
@@ -897,6 +1068,21 @@ impl VisionStudio {
                 st.last_frame.clone(),
                 recs,
             )
+        };
+        let self_train_snap = self.self_train_snapshot();
+        let jepa_pill = if self.has_jepa() {
+            "<span class=\"pill pill-info\">JEPA 世界模型</span>"
+        } else {
+            ""
+        };
+        let st_pill = match self_train_snap.as_ref() {
+            Some(s) if s.busy => {
+                "<span class=\"pill pill-warn\"><span class=\"dot pulse\"></span>影子自训练中</span>"
+            }
+            Some(s) if s.enabled => {
+                "<span class=\"pill pill-good\"><span class=\"dot good\"></span>产线自训练开</span>"
+            }
+            _ => "",
         };
 
         let model_label = lock(&self.model_path)
@@ -966,6 +1152,8 @@ impl VisionStudio {
              <div class=\"bar-heading\">\
                <h1>视觉质检</h1>\
                {state_pill}\
+               {jepa_pill}\
+               {st_pill}\
                <span class=\"bar-sub\">{}</span>\
              </div>\
              <div class=\"bar-actions\">\
@@ -1097,7 +1285,14 @@ impl VisionStudio {
         } else {
             "<span class=\"muted\">实时同步</span>"
         };
-        let telemetry_html = render_telemetry_body(frame.as_ref(), &records);
+        let can_feedback = self.is_ready() && has_raw_image;
+        let telemetry_html = render_telemetry_body(
+            frame.as_ref(),
+            &records,
+            can_feedback.then_some(current_vision_path),
+        );
+        let self_train_card =
+            render_self_train_card(self_train_snap.as_ref(), current_vision_path, disabled);
 
         match tab {
             VisionTab::Inspect => {
@@ -1119,6 +1314,7 @@ impl VisionStudio {
                              <label class=\"check-line\"><input type=\"checkbox\" name=\"archive_before\">保留跨图身份档案并检验 Re-ID（不勾选则每张上传独立质检，避免跨图误锁存）</label>\n\
                            </form>\n\
                          </section>\n\
+                         {self_train_card}\n\
                        </div>\n\
                        <aside class=\"card telemetry-card\">\n\
                          <div class=\"card-head\"><h2 class=\"card-title\">检测详情与持久档案</h2>{telemetry_action}</div>\n\
@@ -1197,6 +1393,7 @@ impl VisionStudio {
                              <div class=\"field-row\"><button class=\"btn-primary\" type=\"submit\"{disabled}>启动实时监控</button></div>\n\
                            </form>\n\
                          </section>\n\
+                         {self_train_card}\n\
                        </div>\n\
                        <aside class=\"card telemetry-card\">\n\
                          <div class=\"card-head\"><h2 class=\"card-title\">实时锁定与档案</h2>{telemetry_action}</div>\n\
@@ -1266,7 +1463,7 @@ impl VisionStudio {
                 .unwrap_or_default();
             (st.last_frame.clone(), recs)
         };
-        let body = render_telemetry_body(frame.as_ref(), &records);
+        let body = render_telemetry_body(frame.as_ref(), &records, None);
         format!(
             "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n\
              <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
@@ -1275,7 +1472,81 @@ impl VisionStudio {
     }
 }
 
-fn render_telemetry_body(frame: Option<&FrameInspection>, records: &[ChestnutRecord]) -> String {
+fn render_self_train_card(
+    snap: Option<&SelfTrainSnapshot>,
+    current_path: &str,
+    disabled: &str,
+) -> String {
+    let enabled = snap.is_some_and(|s| s.enabled);
+    let busy = snap.is_some_and(|s| s.busy);
+    let badge = if busy {
+        "<span class=\"pill pill-warn\">后台影子适配中…</span>"
+    } else if enabled {
+        "<span class=\"pill pill-good\">已开启 · 零停机热切换</span>"
+    } else {
+        "<span class=\"pill\">待机中</span>"
+    };
+    let toggle_val = if enabled { "off" } else { "on" };
+    let toggle_label = if enabled {
+        "暂停实时自训练"
+    } else {
+        "开启产线实时自训练"
+    };
+    let toggle_cls = if enabled {
+        "btn-sm"
+    } else {
+        "btn-sm btn-primary"
+    };
+    let stats_html = if let Some(s) = snap {
+        format!(
+            "<div class=\"panel-kpis\">\
+               <div class=\"mini-kpi\"><div class=\"mini-kpi-label\">模型代次</div><div class=\"mini-kpi-val\">Gen {}</div><div class=\"muted\">晋升 {} / 拦截 {}</div></div>\
+               <div class=\"mini-kpi\"><div class=\"mini-kpi-label\">实时经验池</div><div class=\"mini-kpi-val\">{} / {}</div><div class=\"muted\">单果 · 轨迹 · 滚转 {}</div></div>\
+               <div class=\"mini-kpi kpi-accent\"><div class=\"mini-kpi-label\">人工纠偏</div><div class=\"mini-kpi-val\">{}</div><div class=\"muted\">3× 优先权重</div></div>\
+               <div class=\"mini-kpi kpi-good\"><div class=\"mini-kpi-label\">门控指标</div><div class=\"mini-kpi-val\">{:.1}%</div><div class=\"muted\">JEPA Cos {:.3}</div></div>\
+             </div>\
+             <p class=\"muted\">最近状态：{}（累计待触发 {}/{}，冠军存档：<code>{}</code>）</p>",
+            s.generation,
+            s.promoted_count,
+            s.rejected_count,
+            s.buffer_crops,
+            s.buffer_transitions,
+            s.buffer_tracklets,
+            s.operator_feedbacks,
+            s.last_anchor_acc * 100.0,
+            s.last_jepa_cos,
+            escape_html(&s.last_verdict),
+            s.pending_since_last,
+            s.trigger_samples,
+            escape_html(&s.champion_path),
+        )
+    } else {
+        "<p class=\"card-sub\">开启后，系统在产线全速推理的同时于后台无阻塞采集高置信单果、连续运动轨迹、坏果锁存回传与操作员纠偏，采用 50/50 锚定回放 + 三道影子门控校验，通过后原子热切换冠军模型且保留不可变 <code>anchor.nncoss</code> 锚点。</p>".to_string()
+    };
+    format!(
+        "<section class=\"card\">\
+           <div class=\"card-head\"><h2 class=\"card-title\">产线实时自训练（JEPA + 在线影子门控）</h2>{badge}</div>\
+           {stats_html}\
+           <div class=\"field-row\">\
+             <form method=\"post\" action=\"/vision/self-train/toggle\">\
+               <input type=\"hidden\" name=\"enable\" value=\"{toggle_val}\">\
+               <input type=\"hidden\" name=\"next\" value=\"{current_path}\">\
+               <button class=\"{toggle_cls}\" type=\"submit\"{disabled}>{toggle_label}</button>\
+             </form>\
+             <form method=\"post\" action=\"/vision/self-train/now\">\
+               <input type=\"hidden\" name=\"next\" value=\"{current_path}\">\
+               <button class=\"btn-sm\" type=\"submit\"{disabled}>⚡ 立即执行一轮影子适配</button>\
+             </form>\
+           </div>\
+         </section>"
+    )
+}
+
+fn render_telemetry_body(
+    frame: Option<&FrameInspection>,
+    records: &[ChestnutRecord],
+    feedback_next: Option<&str>,
+) -> String {
     let mut html = String::new();
     match frame {
         None => {
@@ -1439,16 +1710,60 @@ fn render_telemetry_body(frame: Option<&FrameInspection>, records: &[ChestnutRec
                         obj.physical.relative_size_pct,
                     );
 
+                    let jepa_pills = {
+                        let mut jp = String::new();
+                        if obj.patch_anomaly.abs() > 1e-4 {
+                            let cls = if obj.patch_anomaly >= 2.0 {
+                                "pill pill-bad"
+                            } else {
+                                "pill"
+                            };
+                            jp.push_str(&format!(
+                                "<span class=\"{cls}\">Patch异常 z={:+.2}</span>",
+                                obj.patch_anomaly
+                            ));
+                        }
+                        if let Some(tp) = obj.temporal_bad_prob {
+                            jp.push_str(&format!(
+                                "<span class=\"pill pill-info\">时序MIL坏果 {:.0}%</span>",
+                                tp * 100.0
+                            ));
+                        }
+                        jp
+                    };
+                    let feedback_html = if let Some(next_path) = feedback_next {
+                        format!(
+                            "<div class=\"field-row\" style=\"margin-top:6px\">\
+                               <form method=\"post\" action=\"/vision/feedback\">\
+                                 <input type=\"hidden\" name=\"obj_id\" value=\"{id}\">\
+                                 <input type=\"hidden\" name=\"actual\" value=\"good\">\
+                                 <input type=\"hidden\" name=\"next\" value=\"{next_path}\">\
+                                 <button class=\"btn-sm btn-ghost\" type=\"submit\">纠偏：实为好果</button>\
+                               </form>\
+                               <form method=\"post\" action=\"/vision/feedback\">\
+                                 <input type=\"hidden\" name=\"obj_id\" value=\"{id}\">\
+                                 <input type=\"hidden\" name=\"actual\" value=\"bad\">\
+                                 <input type=\"hidden\" name=\"next\" value=\"{next_path}\">\
+                                 <button class=\"btn-sm btn-ghost\" type=\"submit\">纠偏：实为坏果</button>\
+                               </form>\
+                             </div>",
+                            id = obj.id,
+                        )
+                    } else {
+                        String::new()
+                    };
+
                     html.push_str(&format!(
                         "<article class=\"{card_cls}\">\
                            <div class=\"obj-top\">\
                              <span class=\"obj-id\">板栗 #{}</span>\
                              {verdict_pill}\
                            </div>\
-                           <div class=\"defect-row\">{origin_pill}</div>\
+                           <div class=\"defect-row\">{origin_pill}{jepa_pills}</div>\
                            {defects_html}\
                            {metrics_html}\
                            {rank_html}\
+                           {feedback_html}\
                          </article>\n",
                         obj.id
                     ));

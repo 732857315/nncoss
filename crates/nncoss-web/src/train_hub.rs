@@ -215,10 +215,38 @@ impl TrainStudio {
                         "--out".into(),
                         out_p,
                     ];
+                    if matches!(dev, "gpu" | "hybrid") {
+                        args.push("--gpu".into());
+                    }
                     if !model.trim().is_empty() {
                         let resume_p = Self::safe_rel_path(model, "续训基础模型")?;
                         args.push("--resume".into());
                         args.push(resume_p);
+                    }
+                    Ok((Self::sibling_exe("nncoss"), args))
+                }
+                "vision-jepa" => {
+                    let resume_p = Self::safe_rel_path(model, "基础视觉模型")?;
+                    let mut args = vec![
+                        "vision".into(),
+                        "self-train".into(),
+                        "--resume".into(),
+                        resume_p,
+                        "--unlabeled-dir".into(),
+                        data_p,
+                        "--jepa-steps".into(),
+                        steps.to_string(),
+                        "--out".into(),
+                        out_p,
+                    ];
+                    if matches!(dev, "gpu" | "hybrid") {
+                        args.push("--gpu".into());
+                    }
+                    let seq = extra.trim();
+                    if !seq.is_empty() {
+                        let seq_p = Self::safe_rel_path(seq, "视频帧序列目录")?;
+                        args.push("--seq-dir".into());
+                        args.push(seq_p);
                     }
                     Ok((Self::sibling_exe("nncoss"), args))
                 }
@@ -412,6 +440,7 @@ impl TrainStudio {
                      <option value=\"llm-sft\">LLM 微调 / SFT（nncoss train）</option>\
                      <option value=\"llm-dpo\">LLM 偏好对齐 / DPO（nncoss train dpo）</option>\
                      <option value=\"vision\">视觉质检模型训练（nncoss vision train）</option>\
+                     <option value=\"vision-jepa\">视觉 JEPA 融合与无标签自训练（nncoss vision self-train）</option>\
                    </select></label>\
                    <label>基础模型 / 视觉续训模型（相对路径；视觉从头训练可留空）<input type=\"text\" name=\"model\" placeholder=\"model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss\"></label>\
                    <label>数据 / 探针 / 视觉数据集路径（相对路径）<input type=\"text\" name=\"data\" placeholder=\"tmp/probes.jsonl\" required></label>\

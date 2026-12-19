@@ -39,17 +39,17 @@ use crate::train::{
 // 1. 参数（含 AdamW + EMA 滑动平均）与通用可微层
 // ---------------------------------------------------------------------------
 
-struct EmaParam {
-    data: Vec<f32>,
-    ema: Vec<f32>,
-    grad: Vec<f32>,
+pub(crate) struct EmaParam {
+    pub(crate) data: Vec<f32>,
+    pub(crate) ema: Vec<f32>,
+    pub(crate) grad: Vec<f32>,
     m: Vec<f32>,
     v: Vec<f32>,
     decay: bool,
 }
 
 impl EmaParam {
-    fn new(data: Vec<f32>, decay: bool) -> Self {
+    pub(crate) fn new(data: Vec<f32>, decay: bool) -> Self {
         let n = data.len();
         Self {
             ema: data.clone(),
@@ -61,15 +61,22 @@ impl EmaParam {
         }
     }
 
-    fn zero_grad(&mut self) {
+    pub(crate) fn zero_grad(&mut self) {
         self.grad.fill(0.0);
     }
 
-    fn grad_norm_sq(&self) -> f64 {
+    pub(crate) fn grad_norm_sq(&self) -> f64 {
         self.grad.iter().map(|&g| (g as f64) * (g as f64)).sum()
     }
 
-    fn adamw_ema_step(&mut self, lr: f32, wd_rate: f32, clip_scale: f32, step: u32, ema_beta: f32) {
+    pub(crate) fn adamw_ema_step(
+        &mut self,
+        lr: f32,
+        wd_rate: f32,
+        clip_scale: f32,
+        step: u32,
+        ema_beta: f32,
+    ) {
         let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
         let bc1 = 1.0 - b1.powi(step as i32);
         let bc2 = 1.0 - b2.powi(step as i32);
@@ -89,7 +96,7 @@ impl EmaParam {
         }
     }
 
-    fn sync_ema_from_data(&mut self) {
+    pub(crate) fn sync_ema_from_data(&mut self) {
         self.ema.copy_from_slice(&self.data);
     }
 }
@@ -103,24 +110,30 @@ fn gelu_deriv(x: f32) -> f32 {
     cdf + x * pdf
 }
 
-fn gelu_forward(x: &[f32]) -> Vec<f32> {
+pub(crate) fn gelu_forward(x: &[f32]) -> Vec<f32> {
     x.iter().map(|&v| gelu(v)).collect()
 }
 
-fn gelu_backward(x: &[f32], dy: &[f32]) -> Vec<f32> {
+pub(crate) fn gelu_backward(x: &[f32], dy: &[f32]) -> Vec<f32> {
     x.iter().zip(dy).map(|(&v, &g)| g * gelu_deriv(v)).collect()
 }
 
 /// 可微全连接层（`gemm::forward/backward_weight/backward_input`，支持 GPU 卸载）。
-struct TLinear {
-    weight: EmaParam,
-    bias: EmaParam,
-    in_c: usize,
-    out_c: usize,
+pub(crate) struct TLinear {
+    pub(crate) weight: EmaParam,
+    pub(crate) bias: EmaParam,
+    pub(crate) in_c: usize,
+    pub(crate) out_c: usize,
 }
 
 impl TLinear {
-    fn new(in_c: usize, out_c: usize, scale: f32, init_bias: f32, rng: &mut Rng) -> Self {
+    pub(crate) fn new(
+        in_c: usize,
+        out_c: usize,
+        scale: f32,
+        init_bias: f32,
+        rng: &mut Rng,
+    ) -> Self {
         let std = (1.0 / in_c.max(1) as f32).sqrt() * scale;
         let w = (0..out_c * in_c).map(|_| rng.normal() * std).collect();
         let b = vec![init_bias; out_c];
@@ -132,7 +145,25 @@ impl TLinear {
         }
     }
 
-    fn forward_with(&self, x: &[f32], rows: usize, use_ema: bool) -> Vec<f32> {
+    pub(crate) fn load_from_scope(
+        scope: &nncoss_nn::Scope<'_>,
+        name: &str,
+    ) -> Result<Self, String> {
+        let wt = scope.load(&format!("{name}.weight"))?;
+        let bs = scope.load(&format!("{name}.bias"))?;
+        if wt.shape.len() != 2 || bs.shape.len() != 1 || wt.shape[0] != bs.shape[0] {
+            return Err(format!("加载可微线性层 {name} 形状不匹配"));
+        }
+        let (out_c, in_c) = (wt.shape[0], wt.shape[1]);
+        Ok(Self {
+            weight: EmaParam::new(wt.data, true),
+            bias: EmaParam::new(bs.data, false),
+            in_c,
+            out_c,
+        })
+    }
+
+    pub(crate) fn forward_with(&self, x: &[f32], rows: usize, use_ema: bool) -> Vec<f32> {
         let w = if use_ema {
             &self.weight.ema
         } else {
@@ -153,11 +184,11 @@ impl TLinear {
         out
     }
 
-    fn forward(&self, x: &[f32], rows: usize) -> Vec<f32> {
+    pub(crate) fn forward(&self, x: &[f32], rows: usize) -> Vec<f32> {
         self.forward_with(x, rows, false)
     }
 
-    fn backward(&mut self, x: &[f32], dy: &[f32], rows: usize) -> Vec<f32> {
+    pub(crate) fn backward(&mut self, x: &[f32], dy: &[f32], rows: usize) -> Vec<f32> {
         if rows == 0 {
             return Vec::new();
         }
@@ -188,12 +219,17 @@ impl TLinear {
         dx
     }
 
-    fn visit(&mut self, f: &mut impl FnMut(&mut EmaParam)) {
+    pub(crate) fn visit(&mut self, f: &mut impl FnMut(&mut EmaParam)) {
         f(&mut self.weight);
         f(&mut self.bias);
     }
 
-    fn export(&self, b: &mut PackageBuilder<'_>, name: &str, use_ema: bool) -> Result<(), String> {
+    pub(crate) fn export(
+        &self,
+        b: &mut PackageBuilder<'_>,
+        name: &str,
+        use_ema: bool,
+    ) -> Result<(), String> {
         let w = if use_ema {
             &self.weight.ema
         } else {
@@ -221,20 +257,20 @@ impl TLinear {
 }
 
 /// 可微逐行 LayerNorm（`eps = 1e-6`，与推理态 `nncoss_nn::layers::LayerNorm` 严格一致）。
-struct TLayerNorm {
-    weight: EmaParam,
-    bias: EmaParam,
-    dim: usize,
+pub(crate) struct TLayerNorm {
+    pub(crate) weight: EmaParam,
+    pub(crate) bias: EmaParam,
+    pub(crate) dim: usize,
     eps: f32,
 }
 
-struct LnCache {
+pub(crate) struct LnCache {
     x_hat: Vec<f32>,
     inv_std: Vec<f32>,
 }
 
 impl TLayerNorm {
-    fn new(dim: usize) -> Self {
+    pub(crate) fn new(dim: usize) -> Self {
         Self {
             weight: EmaParam::new(vec![1.0; dim], false),
             bias: EmaParam::new(vec![0.0; dim], false),
@@ -243,7 +279,30 @@ impl TLayerNorm {
         }
     }
 
-    fn forward_with(&self, x: &[f32], rows: usize, use_ema: bool) -> (Vec<f32>, LnCache) {
+    pub(crate) fn load_from_scope(
+        scope: &nncoss_nn::Scope<'_>,
+        name: &str,
+    ) -> Result<Self, String> {
+        let wt = scope.load(&format!("{name}.weight"))?;
+        let bs = scope.load(&format!("{name}.bias"))?;
+        if wt.data.len() != bs.data.len() || wt.data.is_empty() {
+            return Err(format!("加载可微 LayerNorm {name} 形状不匹配"));
+        }
+        let dim = wt.data.len();
+        Ok(Self {
+            weight: EmaParam::new(wt.data, false),
+            bias: EmaParam::new(bs.data, false),
+            dim,
+            eps: 1e-6,
+        })
+    }
+
+    pub(crate) fn forward_with(
+        &self,
+        x: &[f32],
+        rows: usize,
+        use_ema: bool,
+    ) -> (Vec<f32>, LnCache) {
         let w = if use_ema {
             &self.weight.ema
         } else {
@@ -283,11 +342,11 @@ impl TLayerNorm {
         (y, LnCache { x_hat, inv_std })
     }
 
-    fn forward(&self, x: &[f32], rows: usize) -> (Vec<f32>, LnCache) {
+    pub(crate) fn forward(&self, x: &[f32], rows: usize) -> (Vec<f32>, LnCache) {
         self.forward_with(x, rows, false)
     }
 
-    fn backward(&mut self, dy: &[f32], cache: &LnCache, rows: usize) -> Vec<f32> {
+    pub(crate) fn backward(&mut self, dy: &[f32], cache: &LnCache, rows: usize) -> Vec<f32> {
         let d = self.dim;
         let inv_d = 1.0 / d as f32;
         let mut dx = vec![0.0f32; rows * d];
@@ -315,12 +374,17 @@ impl TLayerNorm {
         dx
     }
 
-    fn visit(&mut self, f: &mut impl FnMut(&mut EmaParam)) {
+    pub(crate) fn visit(&mut self, f: &mut impl FnMut(&mut EmaParam)) {
         f(&mut self.weight);
         f(&mut self.bias);
     }
 
-    fn export(&self, b: &mut PackageBuilder<'_>, name: &str, use_ema: bool) -> Result<(), String> {
+    pub(crate) fn export(
+        &self,
+        b: &mut PackageBuilder<'_>,
+        name: &str,
+        use_ema: bool,
+    ) -> Result<(), String> {
         let w = if use_ema {
             &self.weight.ema
         } else {
@@ -1255,7 +1319,7 @@ impl TProjector {
         f(&mut self.level_embed);
     }
 
-    fn export(&self, b: &mut PackageBuilder<'_>, use_ema: bool) -> Result<(), String> {
+    pub(crate) fn export(&self, b: &mut PackageBuilder<'_>, use_ema: bool) -> Result<(), String> {
         self.in_proj.export(b, "rfdetr.proj.in_proj", use_ema)?;
         self.in_norm.export(b, "rfdetr.proj.in_norm", use_ema)?;
         self.hi_conv.export(b, "rfdetr.proj.hi_conv", use_ema)?;
@@ -1885,7 +1949,7 @@ impl TrainRfDetr {
         (enc_loss, dec_loss_total)
     }
 
-    fn export(&self, b: &mut PackageBuilder<'_>, use_ema: bool) -> Result<(), String> {
+    pub(crate) fn export(&self, b: &mut PackageBuilder<'_>, use_ema: bool) -> Result<(), String> {
         self.proj.export(b, use_ema)?;
         self.enc_output.export(b, "rfdetr.enc_output", use_ema)?;
         self.enc_output_norm
@@ -2154,22 +2218,22 @@ fn encoder_proposal_loss_grad(
 // 4. 可微 Stage-2 共享主干 DINOv2 门控补丁 MIL 精判网络
 // ---------------------------------------------------------------------------
 
-struct TrainDinoCrop {
-    cfg: VisionConfig,
-    c_dino: usize,
-    mil_v: TLinear,
-    mil_u: TLinear,
-    mil_w: TLinear,
-    norm: TLayerNorm,
-    fc: TLinear,
-    quality: TLinear,
-    good_types: Option<TLinear>,
-    bad_types: Option<TLinear>,
-    embed: TLinear,
+pub(crate) struct TrainDinoCrop {
+    pub(crate) cfg: VisionConfig,
+    pub(crate) c_dino: usize,
+    pub(crate) mil_v: TLinear,
+    pub(crate) mil_u: TLinear,
+    pub(crate) mil_w: TLinear,
+    pub(crate) norm: TLayerNorm,
+    pub(crate) fc: TLinear,
+    pub(crate) quality: TLinear,
+    pub(crate) good_types: Option<TLinear>,
+    pub(crate) bad_types: Option<TLinear>,
+    pub(crate) embed: TLinear,
 }
 
 impl TrainDinoCrop {
-    fn new(cfg: VisionConfig, c_dino: usize, mil_dim: usize, rng: &mut Rng) -> Self {
+    pub(crate) fn new(cfg: VisionConfig, c_dino: usize, mil_dim: usize, rng: &mut Rng) -> Self {
         let hidden = 256usize;
         let good_types = (!cfg.good_types.is_empty())
             .then(|| TLinear::new(hidden, cfg.good_types.len(), 0.5, 0.0, rng));
@@ -2190,7 +2254,45 @@ impl TrainDinoCrop {
         }
     }
 
-    fn visit(&mut self, mut f: impl FnMut(&mut EmaParam)) {
+    pub(crate) fn load_from_scope(
+        scope: &nncoss_nn::Scope<'_>,
+        cfg: VisionConfig,
+    ) -> Result<Self, String> {
+        let s = scope.scope("dino_crop");
+        let mil_v = TLinear::load_from_scope(&s, "mil_v")?;
+        let c_dino = mil_v.in_c;
+        let mil_u = TLinear::load_from_scope(&s, "mil_u")?;
+        let mil_w = TLinear::load_from_scope(&s, "mil_w")?;
+        let norm = TLayerNorm::load_from_scope(&s, "norm")?;
+        let fc = TLinear::load_from_scope(&s, "fc")?;
+        let quality = TLinear::load_from_scope(&s, "quality")?;
+        let good_types = if cfg.good_types.is_empty() {
+            None
+        } else {
+            Some(TLinear::load_from_scope(&s, "good_types")?)
+        };
+        let bad_types = if cfg.bad_types.is_empty() {
+            None
+        } else {
+            Some(TLinear::load_from_scope(&s, "bad_types")?)
+        };
+        let embed = TLinear::load_from_scope(&s, "embed")?;
+        Ok(Self {
+            cfg,
+            c_dino,
+            mil_v,
+            mil_u,
+            mil_w,
+            norm,
+            fc,
+            quality,
+            good_types,
+            bad_types,
+            embed,
+        })
+    }
+
+    pub(crate) fn visit(&mut self, mut f: impl FnMut(&mut EmaParam)) {
         self.mil_v.visit(&mut f);
         self.mil_u.visit(&mut f);
         self.mil_w.visit(&mut f);
@@ -2206,17 +2308,17 @@ impl TrainDinoCrop {
         self.embed.visit(&mut f);
     }
 
-    fn zero_grad(&mut self) {
+    pub(crate) fn zero_grad(&mut self) {
         self.visit(|p| p.zero_grad());
     }
 
-    fn param_count(&mut self) -> usize {
+    pub(crate) fn param_count(&mut self) -> usize {
         let mut n = 0usize;
         self.visit(|p| n += p.data.len());
         n
     }
 
-    fn step_adamw(&mut self, lr: f32, wd: f32, max_norm: f32, step: u32, ema_beta: f32) {
+    pub(crate) fn step_adamw(&mut self, lr: f32, wd: f32, max_norm: f32, step: u32, ema_beta: f32) {
         let mut sq = 0.0f64;
         self.visit(|p| sq += p.grad_norm_sq());
         let norm = sq.sqrt() as f32;
@@ -2228,13 +2330,13 @@ impl TrainDinoCrop {
         self.visit(|p| p.adamw_ema_step(lr, wd, scale, step, ema_beta));
     }
 
-    fn snapshot_ema(&mut self) -> Vec<Vec<f32>> {
+    pub(crate) fn snapshot_ema(&mut self) -> Vec<Vec<f32>> {
         let mut out = Vec::new();
         self.visit(|p| out.push(p.ema.clone()));
         out
     }
 
-    fn restore_ema(&mut self, snap: &[Vec<f32>]) {
+    pub(crate) fn restore_ema(&mut self, snap: &[Vec<f32>]) {
         let mut idx = 0usize;
         self.visit(|p| {
             p.ema.copy_from_slice(&snap[idx]);
@@ -2242,9 +2344,19 @@ impl TrainDinoCrop {
         });
     }
 
+    pub(crate) fn all_finite(&mut self) -> bool {
+        let mut ok = true;
+        self.visit(|p| {
+            if !p.ema.iter().all(|v| v.is_finite()) || !p.data.iter().all(|v| v.is_finite()) {
+                ok = false;
+            }
+        });
+        ok
+    }
+
     /// 批前向 + 反向（支持训练时补丁丢弃与特征高斯微扰以防记忆背景）。
     #[allow(clippy::too_many_arguments)]
-    fn forward_backward(
+    pub(crate) fn forward_backward(
         &mut self,
         batch_cls: &[Vec<f32>],
         batch_patches: &[Vec<f32>],
@@ -2529,7 +2641,7 @@ impl TrainDinoCrop {
         (total_loss, m)
     }
 
-    fn export(&self, b: &mut PackageBuilder<'_>, use_ema: bool) -> Result<(), String> {
+    pub(crate) fn export(&self, b: &mut PackageBuilder<'_>, use_ema: bool) -> Result<(), String> {
         self.mil_v.export(b, "dino_crop.mil_v", use_ema)?;
         self.mil_u.export(b, "dino_crop.mil_u", use_ema)?;
         self.mil_w.export(b, "dino_crop.mil_w", use_ema)?;
@@ -2547,24 +2659,24 @@ impl TrainDinoCrop {
 }
 
 #[derive(Default, Clone, Copy)]
-struct CropEvalMetrics {
-    tp_bad: usize,
-    tn_good: usize,
-    fp_bad: usize,
-    fn_bad: usize,
-    good_sub_ok: usize,
-    good_sub_tot: usize,
-    def_tp: usize,
-    def_fp: usize,
-    def_fn: usize,
-    pos_sim_sum: f64,
-    pos_sim_cnt: usize,
-    neg_sim_sum: f64,
-    neg_sim_cnt: usize,
+pub(crate) struct CropEvalMetrics {
+    pub(crate) tp_bad: usize,
+    pub(crate) tn_good: usize,
+    pub(crate) fp_bad: usize,
+    pub(crate) fn_bad: usize,
+    pub(crate) good_sub_ok: usize,
+    pub(crate) good_sub_tot: usize,
+    pub(crate) def_tp: usize,
+    pub(crate) def_fp: usize,
+    pub(crate) def_fn: usize,
+    pub(crate) pos_sim_sum: f64,
+    pub(crate) pos_sim_cnt: usize,
+    pub(crate) neg_sim_sum: f64,
+    pub(crate) neg_sim_cnt: usize,
 }
 
 impl CropEvalMetrics {
-    fn acc(&self) -> f32 {
+    pub(crate) fn acc(&self) -> f32 {
         let tot = self.tp_bad + self.tn_good + self.fp_bad + self.fn_bad;
         if tot == 0 {
             0.0
@@ -2573,13 +2685,13 @@ impl CropEvalMetrics {
         }
     }
 
-    fn balanced_acc(&self) -> f32 {
+    pub(crate) fn balanced_acc(&self) -> f32 {
         let bad_rec = self.tp_bad as f32 / (self.tp_bad + self.fn_bad).max(1) as f32;
         let good_rec = self.tn_good as f32 / (self.tn_good + self.fp_bad).max(1) as f32;
         0.5 * (bad_rec + good_rec)
     }
 
-    fn good_sub_acc(&self) -> f32 {
+    pub(crate) fn good_sub_acc(&self) -> f32 {
         if self.good_sub_tot == 0 {
             0.0
         } else {
@@ -2587,7 +2699,7 @@ impl CropEvalMetrics {
         }
     }
 
-    fn def_f1(&self) -> f32 {
+    pub(crate) fn def_f1(&self) -> f32 {
         let denom = 2 * self.def_tp + self.def_fp + self.def_fn;
         if denom == 0 {
             0.0
@@ -2618,15 +2730,15 @@ struct CachedCropView {
     inst_id: usize,
 }
 
-fn pack_f16(src: &[f32]) -> Vec<u16> {
+pub(crate) fn pack_f16(src: &[f32]) -> Vec<u16> {
     src.iter().map(|&v| f32_to_f16(v)).collect()
 }
 
-fn unpack_f16(src: &[u16]) -> Vec<f32> {
+pub(crate) fn unpack_f16(src: &[u16]) -> Vec<f32> {
     src.iter().map(|&h| f16_to_f32(h)).collect()
 }
 
-fn flip_rgb_image(img: &RgbImage, flip_x: bool, flip_y: bool) -> RgbImage {
+pub(crate) fn flip_rgb_image(img: &RgbImage, flip_x: bool, flip_y: bool) -> RgbImage {
     let (w, h) = (img.width, img.height);
     let mut data = vec![0u8; img.data.len()];
     for y in 0..h {

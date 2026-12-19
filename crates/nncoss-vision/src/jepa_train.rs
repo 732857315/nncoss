@@ -1550,6 +1550,16 @@ pub(crate) fn train_jepa_and_self_train(opts: &TrainOptions) -> Result<TrainRepo
         build_synthetic_rolling_temporal_data(&tr_views, obs_emb_dim, 64, 64, &mut rng)
     };
 
+    // 仅当存在真实 RF-DETR 解码查询监督时才启用并导出 track_query_proj，
+    // 防止未受监督的随机投影向量注入解码器干扰既有高精度提议。
+    let has_tq_supervision = tr_transitions
+        .iter()
+        .any(|t| !t.track_query_target.is_empty());
+    if !has_tq_supervision {
+        jcfg.enable_track_queries = false;
+        cfg.jepa = Some(jcfg.clone());
+    }
+
     let base_weights = base_src.weights("model.safetensors")?;
     let mut tnet = TrainTemporalJepa::load_from_scope(&base_weights.scope(""), &cfg)
         .unwrap_or_else(|_| TrainTemporalJepa::new(&cfg, &jcfg, &mut rng));

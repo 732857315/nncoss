@@ -450,4 +450,18 @@ target/release/nncoss vision train --arch rf-detr --crop-arch dinov2 \
   --d-model 192 --input-size 336 --crop-size 140 --queries 96 --dec-layers 3 \
   --steps 800 --crop-steps 1600 --batch 4 --lr 0.0010 --gpu \
   --yolo-dir <YOLO训练集> --val-yolo-dir <YOLO验证集> --dataset <单果训练集> --val-dataset <单果验证集>
+
+# 8. 双轨 JEPA 世界模型融合与离线半监督自训练（100% 纯 Rust + Vulkan GPU，约 81 s @ RTX 4060）：
+#    在已有 v8-dinocrop / v8-rfdetr 上原位融合空间 Patch-JEPA + 时序 OT-JEPA + Temporal Gated-MIL，
+#    并可选在 --unlabeled-dir / --seq-dir 上执行翻转 TTA 伪标签自训练与严格不回退影子门控
+target/release/nncoss vision self-train \
+  --resume model/chestnut-vision/chestnut-vision-v8-dinocrop.nncoss \
+  --dataset <单果训练集> --val-dataset <单果验证集> \
+  --unlabeled-dir <无标注产线图片目录> --jepa-steps 600 --gpu \
+  --out model/chestnut-vision/chestnut-vision-v9-dinocrop-jepa.nncoss
+
+# 9. 产线实时在线自训练（命令行或统一工作台零停机热切换 + 不可变 anchor.nncoss + 账本 self_train_ledger.jsonl）
+target/release/nncoss vision --model model/chestnut-vision/chestnut-vision-v9-dinocrop-jepa.nncoss \
+  --camera 0 --gpu --self-train --self-train-dir tmp/vision-selftrain --self-train-every 24
+target/release/nncoss web --gpu --vision-model model/chestnut-vision/chestnut-vision-v9-dinocrop-jepa.nncoss --vision-self-train
 ```

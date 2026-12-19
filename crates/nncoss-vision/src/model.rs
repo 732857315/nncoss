@@ -7,7 +7,8 @@ use std::path::Path;
 
 use nncoss_nn::clock::Stopwatch;
 use nncoss_nn::layers::{
-    Activation, Conv2d, GlobalAvgPool2d, Linear, RoiBox, Upsample2d, roi_align2d_array,
+    Activation, Conv2d, GlobalAvgPool2d, Linear, MaxPool2d, RoiBox, Upsample2d, concat_channels,
+    roi_align2d_array,
 };
 use nncoss_nn::math::exp;
 use nncoss_nn::{Array, Device, Packed, Scope, Source};
@@ -75,6 +76,122 @@ impl DetHead {
     }
 }
 
+/// 内置二阶段原图高分辨率裁剪精分类网络（4 阶段残差下采样 + GlobalAvgPool ‖ GlobalMaxPool 双池化）。
+///
+/// 全部算子复用 `nncoss-nn` 通用层，在 CPU AVX2、Vulkan GPU 与 WASM 上逐位一致；
+/// `MaxPool` 直接保留 2mm 级局域虫眼/裂纹峰值响应，`AvgPool` 保留全局表皮色泽与风干褶皱特征。
+struct CropPrediction {
+    bad_prob: f32,
+    good_type_probs: Vec<(String, f32)>,
+    bad_type_probs: Vec<(String, f32)>,
+    embedding: Vec<f32>,
+}
+
+struct CropClassifier {
+    stages: [ResStage; 4],
+    out_channels: usize,
+    fc: Linear,
+    quality: Linear,
+    good_types: Option<Linear>,
+    bad_types: Option<Linear>,
+    embed: Linear,
+}
+
+impl CropClassifier {
+    fn load(scope: &Scope, config: &VisionConfig) -> Result<Self, String> {
+        let stages = [
+            ResStage::load(scope, "crop.s1")?,
+            ResStage::load(scope, "crop.s2")?,
+            ResStage::load(scope, "crop.s3")?,
+            ResStage::load(scope, "crop.s4")?,
+        ];
+        let fc = Linear::load(scope, "crop.fc")?;
+        let quality = Linear::load(scope, "crop.quality")?;
+        if quality.outputs() != 1 {
+            return Err("crop.quality 输出维度必须为 1".into());
+        }
+        let good_types = if config.good_types.is_empty() {
+            None
+        } else {
+            let head = Linear::load(scope, "crop.good_types")?;
+            if head.outputs() != config.good_types.len() {
+                return Err("crop.good_types 输出维度与 config.good_types 数量不符".into());
+            }
+            Some(head)
+        };
+        let bad_types = if config.bad_types.is_empty() {
+            None
+        } else {
+            let head = Linear::load(scope, "crop.bad_types")?;
+            if head.outputs() != config.bad_types.len() {
+                return Err("crop.bad_types 输出维度与 config.bad_types 数量不符".into());
+            }
+            Some(head)
+        };
+        let embed = Linear::load(scope, "crop.embed")?;
+        if embed.outputs() != config.embed_dim {
+            return Err("crop.embed 输出维度与 config.embed_dim 不符".into());
+        }
+        Ok(Self {
+            stages,
+            out_channels: config.channels[3],
+            fc,
+            quality,
+            good_types,
+            bad_types,
+            embed,
+        })
+    }
+
+    fn run(
+        &self,
+        device: &Device,
+        crop_rgb: &[f32],
+        crop_size: usize,
+        config: &VisionConfig,
+    ) -> Result<CropPrediction, String> {
+        let x = device.array(crop_rgb.to_vec())?;
+        let (x1, h1, w1) = self.stages[0].run(&x, crop_size, crop_size)?;
+        let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
+        let (x3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
+        let (feat, fh, fw) = self.stages[3].run(&x3, h3, w3)?;
+
+        let c = self.out_channels;
+        let avg = GlobalAvgPool2d::run(&feat, fh, fw, c)?;
+        let (max, _, _) = MaxPool2d::new((fh, fw)).run(&feat, fh, fw, c)?;
+        let dual = concat_channels(&[(&avg, c), (&max, c)], 1)?;
+        let hidden = Activation::Silu.run(self.fc.run(&dual)?)?;
+
+        let qual_logit = self.quality.run(&hidden)?.into_vec()?[0];
+        let bad_prob = sigmoid(qual_logit);
+        let good_type_probs = if let Some(h) = &self.good_types {
+            let gl = h.run(&hidden)?.into_vec()?;
+            let probs = softmax(&gl);
+            config.good_types.iter().cloned().zip(probs).collect()
+        } else {
+            Vec::new()
+        };
+        let bad_type_probs = if let Some(h) = &self.bad_types {
+            let bl = h.run(&hidden)?.into_vec()?;
+            config
+                .bad_types
+                .iter()
+                .cloned()
+                .zip(bl.iter().map(|&v| sigmoid(v)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let emb = self.embed.run(&hidden)?.into_vec()?;
+        Ok(CropPrediction {
+            bad_prob,
+            good_type_probs,
+            bad_type_probs,
+            embedding: l2_normalize(&emb),
+        })
+    }
+}
+
 /// 统一视觉质检模型（支持 `.nncoss` 模型包或含 `config.json` + `model.safetensors` 的目录）。
 pub struct VisionModel {
     config: VisionConfig,
@@ -91,6 +208,7 @@ pub struct VisionModel {
     good_type_head: Option<Linear>,
     bad_type_head: Option<Linear>,
     embed_head: Linear,
+    crop_net: Option<CropClassifier>,
 }
 
 /// 金字塔特征与双尺度原始检测图（供 `detect` 与跨目标数值对拍共用）。
@@ -164,6 +282,11 @@ impl VisionModel {
         if embed_head.outputs() != config.embed_dim {
             return Err("roi.embed 输出维度与 config.embed_dim 不符".into());
         }
+        let crop_net = if config.crop_size > 0 {
+            Some(CropClassifier::load(&scope, &config)?)
+        } else {
+            None
+        };
 
         Ok(Self {
             config,
@@ -180,6 +303,7 @@ impl VisionModel {
             good_type_head,
             bad_type_head,
             embed_head,
+            crop_net,
         })
     }
 
@@ -258,103 +382,136 @@ impl VisionModel {
             score_thr,
             &mut candidates,
         );
-        let kept = nms(&mut candidates, self.config.nms_iou_threshold, 64);
+        let kept = nms(&mut candidates, self.config.nms_iou_threshold, 160);
 
         let mut observations = Vec::with_capacity(kept.len());
         if !kept.is_empty() {
-            let rois: Vec<RoiBox> = kept
-                .iter()
-                .map(|c| RoiBox {
-                    x1: c.lb_box.x1 / 8.0,
-                    y1: c.lb_box.y1 / 8.0,
-                    x2: c.lb_box.x2 / 8.0,
-                    y2: c.lb_box.y2 / 8.0,
-                })
-                .collect();
-
-            let rs = self.config.roi_size;
-            let fpn_c = self.config.fpn_channels;
-            let pooled = roi_align2d_array(&p3, p3_h, p3_w, fpn_c, &rois, rs, rs, 2)?;
-            let pooled_host = pooled.to_vec()?;
-            let per_roi = rs * rs * fpn_c;
-
-            // 逐 RoI 通过共享卷积头 + GAP，合并成批矩阵送入全连接多任务头
-            let mut roi_vecs = Vec::with_capacity(kept.len() * fpn_c);
-            for i in 0..kept.len() {
-                let slice = self
-                    .device
-                    .array(pooled_host[i * per_roi..(i + 1) * per_roi].to_vec())?;
-                let (conv_out, ch, cw) = self.roi_conv.run(&slice, rs, rs)?;
-                let conv_out = Activation::Silu.run(conv_out)?;
-                let gap = GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?;
-                roi_vecs.extend_from_slice(&gap.into_vec()?);
-            }
-            let batch_feat = self.device.array(roi_vecs)?;
-            let hidden = Activation::Silu.run(self.head_fc.run(&batch_feat)?)?;
-
-            let qual_logits = self.quality_head.run(&hidden)?.into_vec()?;
-            let good_logits = match &self.good_type_head {
-                Some(h) => Some(h.run(&hidden)?.into_vec()?),
-                None => None,
-            };
-            let bad_logits = match &self.bad_type_head {
-                Some(h) => Some(h.run(&hidden)?.into_vec()?),
-                None => None,
-            };
-            let embeds = self.embed_head.run(&hidden)?.into_vec()?;
-            let edim = self.config.embed_dim;
-
-            for (i, cand) in kept.iter().enumerate() {
-                let orig_box = lb.unmap_box(
-                    cand.lb_box.x1,
-                    cand.lb_box.y1,
-                    cand.lb_box.x2,
-                    cand.lb_box.y2,
-                );
-                let ellipse = image.extract_foreground_ellipse(orig_box);
-                let bad_prob = sigmoid(qual_logits[i]);
-
-                let good_type_probs = if let Some(gl) = &good_logits {
-                    let k = self.config.good_types.len();
-                    let probs = softmax(&gl[i * k..(i + 1) * k]);
-                    self.config.good_types.iter().cloned().zip(probs).collect()
-                } else {
-                    Vec::new()
-                };
-
-                let bad_type_probs = if let Some(bl) = &bad_logits {
-                    let k = self.config.bad_types.len();
-                    self.config
-                        .bad_types
-                        .iter()
-                        .cloned()
-                        .zip(bl[i * k..(i + 1) * k].iter().map(|&v| sigmoid(v)))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-
-                // 组合外观嵌入：神经 Re-ID 特征（权重 0.72）+ 表皮色泽纹理描述子（权重 0.28）
-                let neural = l2_normalize(&embeds[i * edim..(i + 1) * edim]);
-                let shell = image.shell_descriptor(orig_box);
-                let mut combined = Vec::with_capacity(edim + shell.len());
-                for v in neural {
-                    combined.push(v * 0.72);
+            if let Some(crop_net) = &self.crop_net {
+                let csz = self.config.crop_size;
+                for cand in &kept {
+                    let orig_box = lb.unmap_box(
+                        cand.lb_box.x1,
+                        cand.lb_box.y1,
+                        cand.lb_box.x2,
+                        cand.lb_box.y2,
+                    );
+                    let ellipse = image.extract_foreground_ellipse(orig_box);
+                    let crop_img = crop_box_with_margin(image, orig_box, 0.02);
+                    let crop_tensor = letterbox_crop_for_classifier(&crop_img, csz);
+                    let pred = crop_net.run(&self.device, &crop_tensor, csz, &self.config)?;
+                    let shell = image.shell_descriptor(orig_box);
+                    let mut combined = Vec::with_capacity(pred.embedding.len() + shell.len());
+                    for v in pred.embedding {
+                        combined.push(v * 0.72);
+                    }
+                    for v in shell {
+                        combined.push(v * 0.28);
+                    }
+                    observations.push(DetectionObservation {
+                        bbox: orig_box,
+                        det_score: cand.score,
+                        ellipse,
+                        bad_prob: pred.bad_prob,
+                        good_type_probs: pred.good_type_probs,
+                        bad_type_probs: pred.bad_type_probs,
+                        embedding: l2_normalize(&combined),
+                    });
                 }
-                for v in shell {
-                    combined.push(v * 0.28);
-                }
-                let embedding = l2_normalize(&combined);
+            } else {
+                let rois: Vec<RoiBox> = kept
+                    .iter()
+                    .map(|c| RoiBox {
+                        x1: c.lb_box.x1 / 8.0,
+                        y1: c.lb_box.y1 / 8.0,
+                        x2: c.lb_box.x2 / 8.0,
+                        y2: c.lb_box.y2 / 8.0,
+                    })
+                    .collect();
 
-                observations.push(DetectionObservation {
-                    bbox: orig_box,
-                    det_score: cand.score,
-                    ellipse,
-                    bad_prob,
-                    good_type_probs,
-                    bad_type_probs,
-                    embedding,
-                });
+                let rs = self.config.roi_size;
+                let fpn_c = self.config.fpn_channels;
+                let pooled = roi_align2d_array(&p3, p3_h, p3_w, fpn_c, &rois, rs, rs, 2)?;
+                let pooled_host = pooled.to_vec()?;
+                let per_roi = rs * rs * fpn_c;
+
+                // 逐 RoI 通过共享卷积头 + GAP，合并成批矩阵送入全连接多任务头
+                let mut roi_vecs = Vec::with_capacity(kept.len() * fpn_c);
+                for i in 0..kept.len() {
+                    let slice = self
+                        .device
+                        .array(pooled_host[i * per_roi..(i + 1) * per_roi].to_vec())?;
+                    let (conv_out, ch, cw) = self.roi_conv.run(&slice, rs, rs)?;
+                    let conv_out = Activation::Silu.run(conv_out)?;
+                    let gap = GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?;
+                    roi_vecs.extend_from_slice(&gap.into_vec()?);
+                }
+                let batch_feat = self.device.array(roi_vecs)?;
+                let hidden = Activation::Silu.run(self.head_fc.run(&batch_feat)?)?;
+
+                let qual_logits = self.quality_head.run(&hidden)?.into_vec()?;
+                let good_logits = match &self.good_type_head {
+                    Some(h) => Some(h.run(&hidden)?.into_vec()?),
+                    None => None,
+                };
+                let bad_logits = match &self.bad_type_head {
+                    Some(h) => Some(h.run(&hidden)?.into_vec()?),
+                    None => None,
+                };
+                let embeds = self.embed_head.run(&hidden)?.into_vec()?;
+                let edim = self.config.embed_dim;
+
+                for (i, cand) in kept.iter().enumerate() {
+                    let orig_box = lb.unmap_box(
+                        cand.lb_box.x1,
+                        cand.lb_box.y1,
+                        cand.lb_box.x2,
+                        cand.lb_box.y2,
+                    );
+                    let ellipse = image.extract_foreground_ellipse(orig_box);
+                    let bad_prob = sigmoid(qual_logits[i]);
+
+                    let good_type_probs = if let Some(gl) = &good_logits {
+                        let k = self.config.good_types.len();
+                        let probs = softmax(&gl[i * k..(i + 1) * k]);
+                        self.config.good_types.iter().cloned().zip(probs).collect()
+                    } else {
+                        Vec::new()
+                    };
+
+                    let bad_type_probs = if let Some(bl) = &bad_logits {
+                        let k = self.config.bad_types.len();
+                        self.config
+                            .bad_types
+                            .iter()
+                            .cloned()
+                            .zip(bl[i * k..(i + 1) * k].iter().map(|&v| sigmoid(v)))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+
+                    // 组合外观嵌入：神经 Re-ID 特征（权重 0.72）+ 表皮色泽纹理描述子（权重 0.28）
+                    let neural = l2_normalize(&embeds[i * edim..(i + 1) * edim]);
+                    let shell = image.shell_descriptor(orig_box);
+                    let mut combined = Vec::with_capacity(edim + shell.len());
+                    for v in neural {
+                        combined.push(v * 0.72);
+                    }
+                    for v in shell {
+                        combined.push(v * 0.28);
+                    }
+                    let embedding = l2_normalize(&combined);
+
+                    observations.push(DetectionObservation {
+                        bbox: orig_box,
+                        det_score: cand.score,
+                        ellipse,
+                        bad_prob,
+                        good_type_probs,
+                        bad_type_probs,
+                        embedding,
+                    });
+                }
             }
         }
 
@@ -372,6 +529,77 @@ pub fn pack(
     _precision: nncoss_nn::WritePrecision,
 ) -> Result<Packed, String> {
     nncoss_nn::pack(directory, output, KIND, VisionModel::from_source)
+}
+
+fn crop_box_with_margin(image: &RgbImage, bbox: BBox, margin: f32) -> RgbImage {
+    let bw = bbox.width().max(2.0);
+    let bh = bbox.height().max(2.0);
+    let pad_x = bw * margin;
+    let pad_y = bh * margin;
+    let x1 = (bbox.x1 - pad_x).floor().max(0.0) as usize;
+    let y1 = (bbox.y1 - pad_y).floor().max(0.0) as usize;
+    let x2 = (bbox.x2 + pad_x)
+        .ceil()
+        .min(image.width as f32)
+        .max(x1 as f32 + 1.0) as usize;
+    let y2 = (bbox.y2 + pad_y)
+        .ceil()
+        .min(image.height as f32)
+        .max(y1 as f32 + 1.0) as usize;
+    image.crop(x1, y1, x2.saturating_sub(x1), y2.saturating_sub(y1))
+}
+
+/// 对单果裁切做确定性 Letterbox + 内切椭圆四角中和掩码：
+/// 完整保留 `r <= 0.98` 内全部果壳、边缘虫眼、裂纹与风干褶皱原像素，仅将 `r >= 1.14` 以外纯桌面四角
+/// 平滑中和为与 Letterbox 填充一致的中性灰 `0.5`，在训练与推理两端消除桌面背景色捷径而不损伤边缘缺陷。
+pub(crate) fn letterbox_crop_for_classifier(image: &RgbImage, crop_size: usize) -> Vec<f32> {
+    let mut lb = image.letterbox(crop_size);
+    apply_ellipse_corner_mask(
+        &mut lb.tensor,
+        crop_size,
+        lb.pad_x,
+        lb.pad_y,
+        (image.width as f32 * lb.scale).max(1.0),
+        (image.height as f32 * lb.scale).max(1.0),
+    );
+    lb.tensor
+}
+
+pub(crate) fn apply_ellipse_corner_mask(
+    tensor: &mut [f32],
+    sz: usize,
+    pad_x: f32,
+    pad_y: f32,
+    active_w: f32,
+    active_h: f32,
+) {
+    let cx = pad_x + 0.5 * active_w;
+    let cy = pad_y + 0.5 * active_h;
+    let rx = (0.5 * active_w).max(1.0);
+    let ry = (0.5 * active_h).max(1.0);
+    for y in 0..sz {
+        let dy = (y as f32 + 0.5 - cy) / ry;
+        let dy2 = dy * dy;
+        for x in 0..sz {
+            let dx = (x as f32 + 0.5 - cx) / rx;
+            let r2 = dx * dx + dy2;
+            if r2 <= 0.98 * 0.98 {
+                continue;
+            }
+            let off = (y * sz + x) * 3;
+            if r2 >= 1.14 * 1.14 {
+                tensor[off] = 0.5;
+                tensor[off + 1] = 0.5;
+                tensor[off + 2] = 0.5;
+            } else {
+                let t = ((r2.sqrt() - 0.98) / 0.16).clamp(0.0, 1.0);
+                let keep = 1.0 - t;
+                tensor[off] = tensor[off] * keep + 0.5 * t;
+                tensor[off + 1] = tensor[off + 1] * keep + 0.5 * t;
+                tensor[off + 2] = tensor[off + 2] * keep + 0.5 * t;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -431,14 +659,27 @@ fn decode_scale(
     }
 }
 
+fn bbox_iomin(a: BBox, b: BBox) -> f32 {
+    let ix1 = a.x1.max(b.x1);
+    let iy1 = a.y1.max(b.y1);
+    let ix2 = a.x2.min(b.x2);
+    let iy2 = a.y2.min(b.y2);
+    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let min_area = a.area().min(b.area()).max(1e-6);
+    inter / min_area
+}
+
 fn nms(candidates: &mut [Candidate], iou_thr: f32, max_det: usize) -> Vec<Candidate> {
     candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut kept: Vec<Candidate> = Vec::new();
     for cand in candidates.iter().copied() {
-        if kept
-            .iter()
-            .all(|other| cand.lb_box.iou(other.lb_box) <= iou_thr)
-        {
+        if kept.iter().all(|other| {
+            cand.lb_box.iou(other.lb_box) <= iou_thr
+                && bbox_iomin(cand.lb_box, other.lb_box) <= 0.70
+        }) {
             kept.push(cand);
             if kept.len() >= max_det {
                 break;

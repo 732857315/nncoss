@@ -20,6 +20,7 @@ use nncoss_nn::{Packed, Source};
 use crate::KIND;
 use crate::config::VisionConfig;
 use crate::image::RgbImage;
+use crate::model::{apply_ellipse_corner_mask, letterbox_crop_for_classifier};
 use crate::tracker::BBox;
 
 // ---------------------------------------------------------------------------
@@ -979,8 +980,12 @@ impl TrainVisionNet {
         self.visit_params(|p| p.adamw_step(lr, weight_decay, scale, step));
     }
 
-    /// 折叠全部 Conv+BN 并直接写入单个原生 `.nncoss` 模型包（零中间文件、零 Python）。
-    fn export_package(&self, output: &Path) -> Result<Packed, String> {
+    /// 折叠全部 Conv+BN（含可选二阶段高分裁剪分类级）并直接写入单个原生 `.nncoss` 模型包（零中间文件、零 Python）。
+    fn export_package(
+        &self,
+        output: &Path,
+        crop_net: Option<&TrainCropNet>,
+    ) -> Result<Packed, String> {
         if let Some(parent) = output.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1064,6 +1069,34 @@ impl TrainVisionNet {
             &[self.cfg.embed_dim, self.cfg.fpn_channels],
         )?;
 
+        if let Some(cn) = crop_net {
+            for (i, stage) in cn.stages.iter().enumerate() {
+                let p = format!("crop.s{}", i + 1);
+                put_cb(&mut builder, &format!("{p}.down"), &stage.down)?;
+                put_cb(&mut builder, &format!("{p}.res1"), &stage.res1)?;
+                put_cb(&mut builder, &format!("{p}.res2"), &stage.res2)?;
+            }
+            put_c1(&mut builder, "crop.fc", &cn.fc, &[cn.fc.out_c, cn.fc.in_c])?;
+            put_c1(
+                &mut builder,
+                "crop.quality",
+                &cn.quality,
+                &[1, cn.quality.in_c],
+            )?;
+            if let Some(h) = &cn.good_types {
+                put_c1(&mut builder, "crop.good_types", h, &[h.out_c, h.in_c])?;
+            }
+            if let Some(h) = &cn.bad_types {
+                put_c1(&mut builder, "crop.bad_types", h, &[h.out_c, h.in_c])?;
+            }
+            put_c1(
+                &mut builder,
+                "crop.embed",
+                &cn.embed,
+                &[cn.embed.out_c, cn.embed.in_c],
+            )?;
+        }
+
         builder.finish(output)
     }
 
@@ -1106,7 +1139,7 @@ impl TrainVisionNet {
             p3_w,
             8.0,
             0.0,
-            64.0 * scale_sz,
+            68.0 * scale_sz,
             targets,
         );
         let (loss_d4, d_pred4) = det_scale_loss_grad(
@@ -1115,7 +1148,7 @@ impl TrainVisionNet {
             p4_h,
             p4_w,
             16.0,
-            40.0 * scale_sz,
+            54.0 * scale_sz,
             999.0,
             targets,
         );
@@ -1394,9 +1427,14 @@ impl TrainVisionNet {
 // 4. 损失函数与精确解析梯度
 // ---------------------------------------------------------------------------
 
-/// 二元 Focal Loss（`gamma = 2`，`alpha = 0.75`，按正样本数归一化）：
-/// 避免 40×40 P3 网格上上千个易判背景格把小目标检测置信度压扁，同时对高置信背景假框保持强抑制。
-fn focal_obj_loss_grad(logits: &[f32], targets: &[f32], norm: f32) -> (f32, Vec<f32>) {
+/// CenterNet 惩罚衰减高斯二元 Focal Loss（`gamma = 2`，`alpha = 0.75`，`beta = 4`）：
+/// 中心峰格按正样本拉升，目标框内部邻近格按 `(1 - g)^4` 平缓降权，既防误报又不压死密集相邻目标中心。
+fn gaussian_focal_obj_loss_grad(
+    logits: &[f32],
+    is_peak: &[bool],
+    gauss: &[f32],
+    norm: f32,
+) -> (f32, Vec<f32>) {
     const ALPHA: f32 = 0.75;
     let inv = 1.0 / norm.max(1.0);
     let mut loss = 0.0f32;
@@ -1406,20 +1444,85 @@ fn focal_obj_loss_grad(logits: &[f32], targets: &[f32], norm: f32) -> (f32, Vec<
         let p = sigmoid_f32(x);
         let max_v = x.max(0.0);
         let ln1p = exp(-x.abs()).ln_1p();
-        if targets[i] >= 0.5 {
+        if is_peak[i] {
             let log_p = -max_v + x - ln1p;
             let q = 1.0 - p;
             let q2 = q * q;
             loss += -ALPHA * q2 * log_p;
             grad[i] = ALPHA * q2 * (2.0 * p * log_p - q) * inv;
         } else {
+            let g = gauss[i].clamp(0.0, 0.99);
+            let om = 1.0 - g;
+            let soft_w = (1.0 - ALPHA) * om * om * om * om;
             let log_1mp = -max_v - ln1p;
             let p2 = p * p;
-            loss += -(1.0 - ALPHA) * p2 * log_1mp;
-            grad[i] = (1.0 - ALPHA) * p2 * (p - 2.0 * (1.0 - p) * log_1mp) * inv;
+            loss += -soft_w * p2 * log_1mp;
+            grad[i] = soft_w * p2 * (p - 2.0 * (1.0 - p) * log_1mp) * inv;
         }
     }
     (loss * inv, grad)
+}
+
+/// GIoU 框回归损失 `1 - GIoU = 2 - I/U - U/C` 及对 `[px1, py1, px2, py2]` 的精确解析梯度。
+fn giou_box_loss_grad(pred: [f32; 4], gt: [f32; 4]) -> (f32, [f32; 4]) {
+    let [px1, py1, px2, py2] = pred;
+    let [gx1, gy1, gx2, gy2] = gt;
+    let pw = (px2 - px1).max(1e-4);
+    let ph = (py2 - py1).max(1e-4);
+    let pa = pw * ph;
+    let ga = (gx2 - gx1).max(1e-4) * (gy2 - gy1).max(1e-4);
+
+    let ix1 = px1.max(gx1);
+    let iy1 = py1.max(gy1);
+    let ix2 = px2.min(gx2);
+    let iy2 = py2.min(gy2);
+    let iw = (ix2 - ix1).max(0.0);
+    let ih = (iy2 - iy1).max(0.0);
+    let inter = iw * ih;
+    let union = (pa + ga - inter).max(1e-6);
+
+    let cx1 = px1.min(gx1);
+    let cy1 = py1.min(gy1);
+    let cx2 = px2.max(gx2);
+    let cy2 = py2.max(gy2);
+    let cw = (cx2 - cx1).max(1e-4);
+    let ch = (cy2 - cy1).max(1e-4);
+    let c_area = (cw * ch).max(1e-6);
+
+    let loss = 2.0 - inter / union - union / c_area;
+
+    let dl_dap = inter / (union * union) - 1.0 / c_area;
+    let dl_di = -(union + inter) / (union * union) + 1.0 / c_area;
+    let dl_dc = union / (c_area * c_area);
+
+    let mut d = [dl_dap * (-ph), dl_dap * (-pw), dl_dap * ph, dl_dap * pw];
+    if iw > 0.0 && ih > 0.0 {
+        if px1 > gx1 {
+            d[0] += dl_di * (-ih);
+        }
+        if py1 > gy1 {
+            d[1] += dl_di * (-iw);
+        }
+        if px2 < gx2 {
+            d[2] += dl_di * ih;
+        }
+        if py2 < gy2 {
+            d[3] += dl_di * iw;
+        }
+    }
+    if px1 < gx1 {
+        d[0] += dl_dc * (-ch);
+    }
+    if py1 < gy1 {
+        d[1] += dl_dc * (-cw);
+    }
+    if px2 > gx2 {
+        d[2] += dl_dc * ch;
+    }
+    if py2 > gy2 {
+        d[3] += dl_dc * cw;
+    }
+    (loss, d)
 }
 
 fn balanced_roi_weights(y_bad: &[f32], img_counts: &[usize]) -> Vec<f32> {
@@ -1475,16 +1578,6 @@ fn bce_weighted_logits_loss_grad(
     (loss, grad)
 }
 
-fn smooth_l1_loss_grad(pred: f32, target: f32) -> (f32, f32) {
-    let diff = pred - target;
-    let abs = diff.abs();
-    if abs < 1.0 {
-        (0.5 * diff * diff, diff)
-    } else {
-        (abs - 0.5, diff.signum())
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn det_scale_loss_grad(
     pred: &[f32],
@@ -1497,8 +1590,9 @@ fn det_scale_loss_grad(
     targets: &[Vec<TargetItem>],
 ) -> (f32, Vec<f32>) {
     let total_cells = batch * gh * gw;
-    let mut obj_t = vec![0.0f32; total_cells];
-    let mut box_t = vec![None; total_cells];
+    let mut is_peak = vec![false; total_cells];
+    let mut gauss = vec![0.0f32; total_cells];
+    let mut box_t: Vec<Option<(usize, usize, BBox)>> = vec![None; total_cells];
 
     for (b, items) in targets.iter().enumerate() {
         for item in items {
@@ -1508,54 +1602,82 @@ fn det_scale_loss_grad(
             if sz < min_sz || sz > max_sz {
                 continue;
             }
-            let gx = ((item.bbox.cx() / stride) as usize).min(gw - 1);
-            let gy = ((item.bbox.cy() / stride) as usize).min(gh - 1);
+            let cx_g = item.bbox.cx() / stride;
+            let cy_g = item.bbox.cy() / stride;
+            let gx = (cx_g as usize).min(gw - 1);
+            let gy = (cy_g as usize).min(gh - 1);
             let cell = (b * gh + gy) * gw + gx;
-            obj_t[cell] = 1.0;
-            box_t[cell] = Some((
-                (item.bbox.cx() / stride - gx as f32).clamp(0.05, 0.95),
-                (item.bbox.cy() / stride - gy as f32).clamp(0.05, 0.95),
-                (bw / (stride * 2.0)).max(1e-3).ln(),
-                (bh / (stride * 2.0)).max(1e-3).ln(),
-            ));
+            is_peak[cell] = true;
+            box_t[cell] = Some((gx, gy, item.bbox));
+
+            // 在目标框中心邻域绘制紧凑二维高斯软容差（上限 1.8 格），既兼顾密集相邻目标召回，又避免大单果周围多格同时高分产生重框。
+            let rx = (bw / (5.5 * stride)).clamp(0.65, 1.8);
+            let ry = (bh / (5.5 * stride)).clamp(0.65, 1.8);
+            let x_lo = ((item.bbox.x1 / stride).floor().max(0.0) as usize).min(gw - 1);
+            let x_hi = ((item.bbox.x2 / stride).ceil().max(0.0) as usize).min(gw - 1);
+            let y_lo = ((item.bbox.y1 / stride).floor().max(0.0) as usize).min(gh - 1);
+            let y_hi = ((item.bbox.y2 / stride).ceil().max(0.0) as usize).min(gh - 1);
+            for yy in y_lo..=y_hi {
+                let dy = (yy as f32 + 0.5 - cy_g) / ry;
+                for xx in x_lo..=x_hi {
+                    let dx = (xx as f32 + 0.5 - cx_g) / rx;
+                    let g = exp(-0.5 * (dx * dx + dy * dy)).min(0.95);
+                    let idx = (b * gh + yy) * gw + xx;
+                    if g > gauss[idx] {
+                        gauss[idx] = g;
+                    }
+                }
+            }
         }
     }
 
     let pos_count = box_t.iter().filter(|x| x.is_some()).count();
     let obj_logits: Vec<f32> = (0..total_cells).map(|i| pred[i * 5]).collect();
-    let (loss_obj, d_obj) = focal_obj_loss_grad(&obj_logits, &obj_t, pos_count.max(batch) as f32);
+    let (loss_obj, d_obj) =
+        gaussian_focal_obj_loss_grad(&obj_logits, &is_peak, &gauss, pos_count.max(batch) as f32);
     let mut loss_box = 0.0f32;
     let mut d_pred = vec![0.0f32; pred.len()];
+    let box_weight = 2.5f32;
+    let inv_pos = 1.0 / pos_count.max(1) as f32;
     for cell in 0..total_cells {
         d_pred[cell * 5] = d_obj[cell];
-        if let Some((tx, ty, tlw, tlh)) = box_t[cell] {
-            let inv_pos = 2.0 / pos_count.max(1) as f32;
+        if let Some((gx, gy, gt)) = box_t[cell] {
             let sx = sigmoid_f32(pred[cell * 5 + 1]);
             let sy = sigmoid_f32(pred[cell * 5 + 2]);
-            let lw = pred[cell * 5 + 3].clamp(-4.0, 4.0);
-            let lh = pred[cell * 5 + 4].clamp(-4.0, 4.0);
+            let raw_w = pred[cell * 5 + 3];
+            let raw_h = pred[cell * 5 + 4];
+            let lw = raw_w.clamp(-4.0, 4.0);
+            let lh = raw_h.clamp(-4.0, 4.0);
+            let cx = (gx as f32 + sx) * stride;
+            let cy = (gy as f32 + sy) * stride;
+            let bw = exp(lw) * stride * 2.0;
+            let bh = exp(lh) * stride * 2.0;
+            let pred_box = [cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh];
+            let gt_box = [gt.x1, gt.y1, gt.x2, gt.y2];
 
-            let (lx, gx) = smooth_l1_loss_grad(sx, tx);
-            let (ly, gy) = smooth_l1_loss_grad(sy, ty);
-            let (llw, glw) = smooth_l1_loss_grad(lw, tlw);
-            let (llh, glh) = smooth_l1_loss_grad(lh, tlh);
-            loss_box += (lx + ly + llw + llh) / pos_count.max(1) as f32;
+            let (l_giou, [d_x1, d_y1, d_x2, d_y2]) = giou_box_loss_grad(pred_box, gt_box);
+            loss_box += l_giou * inv_pos;
 
-            d_pred[cell * 5 + 1] = gx * sx * (1.0 - sx) * inv_pos;
-            d_pred[cell * 5 + 2] = gy * sy * (1.0 - sy) * inv_pos;
-            d_pred[cell * 5 + 3] = if (-4.0..=4.0).contains(&pred[cell * 5 + 3]) {
-                glw * inv_pos
+            let scale = box_weight * inv_pos;
+            let d_cx = d_x1 + d_x2;
+            let d_cy = d_y1 + d_y2;
+            let d_bw = 0.5 * (d_x2 - d_x1);
+            let d_bh = 0.5 * (d_y2 - d_y1);
+            d_pred[cell * 5 + 1] = d_cx * stride * sx * (1.0 - sx) * scale;
+            d_pred[cell * 5 + 2] = d_cy * stride * sy * (1.0 - sy) * scale;
+            d_pred[cell * 5 + 3] = if (-4.0..=4.0).contains(&raw_w) {
+                d_bw * bw * scale
             } else {
                 0.0
             };
-            d_pred[cell * 5 + 4] = if (-4.0..=4.0).contains(&pred[cell * 5 + 4]) {
-                glh * inv_pos
+            d_pred[cell * 5 + 4] = if (-4.0..=4.0).contains(&raw_h) {
+                d_bh * bh * scale
             } else {
                 0.0
             };
         }
     }
-    (loss_obj + 2.0 * loss_box, d_pred)
+    (loss_obj + box_weight * loss_box, d_pred)
 }
 
 fn ce_good_loss_grad(
@@ -2228,6 +2350,175 @@ fn push_yolo_view(
     targets.push(items);
 }
 
+/// 在 `[sz][sz][3]` 浮点图上叠加柔和白色顶灯反光斑，增强黑玻璃桌强高光场景下的检测与分类鲁棒性。
+fn apply_glare_spot(img: &mut [f32], sz: usize, rng: &mut Rng) {
+    let cx = rng.range(0.12, 0.88) * sz as f32;
+    let cy = rng.range(0.12, 0.88) * sz as f32;
+    let radius = rng.range(0.06, 0.16) * sz as f32;
+    let strength = rng.range(0.45, 0.92);
+    let inv_2r2 = 0.5 / (radius * radius).max(1.0);
+    let y0 = (cy - 2.4 * radius).floor().max(0.0) as usize;
+    let y1 = ((cy + 2.4 * radius).ceil() as usize).min(sz);
+    let x0 = (cx - 2.4 * radius).floor().max(0.0) as usize;
+    let x1 = ((cx + 2.4 * radius).ceil() as usize).min(sz);
+    for y in y0..y1 {
+        let dy = y as f32 + 0.5 - cy;
+        for x in x0..x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let a = (strength * exp(-(dx * dx + dy * dy) * inv_2r2)).clamp(0.0, 0.95);
+            if a < 0.01 {
+                continue;
+            }
+            let off = (y * sz + x) * 3;
+            for c in 0..3 {
+                img[off + c] = (img[off + c] * (1.0 - a) + a).clamp(0.0, 1.0);
+            }
+        }
+    }
+}
+
+/// 2×2 Mosaic 拼接增强：把 4 张实拍整图按随机切分中心拼成 1 帧，同时覆盖多尺度缩小目标与跨背景对比。
+fn push_mosaic_view(
+    samples: &[YoloSample],
+    good_indices: &[usize],
+    bad_indices: &[usize],
+    rng: &mut Rng,
+    cfg: &VisionConfig,
+    tensor: &mut Vec<f32>,
+    targets: &mut Vec<Vec<TargetItem>>,
+) {
+    let sz = cfg.input_size;
+    let n_good = cfg.good_types.len();
+    let n_bad = cfg.bad_types.len();
+    let mx = ((rng.range(0.36, 0.64) * sz as f32).round() as usize).clamp(16, sz - 16);
+    let my = ((rng.range(0.36, 0.64) * sz as f32).round() as usize).clamp(16, sz - 16);
+    let quads = [
+        (0usize, 0usize, mx, my),
+        (mx, 0, sz - mx, my),
+        (0, my, mx, sz - my),
+        (mx, my, sz - mx, sz - my),
+    ];
+
+    let mut canvas = vec![0.45f32; sz * sz * 3];
+    let mut items = Vec::new();
+    let mut next_key = 0usize;
+
+    for (q_idx, &(qx, qy, qw, qh)) in quads.iter().enumerate() {
+        let sample = if !good_indices.is_empty() && !bad_indices.is_empty() {
+            let pool = if q_idx % 2 == 0 {
+                good_indices
+            } else {
+                bad_indices
+            };
+            &samples[pool[rng.usize(pool.len())]]
+        } else {
+            &samples[rng.usize(samples.len())]
+        };
+        let flip_x = rng.f32() < 0.5;
+        let flip_y = rng.f32() < 0.5;
+        let bright = rng.range(0.88, 1.12);
+        let rgb_gain = [
+            bright * rng.range(0.92, 1.08),
+            bright * rng.range(0.92, 1.08),
+            bright * rng.range(0.92, 1.08),
+        ];
+        let ow = sample.image.width as f32;
+        let oh = sample.image.height as f32;
+        let scale = (qw as f32 / ow).min(qh as f32 / oh);
+        let new_w = ((ow * scale).round() as usize).clamp(1, qw);
+        let new_h = ((oh * scale).round() as usize).clamp(1, qh);
+        let ox0 = qx + (qw - new_w) / 2;
+        let oy0 = qy + (qh - new_h) / 2;
+
+        // 双线性映射到象限
+        let sx_step = ow / new_w as f32;
+        let sy_step = oh / new_h as f32;
+        let max_x = (sample.image.width - 1) as f32;
+        let max_y = (sample.image.height - 1) as f32;
+        for dy in 0..new_h {
+            let src_dy = if flip_y { new_h - 1 - dy } else { dy };
+            let sy = ((src_dy as f32 + 0.5) * sy_step - 0.5).clamp(0.0, max_y);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(sample.image.height - 1);
+            let fy = sy - y0 as f32;
+            for dx in 0..new_w {
+                let src_dx = if flip_x { new_w - 1 - dx } else { dx };
+                let sx = ((src_dx as f32 + 0.5) * sx_step - 0.5).clamp(0.0, max_x);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(sample.image.width - 1);
+                let fx = sx - x0 as f32;
+                let p00 = (y0 * sample.image.width + x0) * 3;
+                let p01 = (y0 * sample.image.width + x1) * 3;
+                let p10 = (y1 * sample.image.width + x0) * 3;
+                let p11 = (y1 * sample.image.width + x1) * 3;
+                let w00 = (1.0 - fy) * (1.0 - fx);
+                let w01 = (1.0 - fy) * fx;
+                let w10 = fy * (1.0 - fx);
+                let w11 = fy * fx;
+                let dst = ((oy0 + dy) * sz + (ox0 + dx)) * 3;
+                for c in 0..3 {
+                    let v = (w00 * sample.image.data[p00 + c] as f32
+                        + w01 * sample.image.data[p01 + c] as f32
+                        + w10 * sample.image.data[p10 + c] as f32
+                        + w11 * sample.image.data[p11 + c] as f32)
+                        * (1.0 / 255.0);
+                    canvas[dst + c] = (v * rgb_gain[c]).clamp(0.0, 1.0);
+                }
+            }
+        }
+
+        let actual_scale_x = new_w as f32 / ow;
+        let actual_scale_y = new_h as f32 / oh;
+        for &(cls, [cx, cy, w, h]) in &sample.boxes {
+            let mut bx1 = (cx - 0.5 * w) * ow * actual_scale_x;
+            let mut bx2 = (cx + 0.5 * w) * ow * actual_scale_x;
+            let mut by1 = (cy - 0.5 * h) * oh * actual_scale_y;
+            let mut by2 = (cy + 0.5 * h) * oh * actual_scale_y;
+            if flip_x {
+                let (nx1, nx2) = (new_w as f32 - bx2, new_w as f32 - bx1);
+                bx1 = nx1;
+                bx2 = nx2;
+            }
+            if flip_y {
+                let (ny1, ny2) = (new_h as f32 - by2, new_h as f32 - by1);
+                by1 = ny1;
+                by2 = ny2;
+            }
+            let x1 = (ox0 as f32 + bx1).clamp(0.0, sz as f32);
+            let x2 = (ox0 as f32 + bx2).clamp(0.0, sz as f32);
+            let y1 = (oy0 as f32 + by1).clamp(0.0, sz as f32);
+            let y2 = (oy0 as f32 + by2).clamp(0.0, sz as f32);
+            if x2 - x1 < 4.0 || y2 - y1 < 4.0 {
+                continue;
+            }
+            let is_bad = cls >= n_good.max(1);
+            let good_type = if is_bad {
+                0
+            } else {
+                cls.min(n_good.saturating_sub(1))
+            };
+            let defects = if is_bad && n_bad > 0 {
+                vec![(cls - n_good.max(1)) % n_bad]
+            } else {
+                Vec::new()
+            };
+            items.push(TargetItem {
+                inst_key: next_key,
+                bbox: BBox { x1, y1, x2, y2 },
+                is_bad: if is_bad { 1.0 } else { 0.0 },
+                good_type,
+                defects,
+            });
+            next_key += 1;
+        }
+    }
+    if rng.f32() < 0.28 {
+        apply_glare_spot(&mut canvas, sz, rng);
+    }
+    tensor.extend_from_slice(&canvas);
+    targets.push(items);
+}
+
 fn build_yolo_batch(
     rng: &mut Rng,
     samples: &[YoloSample],
@@ -2253,6 +2544,30 @@ fn build_yolo_batch(
         .filter_map(|(i, s)| s.boxes.iter().any(|&(c, _)| c >= n_good).then_some(i))
         .collect();
     for pair_idx in 0..pairs {
+        // 40% 概率构造 2×2 Mosaic（单果→多尺度小目标 + 跨背景混合 + 顶灯高光增广），60% 保持成对双视角训练 Re-ID。
+        if samples.len() >= 4 && sz >= 64 && rng.f32() < 0.40 {
+            push_mosaic_view(
+                samples,
+                &good_indices,
+                &bad_indices,
+                rng,
+                cfg,
+                &mut tensor,
+                &mut targets,
+            );
+            if targets.len() < batch_size {
+                push_mosaic_view(
+                    samples,
+                    &good_indices,
+                    &bad_indices,
+                    rng,
+                    cfg,
+                    &mut tensor,
+                    &mut targets,
+                );
+            }
+            continue;
+        }
         // 含好果/含坏果图像均非空时交替抽样，确保每个 batch 同时包含好/坏整图，防止先验漂移。
         let sample = if !good_indices.is_empty() && !bad_indices.is_empty() {
             let pool = if pair_idx % 2 == 0 {
@@ -2266,11 +2581,19 @@ fn build_yolo_batch(
         };
         let flip1 = rng.f32() < 0.5;
         let aug1 = YoloViewAug::random(rng, flip1);
+        let start1 = tensor.len();
         push_yolo_view(sample, aug1, cfg, &mut tensor, &mut targets);
+        if rng.f32() < 0.22 {
+            apply_glare_spot(&mut tensor[start1..], sz, rng);
+        }
         if targets.len() < batch_size {
             // 成对第二视图共享 inst_key（相反水平翻转 + 独立纵翻/随机裁剪/色温对比度扰动），同步训练 Re-ID 与去背景捷径。
             let aug2 = YoloViewAug::random(rng, !flip1);
+            let start2 = tensor.len();
             push_yolo_view(sample, aug2, cfg, &mut tensor, &mut targets);
+            if rng.f32() < 0.22 {
+                apply_glare_spot(&mut tensor[start2..], sz, rng);
+            }
         }
     }
     (tensor, targets)
@@ -2669,6 +2992,438 @@ pub(crate) fn build_verify_frames() -> (Vec<RgbImage>, RgbImage) {
 }
 
 // ---------------------------------------------------------------------------
+// 5b. 内置二阶段原图高分裁剪精分类网络训练器（4 阶段残差 + Avg‖Max 双池化）
+// ---------------------------------------------------------------------------
+
+struct TrainCropNet {
+    cfg: VisionConfig,
+    stages: [TrainResStage; 4],
+    fc: TrainConv1x1,
+    quality: TrainConv1x1,
+    good_types: Option<TrainConv1x1>,
+    bad_types: Option<TrainConv1x1>,
+    embed: TrainConv1x1,
+}
+
+impl TrainCropNet {
+    fn new(cfg: VisionConfig, rng: &mut Rng) -> Self {
+        let [c1, c2, c3, c4] = cfg.channels;
+        let stages = [
+            TrainResStage::new(3, c1, rng),
+            TrainResStage::new(c1, c2, rng),
+            TrainResStage::new(c2, c3, rng),
+            TrainResStage::new(c3, c4, rng),
+        ];
+        let fc = TrainConv1x1::new(c4 * 2, c4, &vec![0.0; c4], rng);
+        let quality = TrainConv1x1::new(c4, 1, &[0.0], rng);
+        let good_types = (!cfg.good_types.is_empty()).then(|| {
+            TrainConv1x1::new(
+                c4,
+                cfg.good_types.len(),
+                &vec![0.0; cfg.good_types.len()],
+                rng,
+            )
+        });
+        let bad_types = (!cfg.bad_types.is_empty()).then(|| {
+            TrainConv1x1::new(
+                c4,
+                cfg.bad_types.len(),
+                &vec![-1.5; cfg.bad_types.len()],
+                rng,
+            )
+        });
+        let embed = TrainConv1x1::new(c4, cfg.embed_dim, &vec![0.0; cfg.embed_dim], rng);
+        Self {
+            cfg,
+            stages,
+            fc,
+            quality,
+            good_types,
+            bad_types,
+            embed,
+        }
+    }
+
+    fn visit_params(&mut self, mut f: impl FnMut(&mut Param)) {
+        for s in &mut self.stages {
+            s.visit_params(&mut f);
+        }
+        self.fc.visit_params(&mut f);
+        self.quality.visit_params(&mut f);
+        if let Some(h) = &mut self.good_types {
+            h.visit_params(&mut f);
+        }
+        if let Some(h) = &mut self.bad_types {
+            h.visit_params(&mut f);
+        }
+        self.embed.visit_params(&mut f);
+    }
+
+    fn param_count(&mut self) -> usize {
+        let mut n = 0;
+        self.visit_params(|p| n += p.data.len());
+        n
+    }
+
+    fn zero_grad(&mut self) {
+        self.visit_params(|p| p.zero_grad());
+    }
+
+    fn optimizer_step(&mut self, lr: f32, weight_decay: f32, max_grad_norm: f32, step: u32) {
+        let mut norm_sq = 0.0f64;
+        self.visit_params(|p| norm_sq += p.grad_norm_sq());
+        let norm = norm_sq.sqrt() as f32;
+        let scale = if norm > max_grad_norm {
+            max_grad_norm / norm.max(1e-6)
+        } else {
+            1.0
+        };
+        self.visit_params(|p| p.adamw_step(lr, weight_decay, scale, step));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_and_backward(
+        &mut self,
+        crops: &[f32],
+        batch: usize,
+        y_bad: &[f32],
+        y_good: &[usize],
+        y_def: &[Vec<usize>],
+        pair_ids: &[usize],
+        training: bool,
+    ) -> (StepLosses, EvalBatchStats) {
+        let s = self.cfg.crop_size;
+        let c4 = self.cfg.channels[3];
+        let (x1, h1, w1, c1) = self.stages[0].forward(crops, batch, s, s, training);
+        let (x2, h2, w2, c2) = self.stages[1].forward(&x1, batch, h1, w1, training);
+        let (x3, h3, w3, c3) = self.stages[2].forward(&x2, batch, h2, w2, training);
+        let (feat, fh, fw, c4_cache) = self.stages[3].forward(&x3, batch, h3, w3, training);
+
+        // Dual pooling: GlobalAvgPool ‖ GlobalMaxPool -> [batch, 2 * c4]
+        let spatial = fh * fw;
+        let inv_sp = 1.0 / spatial.max(1) as f32;
+        let mut dual = vec![0.0f32; batch * c4 * 2];
+        let mut max_pos = vec![0usize; batch * c4];
+        for b in 0..batch {
+            let (dst_avg, dst_max) = dual[b * c4 * 2..(b + 1) * c4 * 2].split_at_mut(c4);
+            dst_max.fill(f32::NEG_INFINITY);
+            for p in 0..spatial {
+                let src = &feat[(b * spatial + p) * c4..(b * spatial + p + 1) * c4];
+                for c in 0..c4 {
+                    dst_avg[c] += src[c] * inv_sp;
+                    if src[c] > dst_max[c] {
+                        dst_max[c] = src[c];
+                        max_pos[b * c4 + c] = p;
+                    }
+                }
+            }
+        }
+
+        let fc_pre = self.fc.forward(&dual, batch);
+        let hidden = silu_forward(&fc_pre);
+        let qual_logits = self.quality.forward(&hidden, batch);
+        let good_logits = self.good_types.as_ref().map(|h| h.forward(&hidden, batch));
+        let bad_logits = self.bad_types.as_ref().map(|h| h.forward(&hidden, batch));
+        let raw_emb = self.embed.forward(&hidden, batch);
+
+        let edim = self.cfg.embed_dim;
+        let mut norms = vec![0.0f32; batch];
+        let mut emb = vec![0.0f32; batch * edim];
+        for i in 0..batch {
+            let src = &raw_emb[i * edim..(i + 1) * edim];
+            let norm = src.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-8);
+            norms[i] = norm;
+            let dst = &mut emb[i * edim..(i + 1) * edim];
+            for (d, &v) in dst.iter_mut().zip(src) {
+                *d = v / norm;
+            }
+        }
+
+        let unit_counts = vec![1usize; batch];
+        let q_weights = balanced_roi_weights(y_bad, &unit_counts);
+        let (l_qual, mut d_qual) = bce_weighted_logits_loss_grad(&qual_logits, y_bad, &q_weights);
+        for g in &mut d_qual {
+            *g *= 2.4;
+        }
+        let mut losses = StepLosses {
+            qual: l_qual,
+            ..StepLosses::default()
+        };
+
+        let mut d_good_opt = None;
+        if let (Some(gl), Some(head)) = (&good_logits, &self.good_types) {
+            let (l_g, mut d_g) = ce_good_loss_grad(gl, head.out_c, y_good, y_bad);
+            losses.good = l_g;
+            for g in &mut d_g {
+                *g *= 1.0;
+            }
+            d_good_opt = Some(d_g);
+        }
+
+        let mut d_bad_opt = None;
+        if let (Some(bl), Some(head)) = (&bad_logits, &self.bad_types) {
+            let (l_d, mut d_d) = bce_bad_defects_loss_grad(bl, head.out_c, y_def, y_bad);
+            losses.def = l_d;
+            for g in &mut d_d {
+                *g *= 1.8;
+            }
+            d_bad_opt = Some(d_d);
+        }
+
+        let (l_reid, mut d_emb) = reid_contrastive_loss_grad(&emb, batch, edim, pair_ids);
+        losses.reid = l_reid;
+        for g in &mut d_emb {
+            *g *= 0.7;
+        }
+        losses.total = 2.4 * losses.qual + 1.0 * losses.good + 1.8 * losses.def + 0.7 * losses.reid;
+
+        let mut stats = EvalBatchStats::default();
+        if !training {
+            for i in 0..batch {
+                let pred_b = sigmoid_f32(qual_logits[i]) >= 0.5;
+                let true_b = y_bad[i] >= 0.5;
+                stats.qual_ok += usize::from(pred_b == true_b);
+                stats.qual_tot += 1;
+                if !true_b && let Some(gl) = &good_logits {
+                    let nc = self.cfg.good_types.len();
+                    let row = &gl[i * nc..(i + 1) * nc];
+                    let pred_g = row
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .map(|(k, _)| k)
+                        .unwrap_or(0);
+                    stats.good_ok += usize::from(pred_g == y_good[i]);
+                    stats.good_tot += 1;
+                }
+                if let Some(bl) = &bad_logits {
+                    let nd = self.cfg.bad_types.len();
+                    let row = &bl[i * nd..(i + 1) * nd];
+                    for (k, &logit) in row.iter().enumerate() {
+                        let p = pred_b && sigmoid_f32(logit) >= 0.45;
+                        let t = y_def[i].contains(&k);
+                        match (p, t) {
+                            (true, true) => stats.def_tp += 1,
+                            (true, false) => stats.def_fp += 1,
+                            (false, true) => stats.def_fn += 1,
+                            (false, false) => {}
+                        }
+                    }
+                }
+            }
+            for i in 0..batch {
+                for j in (i + 1)..batch {
+                    let sim: f32 = emb[i * edim..(i + 1) * edim]
+                        .iter()
+                        .zip(&emb[j * edim..(j + 1) * edim])
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    if pair_ids[i] == pair_ids[j] {
+                        stats.pos_sim_sum += sim as f64;
+                        stats.pos_sim_cnt += 1;
+                    } else {
+                        stats.neg_sim_sum += sim as f64;
+                        stats.neg_sim_cnt += 1;
+                    }
+                }
+            }
+        }
+
+        if training {
+            let mut d_raw_emb = vec![0.0f32; batch * edim];
+            for i in 0..batch {
+                let y_row = &emb[i * edim..(i + 1) * edim];
+                let g_row = &d_emb[i * edim..(i + 1) * edim];
+                let dot: f32 = y_row.iter().zip(g_row).map(|(a, b)| a * b).sum();
+                let inv_n = 1.0 / norms[i];
+                let dst = &mut d_raw_emb[i * edim..(i + 1) * edim];
+                for c in 0..edim {
+                    dst[c] = (g_row[c] - dot * y_row[c]) * inv_n;
+                }
+            }
+            let mut d_hidden = self.quality.backward(&hidden, &d_qual, batch);
+            let d_h_emb = self.embed.backward(&hidden, &d_raw_emb, batch);
+            for (a, &b) in d_hidden.iter_mut().zip(&d_h_emb) {
+                *a += b;
+            }
+            if let (Some(head), Some(dg)) = (&mut self.good_types, &d_good_opt) {
+                let dh = head.backward(&hidden, dg, batch);
+                for (a, &b) in d_hidden.iter_mut().zip(&dh) {
+                    *a += b;
+                }
+            }
+            if let (Some(head), Some(db)) = (&mut self.bad_types, &d_bad_opt) {
+                let dh = head.backward(&hidden, db, batch);
+                for (a, &b) in d_hidden.iter_mut().zip(&dh) {
+                    *a += b;
+                }
+            }
+            let d_fc_pre = silu_backward(&fc_pre, &d_hidden);
+            let d_dual = self.fc.backward(&dual, &d_fc_pre, batch);
+
+            // Dual pool backward: avg 均分到全部空间格 + max 回传至 argmax 格
+            let mut d_feat = vec![0.0f32; batch * spatial * c4];
+            for b in 0..batch {
+                let ga = &d_dual[b * c4 * 2..b * c4 * 2 + c4];
+                let gm = &d_dual[b * c4 * 2 + c4..(b + 1) * c4 * 2];
+                for p in 0..spatial {
+                    let dst = &mut d_feat[(b * spatial + p) * c4..(b * spatial + p + 1) * c4];
+                    for c in 0..c4 {
+                        dst[c] += ga[c] * inv_sp;
+                    }
+                }
+                for c in 0..c4 {
+                    let p = max_pos[b * c4 + c];
+                    d_feat[(b * spatial + p) * c4 + c] += gm[c];
+                }
+            }
+            let d_x3 = self.stages[3].backward(&d_feat, &c4_cache);
+            let d_x2 = self.stages[2].backward(&d_x3, &c3);
+            let d_x1 = self.stages[1].backward(&d_x2, &c2);
+            let _d_in = self.stages[0].backward(&d_x1, &c1);
+        }
+        (losses, stats)
+    }
+}
+
+/// 将单果实拍图做内切椭圆四角中和、随机 8 向对称变换（90° 旋转 + 翻转）、框抖动裁剪、色温对比度与可选反光增广。
+fn push_augmented_crop(img: &RgbImage, sz: usize, rng: Option<&mut Rng>, out: &mut Vec<f32>) {
+    let Some(rng) = rng else {
+        out.extend_from_slice(&letterbox_crop_for_classifier(img, sz));
+        return;
+    };
+    let work = if img.width >= 24 && img.height >= 24 && rng.f32() < 0.65 {
+        let sc = rng.range(0.92, 1.0);
+        let cw = ((img.width as f32 * sc).round() as usize).clamp(16, img.width);
+        let ch = ((img.height as f32 * sc).round() as usize).clamp(16, img.height);
+        let x0 = rng.usize(img.width - cw + 1);
+        let y0 = rng.usize(img.height - ch + 1);
+        Some(img.crop(x0, y0, cw, ch))
+    } else {
+        None
+    };
+    let src = work.as_ref().unwrap_or(img);
+    let mut lb = src.letterbox(sz);
+    let active_w = (src.width as f32 * lb.scale).max(1.0);
+    let active_h = (src.height as f32 * lb.scale).max(1.0);
+
+    let bright = rng.range(0.86, 1.14);
+    let rgb_gain = [
+        bright * rng.range(0.90, 1.10),
+        bright * rng.range(0.92, 1.08),
+        bright * rng.range(0.90, 1.10),
+    ];
+    let contrast = rng.range(0.86, 1.14);
+    for px in lb.tensor.chunks_exact_mut(3) {
+        for (c, &gain) in rgb_gain.iter().enumerate() {
+            let centered = (px[c] - 0.5) * contrast + 0.5;
+            px[c] = (centered * gain).clamp(0.0, 1.0);
+        }
+    }
+    if rng.f32() < 0.15 {
+        apply_glare_spot(&mut lb.tensor, sz, rng);
+    }
+    // 确定性内切椭圆四角中和（完整保留 r <= 0.98 边缘虫眼与裂纹，与推理期严格同源）。
+    apply_ellipse_corner_mask(&mut lb.tensor, sz, lb.pad_x, lb.pad_y, active_w, active_h);
+
+    let rot = rng.usize(4);
+    let flip_x = rng.f32() < 0.5;
+    for y in 0..sz {
+        for x in 0..sz {
+            let fx = if flip_x { sz - 1 - x } else { x };
+            let (sx, sy) = match rot {
+                1 => (sz - 1 - y, fx),
+                2 => (sz - 1 - fx, sz - 1 - y),
+                3 => (y, sz - 1 - fx),
+                _ => (fx, y),
+            };
+            let off = (sy * sz + sx) * 3;
+            out.extend_from_slice(&lb.tensor[off..off + 3]);
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn build_crop_batch(
+    rng: &mut Rng,
+    pool: &CustomPool,
+    cfg: &VisionConfig,
+    batch_size: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
+    let sz = cfg.crop_size;
+    let pairs = batch_size.div_ceil(2);
+    let mut imgs = Vec::with_capacity(batch_size * sz * sz * 3);
+    let mut y_bad = Vec::with_capacity(batch_size);
+    let mut y_good = Vec::with_capacity(batch_size);
+    let mut y_def = Vec::with_capacity(batch_size);
+    let mut pair_ids = Vec::with_capacity(batch_size);
+
+    // 按好果细类与坏果缺陷类建桶，保证稀有细类（裂口破损/干瘪空壳/扁果/特大圆果）不会被虫眼或标准中果淹没。
+    let n_good = cfg.good_types.len().max(1);
+    let mut good_buckets: Vec<Vec<usize>> = vec![Vec::new(); n_good];
+    for (idx, &(_, gt)) in pool.good.iter().enumerate() {
+        good_buckets[gt.min(n_good - 1)].push(idx);
+    }
+    let active_good: Vec<&Vec<usize>> = good_buckets.iter().filter(|b| !b.is_empty()).collect();
+
+    let n_bad = cfg.bad_types.len().max(1);
+    let mut bad_buckets: Vec<Vec<usize>> = vec![Vec::new(); n_bad];
+    for (idx, (_, defs)) in pool.bad.iter().enumerate() {
+        if let Some(&d) = defs.first() {
+            bad_buckets[d.min(n_bad - 1)].push(idx);
+        } else {
+            bad_buckets[0].push(idx);
+        }
+    }
+    let active_bad: Vec<&Vec<usize>> = bad_buckets.iter().filter(|b| !b.is_empty()).collect();
+
+    for pid in 0..pairs {
+        let pick_bad = if !active_good.is_empty() && !active_bad.is_empty() {
+            pid % 2 == 1
+        } else {
+            !active_bad.is_empty()
+        };
+        let (src_img, is_b, gt, defs) = if pick_bad && !active_bad.is_empty() {
+            // 65% 按缺陷桶均衡采样 + 35% 按自然样本频次采样，兼顾干瘪空壳/裂口破损召回与主类精度。
+            let idx = if rng.f32() < 0.65 {
+                let bucket = active_bad[rng.usize(active_bad.len())];
+                bucket[rng.usize(bucket.len())]
+            } else {
+                rng.usize(pool.bad.len())
+            };
+            let (im, ds) = &pool.bad[idx];
+            (im, 1.0f32, 0usize, ds.clone())
+        } else if !active_good.is_empty() {
+            let idx = if rng.f32() < 0.40 {
+                let bucket = active_good[rng.usize(active_good.len())];
+                bucket[rng.usize(bucket.len())]
+            } else {
+                rng.usize(pool.good.len())
+            };
+            let (im, g) = &pool.good[idx];
+            (im, 0.0f32, *g, Vec::new())
+        } else {
+            break;
+        };
+
+        push_augmented_crop(src_img, sz, Some(rng), &mut imgs);
+        y_bad.push(is_b);
+        y_good.push(gt);
+        y_def.push(defs.clone());
+        pair_ids.push(pid);
+
+        if y_bad.len() < batch_size {
+            push_augmented_crop(src_img, sz, Some(rng), &mut imgs);
+            y_bad.push(is_b);
+            y_good.push(gt);
+            y_def.push(defs);
+            pair_ids.push(pid);
+        }
+    }
+    (imgs, y_bad, y_good, y_def, pair_ids)
+}
+
+// ---------------------------------------------------------------------------
 // 6. 公共训练入口
 // ---------------------------------------------------------------------------
 
@@ -2708,11 +3463,14 @@ impl EvalBatchStats {
 pub struct TrainOptions {
     pub output: PathBuf,
     pub input_size: usize,
+    pub crop_size: usize,
+    pub crop_steps: u32,
     pub steps: u32,
     pub batch_size: usize,
     pub lr: f32,
     pub seed: u64,
     pub dataset_dir: Option<PathBuf>,
+    pub val_dataset_dir: Option<PathBuf>,
     pub yolo_dir: Option<PathBuf>,
     pub val_yolo_dir: Option<PathBuf>,
     pub crops_dir: Option<PathBuf>,
@@ -2724,11 +3482,14 @@ impl Default for TrainOptions {
         Self {
             output: PathBuf::from("model/chestnut-vision/chestnut-vision-v1.nncoss"),
             input_size: 256,
+            crop_size: 0,
+            crop_steps: 0,
             steps: 240,
             batch_size: 8,
             lr: 3e-3,
             seed: 42,
             dataset_dir: None,
+            val_dataset_dir: None,
             yolo_dir: None,
             val_yolo_dir: None,
             crops_dir: None,
@@ -2760,12 +3521,18 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
     }
     let mut cfg = VisionConfig {
         input_size: opts.input_size,
+        crop_size: opts.crop_size,
+        score_threshold: if opts.crop_size > 0 { 0.50 } else { 0.45 },
         ..VisionConfig::chestnut_default()
     };
     if let Some(resume) = &opts.resume {
         let src = Source::open(resume)?;
         cfg = serde_json::from_str(&src.read_string("config.json")?)
             .map_err(|e| format!("读取续训配置失败：{e}"))?;
+        if opts.crop_size > 0 {
+            cfg.crop_size = opts.crop_size;
+            cfg.score_threshold = 0.50;
+        }
         if cfg.input_size != opts.input_size {
             eprintln!(
                 "[nncoss vision train] 提示：续训权重使用输入尺寸 {}×{}，已忽略命令行指定的 {}×{}。",
@@ -2779,25 +3546,40 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
     let mut rng = Rng::new(opts.seed);
     let mut split_rng = Rng::new(opts.seed.wrapping_add(13_371));
     let (train_pool, val_pool, train_yolo, val_yolo) = match (&opts.yolo_dir, &opts.val_yolo_dir) {
-        (Some(tr_dir), Some(va_dir)) => (
-            pool,
-            CustomPool::default(),
-            load_yolo_dataset(tr_dir)?,
-            load_yolo_dataset(va_dir)?,
-        ),
-        (None, Some(va_dir)) => (
-            pool,
-            CustomPool::default(),
-            Vec::new(),
-            load_yolo_dataset(va_dir)?,
-        ),
+        (Some(tr_dir), Some(va_dir)) => {
+            let vp = match opts.val_dataset_dir.as_deref() {
+                Some(d) => CustomPool::load(&cfg, Some(d), None)?,
+                None => CustomPool::default(),
+            };
+            (
+                pool,
+                vp,
+                load_yolo_dataset(tr_dir)?,
+                load_yolo_dataset(va_dir)?,
+            )
+        }
+        (None, Some(va_dir)) => {
+            let vp = match opts.val_dataset_dir.as_deref() {
+                Some(d) => CustomPool::load(&cfg, Some(d), None)?,
+                None => CustomPool::default(),
+            };
+            (pool, vp, Vec::new(), load_yolo_dataset(va_dir)?)
+        }
         (Some(tr_dir), None) => {
-            let (tp, vp) = pool.split_train_val(&mut split_rng);
+            let (tp, vp) = if let Some(d) = opts.val_dataset_dir.as_deref() {
+                (pool, CustomPool::load(&cfg, Some(d), None)?)
+            } else {
+                pool.split_train_val(&mut split_rng)
+            };
             let (ty, vy) = split_yolo_train_val(load_yolo_dataset(tr_dir)?, &mut split_rng);
             (tp, vp, ty, vy)
         }
         (None, None) => {
-            let (tp, vp) = pool.split_train_val(&mut split_rng);
+            let (tp, vp) = if let Some(d) = opts.val_dataset_dir.as_deref() {
+                (pool, CustomPool::load(&cfg, Some(d), None)?)
+            } else {
+                pool.split_train_val(&mut split_rng)
+            };
             (tp, vp, Vec::new(), Vec::new())
         }
     };
@@ -2829,8 +3611,9 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
     for step in 1..=opts.steps {
         let progress = (step - 1) as f32 / opts.steps.max(1) as f32;
         let lr = min_lr + 0.5 * (opts.lr - min_lr) * (1.0 + (PI * progress).cos());
+        let yolo_prob = if train_yolo.len() >= 100 { 0.92 } else { 0.80 };
         let (imgs, targets) =
-            if !train_yolo.is_empty() && (opts.dataset_dir.is_none() || rng.f32() < 0.8) {
+            if !train_yolo.is_empty() && (opts.dataset_dir.is_none() || rng.f32() < yolo_prob) {
                 build_yolo_batch(&mut rng, &train_yolo, &cfg, opts.batch_size)
             } else {
                 build_paired_batch(&mut rng, &train_pool, &cfg, opts.batch_size)
@@ -2898,7 +3681,118 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
         reid_neg_sim,
     );
 
-    let packed = net.export_package(&opts.output)?;
+    let mut crop_net = if cfg.crop_size > 0 {
+        if train_pool.good.is_empty() && train_pool.bad.is_empty() {
+            return Err("开启 --crop-size 时必须通过 --dataset 提供单果分类裁切目录".into());
+        }
+        let c_steps = if opts.crop_steps > 0 {
+            opts.crop_steps
+        } else {
+            600
+        };
+        let c_batch = 32usize;
+        let mut cn = TrainCropNet::new(cfg.clone(), &mut rng);
+        let c_params = cn.param_count();
+        eprintln!(
+            "[nncoss vision train] Stage-2 高分裁剪精分类级：参数 {}（{:.2} MB f32），输入 {}×{}，步数 {}，批大小 {}（训练 好{}/坏{}，验证 好{}/坏{}）",
+            c_params,
+            c_params as f64 * 4.0 / 1e6,
+            cfg.crop_size,
+            cfg.crop_size,
+            c_steps,
+            c_batch,
+            train_pool.good.len(),
+            train_pool.bad.len(),
+            val_pool.good.len(),
+            val_pool.bad.len(),
+        );
+        let c_started = Instant::now();
+        let c_min_lr = opts.lr * 0.04;
+        for step in 1..=c_steps {
+            let progress = (step - 1) as f32 / c_steps.max(1) as f32;
+            let lr = c_min_lr + 0.5 * (opts.lr - c_min_lr) * (1.0 + (PI * progress).cos());
+            let (c_imgs, yb, yg, yd, pids) = build_crop_batch(&mut rng, &train_pool, &cfg, c_batch);
+            let b_actual = yb.len();
+            if b_actual == 0 {
+                break;
+            }
+            cn.zero_grad();
+            let (loss, _) = cn.forward_and_backward(&c_imgs, b_actual, &yb, &yg, &yd, &pids, true);
+            cn.optimizer_step(lr, 1e-4, 5.0, step);
+            if step == 1 || step % 50 == 0 || step == c_steps {
+                eprintln!(
+                    "[crop {:4}/{}] loss={:.3} (qual={:.3} good={:.3} def={:.3} reid={:.3}) lr={:.4}  {:.1}s",
+                    step,
+                    c_steps,
+                    loss.total,
+                    loss.qual,
+                    loss.good,
+                    loss.def,
+                    loss.reid,
+                    lr,
+                    c_started.elapsed().as_secs_f64(),
+                );
+            }
+        }
+        // 在留出单果验证集上做全量确定性评估
+        let eval_src = if !val_pool.good.is_empty() || !val_pool.bad.is_empty() {
+            &val_pool
+        } else {
+            &train_pool
+        };
+        let mut all_items: Vec<(&RgbImage, f32, usize, Vec<usize>)> = Vec::new();
+        for (im, gt) in &eval_src.good {
+            all_items.push((im, 0.0, *gt, Vec::new()));
+        }
+        for (im, defs) in &eval_src.bad {
+            all_items.push((im, 1.0, 0, defs.clone()));
+        }
+        let mut c_eval = EvalBatchStats::default();
+        for chunk in all_items.chunks(32) {
+            let mut c_imgs = Vec::with_capacity(chunk.len() * cfg.crop_size * cfg.crop_size * 3);
+            let mut yb = Vec::with_capacity(chunk.len());
+            let mut yg = Vec::with_capacity(chunk.len());
+            let mut yd = Vec::with_capacity(chunk.len());
+            let mut pids = Vec::with_capacity(chunk.len());
+            for (i, (im, b, g, d)) in chunk.iter().enumerate() {
+                push_augmented_crop(im, cfg.crop_size, None, &mut c_imgs);
+                yb.push(*b);
+                yg.push(*g);
+                yd.push(d.clone());
+                pids.push(i);
+            }
+            let (_, st) =
+                cn.forward_and_backward(&c_imgs, chunk.len(), &yb, &yg, &yd, &pids, false);
+            c_eval.add(&st);
+        }
+        let c_gb = c_eval.qual_ok as f32 / c_eval.qual_tot.max(1) as f32;
+        let c_gs = c_eval.good_ok as f32 / c_eval.good_tot.max(1) as f32;
+        let c_p = c_eval.def_tp as f32 / (c_eval.def_tp + c_eval.def_fp).max(1) as f32;
+        let c_r = c_eval.def_tp as f32 / (c_eval.def_tp + c_eval.def_fn).max(1) as f32;
+        let c_f1 = if c_p + c_r > 1e-6 {
+            2.0 * c_p * c_r / (c_p + c_r)
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[crop eval] Good/Bad Acc={:.1}% ({}/{}) | Good-Subtype={:.1}% ({}/{}) | Bad-Defect F1={:.1}% (P={:.1}% R={:.1}%)",
+            c_gb * 100.0,
+            c_eval.qual_ok,
+            c_eval.qual_tot,
+            c_gs * 100.0,
+            c_eval.good_ok,
+            c_eval.good_tot,
+            c_f1 * 100.0,
+            c_p * 100.0,
+            c_r * 100.0,
+        );
+        Some(cn)
+    } else {
+        None
+    };
+
+    let total_params = params + crop_net.as_mut().map_or(0, TrainCropNet::param_count);
+    let packed = net.export_package(&opts.output, crop_net.as_ref())?;
     eprintln!(
         "[export] 已直接写出原生 .nncoss：{}（{} 字节，{} 张量）",
         packed.path.display(),
@@ -2907,7 +3801,7 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
     );
     Ok(TrainReport {
         packed,
-        params,
+        params: total_params,
         elapsed_secs: started.elapsed().as_secs_f64(),
         good_bad_acc,
         good_subtype_acc,
@@ -3022,12 +3916,39 @@ mod tests {
             net.forward_and_backward(&imgs, 2, &targets, true);
             net.optimizer_step(1e-3, 1e-4, 5.0, step);
         }
-        let packed = net.export_package(&out_pkg).unwrap();
+        let packed = net.export_package(&out_pkg, None).unwrap();
         assert!(packed.bytes > 0);
         // 用推理侧 VisionModel 直接加载纯 Rust 写出的 .nncoss 并验证前向正常
         let model = crate::VisionModel::from_path(&out_pkg).unwrap();
         let (seq, _) = build_verify_frames();
         let _det = model.detect(&seq[0], Some(0.3)).unwrap();
+
+        // 同步验证内置二阶段高分裁剪精分类级（crop_size = 32）训练、打包与推理加载闭环
+        let out_pkg_c = root.join("tiny-cascade.nncoss");
+        let cfg_c = VisionConfig {
+            crop_size: 32,
+            ..cfg
+        };
+        let mut net_c = TrainVisionNet::new(cfg_c.clone(), &mut rng);
+        let mut crop_net = TrainCropNet::new(cfg_c.clone(), &mut rng);
+        let tiny_im = RgbImage::new(24, 24, vec![110u8; 24 * 24 * 3]).unwrap();
+        let c_pool = CustomPool {
+            good: vec![(tiny_im.clone(), 1)],
+            bad: vec![(tiny_im, vec![0])],
+            raw_crops: Vec::new(),
+        };
+        let (c_imgs, yb, yg, yd, pids) = build_crop_batch(&mut rng, &c_pool, &cfg_c, 4);
+        crop_net.zero_grad();
+        crop_net.forward_and_backward(&c_imgs, yb.len(), &yb, &yg, &yd, &pids, true);
+        crop_net.optimizer_step(1e-3, 1e-4, 5.0, 1);
+        let (imgs, targets) = build_paired_batch(&mut rng, &pool, &cfg_c, 2);
+        net_c.zero_grad();
+        net_c.forward_and_backward(&imgs, 2, &targets, true);
+        net_c.optimizer_step(1e-3, 1e-4, 5.0, 1);
+        let packed_c = net_c.export_package(&out_pkg_c, Some(&crop_net)).unwrap();
+        assert!(packed_c.tensors > packed.tensors);
+        let model_c = crate::VisionModel::from_path(&out_pkg_c).unwrap();
+        let _det_c = model_c.detect(&seq[0], Some(0.1)).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3141,23 +4062,45 @@ mod tests {
                 ana[i]
             );
         }
-        // 校验二元 Focal Loss 解析梯度
+        // 校验高斯惩罚衰减二元 Focal Loss 解析梯度
         let f_logits = vec![-2.1, -0.4, 0.7, 1.8];
-        let f_targets = vec![0.0, 1.0, 0.0, 1.0];
-        let (_, f_ana) = focal_obj_loss_grad(&f_logits, &f_targets, 2.0);
+        let f_peaks = vec![false, true, false, true];
+        let f_gauss = vec![0.0, 1.0, 0.65, 1.0];
+        let (_, f_ana) = gaussian_focal_obj_loss_grad(&f_logits, &f_peaks, &f_gauss, 2.0);
         for i in 0..f_logits.len() {
             let mut lp = f_logits.clone();
             lp[i] += eps;
-            let (l1, _) = focal_obj_loss_grad(&lp, &f_targets, 2.0);
+            let (l1, _) = gaussian_focal_obj_loss_grad(&lp, &f_peaks, &f_gauss, 2.0);
             let mut lm = f_logits.clone();
             lm[i] -= eps;
-            let (l2, _) = focal_obj_loss_grad(&lm, &f_targets, 2.0);
+            let (l2, _) = gaussian_focal_obj_loss_grad(&lm, &f_peaks, &f_gauss, 2.0);
             let num = (l1 - l2) / (2.0 * eps);
             assert!(
                 (num - f_ana[i]).abs() < 1e-3,
-                "focal[{i}] num={num} ana={}",
+                "gfocal[{i}] num={num} ana={}",
                 f_ana[i]
             );
+        }
+        // 校验 GIoU 框回归解析梯度（同时覆盖重叠框与分离框）
+        for (p_box, g_box) in [
+            ([12.0f32, 18.0, 54.0, 62.0], [20.0f32, 14.0, 60.0, 50.0]),
+            ([5.0f32, 8.0, 22.0, 25.0], [40.0f32, 36.0, 72.0, 68.0]),
+        ] {
+            let (_, g_ana) = giou_box_loss_grad(p_box, g_box);
+            for k in 0..4 {
+                let mut pp = p_box;
+                pp[k] += eps;
+                let (l1, _) = giou_box_loss_grad(pp, g_box);
+                let mut pm = p_box;
+                pm[k] -= eps;
+                let (l2, _) = giou_box_loss_grad(pm, g_box);
+                let num = (l1 - l2) / (2.0 * eps);
+                assert!(
+                    (num - g_ana[k]).abs() < 2e-3,
+                    "giou[{k}] num={num} ana={}",
+                    g_ana[k]
+                );
+            }
         }
         let _ = fs::remove_dir_all(&root);
     }

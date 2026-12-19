@@ -1,0 +1,11 @@
+-- nncoss-spec-pkg AnTT 形式化规约
+-- 覆盖模型包与 GGUF 二进制解析中的防整数溢出、防越界与防 OOM 预算穿透不变量。
+
+from Prim.Native.Nat use ℕ
+from native.Bool use ltb, leb
+
+abbrev pub span_fits : ℕ → ℕ → ℕ → Bool
+span_fits offset len file_len = leb (offset + len) file_len
+
+abbrev pub within_budget : ℕ → ℕ → Bool
+within_budget len max_budget = leb len max_budget

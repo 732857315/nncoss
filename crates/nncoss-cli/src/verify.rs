@@ -356,6 +356,7 @@ fn run_docs(arguments: Vec<String>) -> Result<(), String> {
         "docs/brain-experiments.md",
         "docs/decisions.md",
         "docs/gpu.md",
+        "docs/polyglot.md",
     ];
     let root = arguments
         .first()

@@ -1,6 +1,6 @@
 //! 100% 纯 Rust 多任务视觉训练、微调与原生 `.nncoss` 直接导出引擎（零 Python／PyTorch 依赖）。
 //!
-//! 复用 `nncoss_nn::gemm`（AVX2 加速）与 `nncoss_core::pool` 线程池，实现与推理结构
+//! 复用 `nncoss_nn::gemm`（CPU AVX2 / Vulkan GPU 0-ULP 卸载）与 `nncoss_core::pool` 线程池，实现与推理结构
 //! [`VisionModel`](crate::VisionModel) 逐层精确一致的前／反向传播、训练态 `BatchNorm2d`
 //! 无损折叠、AdamW + 余弦学习率调度、用户实拍数据目录微调以及直接流式写入 `.nncoss` 模型包。
 
@@ -10,12 +10,12 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use nncoss_core::pool::parallel_chunks_mut;
-use nncoss_nn::gemm::{Matrix, gemm};
+use nncoss_nn::gemm;
 use nncoss_nn::layers::{RoiBox, roi_align2d};
 use nncoss_nn::math::exp;
 use nncoss_nn::package::{Content, PackageBuilder};
 use nncoss_nn::tensor::permute;
-use nncoss_nn::{Packed, Source};
+use nncoss_nn::{Device, DeviceOptions, Packed, Source};
 
 use crate::KIND;
 use crate::config::VisionConfig;
@@ -314,14 +314,13 @@ impl TrainConvBn {
         let col_w = self.k * self.k * self.in_c;
         let col = self.im2col(x, batch, h, w, oh, ow);
         let mut conv_out = vec![0.0f32; m * self.out_c];
-        gemm(
+        gemm::forward(
+            &col,
+            &self.weight.data,
             m,
-            self.out_c,
             col_w,
-            Matrix::rows(&col, col_w),
-            Matrix::transposed(&self.weight.data, col_w),
-            &mut conv_out,
             self.out_c,
+            &mut conv_out,
             false,
         );
 
@@ -430,29 +429,19 @@ impl TrainConvBn {
         }
 
         // 2. d_W += d_conv^T @ col
-        gemm(
+        gemm::backward_weight(
+            &d_conv,
+            &cache.col,
+            m,
             oc,
             col_w,
-            m,
-            Matrix::transposed(&d_conv, oc),
-            Matrix::rows(&cache.col, col_w),
             &mut self.weight.grad,
-            col_w,
             true,
         );
 
         // 3. d_col = d_conv @ W  -> col2im -> d_x
         let mut d_col = vec![0.0f32; m * col_w];
-        gemm(
-            m,
-            col_w,
-            oc,
-            Matrix::rows(&d_conv, oc),
-            Matrix::rows(&self.weight.data, col_w),
-            &mut d_col,
-            col_w,
-            false,
-        );
+        gemm::backward_input(&d_conv, &self.weight.data, m, oc, col_w, &mut d_col, false);
         self.col2im(
             &d_col,
             cache.batch,
@@ -531,14 +520,13 @@ impl TrainConv1x1 {
         for row in out.chunks_exact_mut(self.out_c) {
             row.copy_from_slice(&self.bias.data);
         }
-        gemm(
+        gemm::forward(
+            x,
+            &self.weight.data,
             m,
-            self.out_c,
             self.in_c,
-            Matrix::rows(x, self.in_c),
-            Matrix::transposed(&self.weight.data, self.in_c),
-            &mut out,
             self.out_c,
+            &mut out,
             true,
         );
         out
@@ -550,25 +538,15 @@ impl TrainConv1x1 {
                 *g += d;
             }
         }
-        gemm(
-            self.out_c,
-            self.in_c,
-            m,
-            Matrix::transposed(dy, self.out_c),
-            Matrix::rows(x, self.in_c),
-            &mut self.weight.grad,
-            self.in_c,
-            true,
-        );
+        gemm::backward_weight(dy, x, m, self.out_c, self.in_c, &mut self.weight.grad, true);
         let mut dx = vec![0.0f32; m * self.in_c];
-        gemm(
+        gemm::backward_input(
+            dy,
+            &self.weight.data,
             m,
-            self.in_c,
             self.out_c,
-            Matrix::rows(dy, self.out_c),
-            Matrix::rows(&self.weight.data, self.in_c),
-            &mut dx,
             self.in_c,
+            &mut dx,
             false,
         );
         dx
@@ -3475,6 +3453,7 @@ pub struct TrainOptions {
     pub val_yolo_dir: Option<PathBuf>,
     pub crops_dir: Option<PathBuf>,
     pub resume: Option<PathBuf>,
+    pub device: DeviceOptions,
 }
 
 impl Default for TrainOptions {
@@ -3494,6 +3473,7 @@ impl Default for TrainOptions {
             val_yolo_dir: None,
             crops_dir: None,
             resume: None,
+            device: DeviceOptions::default(),
         }
     }
 }
@@ -3587,9 +3567,11 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
     if let Some(resume) = &opts.resume {
         net.load_from_existing(resume)?;
     }
+    let device = Device::open_with(&opts.device)?;
     let params = net.param_count();
     eprintln!(
-        "[nncoss vision train] 纯 Rust 多任务训练：参数 {}（{:.2} MB f32），输入 {}×{}，步数 {}，批大小 {}（YOLO 真实框 {}/{}，贴图训练 好{}/坏{}/纹{}，验证 好{}/坏{}/纹{}）",
+        "[nncoss vision train] 原生多任务训练（设备 {}）：参数 {}（{:.2} MB f32），输入 {}×{}，步数 {}，批大小 {}（YOLO 真实框 {}/{}，贴图训练 好{}/坏{}/纹{}，验证 好{}/坏{}/纹{}）",
+        device.name(),
         params,
         params as f64 * 4.0 / 1e6,
         cfg.input_size,
@@ -3606,208 +3588,215 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
         val_pool.raw_crops.len(),
     );
 
-    let started = Instant::now();
-    let min_lr = opts.lr * 0.05;
-    for step in 1..=opts.steps {
-        let progress = (step - 1) as f32 / opts.steps.max(1) as f32;
-        let lr = min_lr + 0.5 * (opts.lr - min_lr) * (1.0 + (PI * progress).cos());
-        let yolo_prob = if train_yolo.len() >= 100 { 0.92 } else { 0.80 };
-        let (imgs, targets) =
-            if !train_yolo.is_empty() && (opts.dataset_dir.is_none() || rng.f32() < yolo_prob) {
+    gemm::with_device(&device, || -> Result<TrainReport, String> {
+        let started = Instant::now();
+        let min_lr = opts.lr * 0.05;
+        for step in 1..=opts.steps {
+            let progress = (step - 1) as f32 / opts.steps.max(1) as f32;
+            let lr = min_lr + 0.5 * (opts.lr - min_lr) * (1.0 + (PI * progress).cos());
+            let yolo_prob = if train_yolo.len() >= 100 { 0.92 } else { 0.80 };
+            let (imgs, targets) = if !train_yolo.is_empty()
+                && (opts.dataset_dir.is_none() || rng.f32() < yolo_prob)
+            {
                 build_yolo_batch(&mut rng, &train_yolo, &cfg, opts.batch_size)
             } else {
                 build_paired_batch(&mut rng, &train_pool, &cfg, opts.batch_size)
             };
-        net.zero_grad();
-        let (loss, _) = net.forward_and_backward(&imgs, opts.batch_size, &targets, true);
-        net.optimizer_step(lr, 1e-4, 5.0, step);
+            net.zero_grad();
+            let (loss, _) = net.forward_and_backward(&imgs, opts.batch_size, &targets, true);
+            net.optimizer_step(lr, 1e-4, 5.0, step);
 
-        if step == 1 || step % 20 == 0 || step == opts.steps {
-            eprintln!(
-                "[step {:3}/{}] loss={:.3} (det={:.3} qual={:.3} good={:.3} def={:.3} reid={:.3}) lr={:.4}  {:.1}s",
-                step,
-                opts.steps,
-                loss.total,
-                loss.det,
-                loss.qual,
-                loss.good,
-                loss.def,
-                loss.reid,
-                lr,
-                started.elapsed().as_secs_f64(),
-            );
-        }
-    }
-
-    // 独立验证集评估（优先全量确定性遍历留出 YOLO 验证集，其次留出贴图样本；均为空时退回合成样本）
-    let mut eval = EvalBatchStats::default();
-    if !val_yolo.is_empty() {
-        for chunk in val_yolo.chunks(8) {
-            let (imgs, targets) = build_yolo_eval_batch(chunk, &cfg);
-            let (_, batch_stats) = net.forward_and_backward(&imgs, chunk.len(), &targets, false);
-            eval.add(&batch_stats);
-        }
-    } else {
-        let mut eval_rng = Rng::new(opts.seed.wrapping_add(999));
-        for _ in 0..10 {
-            let (imgs, targets) = build_paired_batch(&mut eval_rng, &val_pool, &cfg, 8);
-            let (_, batch_stats) = net.forward_and_backward(&imgs, 8, &targets, false);
-            eval.add(&batch_stats);
-        }
-    }
-    let good_bad_acc = eval.qual_ok as f32 / eval.qual_tot.max(1) as f32;
-    let good_subtype_acc = eval.good_ok as f32 / eval.good_tot.max(1) as f32;
-    let prec = eval.def_tp as f32 / (eval.def_tp + eval.def_fp).max(1) as f32;
-    let rec = eval.def_tp as f32 / (eval.def_tp + eval.def_fn).max(1) as f32;
-    let bad_defect_f1 = if prec + rec > 1e-6 {
-        2.0 * prec * rec / (prec + rec)
-    } else {
-        0.0
-    };
-    let reid_pos_sim = (eval.pos_sim_sum / eval.pos_sim_cnt.max(1) as f64) as f32;
-    let reid_neg_sim = (eval.neg_sim_sum / eval.neg_sim_cnt.max(1) as f64) as f32;
-    eprintln!(
-        "[eval] Good/Bad Acc={:.1}% ({}/{}) | Good-Subtype Acc={:.1}% ({}/{}) | Bad-Defect F1={:.1}% (P={:.1}% R={:.1}%) | Re-ID pos={:.3} vs neg={:.3}",
-        good_bad_acc * 100.0,
-        eval.qual_ok,
-        eval.qual_tot,
-        good_subtype_acc * 100.0,
-        eval.good_ok,
-        eval.good_tot,
-        bad_defect_f1 * 100.0,
-        prec * 100.0,
-        rec * 100.0,
-        reid_pos_sim,
-        reid_neg_sim,
-    );
-
-    let mut crop_net = if cfg.crop_size > 0 {
-        if train_pool.good.is_empty() && train_pool.bad.is_empty() {
-            return Err("开启 --crop-size 时必须通过 --dataset 提供单果分类裁切目录".into());
-        }
-        let c_steps = if opts.crop_steps > 0 {
-            opts.crop_steps
-        } else {
-            600
-        };
-        let c_batch = 32usize;
-        let mut cn = TrainCropNet::new(cfg.clone(), &mut rng);
-        let c_params = cn.param_count();
-        eprintln!(
-            "[nncoss vision train] Stage-2 高分裁剪精分类级：参数 {}（{:.2} MB f32），输入 {}×{}，步数 {}，批大小 {}（训练 好{}/坏{}，验证 好{}/坏{}）",
-            c_params,
-            c_params as f64 * 4.0 / 1e6,
-            cfg.crop_size,
-            cfg.crop_size,
-            c_steps,
-            c_batch,
-            train_pool.good.len(),
-            train_pool.bad.len(),
-            val_pool.good.len(),
-            val_pool.bad.len(),
-        );
-        let c_started = Instant::now();
-        let c_min_lr = opts.lr * 0.04;
-        for step in 1..=c_steps {
-            let progress = (step - 1) as f32 / c_steps.max(1) as f32;
-            let lr = c_min_lr + 0.5 * (opts.lr - c_min_lr) * (1.0 + (PI * progress).cos());
-            let (c_imgs, yb, yg, yd, pids) = build_crop_batch(&mut rng, &train_pool, &cfg, c_batch);
-            let b_actual = yb.len();
-            if b_actual == 0 {
-                break;
-            }
-            cn.zero_grad();
-            let (loss, _) = cn.forward_and_backward(&c_imgs, b_actual, &yb, &yg, &yd, &pids, true);
-            cn.optimizer_step(lr, 1e-4, 5.0, step);
-            if step == 1 || step % 50 == 0 || step == c_steps {
+            if step == 1 || step % 20 == 0 || step == opts.steps {
                 eprintln!(
-                    "[crop {:4}/{}] loss={:.3} (qual={:.3} good={:.3} def={:.3} reid={:.3}) lr={:.4}  {:.1}s",
+                    "[step {:3}/{}] loss={:.3} (det={:.3} qual={:.3} good={:.3} def={:.3} reid={:.3}) lr={:.4}  {:.1}s",
                     step,
-                    c_steps,
+                    opts.steps,
                     loss.total,
+                    loss.det,
                     loss.qual,
                     loss.good,
                     loss.def,
                     loss.reid,
                     lr,
-                    c_started.elapsed().as_secs_f64(),
+                    started.elapsed().as_secs_f64(),
                 );
             }
         }
-        // 在留出单果验证集上做全量确定性评估
-        let eval_src = if !val_pool.good.is_empty() || !val_pool.bad.is_empty() {
-            &val_pool
-        } else {
-            &train_pool
-        };
-        let mut all_items: Vec<(&RgbImage, f32, usize, Vec<usize>)> = Vec::new();
-        for (im, gt) in &eval_src.good {
-            all_items.push((im, 0.0, *gt, Vec::new()));
-        }
-        for (im, defs) in &eval_src.bad {
-            all_items.push((im, 1.0, 0, defs.clone()));
-        }
-        let mut c_eval = EvalBatchStats::default();
-        for chunk in all_items.chunks(32) {
-            let mut c_imgs = Vec::with_capacity(chunk.len() * cfg.crop_size * cfg.crop_size * 3);
-            let mut yb = Vec::with_capacity(chunk.len());
-            let mut yg = Vec::with_capacity(chunk.len());
-            let mut yd = Vec::with_capacity(chunk.len());
-            let mut pids = Vec::with_capacity(chunk.len());
-            for (i, (im, b, g, d)) in chunk.iter().enumerate() {
-                push_augmented_crop(im, cfg.crop_size, None, &mut c_imgs);
-                yb.push(*b);
-                yg.push(*g);
-                yd.push(d.clone());
-                pids.push(i);
+
+        // 独立验证集评估（优先全量确定性遍历留出 YOLO 验证集，其次留出贴图样本；均为空时退回合成样本）
+        let mut eval = EvalBatchStats::default();
+        if !val_yolo.is_empty() {
+            for chunk in val_yolo.chunks(8) {
+                let (imgs, targets) = build_yolo_eval_batch(chunk, &cfg);
+                let (_, batch_stats) =
+                    net.forward_and_backward(&imgs, chunk.len(), &targets, false);
+                eval.add(&batch_stats);
             }
-            let (_, st) =
-                cn.forward_and_backward(&c_imgs, chunk.len(), &yb, &yg, &yd, &pids, false);
-            c_eval.add(&st);
+        } else {
+            let mut eval_rng = Rng::new(opts.seed.wrapping_add(999));
+            for _ in 0..10 {
+                let (imgs, targets) = build_paired_batch(&mut eval_rng, &val_pool, &cfg, 8);
+                let (_, batch_stats) = net.forward_and_backward(&imgs, 8, &targets, false);
+                eval.add(&batch_stats);
+            }
         }
-        let c_gb = c_eval.qual_ok as f32 / c_eval.qual_tot.max(1) as f32;
-        let c_gs = c_eval.good_ok as f32 / c_eval.good_tot.max(1) as f32;
-        let c_p = c_eval.def_tp as f32 / (c_eval.def_tp + c_eval.def_fp).max(1) as f32;
-        let c_r = c_eval.def_tp as f32 / (c_eval.def_tp + c_eval.def_fn).max(1) as f32;
-        let c_f1 = if c_p + c_r > 1e-6 {
-            2.0 * c_p * c_r / (c_p + c_r)
+        let good_bad_acc = eval.qual_ok as f32 / eval.qual_tot.max(1) as f32;
+        let good_subtype_acc = eval.good_ok as f32 / eval.good_tot.max(1) as f32;
+        let prec = eval.def_tp as f32 / (eval.def_tp + eval.def_fp).max(1) as f32;
+        let rec = eval.def_tp as f32 / (eval.def_tp + eval.def_fn).max(1) as f32;
+        let bad_defect_f1 = if prec + rec > 1e-6 {
+            2.0 * prec * rec / (prec + rec)
         } else {
             0.0
         };
+        let reid_pos_sim = (eval.pos_sim_sum / eval.pos_sim_cnt.max(1) as f64) as f32;
+        let reid_neg_sim = (eval.neg_sim_sum / eval.neg_sim_cnt.max(1) as f64) as f32;
         eprintln!(
-            "[crop eval] Good/Bad Acc={:.1}% ({}/{}) | Good-Subtype={:.1}% ({}/{}) | Bad-Defect F1={:.1}% (P={:.1}% R={:.1}%)",
-            c_gb * 100.0,
-            c_eval.qual_ok,
-            c_eval.qual_tot,
-            c_gs * 100.0,
-            c_eval.good_ok,
-            c_eval.good_tot,
-            c_f1 * 100.0,
-            c_p * 100.0,
-            c_r * 100.0,
+            "[eval] Good/Bad Acc={:.1}% ({}/{}) | Good-Subtype Acc={:.1}% ({}/{}) | Bad-Defect F1={:.1}% (P={:.1}% R={:.1}%) | Re-ID pos={:.3} vs neg={:.3}",
+            good_bad_acc * 100.0,
+            eval.qual_ok,
+            eval.qual_tot,
+            good_subtype_acc * 100.0,
+            eval.good_ok,
+            eval.good_tot,
+            bad_defect_f1 * 100.0,
+            prec * 100.0,
+            rec * 100.0,
+            reid_pos_sim,
+            reid_neg_sim,
         );
-        Some(cn)
-    } else {
-        None
-    };
 
-    let total_params = params + crop_net.as_mut().map_or(0, TrainCropNet::param_count);
-    let packed = net.export_package(&opts.output, crop_net.as_ref())?;
-    eprintln!(
-        "[export] 已直接写出原生 .nncoss：{}（{} 字节，{} 张量）",
-        packed.path.display(),
-        packed.bytes,
-        packed.tensors
-    );
-    Ok(TrainReport {
-        packed,
-        params: total_params,
-        elapsed_secs: started.elapsed().as_secs_f64(),
-        good_bad_acc,
-        good_subtype_acc,
-        bad_defect_f1,
-        reid_pos_sim,
-        reid_neg_sim,
+        let mut crop_net = if cfg.crop_size > 0 {
+            if train_pool.good.is_empty() && train_pool.bad.is_empty() {
+                return Err("开启 --crop-size 时必须通过 --dataset 提供单果分类裁切目录".into());
+            }
+            let c_steps = if opts.crop_steps > 0 {
+                opts.crop_steps
+            } else {
+                600
+            };
+            let c_batch = 32usize;
+            let mut cn = TrainCropNet::new(cfg.clone(), &mut rng);
+            let c_params = cn.param_count();
+            eprintln!(
+                "[nncoss vision train] Stage-2 高分裁剪精分类级：参数 {}（{:.2} MB f32），输入 {}×{}，步数 {}，批大小 {}（训练 好{}/坏{}，验证 好{}/坏{}）",
+                c_params,
+                c_params as f64 * 4.0 / 1e6,
+                cfg.crop_size,
+                cfg.crop_size,
+                c_steps,
+                c_batch,
+                train_pool.good.len(),
+                train_pool.bad.len(),
+                val_pool.good.len(),
+                val_pool.bad.len(),
+            );
+            let c_started = Instant::now();
+            let c_min_lr = opts.lr * 0.04;
+            for step in 1..=c_steps {
+                let progress = (step - 1) as f32 / c_steps.max(1) as f32;
+                let lr = c_min_lr + 0.5 * (opts.lr - c_min_lr) * (1.0 + (PI * progress).cos());
+                let (c_imgs, yb, yg, yd, pids) =
+                    build_crop_batch(&mut rng, &train_pool, &cfg, c_batch);
+                let b_actual = yb.len();
+                if b_actual == 0 {
+                    break;
+                }
+                cn.zero_grad();
+                let (loss, _) =
+                    cn.forward_and_backward(&c_imgs, b_actual, &yb, &yg, &yd, &pids, true);
+                cn.optimizer_step(lr, 1e-4, 5.0, step);
+                if step == 1 || step % 50 == 0 || step == c_steps {
+                    eprintln!(
+                        "[crop {:4}/{}] loss={:.3} (qual={:.3} good={:.3} def={:.3} reid={:.3}) lr={:.4}  {:.1}s",
+                        step,
+                        c_steps,
+                        loss.total,
+                        loss.qual,
+                        loss.good,
+                        loss.def,
+                        loss.reid,
+                        lr,
+                        c_started.elapsed().as_secs_f64(),
+                    );
+                }
+            }
+            // 在留出单果验证集上做全量确定性评估
+            let eval_src = if !val_pool.good.is_empty() || !val_pool.bad.is_empty() {
+                &val_pool
+            } else {
+                &train_pool
+            };
+            let mut all_items: Vec<(&RgbImage, f32, usize, Vec<usize>)> = Vec::new();
+            for (im, gt) in &eval_src.good {
+                all_items.push((im, 0.0, *gt, Vec::new()));
+            }
+            for (im, defs) in &eval_src.bad {
+                all_items.push((im, 1.0, 0, defs.clone()));
+            }
+            let mut c_eval = EvalBatchStats::default();
+            for chunk in all_items.chunks(32) {
+                let mut c_imgs =
+                    Vec::with_capacity(chunk.len() * cfg.crop_size * cfg.crop_size * 3);
+                let mut yb = Vec::with_capacity(chunk.len());
+                let mut yg = Vec::with_capacity(chunk.len());
+                let mut yd = Vec::with_capacity(chunk.len());
+                let mut pids = Vec::with_capacity(chunk.len());
+                for (i, (im, b, g, d)) in chunk.iter().enumerate() {
+                    push_augmented_crop(im, cfg.crop_size, None, &mut c_imgs);
+                    yb.push(*b);
+                    yg.push(*g);
+                    yd.push(d.clone());
+                    pids.push(i);
+                }
+                let (_, st) =
+                    cn.forward_and_backward(&c_imgs, chunk.len(), &yb, &yg, &yd, &pids, false);
+                c_eval.add(&st);
+            }
+            let c_gb = c_eval.qual_ok as f32 / c_eval.qual_tot.max(1) as f32;
+            let c_gs = c_eval.good_ok as f32 / c_eval.good_tot.max(1) as f32;
+            let c_p = c_eval.def_tp as f32 / (c_eval.def_tp + c_eval.def_fp).max(1) as f32;
+            let c_r = c_eval.def_tp as f32 / (c_eval.def_tp + c_eval.def_fn).max(1) as f32;
+            let c_f1 = if c_p + c_r > 1e-6 {
+                2.0 * c_p * c_r / (c_p + c_r)
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[crop eval] Good/Bad Acc={:.1}% ({}/{}) | Good-Subtype={:.1}% ({}/{}) | Bad-Defect F1={:.1}% (P={:.1}% R={:.1}%)",
+                c_gb * 100.0,
+                c_eval.qual_ok,
+                c_eval.qual_tot,
+                c_gs * 100.0,
+                c_eval.good_ok,
+                c_eval.good_tot,
+                c_f1 * 100.0,
+                c_p * 100.0,
+                c_r * 100.0,
+            );
+            Some(cn)
+        } else {
+            None
+        };
+
+        let total_params = params + crop_net.as_mut().map_or(0, TrainCropNet::param_count);
+        let packed = net.export_package(&opts.output, crop_net.as_ref())?;
+        eprintln!(
+            "[export] 已直接写出原生 .nncoss：{}（{} 字节，{} 张量）",
+            packed.path.display(),
+            packed.bytes,
+            packed.tensors
+        );
+        Ok(TrainReport {
+            packed,
+            params: total_params,
+            elapsed_secs: started.elapsed().as_secs_f64(),
+            good_bad_acc,
+            good_subtype_acc,
+            bad_defect_f1,
+            reid_pos_sim,
+            reid_neg_sim,
+        })
     })
 }
 
@@ -4103,5 +4092,43 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn train_conv_bn_gpu_matches_cpu_bit_for_bit() {
+        let Ok(gpu) = nncoss_nn::Device::gpu() else {
+            if std::env::var("NNCOSS_GPU_REQUIRED").is_ok() {
+                panic!("NNCOSS_GPU_REQUIRED 已设置但未找到 Vulkan GPU");
+            }
+            return;
+        };
+        let mut rng_cpu = Rng::new(0x5eed_cafe_1234);
+        let mut rng_gpu = Rng::new(0x5eed_cafe_1234);
+        let mut conv_cpu = TrainConvBn::new(16, 24, 3, 1, 1, &mut rng_cpu);
+        let mut conv_gpu = TrainConvBn::new(16, 24, 3, 1, 1, &mut rng_gpu);
+        // m=2*16*16=512, k=144, n=24 -> 1.77M ops >> GPU_GEMM_WORK(65536)，触发真实 Vulkan GPU 训练路径
+        let x: Vec<f32> = (0..2 * 16 * 16 * 16)
+            .map(|i| ((i as f32 * 0.37).sin()) * 0.5)
+            .collect();
+        let dy: Vec<f32> = (0..2 * 16 * 16 * 24)
+            .map(|i| ((i as f32 * 0.23).cos()) * 0.25)
+            .collect();
+
+        let (y_cpu, oh_c, ow_c, cache_cpu) = conv_cpu.forward(&x, 2, 16, 16, true);
+        let dx_cpu = conv_cpu.backward(&dy, &cache_cpu);
+
+        let (y_gpu, oh_g, ow_g, dx_gpu) = gemm::with_device(&gpu, || {
+            let (y, oh, ow, cache) = conv_gpu.forward(&x, 2, 16, 16, true);
+            let dx = conv_gpu.backward(&dy, &cache);
+            (y, oh, ow, dx)
+        });
+
+        assert_eq!((oh_c, ow_c), (oh_g, ow_g));
+        assert_eq!(y_cpu, y_gpu);
+        assert_eq!(dx_cpu, dx_gpu);
+        assert_eq!(conv_cpu.weight.grad, conv_gpu.weight.grad);
+        assert_eq!(conv_cpu.gamma.grad, conv_gpu.gamma.grad);
+        assert_eq!(conv_cpu.beta.grad, conv_gpu.beta.grad);
     }
 }

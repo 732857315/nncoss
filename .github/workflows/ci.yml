@@ -24,8 +24,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Validate documentation and Python tool syntax
-        run: python3 tools/check_docs.py && python3 -m py_compile tools/*.py
+      - name: Validate documentation, verified Rattle microkernels, and Python tool syntax
+        run: python3 tools/check_docs.py && python3 tools/check_verified_kernels.py && python3 -m py_compile tools/*.py
 
   llm-acceptance:
     name: llm-acceptance

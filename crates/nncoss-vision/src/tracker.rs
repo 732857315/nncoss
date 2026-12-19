@@ -11,6 +11,10 @@
 
 use std::collections::BTreeMap;
 
+use nncoss_core::verified::{
+    LatchKernelState, LatchPolicyBp, PHASE_BAD_LOCKED, PHASE_GOOD, PHASE_PENDING, prob_to_bp,
+    step_latch,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{LatchPolicy, PhysicalPrior};
@@ -139,7 +143,54 @@ impl QualityVerdict {
         }
     }
 
-    /// 吸收新一帧的质量观测；严格遵守 `Pending/Good → Bad` 单调不可逆不变量。
+    /// 将当前高层裁决映射到形式化可信微核（`verified/nncoss-spec-latch`）定点内核态。
+    fn to_kernel_state(&self) -> LatchKernelState {
+        match self {
+            Self::Pending {
+                good_streak,
+                bad_streak,
+                last_bad_prob,
+            } => LatchKernelState {
+                phase: PHASE_PENDING,
+                good_streak: *good_streak,
+                bad_streak: *bad_streak,
+                confirm_frames: 0,
+                peak_bad_bp: prob_to_bp(*last_bad_prob),
+                latched_at_frame: 0,
+                degraded_from_good: false,
+            },
+            Self::Good {
+                confirm_frames,
+                bad_streak,
+                ..
+            } => LatchKernelState {
+                phase: PHASE_GOOD,
+                good_streak: *confirm_frames,
+                bad_streak: *bad_streak,
+                confirm_frames: *confirm_frames,
+                peak_bad_bp: 0,
+                latched_at_frame: 0,
+                degraded_from_good: false,
+            },
+            Self::Bad {
+                peak_bad_prob,
+                latched_at_frame,
+                degraded_from_good,
+                ..
+            } => LatchKernelState {
+                phase: PHASE_BAD_LOCKED,
+                good_streak: 0,
+                bad_streak: 0,
+                confirm_frames: 0,
+                peak_bad_bp: prob_to_bp(*peak_bad_prob),
+                latched_at_frame: *latched_at_frame,
+                degraded_from_good: *degraded_from_good,
+            },
+        }
+    }
+
+    /// 吸收新一帧的质量观测；状态转移决策直接委托形式化可信微核 `nncoss_core::verified::step_latch`，
+    /// 严格遵守 `Pending/Good → Bad` 单调不可逆不变量。
     pub fn update(
         &mut self,
         frame_index: u64,
@@ -149,29 +200,40 @@ impl QualityVerdict {
         policy: &LatchPolicy,
     ) {
         let mut active_defects = Vec::new();
+        let mut max_defect_bp = 0u16;
         for (name, prob) in bad_type_probs {
+            let p_bp = prob_to_bp(*prob);
+            if p_bp > max_defect_bp {
+                max_defect_bp = p_bp;
+            }
             if (bad_prob >= policy.bad_threshold && *prob >= policy.defect_label_threshold)
                 || *prob >= policy.bad_instant_threshold
             {
                 active_defects.push((name.clone(), *prob));
             }
         }
-        let is_bad_frame = bad_prob >= policy.bad_threshold
-            || active_defects
-                .iter()
-                .any(|(_, p)| *p >= policy.bad_instant_threshold);
-        let instant_bad = bad_prob >= policy.bad_instant_threshold
-            || active_defects
-                .iter()
-                .any(|(_, p)| *p >= policy.bad_instant_threshold);
+        let policy_bp = LatchPolicyBp {
+            bad_threshold_bp: prob_to_bp(policy.bad_threshold),
+            bad_instant_bp: prob_to_bp(policy.bad_instant_threshold),
+            bad_confirm_frames: policy.bad_confirm_frames,
+            good_confirm_frames: policy.good_confirm_frames,
+        };
+        let next = step_latch(
+            self.to_kernel_state(),
+            frame_index,
+            prob_to_bp(bad_prob),
+            max_defect_bp,
+            policy_bp,
+        );
 
         match self {
-            // 终态锁存：绝不回退！仅在后续角度再发现缺陷时补充证据账本。
+            // 终态锁存：可信微核保证 `next.phase == PHASE_BAD_LOCKED`，绝不回退！
             Self::Bad {
                 defects,
                 peak_bad_prob,
                 ..
             } => {
+                debug_assert_eq!(next.phase, PHASE_BAD_LOCKED);
                 if bad_prob > *peak_bad_prob {
                     *peak_bad_prob = bad_prob;
                 }
@@ -194,26 +256,25 @@ impl QualityVerdict {
                 confirm_frames,
                 bad_streak,
             } => {
-                if is_bad_frame {
-                    *bad_streak = bad_streak.saturating_add(1);
-                    if instant_bad || *bad_streak >= policy.bad_confirm_frames {
-                        let defects = seed_defects(frame_index, bad_prob, active_defects);
-                        *self = Self::Bad {
-                            defects,
-                            peak_bad_prob: bad_prob,
-                            latched_at_frame: frame_index,
-                            degraded_from_good: true,
-                        };
-                    }
+                if next.phase == PHASE_BAD_LOCKED {
+                    let defects = seed_defects(frame_index, bad_prob, active_defects);
+                    *self = Self::Bad {
+                        defects,
+                        peak_bad_prob: bad_prob,
+                        latched_at_frame: next.latched_at_frame,
+                        degraded_from_good: next.degraded_from_good,
+                    };
                 } else {
-                    *bad_streak = 0;
-                    *confirm_frames = confirm_frames.saturating_add(1);
-                    merge_good_subtypes(
-                        subtype,
-                        subtype_confidence,
-                        subtype_scores,
-                        good_type_probs,
-                    );
+                    *bad_streak = next.bad_streak;
+                    if next.bad_streak == 0 {
+                        *confirm_frames = next.confirm_frames;
+                        merge_good_subtypes(
+                            subtype,
+                            subtype_confidence,
+                            subtype_scores,
+                            good_type_probs,
+                        );
+                    }
                 }
             }
             Self::Pending {
@@ -222,22 +283,17 @@ impl QualityVerdict {
                 last_bad_prob,
             } => {
                 *last_bad_prob = bad_prob;
-                if is_bad_frame {
-                    *bad_streak = bad_streak.saturating_add(1);
-                    *good_streak = 0;
-                    if instant_bad || *bad_streak >= policy.bad_confirm_frames {
+                match next.phase {
+                    PHASE_BAD_LOCKED => {
                         let defects = seed_defects(frame_index, bad_prob, active_defects);
                         *self = Self::Bad {
                             defects,
                             peak_bad_prob: bad_prob,
-                            latched_at_frame: frame_index,
-                            degraded_from_good: false,
+                            latched_at_frame: next.latched_at_frame,
+                            degraded_from_good: next.degraded_from_good,
                         };
                     }
-                } else {
-                    *good_streak = good_streak.saturating_add(1);
-                    *bad_streak = 0;
-                    if *good_streak >= policy.good_confirm_frames {
+                    PHASE_GOOD => {
                         let mut subtype = None;
                         let mut subtype_confidence = 0.0;
                         let mut subtype_scores = BTreeMap::new();
@@ -251,9 +307,13 @@ impl QualityVerdict {
                             subtype,
                             subtype_confidence,
                             subtype_scores,
-                            confirm_frames: *good_streak,
+                            confirm_frames: next.confirm_frames,
                             bad_streak: 0,
                         };
+                    }
+                    _ => {
+                        *good_streak = next.good_streak;
+                        *bad_streak = next.bad_streak;
                     }
                 }
             }

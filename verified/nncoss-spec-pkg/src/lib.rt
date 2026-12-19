@@ -1,0 +1,60 @@
+#![no_std]
+#![dialect(Rust)]
+#![total]
+#![never_panics]
+
+//! `nncoss-spec-pkg`：零依赖、零 FFI 的二进制模型包（`.nncoss` / GGUF）安全边界校验微核。
+//!
+//! 防止恶意构造或截断的模型文件通过 64 位偏移回绕（`offset + len` 溢出）或超大张量声明引发越界读取与 OOM。
+
+/// 无溢出向上对齐至 `align` 的倍数（`align == 0` 返回 `None`）。
+#[total]
+pub fn checked_align_up(value: u64, align: u64) -> Option<u64>
+    requires { align ≥ 1 }
+{
+    if align == 0 {
+        return None;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        Some(value)
+    } else {
+        value.checked_add(align - rem)
+    }
+}
+
+/// 校验 `[offset, offset + len)` 是否严格落于 `[0, file_len]` 且未超出单段读取预算 `max_budget`。
+///
+/// 使用减法形式避免 `offset + len` 的 64 位回绕溢出，对任意 `u64` 输入永不 panic。
+#[total]
+pub fn validate_span(offset: u64, len: u64, file_len: u64, max_budget: u64) -> bool {
+    if len > max_budget {
+        return false;
+    }
+    if offset > file_len {
+        return false;
+    }
+    len <= file_len - offset
+}
+
+/// 校验量化分块张量的总字节数（`ceil(n_elements / block_elems) * block_bytes`），
+/// 保证全程无 64 位溢出且不超过 `max_bytes` 内存上限。
+#[total]
+pub fn validate_tensor_bytes(
+    n_elements: u64,
+    block_elems: u64,
+    block_bytes: u64,
+    max_bytes: u64,
+) -> Option<u64>
+    requires { block_elems ≥ 1 × block_bytes ≥ 1 }
+{
+    if block_elems == 0 || block_bytes == 0 {
+        return None;
+    }
+    let blocks = n_elements.div_ceil(block_elems);
+    let total = blocks.checked_mul(block_bytes)?;
+    if total > max_bytes {
+        return None;
+    }
+    Some(total)
+}

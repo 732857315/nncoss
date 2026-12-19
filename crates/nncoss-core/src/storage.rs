@@ -38,14 +38,15 @@ pub trait Storage: Send + Sync {
     }
 }
 
-/// 检查 `[offset, offset + length)` 在 `total` 之内。
+/// 检查 `[offset, offset + length)` 在 `total` 之内（委托形式化可信微核 `verified::validate_span`，零 64 位溢出）。
 pub fn check_range(name: &Path, total: u64, offset: u64, length: usize) -> Result<(), String> {
-    match offset.checked_add(length as u64) {
-        Some(end) if end <= total => Ok(()),
-        _ => Err(format!(
+    if crate::verified::validate_span(offset, length as u64, total, u64::MAX) {
+        Ok(())
+    } else {
+        Err(format!(
             "{}：读取范围 {offset}+{length} 超出 {total} 字节",
             name.display()
-        )),
+        ))
     }
 }
 

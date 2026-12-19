@@ -1,0 +1,11 @@
+# nncoss-spec-latch：Anthropic Rattle 形式化可信微核（不可逆坏果锁存与自治进化宕机复原环）
+module(
+    name = "nncoss_spec_latch",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle", version = "0.1.0")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

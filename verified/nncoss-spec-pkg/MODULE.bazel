@@ -1,0 +1,11 @@
+# nncoss-spec-pkg：Anthropic Rattle 形式化可信微核（.nncoss / GGUF 二进制头与张量区间防溢出校验）
+module(
+    name = "nncoss_spec_pkg",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle", version = "0.1.0")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

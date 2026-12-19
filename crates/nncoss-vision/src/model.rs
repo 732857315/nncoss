@@ -396,9 +396,9 @@ impl VisionModel {
                         cand.lb_box.y2,
                     );
                     let ellipse = image.extract_foreground_ellipse(orig_box);
-                    let crop_img = crop_box_with_margin(image, orig_box, 0.10);
-                    let crop_lb = crop_img.letterbox(csz);
-                    let pred = crop_net.run(&self.device, &crop_lb.tensor, csz, &self.config)?;
+                    let crop_img = crop_box_with_margin(image, orig_box, 0.02);
+                    let crop_tensor = letterbox_crop_for_classifier(&crop_img, csz);
+                    let pred = crop_net.run(&self.device, &crop_tensor, csz, &self.config)?;
                     let shell = image.shell_descriptor(orig_box);
                     let mut combined = Vec::with_capacity(pred.embedding.len() + shell.len());
                     for v in pred.embedding {
@@ -549,6 +549,59 @@ fn crop_box_with_margin(image: &RgbImage, bbox: BBox, margin: f32) -> RgbImage {
     image.crop(x1, y1, x2.saturating_sub(x1), y2.saturating_sub(y1))
 }
 
+/// 对单果裁切做确定性 Letterbox + 内切椭圆四角中和掩码：
+/// 保留 `r <= 0.96` 内全部果壳/虫眼/裂纹/褶皱原像素，将 `r >= 1.08` 以外纯桌面四角（黑桌/木纹/白盘）
+/// 平滑中和为与 Letterbox 填充一致的中性灰 `0.5`，在训练与推理两端彻底消除桌面背景色捷径偏差。
+pub(crate) fn letterbox_crop_for_classifier(image: &RgbImage, crop_size: usize) -> Vec<f32> {
+    let mut lb = image.letterbox(crop_size);
+    apply_ellipse_corner_mask(
+        &mut lb.tensor,
+        crop_size,
+        lb.pad_x,
+        lb.pad_y,
+        (image.width as f32 * lb.scale).max(1.0),
+        (image.height as f32 * lb.scale).max(1.0),
+    );
+    lb.tensor
+}
+
+pub(crate) fn apply_ellipse_corner_mask(
+    tensor: &mut [f32],
+    sz: usize,
+    pad_x: f32,
+    pad_y: f32,
+    active_w: f32,
+    active_h: f32,
+) {
+    let cx = pad_x + 0.5 * active_w;
+    let cy = pad_y + 0.5 * active_h;
+    let rx = (0.5 * active_w).max(1.0);
+    let ry = (0.5 * active_h).max(1.0);
+    for y in 0..sz {
+        let dy = (y as f32 + 0.5 - cy) / ry;
+        let dy2 = dy * dy;
+        for x in 0..sz {
+            let dx = (x as f32 + 0.5 - cx) / rx;
+            let r2 = dx * dx + dy2;
+            if r2 <= 0.96 * 0.96 {
+                continue;
+            }
+            let off = (y * sz + x) * 3;
+            if r2 >= 1.08 * 1.08 {
+                tensor[off] = 0.5;
+                tensor[off + 1] = 0.5;
+                tensor[off + 2] = 0.5;
+            } else {
+                let t = ((r2.sqrt() - 0.96) / 0.12).clamp(0.0, 1.0);
+                let keep = 1.0 - t;
+                tensor[off] = tensor[off] * keep + 0.5 * t;
+                tensor[off + 1] = tensor[off + 1] * keep + 0.5 * t;
+                tensor[off + 2] = tensor[off + 2] * keep + 0.5 * t;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
     lb_box: BBox,
@@ -606,14 +659,27 @@ fn decode_scale(
     }
 }
 
+fn bbox_iomin(a: BBox, b: BBox) -> f32 {
+    let ix1 = a.x1.max(b.x1);
+    let iy1 = a.y1.max(b.y1);
+    let ix2 = a.x2.min(b.x2);
+    let iy2 = a.y2.min(b.y2);
+    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let min_area = a.area().min(b.area()).max(1e-6);
+    inter / min_area
+}
+
 fn nms(candidates: &mut [Candidate], iou_thr: f32, max_det: usize) -> Vec<Candidate> {
     candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut kept: Vec<Candidate> = Vec::new();
     for cand in candidates.iter().copied() {
-        if kept
-            .iter()
-            .all(|other| cand.lb_box.iou(other.lb_box) <= iou_thr)
-        {
+        if kept.iter().all(|other| {
+            cand.lb_box.iou(other.lb_box) <= iou_thr
+                && bbox_iomin(cand.lb_box, other.lb_box) <= 0.70
+        }) {
             kept.push(cand);
             if kept.len() >= max_det {
                 break;

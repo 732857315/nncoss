@@ -20,6 +20,7 @@ use nncoss_nn::{Packed, Source};
 use crate::KIND;
 use crate::config::VisionConfig;
 use crate::image::RgbImage;
+use crate::model::{apply_ellipse_corner_mask, letterbox_crop_for_classifier};
 use crate::tracker::BBox;
 
 // ---------------------------------------------------------------------------
@@ -1138,7 +1139,7 @@ impl TrainVisionNet {
             p3_w,
             8.0,
             0.0,
-            64.0 * scale_sz,
+            68.0 * scale_sz,
             targets,
         );
         let (loss_d4, d_pred4) = det_scale_loss_grad(
@@ -1147,7 +1148,7 @@ impl TrainVisionNet {
             p4_h,
             p4_w,
             16.0,
-            40.0 * scale_sz,
+            54.0 * scale_sz,
             999.0,
             targets,
         );
@@ -1609,9 +1610,9 @@ fn det_scale_loss_grad(
             is_peak[cell] = true;
             box_t[cell] = Some((gx, gy, item.bbox));
 
-            // 在目标框内部绘制二维高斯软容差，避免紧邻中心的网格被强迫压成 0 而漏检相邻/边界目标。
-            let rx = (bw / (3.0 * stride)).max(1.0);
-            let ry = (bh / (3.0 * stride)).max(1.0);
+            // 在目标框中心邻域绘制紧凑二维高斯软容差（上限 1.8 格），既兼顾密集相邻目标召回，又避免大单果周围多格同时高分产生重框。
+            let rx = (bw / (5.5 * stride)).clamp(0.65, 1.8);
+            let ry = (bh / (5.5 * stride)).clamp(0.65, 1.8);
             let x_lo = ((item.bbox.x1 / stride).floor().max(0.0) as usize).min(gw - 1);
             let x_hi = ((item.bbox.x2 / stride).ceil().max(0.0) as usize).min(gw - 1);
             let y_lo = ((item.bbox.y1 / stride).floor().max(0.0) as usize).min(gh - 1);
@@ -3285,54 +3286,88 @@ impl TrainCropNet {
     }
 }
 
-/// 将单果实拍图做随机 8 向对称变换（90° 旋转 + 翻转）、框抖动裁剪、色温对比度与可选顶灯反光点增广。
+/// 将单果实拍图做内切椭圆四角中和、随机 8 向对称变换（90° 旋转 + 翻转）、框抖动裁剪、色温对比度与可选反光增广。
 fn push_augmented_crop(img: &RgbImage, sz: usize, rng: Option<&mut Rng>, out: &mut Vec<f32>) {
-    let view = if let Some(rng) = rng {
-        let work = if img.width >= 24 && img.height >= 24 && rng.f32() < 0.70 {
-            let sc = rng.range(0.84, 1.0);
-            let cw = ((img.width as f32 * sc).round() as usize).clamp(16, img.width);
-            let ch = ((img.height as f32 * sc).round() as usize).clamp(16, img.height);
-            let x0 = rng.usize(img.width - cw + 1);
-            let y0 = rng.usize(img.height - ch + 1);
-            Some(img.crop(x0, y0, cw, ch))
-        } else {
-            None
-        };
-        let lb = work.as_ref().unwrap_or(img).letterbox(sz);
-        let rot = rng.usize(4);
-        let flip_x = rng.f32() < 0.5;
-        let bright = rng.range(0.86, 1.14);
-        let rgb_gain = [
-            bright * rng.range(0.90, 1.10),
-            bright * rng.range(0.92, 1.08),
-            bright * rng.range(0.90, 1.10),
+    let Some(rng) = rng else {
+        out.extend_from_slice(&letterbox_crop_for_classifier(img, sz));
+        return;
+    };
+    let work = if img.width >= 24 && img.height >= 24 && rng.f32() < 0.70 {
+        let sc = rng.range(0.90, 1.0);
+        let cw = ((img.width as f32 * sc).round() as usize).clamp(16, img.width);
+        let ch = ((img.height as f32 * sc).round() as usize).clamp(16, img.height);
+        let x0 = rng.usize(img.width - cw + 1);
+        let y0 = rng.usize(img.height - ch + 1);
+        Some(img.crop(x0, y0, cw, ch))
+    } else {
+        None
+    };
+    let src = work.as_ref().unwrap_or(img);
+    let mut lb = src.letterbox(sz);
+    let active_w = (src.width as f32 * lb.scale).max(1.0);
+    let active_h = (src.height as f32 * lb.scale).max(1.0);
+
+    let bright = rng.range(0.86, 1.14);
+    let rgb_gain = [
+        bright * rng.range(0.90, 1.10),
+        bright * rng.range(0.92, 1.08),
+        bright * rng.range(0.90, 1.10),
+    ];
+    let contrast = rng.range(0.86, 1.14);
+    for px in lb.tensor.chunks_exact_mut(3) {
+        for (c, &gain) in rgb_gain.iter().enumerate() {
+            let centered = (px[c] - 0.5) * contrast + 0.5;
+            px[c] = (centered * gain).clamp(0.0, 1.0);
+        }
+    }
+    if rng.f32() < 0.18 {
+        apply_glare_spot(&mut lb.tensor, sz, rng);
+    }
+    // 35% 概率对外缘 1–2 px 过渡环（0.88..1.05）做随机桌面反色扰动，彻底切断残余白盘/木纹/黑桌边沿捷径。
+    if rng.f32() < 0.35 {
+        let cx = lb.pad_x + 0.5 * active_w;
+        let cy = lb.pad_y + 0.5 * active_h;
+        let rx = (0.5 * active_w).max(1.0);
+        let ry = (0.5 * active_h).max(1.0);
+        let rim = [
+            rng.range(0.12, 0.90),
+            rng.range(0.12, 0.90),
+            rng.range(0.12, 0.90),
         ];
-        let contrast = rng.range(0.86, 1.14);
-        let start = out.len();
         for y in 0..sz {
+            let dy = (y as f32 + 0.5 - cy) / ry;
+            let dy2 = dy * dy;
             for x in 0..sz {
-                let fx = if flip_x { sz - 1 - x } else { x };
-                let (sx, sy) = match rot {
-                    1 => (sz - 1 - y, fx),
-                    2 => (sz - 1 - fx, sz - 1 - y),
-                    3 => (y, sz - 1 - fx),
-                    _ => (fx, y),
-                };
-                let off = (sy * sz + sx) * 3;
-                for (c, &gain) in rgb_gain.iter().enumerate() {
-                    let centered = (lb.tensor[off + c] - 0.5) * contrast + 0.5;
-                    out.push((centered * gain).clamp(0.0, 1.0));
+                let dx = (x as f32 + 0.5 - cx) / rx;
+                let r2 = dx * dx + dy2;
+                if r2 > 0.88 * 0.88 && r2 < 1.08 * 1.08 {
+                    let a = ((r2.sqrt() - 0.88) / 0.18).clamp(0.0, 1.0) * 0.65;
+                    let off = (y * sz + x) * 3;
+                    for (c, &rv) in rim.iter().enumerate() {
+                        lb.tensor[off + c] = lb.tensor[off + c] * (1.0 - a) + rv * a;
+                    }
                 }
             }
         }
-        if rng.f32() < 0.18 {
-            apply_glare_spot(&mut out[start..], sz, rng);
+    }
+    // 确定性内切椭圆四角中和（与推理期 `letterbox_crop_for_classifier` 严格同源）。
+    apply_ellipse_corner_mask(&mut lb.tensor, sz, lb.pad_x, lb.pad_y, active_w, active_h);
+
+    let rot = rng.usize(4);
+    let flip_x = rng.f32() < 0.5;
+    for y in 0..sz {
+        for x in 0..sz {
+            let fx = if flip_x { sz - 1 - x } else { x };
+            let (sx, sy) = match rot {
+                1 => (sz - 1 - y, fx),
+                2 => (sz - 1 - fx, sz - 1 - y),
+                3 => (y, sz - 1 - fx),
+                _ => (fx, y),
+            };
+            let off = (sy * sz + sx) * 3;
+            out.extend_from_slice(&lb.tensor[off..off + 3]);
         }
-        return;
-    } else {
-        img.letterbox(sz)
-    };
-    out.extend_from_slice(&view.tensor);
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -3601,8 +3636,9 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
     for step in 1..=opts.steps {
         let progress = (step - 1) as f32 / opts.steps.max(1) as f32;
         let lr = min_lr + 0.5 * (opts.lr - min_lr) * (1.0 + (PI * progress).cos());
+        let yolo_prob = if train_yolo.len() >= 100 { 0.92 } else { 0.80 };
         let (imgs, targets) =
-            if !train_yolo.is_empty() && (opts.dataset_dir.is_none() || rng.f32() < 0.8) {
+            if !train_yolo.is_empty() && (opts.dataset_dir.is_none() || rng.f32() < yolo_prob) {
                 build_yolo_batch(&mut rng, &train_yolo, &cfg, opts.batch_size)
             } else {
                 build_paired_batch(&mut rng, &train_pool, &cfg, opts.batch_size)

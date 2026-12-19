@@ -300,6 +300,12 @@ impl AudioStudio {
         // 左侧：TTS 卡片（有模型显示交互表单；无模型显示清晰的安装引导，不渲染灰掉的死表单）
         html.push_str("<section class=\"card\">\n");
         html.push_str("<div class=\"card-head\"><h2 class=\"card-title\">文本转语音（Qwen3-TTS）</h2><span class=\"pill\">24 kHz WAV</span></div>\n");
+        if let Some(err) = tts_err {
+            html.push_str(&format!(
+                "<div class=\"banner banner-error\">{}</div>\n",
+                escape_html(&err)
+            ));
+        }
         if speech.is_some() {
             let current_speaker = last_clip
                 .as_ref()
@@ -344,12 +350,6 @@ impl AudioStudio {
                 html.push_str(
                     "<div class=\"banner banner-info\">正在后台合成语音，页面每秒自动刷新…</div>\n",
                 );
-            }
-            if let Some(err) = tts_err {
-                html.push_str(&format!(
-                    "<div class=\"banner banner-error\">{}</div>\n",
-                    escape_html(&err)
-                ));
             }
             html.push_str(&format!(
                 "<form class=\"field-grid\" method=\"post\" action=\"/audio/tts\">\n\

@@ -4,6 +4,8 @@
 use nncoss_core::pool::parallel_chunks_mut;
 
 use crate::device::Array;
+#[cfg(nncoss_gpu)]
+use crate::device::{DeviceArray, gpu_error};
 
 fn pooled_dim(length: usize, kernel: usize, stride: usize, padding: usize) -> usize {
     let padded = length + 2 * padding;
@@ -92,7 +94,7 @@ impl MaxPool2d {
         (out, oh, ow)
     }
 
-    /// 同 [`forward`](Self::forward)，在 `x` 所在设备上计算（暂由 CPU 路径保持逐位一致）。
+    /// 同 [`forward`](Self::forward)，在 `x` 所在设备上计算（GPU 走 `nn_max_pool2d` 逐位一致内核）。
     pub fn run(
         &self,
         x: &Array,
@@ -104,8 +106,28 @@ impl MaxPool2d {
             return Err("MaxPool2d 输入尺寸不符".into());
         }
         let (oh, ow) = self.output_size(height, width);
-        let out = x.map_on_host(|host| self.forward(host, height, width, channels).0)?;
-        Ok((out, oh, ow))
+        match x {
+            Array::Host(host) => Ok((
+                Array::Host(self.forward(host, height, width, channels).0),
+                oh,
+                ow,
+            )),
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(gpu) => {
+                let out = gpu
+                    .context()
+                    .max_pool2d(
+                        gpu,
+                        (height, width, channels),
+                        self.kernel,
+                        (oh, ow),
+                        self.stride,
+                        self.padding,
+                    )
+                    .map_err(gpu_error)?;
+                Ok((Array::Gpu(out), oh, ow))
+            }
+        }
     }
 }
 
@@ -214,8 +236,29 @@ impl AvgPool2d {
             return Err("AvgPool2d 输入尺寸不符".into());
         }
         let (oh, ow) = self.output_size(height, width);
-        let out = x.map_on_host(|host| self.forward(host, height, width, channels).0)?;
-        Ok((out, oh, ow))
+        match x {
+            Array::Host(host) => Ok((
+                Array::Host(self.forward(host, height, width, channels).0),
+                oh,
+                ow,
+            )),
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(gpu) => {
+                let out = gpu
+                    .context()
+                    .avg_pool2d(
+                        gpu,
+                        (height, width, channels),
+                        self.kernel,
+                        (oh, ow),
+                        self.stride,
+                        self.padding,
+                        self.count_include_pad,
+                    )
+                    .map_err(gpu_error)?;
+                Ok((Array::Gpu(out), oh, ow))
+            }
+        }
     }
 }
 
@@ -250,7 +293,15 @@ impl GlobalAvgPool2d {
         if x.len() != height * width * channels {
             return Err("GlobalAvgPool2d 输入尺寸不符".into());
         }
-        x.map_on_host(|host| Self::forward(host, height, width, channels))
+        match x {
+            Array::Host(host) => Ok(Array::Host(Self::forward(host, height, width, channels))),
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(gpu) => gpu
+                .context()
+                .global_avg_pool2d(gpu, height * width, channels)
+                .map(Array::Gpu)
+                .map_err(gpu_error),
+        }
     }
 }
 
@@ -305,8 +356,21 @@ impl Upsample2d {
             return Err("Upsample2d 输入尺寸不符".into());
         }
         let (oh, ow) = (height * self.scale.0, width * self.scale.1);
-        let out = x.map_on_host(|host| self.forward(host, height, width, channels).0)?;
-        Ok((out, oh, ow))
+        match x {
+            Array::Host(host) => Ok((
+                Array::Host(self.forward(host, height, width, channels).0),
+                oh,
+                ow,
+            )),
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(gpu) => {
+                let out = gpu
+                    .context()
+                    .upsample2d(gpu, (height, width, channels), self.scale)
+                    .map_err(gpu_error)?;
+                Ok((Array::Gpu(out), oh, ow))
+            }
+        }
     }
 }
 
@@ -316,11 +380,33 @@ pub fn concat_channels(inputs: &[(&Array, usize)], spatial: usize) -> Result<Arr
         return Ok(Array::Host(Vec::new()));
     }
     let total_c: usize = inputs.iter().map(|(_, c)| *c).sum();
-    let mut host_parts = Vec::with_capacity(inputs.len());
     for (array, channels) in inputs {
         if array.len() != spatial * channels {
             return Err("通道拼接的输入尺寸不符".into());
         }
+    }
+    #[cfg(nncoss_gpu)]
+    if let Array::Gpu(first) = inputs[0].0 {
+        let context = first.context();
+        if inputs
+            .iter()
+            .all(|(a, _)| matches!(a, Array::Gpu(g) if g.context().id() == context.id()))
+        {
+            let gpu_parts: Vec<(&DeviceArray, usize)> = inputs
+                .iter()
+                .map(|(a, c)| match a {
+                    Array::Gpu(g) => (g, *c),
+                    Array::Host(_) => unreachable!(),
+                })
+                .collect();
+            return context
+                .concat_channels(&gpu_parts, spatial)
+                .map(Array::Gpu)
+                .map_err(gpu_error);
+        }
+    }
+    let mut host_parts = Vec::with_capacity(inputs.len());
+    for (array, channels) in inputs {
         host_parts.push((array.to_vec()?, *channels));
     }
     let mut out = vec![0.0f32; spatial * total_c];
@@ -482,8 +568,8 @@ pub fn roi_align2d_array(
     if feature.len() != height * width * channels {
         return Err("RoIAlign 输入尺寸不符".into());
     }
-    feature.map_on_host(|host| {
-        roi_align2d(
+    match feature {
+        Array::Host(host) => Ok(Array::Host(roi_align2d(
             host,
             height,
             width,
@@ -492,8 +578,25 @@ pub fn roi_align2d_array(
             out_h,
             out_w,
             sampling_ratio,
-        )
-    })
+        ))),
+        #[cfg(nncoss_gpu)]
+        Array::Gpu(gpu) => {
+            let mut packed = Vec::with_capacity(rois.len() * 4);
+            for r in rois {
+                packed.extend_from_slice(&[r.x1, r.y1, r.x2, r.y2]);
+            }
+            gpu.context()
+                .roi_align2d(
+                    gpu,
+                    (height, width, channels),
+                    &packed,
+                    (out_h, out_w),
+                    sampling_ratio,
+                )
+                .map(Array::Gpu)
+                .map_err(gpu_error)
+        }
+    }
 }
 
 #[cfg(test)]

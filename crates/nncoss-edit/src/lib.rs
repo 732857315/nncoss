@@ -1,3 +1,4 @@
+pub mod evolve;
 pub mod package;
 pub use package::{
     PackageTensorEdit, format_package_summary, resolve_tensor_group, scale_package_tensors,
@@ -52,6 +53,20 @@ pub enum Edit {
     /// 删去指定层的注意力或 MLP 子层：把输出投影（o_proj 或 down_proj）置零，残差直通。
     /// nncoss-llm 加载时发现输出投影全为零，会整块跳过该子层，因此能真正省下计算与读取。
     DropSublayer { part: Sublayer, layers: Vec<usize> },
+    /// 复制指定层并插入到 `insert_at`（支持 f32 / INT8 / Q4 逐字节克隆），可选对新层的
+    /// `o_proj` 与 `down_proj` 乘以 `output_scale`（如 `0.0` 或 `0.01` 实现近恒等平滑扩容）。
+    DuplicateLayer {
+        source: usize,
+        insert_at: usize,
+        #[serde(default = "default_one")]
+        output_scale: f32,
+    },
+    /// 逐字节交换两层的位置（结构重排）。
+    SwapLayers { first: usize, second: usize },
+}
+
+fn default_one() -> f32 {
+    1.0
 }
 
 pub struct ModelFile {
@@ -414,6 +429,106 @@ impl ModelFile {
         Ok(values)
     }
 
+    /// 收集每一层对应的原始张量字节切片列表（按文件中出现顺序）。
+    fn rebuild_layers(&mut self, order: &[usize]) -> Result<usize, String> {
+        let count = self.config.layer_count;
+        if order.is_empty() {
+            return Err("至少要保留一层".to_string());
+        }
+        if let Some(&layer) = order.iter().find(|&&l| l >= count) {
+            return Err(format!("模型只有 {count} 层，第 {layer} 层越界"));
+        }
+        let header = self
+            .tensors
+            .first()
+            .map_or(self.bytes.len(), |tensor| tensor.offset);
+        let mut bytes = self.bytes[..header].to_vec();
+        let new_count = u32::try_from(order.len()).map_err(|error| error.to_string())?;
+        bytes[LAYER_COUNT_OFFSET..LAYER_COUNT_OFFSET + 4].copy_from_slice(&new_count.to_le_bytes());
+
+        let first_layer_pos = self
+            .tensors
+            .iter()
+            .position(|t| t.layer.is_some())
+            .unwrap_or(self.tensors.len());
+        let last_layer_pos = self
+            .tensors
+            .iter()
+            .rposition(|t| t.layer.is_some())
+            .map_or(first_layer_pos, |p| p + 1);
+
+        for tensor in &self.tensors[..first_layer_pos] {
+            bytes.extend_from_slice(&self.bytes[tensor.offset..tensor.offset + tensor.byte_count]);
+        }
+        let mut per_layer: Vec<Vec<&TensorLayout>> = vec![Vec::new(); count];
+        for tensor in &self.tensors[first_layer_pos..last_layer_pos] {
+            if let Some(l) = tensor.layer {
+                per_layer[l].push(tensor);
+            }
+        }
+        let mut copied_values = 0usize;
+        for &src in order {
+            for tensor in &per_layer[src] {
+                bytes.extend_from_slice(
+                    &self.bytes[tensor.offset..tensor.offset + tensor.byte_count],
+                );
+                copied_values += tensor.rows * tensor.columns;
+            }
+        }
+        for tensor in &self.tensors[last_layer_pos..] {
+            bytes.extend_from_slice(&self.bytes[tensor.offset..tensor.offset + tensor.byte_count]);
+        }
+        *self = Self::parse(bytes)?;
+        Ok(copied_values)
+    }
+
+    fn duplicate_layer(
+        &mut self,
+        source: usize,
+        insert_at: usize,
+        output_scale: f32,
+    ) -> Result<usize, String> {
+        let count = self.config.layer_count;
+        if source >= count {
+            return Err(format!("模型只有 {count} 层，source={source} 越界"));
+        }
+        if insert_at > count {
+            return Err(format!("insert_at={insert_at} 超过当前层数 {count}"));
+        }
+        if !output_scale.is_finite() {
+            return Err("output_scale 必须是有限数".to_string());
+        }
+        if self.config.quantized && output_scale < 0.0 {
+            return Err("Q4 模型的 output_scale 必须是非负数".to_string());
+        }
+        let mut order: Vec<usize> = (0..count).collect();
+        order.insert(insert_at, source);
+        let values = self.rebuild_layers(&order)?;
+        if (output_scale - 1.0).abs() > 0.0 {
+            for kind in ["o_proj", "down_proj"] {
+                let tensor = self.find(kind, Some(insert_at))?;
+                let rows: Vec<usize> = (0..tensor.rows).collect();
+                self.scale_rows(&tensor, &rows, output_scale)?;
+            }
+        }
+        Ok(values)
+    }
+
+    fn swap_layers(&mut self, first: usize, second: usize) -> Result<usize, String> {
+        let count = self.config.layer_count;
+        if first >= count || second >= count {
+            return Err(format!(
+                "模型只有 {count} 层，交换下标 ({first}, {second}) 越界"
+            ));
+        }
+        if first == second {
+            return Ok(0);
+        }
+        let mut order: Vec<usize> = (0..count).collect();
+        order.swap(first, second);
+        self.rebuild_layers(&order)
+    }
+
     /// 把指定层子层的输出投影整体置零，返回被置零的行／块／数值个数。
     fn drop_sublayers(&mut self, part: Sublayer, layers: &[usize]) -> Result<usize, String> {
         if layers.is_empty() {
@@ -440,6 +555,12 @@ impl ModelFile {
         let (target, layer, index, factor) = match edit {
             Edit::DropLayers { layers } => return self.drop_layers(layers),
             Edit::DropSublayer { part, layers } => return self.drop_sublayers(*part, layers),
+            Edit::DuplicateLayer {
+                source,
+                insert_at,
+                output_scale,
+            } => return self.duplicate_layer(*source, *insert_at, *output_scale),
+            Edit::SwapLayers { first, second } => return self.swap_layers(*first, *second),
             Edit::Scale {
                 target,
                 layer,

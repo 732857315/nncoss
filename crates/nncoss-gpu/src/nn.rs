@@ -13,12 +13,14 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::{
     BF16_MATVEC, Buffer, Error, GEMM_Q4, GEMM_Q4_DOT, GEMM32, GEMM32_DOT, GEMM64, GEMM64_DOT, Gpu,
     Kernel, MATVEC_LOADED, MATVEC_LOADED_DOT, MATVEC_LOADED32, MATVEC_LOADED32_DOT,
-    MATVEC_Q4_LOADED, MATVEC_Q4_LOADED_DOT, NN_ADD, NN_ADD_SCALED, NN_ATTENTION, NN_CLAMP,
-    NN_CONV1D_SINGLE, NN_DEPTHWISE1D, NN_GATED_GELU, NN_GATED_GELU_TANH, NN_GATED_IDENTITY,
-    NN_GATED_RELU, NN_GATED_SIGMOID, NN_GATED_SILU, NN_GELU, NN_GELU_TANH, NN_GEMM, NN_GEMM_CONV1D,
-    NN_GEMM_CONV2D, NN_GROUPED_RMS_NORM, NN_LAYER_NORM, NN_OVERLAP_ADD, NN_RELU, NN_RMS_NORM,
-    NN_ROPE, NN_SIGMOID, NN_SILU, NN_SNAKE, Pipeline, QUANTIZE_ROWS_Q4, QUANTIZE_ROWS_Q8,
-    Recording, Result, SWIGLU_ROWS, bytes_of,
+    MATVEC_Q4_LOADED, MATVEC_Q4_LOADED_DOT, NN_ADD, NN_ADD_SCALED, NN_ATTENTION, NN_AVG_POOL2D,
+    NN_CLAMP, NN_CONV1D_SINGLE, NN_DEPTHWISE1D, NN_DEPTHWISE2D, NN_GATED_GELU, NN_GATED_GELU_TANH,
+    NN_GATED_IDENTITY, NN_GATED_RELU, NN_GATED_SIGMOID, NN_GATED_SILU, NN_GELU, NN_GELU_TANH,
+    NN_GEMM, NN_GEMM_CONV1D, NN_GEMM_CONV2D, NN_GLOBAL_AVG_POOL2D, NN_GROUP_NORM,
+    NN_GROUPED_RMS_NORM, NN_LAYER_NORM, NN_MATVEC_Q4K, NN_MATVEC_Q5K, NN_MATVEC_Q6K, NN_MAX_POOL2D,
+    NN_OVERLAP_ADD, NN_RELU, NN_RMS_NORM, NN_ROI_ALIGN2D, NN_ROPE, NN_SCATTER_CHANNELS, NN_SIGMOID,
+    NN_SILU, NN_SLICE_CHANNELS, NN_SNAKE, NN_UPSAMPLE2D, Pipeline, QUANTIZE_ROWS_Q4,
+    QUANTIZE_ROWS_Q8, QUANTIZE_ROWS_Q8K, Recording, Result, SWIGLU_ROWS, bytes_of,
 };
 
 /// 队列中最多的调度次数，以及两次提交之间最多新分配的显存，超过时先提交。
@@ -214,6 +216,13 @@ enum QuantWeightKind {
         block: usize,
         blocks: usize,
     },
+    KQuant {
+        ty: nncoss_core::GgmlType,
+        weights: Arc<Block>,
+        rows: usize,
+        columns: usize,
+        n_blocks: usize,
+    },
 }
 
 impl fmt::Debug for QuantWeight {
@@ -234,6 +243,9 @@ impl fmt::Debug for QuantWeight {
                 formatter,
                 "QuantWeight::Q8({rows}×{columns}, block={block})"
             ),
+            QuantWeightKind::KQuant {
+                ty, rows, columns, ..
+            } => write!(formatter, "QuantWeight::{}({rows}×{columns})", ty.name()),
         }
     }
 }
@@ -704,6 +716,39 @@ impl Context {
         })))
     }
 
+    /// 上传原生 GGUF K-Quant 权重（`Q4_K` / `Q5_K` / `Q6_K`）到显存，保留原始压缩字节，
+    /// 不再有损重定量化为 Q8(32)。超出 `u32` 字节寻址或非 K-Quant 时返回 `Ok(None)`。
+    pub fn upload_kquant(&self, matrix: &nncoss_core::GgufMatrix) -> Result<Option<QuantWeight>> {
+        if !matches!(
+            matrix.ty,
+            nncoss_core::GgmlType::Q4K | nncoss_core::GgmlType::Q5K | nncoss_core::GgmlType::Q6K
+        ) || !matrix.columns.is_multiple_of(256)
+            || matrix.columns == 0
+            || matrix.rows == 0
+        {
+            return Ok(None);
+        }
+        let padded_len = matrix.bytes.len().next_multiple_of(4);
+        if u32::try_from(padded_len).is_err() {
+            return Ok(None);
+        }
+        let weights = if padded_len == matrix.bytes.len() {
+            self.constant_bytes(&matrix.bytes)?
+        } else {
+            let mut buf = Vec::with_capacity(padded_len);
+            buf.extend_from_slice(&matrix.bytes);
+            buf.resize(padded_len, 0);
+            self.constant_bytes(&buf)?
+        };
+        Ok(Some(QuantWeight(Arc::new(QuantWeightKind::KQuant {
+            ty: matrix.ty,
+            weights,
+            rows: matrix.rows,
+            columns: matrix.columns,
+            n_blocks: matrix.columns / 256,
+        }))))
+    }
+
     /// 量化线性层 `out = x · Wᵀ (+ bias)`，与 CPU `nncoss_core::q4::linear_many` 逐位一致。
     /// 若当前形状超出预编译内核范围则返回 `Ok(None)`，由调用方回退到 CPU 路径。
     pub fn quant_linear(
@@ -933,6 +978,77 @@ impl Context {
                     [g_rows as u32, g_tokens as u32, 1],
                 )?;
                 Ok(Some(output.truncate(out_len)))
+            }
+            QuantWeightKind::KQuant {
+                ty,
+                weights,
+                rows,
+                columns,
+                n_blocks,
+            } => {
+                let tokens = x.len / *columns;
+                if tokens == 0 || *rows == 0 {
+                    return Ok(Some(self.output(0)?));
+                }
+                let g_blk = n_blocks.div_ceil(64);
+                let g_rows = rows.div_ceil(64);
+                if g_blk > MAX_GROUPS || g_rows > MAX_GROUPS || tokens > MAX_GROUPS {
+                    return Ok(None);
+                }
+                let Some(total_blocks) = tokens.checked_mul(*n_blocks) else {
+                    return Ok(None);
+                };
+                let Some(qs_words) = total_blocks.checked_mul(64) else {
+                    return Ok(None);
+                };
+                let Some(out_len) = tokens.checked_mul(*rows) else {
+                    return Ok(None);
+                };
+                if u32::try_from(qs_words.max(out_len).max(total_blocks * 256)).is_err() {
+                    return Ok(None);
+                }
+                let qs = self.output(qs_words)?;
+                let bsums = self.output(total_blocks * 8)?;
+                let d_act = self.output(total_blocks)?;
+                self.dispatch_with_outputs(
+                    QUANTIZE_ROWS_Q8K,
+                    &[
+                        Some(&x.block),
+                        Some(&qs.block),
+                        Some(&bsums.block),
+                        Some(&d_act.block),
+                    ],
+                    (1u8 << 1) | (1u8 << 2) | (1u8 << 3),
+                    &[*n_blocks as u32],
+                    [g_blk as u32, tokens as u32, 1],
+                )?;
+                let output = self.output(out_len)?;
+                let kernel = match ty {
+                    nncoss_core::GgmlType::Q4K => NN_MATVEC_Q4K,
+                    nncoss_core::GgmlType::Q5K => NN_MATVEC_Q5K,
+                    nncoss_core::GgmlType::Q6K => NN_MATVEC_Q6K,
+                    _ => return Ok(None),
+                };
+                self.dispatch_with_outputs(
+                    kernel,
+                    &[
+                        Some(weights),
+                        Some(&qs.block),
+                        Some(&bsums.block),
+                        Some(&d_act.block),
+                        Some(&output.block),
+                        bias.map(|b| &b.block),
+                    ],
+                    1u8 << 4,
+                    &[
+                        *rows as u32,
+                        *n_blocks as u32,
+                        u32::from(bias.is_some()),
+                        *rows as u32,
+                    ],
+                    [g_rows as u32, tokens as u32, 1],
+                )?;
+                Ok(Some(output))
             }
         }
     }
@@ -1531,6 +1647,339 @@ impl Context {
             }
             time = stop_time;
         }
+        Ok(output)
+    }
+
+    /// 深度可分离二维卷积：`x` 为 `[H][W][C]`，`weight` 为 `[kh][kw][C]`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn depthwise2d(
+        &self,
+        x: &DeviceArray,
+        weight: &DeviceArray,
+        bias: Option<&DeviceArray>,
+        (height, width, channels): (usize, usize, usize),
+        kernel: (usize, usize),
+        (out_height, out_width): (usize, usize),
+        stride: (usize, usize),
+        padding: (usize, usize),
+        dilation: (usize, usize),
+    ) -> Result<DeviceArray> {
+        let count = out_height * out_width * channels;
+        let output = self.output(count)?;
+        if count == 0 {
+            return Ok(output);
+        }
+        let (groups, groups_x) = Self::grid(count, 256);
+        self.dispatch(
+            NN_DEPTHWISE2D,
+            &[
+                Some(&x.block),
+                Some(&weight.block),
+                bias.map(|b| &b.block),
+                Some(&output.block),
+            ],
+            &[
+                u32_of(count, "输出个数")?,
+                groups_x,
+                height as u32,
+                width as u32,
+                channels as u32,
+                kernel.0 as u32,
+                kernel.1 as u32,
+                out_height as u32,
+                out_width as u32,
+                stride.0 as u32,
+                stride.1 as u32,
+                padding.0 as u32,
+                padding.1 as u32,
+                dilation.0 as u32,
+                dilation.1 as u32,
+                u32::from(bias.is_some()),
+            ],
+            groups,
+        )?;
+        Ok(output)
+    }
+
+    /// 二维最大池化（`[H][W][C]` → `[oh][ow][C]`）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn max_pool2d(
+        &self,
+        x: &DeviceArray,
+        (height, width, channels): (usize, usize, usize),
+        kernel: (usize, usize),
+        (out_height, out_width): (usize, usize),
+        stride: (usize, usize),
+        padding: (usize, usize),
+    ) -> Result<DeviceArray> {
+        let count = out_height * out_width * channels;
+        let output = self.output(count)?;
+        if count == 0 {
+            return Ok(output);
+        }
+        let (groups, groups_x) = Self::grid(count, 256);
+        self.dispatch(
+            NN_MAX_POOL2D,
+            &[Some(&x.block), Some(&output.block)],
+            &[
+                u32_of(count, "输出个数")?,
+                groups_x,
+                height as u32,
+                width as u32,
+                channels as u32,
+                kernel.0 as u32,
+                kernel.1 as u32,
+                out_width as u32,
+                stride.0 as u32,
+                stride.1 as u32,
+                padding.0 as u32,
+                padding.1 as u32,
+            ],
+            groups,
+        )?;
+        Ok(output)
+    }
+
+    /// 二维平均池化（`[H][W][C]` → `[oh][ow][C]`）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn avg_pool2d(
+        &self,
+        x: &DeviceArray,
+        (height, width, channels): (usize, usize, usize),
+        kernel: (usize, usize),
+        (out_height, out_width): (usize, usize),
+        stride: (usize, usize),
+        padding: (usize, usize),
+        count_include_pad: bool,
+    ) -> Result<DeviceArray> {
+        let count = out_height * out_width * channels;
+        let output = self.output(count)?;
+        if count == 0 {
+            return Ok(output);
+        }
+        let (groups, groups_x) = Self::grid(count, 256);
+        self.dispatch(
+            NN_AVG_POOL2D,
+            &[Some(&x.block), Some(&output.block)],
+            &[
+                u32_of(count, "输出个数")?,
+                groups_x,
+                height as u32,
+                width as u32,
+                channels as u32,
+                kernel.0 as u32,
+                kernel.1 as u32,
+                out_width as u32,
+                stride.0 as u32,
+                stride.1 as u32,
+                padding.0 as u32,
+                padding.1 as u32,
+                u32::from(count_include_pad),
+            ],
+            groups,
+        )?;
+        Ok(output)
+    }
+
+    /// 二维全局平均池化（`[spatial][channels]` → `[channels]`）。
+    pub fn global_avg_pool2d(
+        &self,
+        x: &DeviceArray,
+        spatial: usize,
+        channels: usize,
+    ) -> Result<DeviceArray> {
+        let output = self.output(channels)?;
+        if channels == 0 {
+            return Ok(output);
+        }
+        let (groups, groups_x) = Self::grid(channels, 256);
+        self.dispatch(
+            NN_GLOBAL_AVG_POOL2D,
+            &[Some(&x.block), Some(&output.block)],
+            &[
+                u32_of(channels, "通道数")?,
+                groups_x,
+                u32_of(spatial, "空间数")?,
+            ],
+            groups,
+        )?;
+        Ok(output)
+    }
+
+    /// 二维最近邻整数倍上采样（`[H][W][C]` → `[H*sh][W*sw][C]`）。
+    pub fn upsample2d(
+        &self,
+        x: &DeviceArray,
+        (height, width, channels): (usize, usize, usize),
+        scale: (usize, usize),
+    ) -> Result<DeviceArray> {
+        let (oh, ow) = (height * scale.0, width * scale.1);
+        let count = oh * ow * channels;
+        let output = self.output(count)?;
+        if count == 0 {
+            return Ok(output);
+        }
+        let (groups, groups_x) = Self::grid(count, 256);
+        self.dispatch(
+            NN_UPSAMPLE2D,
+            &[Some(&x.block), Some(&output.block)],
+            &[
+                u32_of(count, "输出个数")?,
+                groups_x,
+                width as u32,
+                channels as u32,
+                ow as u32,
+                scale.0 as u32,
+                scale.1 as u32,
+            ],
+            groups,
+        )?;
+        Ok(output)
+    }
+
+    /// 标准对齐版 RoIAlign（`rois` 按 `[R][4]` 的 `[x1, y1, x2, y2]` 上传）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn roi_align2d(
+        &self,
+        feature: &DeviceArray,
+        (height, width, channels): (usize, usize, usize),
+        rois: &[f32],
+        (out_h, out_w): (usize, usize),
+        sampling_ratio: usize,
+    ) -> Result<DeviceArray> {
+        let num_rois = rois.len() / 4;
+        let count = num_rois * out_h * out_w * channels;
+        let output = self.output(count)?;
+        if count == 0 || height == 0 || width == 0 {
+            return Ok(output);
+        }
+        let rois_gpu = self.upload(rois)?;
+        let (groups, groups_x) = Self::grid(count, 256);
+        self.dispatch(
+            NN_ROI_ALIGN2D,
+            &[
+                Some(&feature.block),
+                Some(&rois_gpu.block),
+                Some(&output.block),
+            ],
+            &[
+                u32_of(count, "输出个数")?,
+                groups_x,
+                height as u32,
+                width as u32,
+                channels as u32,
+                out_h as u32,
+                out_w as u32,
+                sampling_ratio as u32,
+            ],
+            groups,
+        )?;
+        Ok(output)
+    }
+
+    /// 通道切片：`[rows][src_c]` → `[rows][dst_c]`（从 `src_offset` 起）。
+    pub fn slice_channels(
+        &self,
+        x: &DeviceArray,
+        rows: usize,
+        src_c: usize,
+        dst_c: usize,
+        src_offset: usize,
+    ) -> Result<DeviceArray> {
+        let count = rows * dst_c;
+        let output = self.output(count)?;
+        if count == 0 {
+            return Ok(output);
+        }
+        let (groups, groups_x) = Self::grid(count, 256);
+        self.dispatch(
+            NN_SLICE_CHANNELS,
+            &[Some(&x.block), Some(&output.block)],
+            &[
+                u32_of(count, "输出个数")?,
+                groups_x,
+                src_c as u32,
+                dst_c as u32,
+                src_offset as u32,
+            ],
+            groups,
+        )?;
+        Ok(output)
+    }
+
+    /// 通道拼接：将多个同空间行数 `[rows][C_i]` 的显存数组拼接为 `[rows][Σ C_i]`。
+    pub fn concat_channels(
+        &self,
+        inputs: &[(&DeviceArray, usize)],
+        rows: usize,
+    ) -> Result<DeviceArray> {
+        let total_c: usize = inputs.iter().map(|(_, c)| *c).sum();
+        let output = self.output(rows * total_c)?;
+        if rows == 0 || total_c == 0 {
+            return Ok(output);
+        }
+        let mut offset = 0usize;
+        for &(arr, src_c) in inputs {
+            let count = rows * src_c;
+            if count > 0 {
+                let (groups, groups_x) = Self::grid(count, 256);
+                self.dispatch(
+                    NN_SCATTER_CHANNELS,
+                    &[Some(&arr.block), Some(&output.block)],
+                    &[
+                        u32_of(count, "输出个数")?,
+                        groups_x,
+                        src_c as u32,
+                        total_c as u32,
+                        offset as u32,
+                    ],
+                    groups,
+                )?;
+            }
+            offset += src_c;
+        }
+        Ok(output)
+    }
+
+    /// 通用 GroupNorm（`[spatial][channels]`，支持任意空间尺寸，64 路归约与 CPU 逐位一致）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn group_norm(
+        &self,
+        x: &DeviceArray,
+        spatial: usize,
+        channels: usize,
+        groups: usize,
+        weight: Option<&DeviceArray>,
+        bias: Option<&DeviceArray>,
+        eps: f32,
+    ) -> Result<DeviceArray> {
+        let output = self.output(spatial * channels)?;
+        if spatial == 0 || channels == 0 {
+            return Ok(output);
+        }
+        assert!(
+            groups > 0 && channels.is_multiple_of(groups),
+            "GroupNorm 分组无效"
+        );
+        assert!(groups <= MAX_GROUPS, "GroupNorm 分组数超出上限");
+        let flags = u32::from(weight.is_some()) | (u32::from(bias.is_some()) << 1);
+        self.dispatch(
+            NN_GROUP_NORM,
+            &[
+                Some(&x.block),
+                weight.map(|w| &w.block),
+                bias.map(|b| &b.block),
+                Some(&output.block),
+            ],
+            &[
+                u32_of(spatial, "空间数")?,
+                channels as u32,
+                (channels / groups) as u32,
+                eps.to_bits(),
+                flags,
+            ],
+            [groups as u32, 1, 1],
+        )?;
         Ok(output)
     }
 }

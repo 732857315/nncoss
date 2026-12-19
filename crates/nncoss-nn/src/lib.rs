@@ -18,13 +18,16 @@
 //!
 //! 激活统一按时间主序存放：一维序列为 `[T][C]`（每个时间步一行），二维特征为 `[H][W][C]`。
 
+pub mod autograd;
 pub mod chat_template;
 pub mod clock;
 pub mod config;
 pub mod device;
+pub mod extension;
 pub mod gemm;
 pub mod layers;
 pub mod math;
+pub mod onnx;
 pub mod package;
 pub mod safetensors;
 pub mod source;

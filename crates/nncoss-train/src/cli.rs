@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use nncoss_llm::{self as llm, ModelWriter, WritePrecision};
 use nncoss_nn::package::{self, Package, precision_name};
-use nncoss_nn::{Content, MODEL_ROOT, Source, match_name};
+use nncoss_nn::{Content, Device, DeviceKind, MODEL_ROOT, Source, match_name};
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
@@ -22,9 +22,10 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 pub const USAGE: &str = "\
 用法: nncoss train --data <文件> (--model <模型> | --init <大小>) [选项]
+      nncoss train dpo --model <模型> --data <偏好.jsonl> [--beta 0.1] [--device cpu|gpu] [选项]
       nncoss train distill --teacher <f32模型> --student <Q4模型> --data <文本...> --out <输出.nncoss> [选项]
 
-在 CPU 上训练模型，写出对话模型的模型包 .nncoss（解码器、分词器与训练记录 train.json 在同一个
+在 CPU 或 GPU 上训练模型，写出对话模型的模型包 .nncoss（解码器、分词器与训练记录 train.json 在同一个
 文件里；放在 model/ 下时 nncoss models 与对话中的 /model 可以直接用）。
 
 模型:
@@ -56,6 +57,7 @@ pub const USAGE: &str = "\
   --warmup <数量>        升温的步数，默认总步数的 5%
   --weight-decay <值>    默认 LoRA 0，其余 0.1          --clip <值>    梯度范数上限，默认 1
   --seed <值>            默认 42                       --threads <数量>  默认全部核心
+  --device <cpu|gpu|hybrid> 计算设备（默认 cpu；gpu/hybrid 将大矩阵乘卸载到 Vulkan `nn_gemm`）
 
 输出与断点:
   --out <路径>           默认 model/<名字>.nncoss（名字如 qwen3-0.6b-q4-lora）
@@ -98,6 +100,7 @@ struct Args {
     clip: f64,
     seed: u64,
     threads: Option<usize>,
+    device: DeviceKind,
     out: Option<PathBuf>,
     save: Option<WritePrecision>,
     save_every: usize,
@@ -139,6 +142,7 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
         clip: 1.0,
         seed: 42,
         threads: None,
+        device: DeviceKind::Cpu,
         out: None,
         save: None,
         save_every: 0,
@@ -200,6 +204,7 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
             "--clip" => args.clip = number(value()?, "--clip")?,
             "--seed" => args.seed = number(value()?, "--seed")?,
             "--threads" => args.threads = Some(number(value()?, "--threads")?),
+            "--device" => args.device = DeviceKind::parse(&value()?)?,
             "--out" => args.out = Some(PathBuf::from(value()?)),
             "--save" => args.save = Some(package::parse_precision(&value()?)?),
             "--save-every" => args.save_every = number(value()?, "--save-every")?,
@@ -301,8 +306,10 @@ fn resolve_init_shape(args: &Args, preset: &str) -> Result<Shape, String> {
 }
 
 pub fn main(arguments: Vec<String>) -> ExitCode {
-    if arguments.first().map(String::as_str) == Some("distill") {
-        return crate::distill::main(arguments.into_iter().skip(1).collect());
+    match arguments.first().map(String::as_str) {
+        Some("distill") => return crate::distill::main(arguments.into_iter().skip(1).collect()),
+        Some("dpo") => return crate::dpo::main(arguments.into_iter().skip(1).collect()),
+        _ => {}
     }
     let args = match parse(arguments) {
         Ok(Some(args)) => args,
@@ -360,7 +367,7 @@ fn tokenizer_bytes(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// 写出对话模型包：解码器直接写进包里（不另存一份），加上分词器与训练记录。
-fn save(
+pub(crate) fn save(
     out: &Path,
     params: &Params,
     precision: WritePrecision,
@@ -399,7 +406,7 @@ fn sibling_output(out: &Path, tag: &str) -> PathBuf {
     out.with_file_name(format!("{stem}-{tag}.{ext}"))
 }
 
-fn read_source_tokenizer(source: &Source) -> Result<Vec<u8>, String> {
+pub(crate) fn read_source_tokenizer(source: &Source) -> Result<Vec<u8>, String> {
     match source.read(llm::TOKENIZER) {
         Ok(bytes) => Ok(bytes),
         Err(_) => {
@@ -576,8 +583,9 @@ fn run(args: Args) -> Result<(), String> {
         clip: args.clip,
         seed: args.seed,
     };
+    let device = Device::open(args.device)?;
     let total = params.count();
-    let mut trainer = Trainer::new(params, options, length + 1);
+    let mut trainer = Trainer::new(params, options, length + 1).with_device(device);
     let trainable = trainer.trainable();
     // 粗略的内存：f32 权重，加上训练参数的梯度与两份 Adam 状态。
     let memory = (total as f64 + 3.0 * trainable as f64) * 4.0;

@@ -178,9 +178,12 @@ pub struct VisionConfig {
     /// NMS IoU 阈值。
     #[serde(default = "default_nms_iou")]
     pub nms_iou_threshold: f32,
-    /// 好果细分类型（为空时退化为仅确认好坏）。
+    /// 好果细分类型（为空时退化为仅确认好坏；可填商品等级或植物学品种）。
     #[serde(default)]
     pub good_types: Vec<String>,
+    /// 可选植物学品种列表（如迁西/罗田/泰山板栗；与 `good_types` 独立，需配套标注数据训练）。
+    #[serde(default)]
+    pub variety_types: Vec<String>,
     /// 坏果细分缺陷类型（多标签独立判定；为空时退化为仅确认好坏）。
     #[serde(default)]
     pub bad_types: Vec<String>,
@@ -240,6 +243,7 @@ impl VisionConfig {
                 "小果".into(),
                 "扁果".into(),
             ],
+            variety_types: Vec::new(),
             bad_types: vec![
                 "虫眼".into(),
                 "霉变".into(),
@@ -251,6 +255,19 @@ impl VisionConfig {
             physical: PhysicalPrior::default(),
             latch: LatchPolicy::default(),
         }
+    }
+
+    /// 常见中国板栗植物学品种预设（仅定义类别标签，需使用对应品种实拍标注数据训练）。
+    pub fn with_chestnut_cultivars(mut self) -> Self {
+        self.variety_types = vec![
+            "迁西板栗".into(),
+            "罗田板栗".into(),
+            "泰山板栗".into(),
+            "镇安大板栗".into(),
+            "宽城板栗".into(),
+            "其他品种".into(),
+        ];
+        self
     }
 
     pub fn validate(&self) -> Result<(), String> {

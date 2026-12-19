@@ -324,10 +324,17 @@ impl Conv1d {
                 geometry,
                 count,
             ),
-            // 其他分组没有内核：在 CPU 上算。
-            Kind::Grouped(_) => {
-                let result = self.forward(&x.download().map_err(gpu_error)?);
-                context.upload(&result)
+            Kind::Grouped(convs) => {
+                let per_group = inputs / convs.len();
+                let mut parts = Vec::with_capacity(convs.len());
+                for (group, conv) in convs.iter().enumerate() {
+                    let sliced = context
+                        .slice_channels(x, frames, inputs, per_group, group * per_group)
+                        .map_err(gpu_error)?;
+                    parts.push((conv.gpu(&sliced)?, conv.outputs));
+                }
+                let refs: Vec<(&DeviceArray, usize)> = parts.iter().map(|(a, c)| (a, *c)).collect();
+                context.concat_channels(&refs, count)
             }
         }
         .map_err(gpu_error)
@@ -850,10 +857,49 @@ impl Conv2d {
                             .map_err(gpu_error)?;
                         Ok((Array::Gpu(out), out_height, out_width))
                     }
-                    // 深度可分离与其他分组二维卷积暂未编写专用 GPU 内核：在 CPU 上计算并保持逐位一致。
-                    Kind2d::Depthwise(_) | Kind2d::Grouped(_) => {
-                        let out = x.map_on_host(|host| self.forward(host, height, width).0)?;
-                        Ok((out, out_height, out_width))
+                    Kind2d::Depthwise(weight) => {
+                        let context = gpu_x.context();
+                        let out = context
+                            .depthwise2d(
+                                gpu_x,
+                                &weight.on(context)?,
+                                optional_on(self.bias.as_ref(), context)?.as_ref(),
+                                (height, width, self.outputs),
+                                self.kernel,
+                                (out_height, out_width),
+                                self.stride,
+                                self.padding,
+                                self.dilation,
+                            )
+                            .map_err(gpu_error)?;
+                        Ok((Array::Gpu(out), out_height, out_width))
+                    }
+                    Kind2d::Grouped(convs) => {
+                        let context = gpu_x.context();
+                        let per_group = self.inputs / convs.len();
+                        let mut parts = Vec::with_capacity(convs.len());
+                        for (group, conv) in convs.iter().enumerate() {
+                            let sliced = context
+                                .slice_channels(
+                                    gpu_x,
+                                    height * width,
+                                    self.inputs,
+                                    per_group,
+                                    group * per_group,
+                                )
+                                .map_err(gpu_error)?;
+                            let (part, _, _) = conv.run(&Array::Gpu(sliced), height, width)?;
+                            let Array::Gpu(part_gpu) = part else {
+                                unreachable!()
+                            };
+                            parts.push((part_gpu, conv.outputs));
+                        }
+                        let refs: Vec<(&DeviceArray, usize)> =
+                            parts.iter().map(|(a, c)| (a, *c)).collect();
+                        let out = context
+                            .concat_channels(&refs, out_height * out_width)
+                            .map_err(gpu_error)?;
+                        Ok((Array::Gpu(out), out_height, out_width))
                     }
                 }
             }

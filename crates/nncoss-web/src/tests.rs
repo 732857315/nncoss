@@ -689,7 +689,7 @@ fn retry_and_export_work_without_javascript() {
 #[test]
 fn unified_studio_routes_share_shell_security_and_zero_js() {
     let app = app();
-    for route in ["/", "/vision", "/audio", "/models"] {
+    for route in ["/", "/vision", "/audio", "/train", "/models"] {
         let resp = call(&app, "GET", route, None, "");
         assert_eq!(resp.status, 200, "route {route}");
         assert!(!resp.body.contains("<script"), "zero JS on {route}");
@@ -698,6 +698,7 @@ fn unified_studio_routes_share_shell_security_and_zero_js() {
         assert!(resp.body.contains("href=\"/\""));
         assert!(resp.body.contains("href=\"/vision\""));
         assert!(resp.body.contains("href=\"/audio\""));
+        assert!(resp.body.contains("href=\"/train\""));
         assert!(resp.body.contains("href=\"/models\""));
     }
 
@@ -791,6 +792,42 @@ fn unified_studio_routes_share_shell_security_and_zero_js() {
     assert_eq!(call(&app, "GET", "/vision/config", None, "").status, 405);
     assert_eq!(call(&app, "POST", "/models", None, "").status, 405);
     assert_eq!(call(&app, "GET", "/audio/tts", None, "").status, 405);
+    assert_eq!(call(&app, "GET", "/train/start", None, "").status, 405);
+
+    // /train 拒绝路径穿越；/audio 按会话 Cookie 隔离且不同会话看不到彼此的错误状态。
+    let _ = call(
+        &app,
+        "POST",
+        "/train/start",
+        None,
+        "mode=evolve&model=../etc/passwd&data=tmp/p.jsonl&out=tmp/o.nncoss",
+    );
+    let train_page = call(&app, "GET", "/train", None, "");
+    assert!(train_page.body.contains("相对路径"));
+
+    let s1 = call(&app, "GET", "/audio", None, "");
+    let c1 = s1
+        .header("Set-Cookie")
+        .and_then(|v| v.split(';').next())
+        .and_then(|v| v.strip_prefix("nncoss_sid="))
+        .unwrap();
+    let s2 = call(&app, "GET", "/audio", None, "");
+    let c2 = s2
+        .header("Set-Cookie")
+        .and_then(|v| v.split(';').next())
+        .and_then(|v| v.strip_prefix("nncoss_sid="))
+        .unwrap();
+    let _ = call(&app, "POST", "/audio/tts", Some(c1), "text=hello");
+    assert!(
+        call(&app, "GET", "/audio", Some(c1), "")
+            .body
+            .contains("未检测到 Qwen3-TTS")
+    );
+    assert!(
+        !call(&app, "GET", "/audio", Some(c2), "")
+            .body
+            .contains("未检测到 Qwen3-TTS")
+    );
 }
 
 #[test]

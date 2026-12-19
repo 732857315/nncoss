@@ -10,7 +10,8 @@
 //! 二维的调度：组数超过 65535 时按 [groups_x, ⌈总数 / groups_x⌉] 调度，参数里给出 groups_x。
 
 use crate::gpu::{
-    F32Buffer, SharedF32, U32Buffer, barrier, from_bits, group_id, local_id, sqrt, udiv, urem,
+    F32Buffer, SharedF32, U32Buffer, barrier, from_bits, group_id, local_id, sqrt, to_i32, trunc,
+    udiv, urem,
 };
 use crate::math::{clamp, exp, gelu, gelu_tanh, max, sigmoid, silu, sin_squared};
 
@@ -744,5 +745,400 @@ pub extern "C" fn nn_overlap_add() {
             back += 1;
         }
         output.set(n * outputs + channel, value);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 二维深度可分离卷积、池化、上采样、RoIAlign、通道切片/写入与 GroupNorm
+
+/// 深度可分离二维卷积（`groups = inputs = outputs`）：
+/// 缓冲区：0 输入 `[H][W][C]`，1 权重 `[kh][kw][C]`，2 偏置 `[C]`，3 输出 `[oh][ow][C]`，
+/// 4 参数 `[count, groups_x, H, W, C, kh, kw, oh, ow, sh, sw, ph, pw, dh, dw, has_bias]`。每组 256 线程。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_depthwise2d() {
+    let (input, weight, bias, output, params) = (
+        F32Buffer::<0>,
+        F32Buffer::<1>,
+        F32Buffer::<2>,
+        F32Buffer::<3>,
+        U32Buffer::<4>,
+    );
+    let count = params.get(0);
+    let index = flat_group(params.get(1)) * 256 + local_id(0);
+    if index < count {
+        let (h, w, c) = (params.get(2), params.get(3), params.get(4));
+        let (kh, kw) = (params.get(5), params.get(6));
+        let ow = params.get(8);
+        let (sh, sw) = (params.get(9), params.get(10));
+        let (ph, pw) = (params.get(11), params.get(12));
+        let (dh, dw) = (params.get(13), params.get(14));
+        let pos = udiv(index, c);
+        let ch = index - pos * c;
+        let oy = udiv(pos, ow);
+        let ox = pos - oy * ow;
+        let has_bias = params.get(15) != 0;
+        let b_idx = if has_bias { ch } else { 0 };
+        let start = bias.get(b_idx);
+        let mut acc = if has_bias { start } else { 0.0 };
+        let mut i = 0u32;
+        while i < kh {
+            let sy_p = oy * sh + i * dh;
+            let valid_y = (sy_p >= ph) & (sy_p < ph + h);
+            let sy = if valid_y { sy_p - ph } else { 0 };
+            let mut j = 0u32;
+            while j < kw {
+                let sx_p = ox * sw + j * dw;
+                let valid = valid_y & (sx_p >= pw) & (sx_p < pw + w);
+                let sx = if valid { sx_p - pw } else { 0 };
+                let term = weight.get((i * kw + j) * c + ch) * input.get((sy * w + sx) * c + ch);
+                acc = if valid { acc + term } else { acc };
+                j += 1;
+            }
+            i += 1;
+        }
+        output.set(index, acc);
+    }
+}
+
+/// 二维最大池化（`[H][W][C]` → `[oh][ow][C]`）。
+/// 缓冲区：0 输入，1 输出，2 参数 `[count, groups_x, H, W, C, kh, kw, ow, sh, sw, ph, pw]`。每组 256 线程。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_max_pool2d() {
+    let (input, output, params) = (F32Buffer::<0>, F32Buffer::<1>, U32Buffer::<2>);
+    let count = params.get(0);
+    let index = flat_group(params.get(1)) * 256 + local_id(0);
+    if index < count {
+        let (h, w, c) = (params.get(2), params.get(3), params.get(4));
+        let (kh, kw, ow) = (params.get(5), params.get(6), params.get(7));
+        let (sh, sw, ph, pw) = (params.get(8), params.get(9), params.get(10), params.get(11));
+        let pos = udiv(index, c);
+        let ch = index - pos * c;
+        let oy = udiv(pos, ow);
+        let ox = pos - oy * ow;
+        let mut best = from_bits(0xff80_0000);
+        let mut i = 0u32;
+        while i < kh {
+            let sy_p = oy * sh + i;
+            let valid_y = (sy_p >= ph) & (sy_p < ph + h);
+            let sy = if valid_y { sy_p - ph } else { 0 };
+            let mut j = 0u32;
+            while j < kw {
+                let sx_p = ox * sw + j;
+                let valid = valid_y & (sx_p >= pw) & (sx_p < pw + w);
+                let sx = if valid { sx_p - pw } else { 0 };
+                let s = input.get((sy * w + sx) * c + ch);
+                best = if valid & (s > best) { s } else { best };
+                j += 1;
+            }
+            i += 1;
+        }
+        output.set(index, best);
+    }
+}
+
+/// 二维平均池化（`[H][W][C]` → `[oh][ow][C]`）。
+/// 缓冲区：0 输入，1 输出，2 参数 `[count, groups_x, H, W, C, kh, kw, ow, sh, sw, ph, pw, count_include_pad]`。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_avg_pool2d() {
+    let (input, output, params) = (F32Buffer::<0>, F32Buffer::<1>, U32Buffer::<2>);
+    let count = params.get(0);
+    let index = flat_group(params.get(1)) * 256 + local_id(0);
+    if index < count {
+        let (h, w, c) = (params.get(2), params.get(3), params.get(4));
+        let (kh, kw, ow) = (params.get(5), params.get(6), params.get(7));
+        let (sh, sw, ph, pw) = (params.get(8), params.get(9), params.get(10), params.get(11));
+        let include_pad = params.get(12) != 0;
+        let pos = udiv(index, c);
+        let ch = index - pos * c;
+        let oy = udiv(pos, ow);
+        let ox = pos - oy * ow;
+        let mut sum = 0.0f32;
+        let mut valid_count = 0u32;
+        let mut i = 0u32;
+        while i < kh {
+            let sy_p = oy * sh + i;
+            let valid_y = (sy_p >= ph) & (sy_p < ph + h);
+            let sy = if valid_y { sy_p - ph } else { 0 };
+            let mut j = 0u32;
+            while j < kw {
+                let sx_p = ox * sw + j;
+                let valid = valid_y & (sx_p >= pw) & (sx_p < pw + w);
+                let sx = if valid { sx_p - pw } else { 0 };
+                let s = input.get((sy * w + sx) * c + ch);
+                sum = if valid { sum + s } else { sum };
+                valid_count = if valid { valid_count + 1 } else { valid_count };
+                j += 1;
+            }
+            i += 1;
+        }
+        let denom_u = if include_pad {
+            kh * kw
+        } else if valid_count > 1 {
+            valid_count
+        } else {
+            1
+        };
+        let inv = 1.0 / (denom_u as f32);
+        output.set(index, sum * inv);
+    }
+}
+
+/// 二维全局平均池化（`[spatial][C]` → `[C]`）。
+/// 缓冲区：0 输入，1 输出，2 参数 `[channels, groups_x, spatial]`。每组 256 线程。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_global_avg_pool2d() {
+    let (input, output, params) = (F32Buffer::<0>, F32Buffer::<1>, U32Buffer::<2>);
+    let channels = params.get(0);
+    let spatial = params.get(2);
+    let ch = flat_group(params.get(1)) * 256 + local_id(0);
+    if ch < channels {
+        let mut sum = 0.0f32;
+        let mut p = 0u32;
+        while p < spatial {
+            sum += input.get(p * channels + ch);
+            p += 1;
+        }
+        let inv = if spatial > 0 {
+            1.0 / (spatial as f32)
+        } else {
+            0.0
+        };
+        output.set(ch, sum * inv);
+    }
+}
+
+/// 二维最近邻整数倍上采样（`[H][W][C]` → `[H*sh][W*sw][C]`）。
+/// 缓冲区：0 输入，1 输出，2 参数 `[count, groups_x, W, C, ow, sh, sw]`。每组 256 线程。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_upsample2d() {
+    let (input, output, params) = (F32Buffer::<0>, F32Buffer::<1>, U32Buffer::<2>);
+    let count = params.get(0);
+    let index = flat_group(params.get(1)) * 256 + local_id(0);
+    if index < count {
+        let (w, c, ow, sh, sw) = (
+            params.get(2),
+            params.get(3),
+            params.get(4),
+            params.get(5),
+            params.get(6),
+        );
+        let pos = udiv(index, c);
+        let ch = index - pos * c;
+        let oy = udiv(pos, ow);
+        let ox = pos - oy * ow;
+        let sy = udiv(oy, sh);
+        let sx = udiv(ox, sw);
+        output.set(index, input.get((sy * w + sx) * c + ch));
+    }
+}
+
+/// 标准对齐版 RoIAlign（`aligned = true`；主机保证 `H > 0` 且 `W > 0`）：
+/// 缓冲区：0 特征图 `[H][W][C]`，1 候选框 `[R][4]`（x1, y1, x2, y2），2 输出 `[R][oh][ow][C]`，
+/// 3 参数 `[count, groups_x, H, W, C, oh, ow, sampling_ratio]`。每组 256 线程。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_roi_align2d() {
+    let (feat, rois, output, params) = (
+        F32Buffer::<0>,
+        F32Buffer::<1>,
+        F32Buffer::<2>,
+        U32Buffer::<3>,
+    );
+    let count = params.get(0);
+    let index = flat_group(params.get(1)) * 256 + local_id(0);
+    if index < count {
+        let (h, w, c) = (params.get(2), params.get(3), params.get(4));
+        let (oh, ow, ratio) = (params.get(5), params.get(6), params.get(7));
+        let per_roi = oh * ow * c;
+        let r_idx = udiv(index, per_roi);
+        let rem = index - r_idx * per_roi;
+        let pos = udiv(rem, c);
+        let ch = rem - pos * c;
+        let ph = udiv(pos, ow);
+        let pw = pos - ph * ow;
+        let rx1 = rois.get(r_idx * 4) - 0.5;
+        let ry1 = rois.get(r_idx * 4 + 1) - 0.5;
+        let rx2 = rois.get(r_idx * 4 + 2) - 0.5;
+        let ry2 = rois.get(r_idx * 4 + 3) - 0.5;
+        let rw = max(rx2 - rx1, 0.0);
+        let rh = max(ry2 - ry1, 0.0);
+        let bin_h = rh / (oh as f32);
+        let bin_w = rw / (ow as f32);
+        let th = trunc(bin_h);
+        let tw = trunc(bin_w);
+        let ch_f = th + if bin_h > th { 1.0 } else { 0.0 };
+        let cw_f = tw + if bin_w > tw { 1.0 } else { 0.0 };
+        let gh_auto = to_i32(max(ch_f, 1.0)) as u32;
+        let gw_auto = to_i32(max(cw_f, 1.0)) as u32;
+        let grid_h = if ratio > 0 { ratio } else { gh_auto };
+        let grid_w = if ratio > 0 { ratio } else { gw_auto };
+        let inv_count = 1.0 / ((grid_h * grid_w) as f32);
+        let hf = h as f32;
+        let wf = w as f32;
+        let h_max = (h - 1) as f32;
+        let w_max = (w - 1) as f32;
+        let mut acc = 0.0f32;
+        let total_samples = grid_h * grid_w;
+        let mut s = 0u32;
+        while s < total_samples {
+            let iy = udiv(s, grid_w);
+            let ix = s - iy * grid_w;
+            let y = ry1 + (ph as f32) * bin_h + ((iy as f32) + 0.5) * bin_h / (grid_h as f32);
+            let x = rx1 + (pw as f32) * bin_w + ((ix as f32) + 0.5) * bin_w / (grid_w as f32);
+            let inside = (y >= -1.0) & (y <= hf) & (x >= -1.0) & (x <= wf);
+            let yc = clamp(y, 0.0, h_max);
+            let xc = clamp(x, 0.0, w_max);
+            let yl = to_i32(yc) as u32;
+            let xl = to_i32(xc) as u32;
+            let yh = smaller(yl + 1, h - 1);
+            let xh = smaller(xl + 1, w - 1);
+            let ly = yc - (yl as f32);
+            let lx = xc - (xl as f32);
+            let hy = 1.0 - ly;
+            let hx = 1.0 - lx;
+            let w1 = inv_count * hy * hx;
+            let w2 = inv_count * hy * lx;
+            let w3 = inv_count * ly * hx;
+            let w4 = inv_count * ly * lx;
+            let v1 = feat.get((yl * w + xl) * c + ch);
+            let v2 = feat.get((yl * w + xh) * c + ch);
+            let v3 = feat.get((yh * w + xl) * c + ch);
+            let v4 = feat.get((yh * w + xh) * c + ch);
+            let val = w1 * v1 + w2 * v2 + w3 * v3 + w4 * v4;
+            acc = if inside { acc + val } else { acc };
+            s += 1;
+        }
+        output.set(index, acc);
+    }
+}
+
+/// 通道切片：`[rows][src_c]` → `[rows][dst_c]`（从 `src_offset` 起）。
+/// 缓冲区：0 输入，1 输出，2 参数 `[count, groups_x, src_c, dst_c, src_offset]`。每组 256 线程。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_slice_channels() {
+    let (input, output, params) = (F32Buffer::<0>, F32Buffer::<1>, U32Buffer::<2>);
+    let count = params.get(0);
+    let index = flat_group(params.get(1)) * 256 + local_id(0);
+    if index < count {
+        let (src_c, dst_c, off) = (params.get(2), params.get(3), params.get(4));
+        let row = udiv(index, dst_c);
+        let col = index - row * dst_c;
+        output.set(index, input.get(row * src_c + off + col));
+    }
+}
+
+/// 通道写入：`[rows][src_c]` → `[rows][dst_offset..dst_offset + src_c]`（总宽 `dst_c`）。
+/// 缓冲区：0 输入，1 输出，2 参数 `[count, groups_x, src_c, dst_c, dst_offset]`。每组 256 线程。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_scatter_channels() {
+    let (input, output, params) = (F32Buffer::<0>, F32Buffer::<1>, U32Buffer::<2>);
+    let count = params.get(0);
+    let index = flat_group(params.get(1)) * 256 + local_id(0);
+    if index < count {
+        let (src_c, dst_c, off) = (params.get(2), params.get(3), params.get(4));
+        let row = udiv(index, src_c);
+        let col = index - row * src_c;
+        output.set(row * dst_c + off + col, input.get(index));
+    }
+}
+
+/// GroupNorm 64 路并行归约共享缓冲（0..64 为部分和，64 为均值，65 为 `1/sqrt(var+eps)`）。
+/// 合并为单个共享数组并用固定展开相加，规避 LLVM 23 SPIR-V 后端 `SPIRVLegalizePointerCast` 崩溃。
+type GnShared = SharedF32<0, 66>;
+
+#[inline(always)]
+fn gn_add8(acc: f32, base: u32) -> f32 {
+    let s = GnShared {};
+    let mut t = acc;
+    t += s.get(base);
+    t += s.get(base + 1);
+    t += s.get(base + 2);
+    t += s.get(base + 3);
+    t += s.get(base + 4);
+    t += s.get(base + 5);
+    t += s.get(base + 6);
+    t += s.get(base + 7);
+    t
+}
+
+#[inline(always)]
+fn gn_sum64() -> f32 {
+    let mut t = 0.0f32;
+    t = gn_add8(t, 0);
+    t = gn_add8(t, 8);
+    t = gn_add8(t, 16);
+    t = gn_add8(t, 24);
+    t = gn_add8(t, 32);
+    t = gn_add8(t, 40);
+    t = gn_add8(t, 48);
+    gn_add8(t, 56)
+}
+
+/// 二维/通用 GroupNorm（`[spatial][channels]`）：每组 64 个线程负责 1 个通道组。
+/// 缓冲区：0 输入，1 权重 `[channels]`，2 偏置 `[channels]`，3 输出，
+/// 4 参数 `[spatial, channels, group_c, eps_bits, flags]`（flags 位 0=有权重，位 1=有偏置）。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_group_norm() {
+    let (input, weight, bias, output, params) = (
+        F32Buffer::<0>,
+        F32Buffer::<1>,
+        F32Buffer::<2>,
+        F32Buffer::<3>,
+        U32Buffer::<4>,
+    );
+    let shared = GnShared {};
+    let (spatial, channels, group_c) = (params.get(0), params.get(1), params.get(2));
+    let eps = from_bits(params.get(3));
+    let flags = params.get(4);
+    let group = group_id(0);
+    let local = local_id(0);
+    let c_start = group * group_c;
+    let total = spatial * group_c;
+    let count = total as f32;
+    let mut part = 0.0f32;
+    let mut idx = local;
+    while idx < total {
+        let s = udiv(idx, group_c);
+        let gc = idx - s * group_c;
+        part += input.get(s * channels + c_start + gc);
+        idx += 64;
+    }
+    shared.set(local, part);
+    barrier();
+    if local == 0 {
+        shared.set(64, gn_sum64() / count);
+    }
+    barrier();
+    let mean = shared.get(64);
+    let mut vpart = 0.0f32;
+    let mut idx = local;
+    while idx < total {
+        let s = udiv(idx, group_c);
+        let gc = idx - s * group_c;
+        let diff = input.get(s * channels + c_start + gc) - mean;
+        vpart += diff * diff;
+        idx += 64;
+    }
+    shared.set(local, vpart);
+    barrier();
+    if local == 0 {
+        shared.set(65, 1.0 / sqrt(gn_sum64() / count + eps));
+    }
+    barrier();
+    let inv_std = shared.get(65);
+    let has_w = (flags & 1) != 0;
+    let has_b = (flags & 2) != 0;
+    let mut idx = local;
+    while idx < total {
+        let s = udiv(idx, group_c);
+        let gc = idx - s * group_c;
+        let ch = c_start + gc;
+        let pos = s * channels + ch;
+        let norm = (input.get(pos) - mean) * inv_std;
+        let wv = weight.get(if has_w { ch } else { 0 });
+        let bv = bias.get(if has_b { ch } else { 0 });
+        let scaled = if has_w { norm * wv } else { norm };
+        let out_v = if has_b { scaled + bv } else { scaled };
+        output.set(pos, out_v);
+        idx += 64;
     }
 }

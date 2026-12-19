@@ -2,6 +2,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use nncoss_edit::evolve::{
+    EvolutionConfig, EvolutionEngine, ProbeEvaluator, StochasticMutator, Verdict, load_probes,
+};
 use nncoss_edit::{
     Edit, ModelFile, PackageTensorEdit, Target, diff_models, format_package_summary, merge_models,
     resolve_tensor_group, scale_package_tensors,
@@ -16,6 +19,7 @@ const USAGE: &str = "用法：
   nncoss-edit scale-tensor --input <模型.nncoss> [--output <新模型.nncoss>] [--group <权重组>] --tensor <张量名> --factor <系数> [--dry-run]
   nncoss-edit diff <模型A.nncoss> <模型B.nncoss>
   nncoss-edit merge --a <模型A.nncoss> --b <模型B.nncoss> --alpha <权重> --output <新模型.nncoss> [--precision f32|int8|q4]
+  nncoss-edit evolve --model <模型.nncoss> --probes <探针.jsonl> [--workdir tmp/evolve] [--generations 50] [--goal <目标>] [--seed 42] [--out <最优.nncoss>]
 
 改写对话模型包中的解码器（支持 f32、Q4、INT8 块 32／64 与 bf16 嵌入），分词器等其余内容原样保留；
 inspect 与 scale-tensor 同时支持任意通用 .nncoss 模型包（含 MoE、quant_tensors、视觉、ASR 与 TTS），
@@ -318,6 +322,124 @@ fn scale_tensor(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     Ok(())
 }
 
+fn evolve(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut model_path: Option<PathBuf> = None;
+    let mut probes_path: Option<PathBuf> = None;
+    let mut workdir = PathBuf::from("tmp/evolve");
+    let mut out_path: Option<PathBuf> = None;
+    let mut generations = 50usize;
+    let mut seed = 42u64;
+    let mut goal: Option<String> = None;
+    let mut scale_step = 0.05f32;
+    let mut no_structural = false;
+
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{flag} 缺少参数"));
+        match flag.as_str() {
+            "--model" | "--input" => model_path = Some(PathBuf::from(value()?)),
+            "--probes" => probes_path = Some(PathBuf::from(value()?)),
+            "--workdir" => workdir = PathBuf::from(value()?),
+            "--out" | "--output" => out_path = Some(PathBuf::from(value()?)),
+            "--generations" => {
+                generations = value()?.parse().map_err(|_| "--generations 须为非负整数")?;
+            }
+            "--seed" => seed = value()?.parse().map_err(|_| "--seed 须为整数")?,
+            "--goal" => goal = Some(value()?),
+            "--step" => scale_step = value()?.parse().map_err(|_| "--step 须为浮点数")?,
+            "--no-structural" => no_structural = true,
+            other => return Err(format!("未知参数 {other}\n\n{USAGE}")),
+        }
+    }
+    let model_path = model_path.ok_or("缺少 --model <模型.nncoss>")?;
+    let probes_path = probes_path.ok_or("缺少 --probes <探针.jsonl>")?;
+    let decoder = llm::decoder_bytes(&model_path)?;
+    let probes = load_probes(&probes_path)?;
+
+    let mut cfg = EvolutionConfig {
+        workdir: workdir.clone(),
+        ..EvolutionConfig::default()
+    };
+    if let Some(g) = goal {
+        cfg.goal = g;
+    }
+    let mut evaluator = ProbeEvaluator::new(probes.clone());
+    let mut engine = EvolutionEngine::start(cfg, &decoder, probes, &mut evaluator)?;
+    let mut proposer = StochasticMutator::new(seed);
+    proposer.scale_step = scale_step.clamp(0.001, 0.5);
+    proposer.allow_structural = !no_structural;
+
+    println!(
+        "自治进化启动：初始世代={}，当前 champion_score={:.5}，工作目录={}",
+        engine.generation(),
+        engine.champion_score(),
+        workdir.display()
+    );
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut promoted = 0usize;
+    let mut rolled_back = 0usize;
+    for _ in 0..generations {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let rec = engine.step(&mut proposer, &mut evaluator)?;
+        match rec.verdict {
+            Verdict::Promoted => promoted += 1,
+            Verdict::RolledBack => rolled_back += 1,
+            Verdict::Rejected => {}
+        }
+        println!(
+            "gen {:04} [{:?}] score={:?} champ={:.5} layers={} ({} ms) | {} | {}",
+            rec.generation,
+            rec.verdict,
+            rec.score,
+            rec.champion_score,
+            rec.layers,
+            rec.elapsed_ms,
+            rec.hypothesis,
+            rec.note
+        );
+    }
+    if let Some(out) = out_path {
+        if model_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e == "nncoss")
+        {
+            let summary = serde_json::json!({
+                "mode": "self_evolve",
+                "source": model_path.display().to_string(),
+                "generations": engine.generation(),
+                "champion_score": engine.champion_score(),
+                "champion_sha256": engine.champion_sha(),
+                "promoted": promoted,
+                "rolled_back": rolled_back,
+            });
+            let extra = vec![(
+                "evolve.json".to_string(),
+                Content::Bytes(serde_json::to_vec_pretty(&summary).unwrap_or_default()),
+            )];
+            llm::replace_decoder_with_extra(
+                &model_path,
+                engine.champion_bytes().to_vec(),
+                extra,
+                &out,
+            )?;
+        } else {
+            fs::write(&out, engine.champion_bytes())
+                .map_err(|e| format!("写出 {} 失败：{e}", out.display()))?;
+        }
+        println!("已写出最优进化模型：{}", out.display());
+    }
+    println!(
+        "自治进化结束：总世代={}，晋升={}，宕机回滚={}，最终 champion_score={:.5}",
+        engine.generation(),
+        promoted,
+        rolled_back,
+        engine.champion_score()
+    );
+    Ok(())
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let result = match args.next().as_deref() {
@@ -330,6 +452,7 @@ fn main() {
         Some("scale-tensor") => scale_tensor(args),
         Some("diff") => diff(args),
         Some("merge") => merge(args),
+        Some("evolve") => evolve(args),
         _ => Err(USAGE.to_string()),
     };
     if let Err(error) = result {

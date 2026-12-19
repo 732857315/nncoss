@@ -31,6 +31,10 @@ const USAGE: &str = "\
             选项：[--model] <模型.nncoss> [--chunk-bytes 1048576]
   inspect   打印模型包种类、格式、文件／解码器长度、整包与解码器 SHA-256
             选项：<模型.nncoss>
+  onnx      纯 Rust 解析并检查 ONNX 模型（IR 版本、算子统计、初始权重形状与参数量，零 Python）
+            选项：<模型.onnx>
+  docs      纯 Rust 校验仓库 Markdown 文档（必需文件、冲突标记、未闭合代码块与本地链接）
+            选项：[仓库根目录]
   -h, --help  显示帮助";
 
 const Q4_SAMPLES: [&str; 7] = [
@@ -306,6 +310,161 @@ fn run_inspect(arguments: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+fn run_onnx(arguments: Vec<String>) -> Result<(), String> {
+    let path = arguments
+        .first()
+        .map(PathBuf::from)
+        .ok_or("缺少 ONNX 模型路径")?;
+    let model = nncoss_nn::onnx::OnnxModel::open(&path)?;
+    let mut ops = std::collections::BTreeMap::<&str, usize>::new();
+    for node in &model.nodes {
+        *ops.entry(node.op_type.as_str()).or_insert(0) += 1;
+    }
+    let total_params: usize = model.initializers.iter().map(|t| t.element_count()).sum();
+    println!(
+        "ONNX：{}  ir_version={}  producer={}  graph={}",
+        path.display(),
+        model.ir_version,
+        model.producer_name,
+        model.graph_name
+    );
+    println!(
+        "输入：{}  输出：{}  节点：{}  权重张量：{}（总参数 {}）",
+        model.inputs.len(),
+        model.outputs.len(),
+        model.nodes.len(),
+        model.initializers.len(),
+        total_params
+    );
+    for (op, count) in ops {
+        println!("  op {op}: {count}");
+    }
+    Ok(())
+}
+
+fn run_docs(arguments: Vec<String>) -> Result<(), String> {
+    const REQUIRED: &[&str] = &[
+        "README.md",
+        "AGENTS.md",
+        "docs/naming.md",
+        "docs/ci.md",
+        "docs/modelbook.md",
+        "docs/models.md",
+        "docs/format.md",
+        "docs/runtime.md",
+        "docs/benchmarks.md",
+        "docs/brain-experiments.md",
+        "docs/decisions.md",
+        "docs/gpu.md",
+    ];
+    let root = arguments
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let root = root.canonicalize().unwrap_or(root);
+    let mut files = Vec::new();
+    for &req in REQUIRED {
+        let p = root.join(req);
+        if !p.is_file() {
+            return Err(format!("缺少必需文档：{req}"));
+        }
+        files.push((req.to_string(), p));
+    }
+    let mut errors = Vec::new();
+    let mut checked_links = 0usize;
+    for (label, path) in &files {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("{label}: 读取失败 {e}"));
+                continue;
+            }
+        };
+        if text.trim().is_empty() {
+            errors.push(format!("{label}: 文档为空"));
+        }
+        let mut fence: Option<(char, usize, usize)> = None;
+        for (idx, line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            if line.starts_with("<<<<<<<")
+                || line.starts_with("=======")
+                || line.starts_with(">>>>>>>")
+            {
+                errors.push(format!("{label}:{line_no}: 存在未解决合并冲突标记"));
+            }
+            let trimmed = line.trim_start();
+            let marker = trimmed.chars().next();
+            if let Some(ch) = marker.filter(|&c| c == '`' || c == '~') {
+                let count = trimmed.chars().take_while(|&c| c == ch).count();
+                if count >= 3 {
+                    let rest = trimmed[count..].trim();
+                    match fence {
+                        Some((och, ocnt, _)) if och == ch && count >= ocnt && rest.is_empty() => {
+                            fence = None;
+                        }
+                        None => fence = Some((ch, count, line_no)),
+                        _ => {}
+                    }
+                    continue;
+                }
+            }
+            if fence.is_some() {
+                continue;
+            }
+            // 跳过行内代码后检查本地 Markdown 链接目标是否存在。
+            let mut in_code = false;
+            let mut clean = String::with_capacity(line.len());
+            for c in line.chars() {
+                if c == '`' {
+                    in_code = !in_code;
+                } else if !in_code {
+                    clean.push(c);
+                }
+            }
+            let mut rest = clean.as_str();
+            while let Some(open) = rest.find("](") {
+                rest = &rest[open + 2..];
+                let Some(close) = rest.find(')') else { break };
+                let raw_dest = rest[..close].split_whitespace().next().unwrap_or("");
+                let dest = raw_dest.trim_start_matches('<').trim_end_matches('>');
+                rest = &rest[close + 1..];
+                if dest.is_empty()
+                    || dest.starts_with('#')
+                    || dest.contains("://")
+                    || dest.starts_with("mailto:")
+                {
+                    continue;
+                }
+                checked_links += 1;
+                let file_part = dest.split('#').next().unwrap_or("");
+                let file_part = file_part.split('?').next().unwrap_or("");
+                if file_part.is_empty() {
+                    continue;
+                }
+                let candidate = if let Some(rel) = file_part.strip_prefix('/') {
+                    root.join(rel)
+                } else {
+                    path.parent().unwrap_or(&root).join(file_part)
+                };
+                if !candidate.exists() {
+                    errors.push(format!("{label}:{line_no}: 本地链接目标不存在 {dest}"));
+                }
+            }
+        }
+        if let Some((_, _, start)) = fence {
+            errors.push(format!("{label}:{start}: 代码块未闭合"));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    println!(
+        "文档校验通过（纯 Rust）：{} 份必需文档，{checked_links} 条本地链接。",
+        files.len()
+    );
+    Ok(())
+}
+
 pub fn main(arguments: Vec<String>) -> ExitCode {
     let mut iter = arguments.into_iter();
     let Some(sub) = iter.next() else {
@@ -321,6 +480,8 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
         "q4" => run_q4(rest),
         "chunked" => run_chunked(rest),
         "inspect" => run_inspect(rest),
+        "onnx" => run_onnx(rest),
+        "docs" => run_docs(rest),
         other => Err(format!("未知子命令：{other}\n\n{USAGE}")),
     };
     match res {

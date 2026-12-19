@@ -8,6 +8,8 @@
 //!
 //! 扩展：实现 [`Tool`] 并加入 [`Toolbox`]；界面用 [`Agent`] 执行调用并收到各种事件。
 
+#[cfg(feature = "browser")]
+mod browser_tools;
 mod builtin;
 pub mod calc;
 
@@ -23,6 +25,8 @@ use crate::search::Searcher;
 use crate::workbench::Workbench;
 use crate::{Delta, GenerationOptions};
 
+#[cfg(feature = "browser")]
+pub use browser_tools::BrowserControl;
 pub use builtin::{
     AskModel, Calculate, CurrentTime, ListModels, OpenPage, SearchKnowledge, WebSearch,
 };
@@ -388,7 +392,19 @@ impl Toolbox {
         if let Some(base) = knowledge {
             toolbox.add(SearchKnowledge::new(base));
         }
+        #[cfg(feature = "browser")]
+        if std::env::var_os("NNCOSS_BROWSER_CONTROL").is_some_and(|v| v == "1") {
+            let allow_js = std::env::var_os("NNCOSS_BROWSER_JS").is_some_and(|v| v == "1");
+            toolbox.add(BrowserControl::new(allow_js));
+        }
         toolbox
+    }
+
+    /// 显式开启受控 AI 浏览器交互工具（`allow_js` 默认建议为 `false`，开启时仍由 CDP `Fetch` 拦截内网地址）。
+    #[cfg(feature = "browser")]
+    pub fn with_browser_control(mut self, allow_js: bool) -> Self {
+        self.add(BrowserControl::new(allow_js));
+        self
     }
 
     pub fn add(&mut self, tool: impl Tool + 'static) {

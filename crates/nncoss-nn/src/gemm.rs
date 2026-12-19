@@ -362,8 +362,107 @@ unsafe fn kernel_avx2(kc: usize, a: &[f32], b: &[f32], block: &mut [f32; MR * NR
     }
 }
 
+#[cfg(nncoss_gpu)]
+const GPU_GEMM_WORK: usize = 1 << 16;
+
+#[cfg(nncoss_gpu)]
+thread_local! {
+    static ACTIVE_GPU: std::cell::RefCell<Option<std::sync::Arc<nncoss_gpu::nn::Context>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 在当前线程作用域内将 [`forward`] / [`backward_input`] / [`backward_weight`] 的大矩阵乘
+/// 自动卸载到指定 GPU/Hybrid 设备（与 CPU BLIS 路径 0-ULP 逐位一致；退出或 panic 时自动恢复）。
+pub fn with_device<R>(device: &crate::device::Device, f: impl FnOnce() -> R) -> R {
+    #[cfg(nncoss_gpu)]
+    {
+        let next = match device {
+            crate::device::Device::Gpu(ctx) | crate::device::Device::Hybrid(ctx) => {
+                Some(ctx.clone())
+            }
+            crate::device::Device::Cpu => None,
+        };
+        struct Guard(Option<std::sync::Arc<nncoss_gpu::nn::Context>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                ACTIVE_GPU.with(|cell| *cell.borrow_mut() = self.0.take());
+            }
+        }
+        let prev = ACTIVE_GPU.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next));
+        let _guard = Guard(prev);
+        f()
+    }
+    #[cfg(not(nncoss_gpu))]
+    {
+        let _ = device;
+        f()
+    }
+}
+
+#[cfg(nncoss_gpu)]
+fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut dst = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        let row = &src[r * cols..(r + 1) * cols];
+        for c in 0..cols {
+            dst[c * rows + r] = row[c];
+        }
+    }
+    dst
+}
+
+#[cfg(nncoss_gpu)]
+#[allow(clippy::too_many_arguments)]
+fn try_gpu_forward(
+    a_rows: &[f32],
+    b_t_rows: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    out: &mut [f32],
+    add: bool,
+) -> bool {
+    if m == 0 || n == 0 || k == 0 || m.saturating_mul(n).saturating_mul(k) < GPU_GEMM_WORK {
+        return false;
+    }
+    let ctx = ACTIVE_GPU.with(|cell| cell.borrow().clone());
+    let Some(ctx) = ctx else {
+        return false;
+    };
+    let Ok(a_gpu) = ctx.upload(a_rows) else {
+        return false;
+    };
+    let Ok(b_gpu) = ctx.upload(b_t_rows) else {
+        return false;
+    };
+    let Ok(c_gpu) = ctx.gemm(
+        &a_gpu,
+        nncoss_gpu::nn::Input::Rows { offset: 0 },
+        &b_gpu,
+        None,
+        (m, n, k),
+    ) else {
+        return false;
+    };
+    let Ok(host) = c_gpu.download() else {
+        return false;
+    };
+    if add {
+        for (d, &s) in out[..m * n].iter_mut().zip(&host) {
+            *d += s;
+        }
+    } else {
+        out[..m * n].copy_from_slice(&host);
+    }
+    true
+}
+
 /// out (rows×n) (+)= x (rows×k) · wᵀ，w 为 n×k 的行主序矩阵（线性层的前向）。
 pub fn forward(x: &[f32], w: &[f32], rows: usize, k: usize, n: usize, out: &mut [f32], add: bool) {
+    #[cfg(nncoss_gpu)]
+    if try_gpu_forward(&x[..rows * k], &w[..n * k], rows, k, n, out, add) {
+        return;
+    }
     gemm(
         rows,
         n,
@@ -386,6 +485,15 @@ pub fn backward_input(
     out: &mut [f32],
     add: bool,
 ) {
+    #[cfg(nncoss_gpu)]
+    if rows.saturating_mul(n).saturating_mul(k) >= GPU_GEMM_WORK
+        && ACTIVE_GPU.with(|cell| cell.borrow().is_some())
+    {
+        let wt = transpose_2d(&w[..n * k], n, k);
+        if try_gpu_forward(&dy[..rows * n], &wt, rows, n, k, out, add) {
+            return;
+        }
+    }
     gemm(
         rows,
         k,
@@ -408,6 +516,16 @@ pub fn backward_weight(
     out: &mut [f32],
     add: bool,
 ) {
+    #[cfg(nncoss_gpu)]
+    if rows.saturating_mul(n).saturating_mul(k) >= GPU_GEMM_WORK
+        && ACTIVE_GPU.with(|cell| cell.borrow().is_some())
+    {
+        let dyt = transpose_2d(&dy[..rows * n], rows, n);
+        let xt = transpose_2d(&x[..rows * k], rows, k);
+        if try_gpu_forward(&dyt, &xt, n, rows, k, out, add) {
+            return;
+        }
+    }
     gemm(
         n,
         k,

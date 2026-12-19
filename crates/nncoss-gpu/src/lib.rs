@@ -143,6 +143,19 @@ kernels! {
     NN_CONV1D_SINGLE = "nn_conv1d_single", 256, 5;
     NN_DEPTHWISE1D = "nn_depthwise1d", 256, 5;
     NN_OVERLAP_ADD = "nn_overlap_add", 256, 4;
+    NN_DEPTHWISE2D = "nn_depthwise2d", 256, 5;
+    NN_MAX_POOL2D = "nn_max_pool2d", 256, 3;
+    NN_AVG_POOL2D = "nn_avg_pool2d", 256, 3;
+    NN_GLOBAL_AVG_POOL2D = "nn_global_avg_pool2d", 256, 3;
+    NN_UPSAMPLE2D = "nn_upsample2d", 256, 3;
+    NN_ROI_ALIGN2D = "nn_roi_align2d", 256, 4;
+    NN_SLICE_CHANNELS = "nn_slice_channels", 256, 3;
+    NN_SCATTER_CHANNELS = "nn_scatter_channels", 256, 3;
+    NN_GROUP_NORM = "nn_group_norm", 64, 5;
+    QUANTIZE_ROWS_Q8K = "quantize_rows_q8k", 64, 5;
+    NN_MATVEC_Q4K = "nn_matvec_q4k", 64, 7;
+    NN_MATVEC_Q5K = "nn_matvec_q5k", 64, 7;
+    NN_MATVEC_Q6K = "nn_matvec_q6k", 64, 7;
 }
 
 #[derive(Debug)]

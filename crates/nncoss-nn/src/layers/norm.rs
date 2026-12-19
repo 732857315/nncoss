@@ -427,6 +427,152 @@ impl RmsNormGated {
     }
 }
 
+/// 通用 GroupNorm（输入 `[spatial][channels]`，支持任意空间尺寸）。
+///
+/// 采用固定 64 路累加顺序，与 GPU `nn_group_norm` 内核 0-ULP 逐位一致（无 4096 行宽限制），
+/// 服务于 VAE / UNet / Diffusion 等视觉与生成模型。
+#[derive(Debug, Clone)]
+pub struct GroupNorm {
+    weight: Option<Param>,
+    bias: Option<Param>,
+    channels: usize,
+    groups: usize,
+    eps: f32,
+}
+
+impl GroupNorm {
+    pub fn new(
+        weight: Option<Vec<f32>>,
+        bias: Option<Vec<f32>>,
+        channels: usize,
+        groups: usize,
+        eps: f32,
+    ) -> Result<Self, String> {
+        if channels == 0 || groups == 0 || !channels.is_multiple_of(groups) {
+            return Err(format!(
+                "GroupNorm 通道数 {channels} 与分组数 {groups} 无效"
+            ));
+        }
+        if [&weight, &bias]
+            .iter()
+            .any(|v| v.as_ref().is_some_and(|v| v.len() != channels))
+        {
+            return Err("GroupNorm 权重或偏置长度与通道数不符".into());
+        }
+        Ok(Self {
+            weight: weight.map(Param::from),
+            bias: bias.map(Param::from),
+            channels,
+            groups,
+            eps,
+        })
+    }
+
+    pub fn load(scope: &Scope, name: &str, groups: usize, eps: f32) -> Result<Self, String> {
+        let weight = scope.load(&format!("{name}.weight"))?;
+        let channels = weight.data.len();
+        let bias = scope.optional(&format!("{name}.bias"), &[channels])?;
+        Self::new(Some(weight.data), bias, channels, groups, eps)
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    pub fn groups(&self) -> usize {
+        self.groups
+    }
+
+    pub fn forward_in_place(&self, x: &mut [f32]) {
+        assert!(
+            x.len().is_multiple_of(self.channels),
+            "GroupNorm 输入长度不能整除通道数"
+        );
+        let spatial = x.len() / self.channels;
+        if spatial == 0 {
+            return;
+        }
+        let channels = self.channels;
+        let group_c = channels / self.groups;
+        let total = spatial * group_c;
+        let count = total as f32;
+        for g in 0..self.groups {
+            let c_start = g * group_c;
+            let mut lanes = [0.0f32; 64];
+            for idx in 0..total {
+                let s = idx / group_c;
+                let gc = idx - s * group_c;
+                lanes[idx & 63] += x[s * channels + c_start + gc];
+            }
+            let mut sum = 0.0f32;
+            for &v in &lanes {
+                sum += v;
+            }
+            let mean = sum / count;
+            lanes = [0.0f32; 64];
+            for idx in 0..total {
+                let s = idx / group_c;
+                let gc = idx - s * group_c;
+                let diff = x[s * channels + c_start + gc] - mean;
+                lanes[idx & 63] += diff * diff;
+            }
+            let mut vsum = 0.0f32;
+            for &v in &lanes {
+                vsum += v;
+            }
+            let inv_std = 1.0 / (vsum / count + self.eps).sqrt();
+            for s in 0..spatial {
+                let row = &mut x[s * channels + c_start..s * channels + c_start + group_c];
+                for (gc, slot) in row.iter_mut().enumerate() {
+                    let ch = c_start + gc;
+                    let norm = (*slot - mean) * inv_std;
+                    *slot = match (self.weight.as_deref(), self.bias.as_deref()) {
+                        (Some(w), Some(b)) => norm * w[ch] + b[ch],
+                        (Some(w), None) => norm * w[ch],
+                        (None, Some(b)) => norm + b[ch],
+                        (None, None) => norm,
+                    };
+                }
+            }
+        }
+    }
+
+    pub fn forward(&self, x: &[f32]) -> Vec<f32> {
+        let mut out = x.to_vec();
+        self.forward_in_place(&mut out);
+        out
+    }
+
+    pub fn run(&self, x: Array) -> Result<Array, String> {
+        if !x.len().is_multiple_of(self.channels) {
+            return Err("GroupNorm 输入长度不能整除通道数".into());
+        }
+        match x {
+            Array::Host(mut data) => {
+                self.forward_in_place(&mut data);
+                Ok(Array::Host(data))
+            }
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(gpu) => {
+                let spatial = gpu.len() / self.channels;
+                let context = gpu.context();
+                context
+                    .group_norm(
+                        &gpu,
+                        spatial,
+                        self.channels,
+                        self.groups,
+                        optional_on(self.weight.as_ref(), context)?.as_ref(),
+                        optional_on(self.bias.as_ref(), context)?.as_ref(),
+                        self.eps,
+                    )
+                    .map(Array::Gpu)
+                    .map_err(gpu_error)
+            }
+        }
+    }
+}
+
 /// 归一化的种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NormKind {

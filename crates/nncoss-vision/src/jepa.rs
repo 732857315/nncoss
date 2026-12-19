@@ -19,7 +19,7 @@ use nncoss_nn::{Device, Scope};
 
 use crate::config::{DetectorArch, JepaConfig, VisionConfig};
 use crate::model::sigmoid;
-use crate::tracker::{BBox, cosine_similarity, l2_normalize};
+use crate::tracker::{BBox, l2_normalize};
 
 /// 单果壳面颜色/纹理描述子固定维度（与 `RgbImage::shell_descriptor` 保持一致）。
 pub(crate) const SHELL_DESC_DIM: usize = 12;
@@ -128,7 +128,19 @@ pub(crate) fn summarize_patch_residuals(
     for p in 0..n_p {
         let a = &pred[p * c_dim..(p + 1) * c_dim];
         let b = &target[p * c_dim..(p + 1) * c_dim];
-        let r = (1.0 - cosine_similarity(a, b)).clamp(0.0, 2.0);
+        let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
+        for (&x, &y) in a.iter().zip(b) {
+            dot += x * y;
+            na += x * x;
+            nb += y * y;
+        }
+        let denom = (na * nb).sqrt();
+        let cos = if denom > 1e-8 {
+            (dot / denom).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let r = (1.0 - cos).clamp(0.0, 2.0);
         sum += r;
         if r > max_r {
             max_r = r;

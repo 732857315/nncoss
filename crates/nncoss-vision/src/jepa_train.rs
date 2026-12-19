@@ -1720,9 +1720,13 @@ pub(crate) fn train_jepa_and_self_train(opts: &TrainOptions) -> Result<TrainRepo
 
                 let rounds = opts.self_train_rounds.max(1);
                 let adapt_steps = 80 * rounds;
+                let pseudo_good: Vec<&NutViewCache> =
+                    pseudo_views.iter().filter(|v| !v.is_bad).collect();
+                let pseudo_bad: Vec<&NutViewCache> =
+                    pseudo_views.iter().filter(|v| v.is_bad).collect();
                 gemm::with_device(&device, || -> Result<(), String> {
                     for step in 1..=adapt_steps {
-                        // 50/50 混合锚定训练集 + 新无标注高置信伪标签防漂移
+                        // 50/50 混合锚定训练集 + 好/坏均衡无标注高置信伪标签防漂移
                         let mut cls = Vec::with_capacity(16);
                         let mut pat = Vec::with_capacity(16);
                         let mut yb = Vec::with_capacity(16);
@@ -1732,6 +1736,10 @@ pub(crate) fn train_jepa_and_self_train(opts: &TrainOptions) -> Result<TrainRepo
                         for slot in 0..16 {
                             let v = if slot % 2 == 0 && !tr_views.is_empty() {
                                 &tr_views[rng.usize(tr_views.len())]
+                            } else if slot % 4 == 1 && !pseudo_good.is_empty() {
+                                pseudo_good[rng.usize(pseudo_good.len())]
+                            } else if slot % 4 == 3 && !pseudo_bad.is_empty() {
+                                pseudo_bad[rng.usize(pseudo_bad.len())]
                             } else {
                                 &pseudo_views[rng.usize(pseudo_views.len())]
                             };
@@ -1754,14 +1762,17 @@ pub(crate) fn train_jepa_and_self_train(opts: &TrainOptions) -> Result<TrainRepo
                             false,
                             Some(&mut rng),
                         );
-                        cnet.step_adamw(3e-4, 1e-2, 1.5, step as u32, 0.992);
+                        cnet.step_adamw(2.5e-4, 1e-2, 1.5, step as u32, 0.992);
                     }
                     Ok(())
                 })?;
 
                 let after_ev = eval_fn(&mut cnet, eval_set);
                 let after_score = after_ev.balanced_acc() * 0.7 + after_ev.def_f1() * 0.3;
-                if cnet.all_finite() && after_score + 0.005 >= base_score {
+                if cnet.all_finite()
+                    && after_score >= base_score
+                    && after_ev.balanced_acc() + 0.002 >= base_ev.balanced_acc()
+                {
                     eprintln!(
                         "[nncoss vision self-train] 影子门控通过：锚定 bal={:.1}%→{:.1}% defF1={:.1}%→{:.1}%，晋升自训练精判权重",
                         base_ev.balanced_acc() * 100.0,
@@ -1772,8 +1783,13 @@ pub(crate) fn train_jepa_and_self_train(opts: &TrainOptions) -> Result<TrainRepo
                     updated_crop_net = Some(cnet);
                 } else {
                     eprintln!(
-                        "[nncoss vision self-train] 影子门控拦截：锚定得分 {:.3} < 基线 {:.3}，安全回滚保留原冠军权重",
-                        after_score, base_score
+                        "[nncoss vision self-train] 影子门控拦截：锚定 bal={:.1}%→{:.1}% defF1={:.1}%→{:.1}%（综合 {:.3} < 基线 {:.3}），安全回滚保留原冠军权重",
+                        base_ev.balanced_acc() * 100.0,
+                        after_ev.balanced_acc() * 100.0,
+                        base_ev.def_f1() * 100.0,
+                        after_ev.def_f1() * 100.0,
+                        after_score,
+                        base_score
                     );
                     cnet.restore_ema(&base_snap);
                 }
@@ -2042,6 +2058,11 @@ mod tests {
             .expect("patch")
             .score_patches(&Device::Cpu, &patches[0], 2, 2, &jcfg)
             .expect("cpu patch");
+        assert!(
+            p_cpu.mean_residual > 1e-4 && p_cpu.top4_residual >= p_cpu.mean_residual,
+            "patch residual must normalize raw DINO vectors: {:?}",
+            p_cpu
+        );
         let z_cpu = jepa
             .temporal
             .encode_observation(&Device::Cpu, &emb, [0.35, 0.45, 0.18, 0.18], p_cpu.z_score)

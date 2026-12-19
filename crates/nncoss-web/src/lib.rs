@@ -19,6 +19,7 @@ mod page;
 mod shell;
 mod speech;
 mod style;
+mod train_hub;
 mod vision_hub;
 mod worker;
 
@@ -45,6 +46,7 @@ use models_view::ModelVerifier;
 use page::{ChatSettingsView, Streaming};
 use shell::{ShellStatus, Theme, ThreadSummary};
 pub use speech::Speech;
+use train_hub::TrainStudio;
 pub use vision_hub::{StreamSource, VisionStudio, VisionTab};
 pub use worker::{Backend, ModelChoice};
 use worker::{Job, Piece};
@@ -197,6 +199,8 @@ struct Client {
     state: Mutex<ClientState>,
     idle: Condvar,
     last_seen: AtomicU64,
+    /// 按浏览器会话隔离的独立语音工作台（随会话淘汰自动释放）。
+    audio: AudioStudio,
 }
 
 impl Client {
@@ -266,8 +270,8 @@ pub struct App {
     speak: bool,
     /// 视觉质检工作台（共享同一服务与端口）。
     pub vision: Arc<VisionStudio>,
-    /// 独立语音工作台（TTS 试听与 ASR 转写）。
-    audio_studio: AudioStudio,
+    /// 训练与自治进化后台任务工作台（`/train`）。
+    train_studio: TrainStudio,
     /// 模型 SHA-256 校验调度器（大文件异步计算，防阻塞 HTTP）。
     verifier: Arc<ModelVerifier>,
     /// 默认对话引擎的设备模式（CPU / GPU / Hybrid，各会话可在网页内即时切换）。
@@ -315,7 +319,7 @@ impl App {
             audio_device: DeviceOptions::default(),
             speak: false,
             vision: VisionStudio::new(None, DeviceOptions::default()),
-            audio_studio: AudioStudio::new(),
+            train_studio: TrainStudio::new(),
             verifier: ModelVerifier::new(),
             default_device: info.device,
             gpu_name: None,
@@ -452,6 +456,7 @@ impl App {
             vision_streaming: self.vision.is_streaming(),
             tts_ready,
             asr_ready,
+            train_running: self.train_studio.is_running(),
             model_count,
             gpu_available,
             device_label,
@@ -931,19 +936,32 @@ impl App {
                 Response::redirect(next, None).write(out)
             }
             ("POST", "/vision/config") => self.vision_config(request, out),
-            // ---------------- 语音工作台（/audio） ----------------
+            // ---------------- 语音工作台（/audio，按会话隔离） ----------------
             ("GET", "/audio") => {
-                let status = self.shell_status_from_cookie(theme, "/audio", cookie.as_deref());
+                let (id, set_cookie, client) = self.client(cookie.as_deref());
+                let cookie_header = set_cookie.then(|| set_cookie_header(&id));
+                let status = self.shell_status_for(theme, "/audio", Some(&client.lock()));
                 let speech = self.speech_arc();
                 let hearing = self.hearing_arc();
-                let html =
-                    self.audio_studio
-                        .render_page(speech.as_deref(), hearing.as_deref(), &status);
+                let html = client
+                    .audio
+                    .render_page(speech.as_deref(), hearing.as_deref(), &status);
+                Response::html(200, html, cookie_header).write(out)
+            }
+            ("GET", "/audio/tts/clip") => self.audio_tts_clip(request, cookie.as_deref(), out),
+            ("POST", "/audio/tts") => self.audio_tts(request, cookie.as_deref(), out),
+            ("POST", "/audio/asr") => self.audio_asr(request, cookie.as_deref(), out),
+            // ---------------- 训练与自治进化工作台（/train） ----------------
+            ("GET", "/train") => {
+                let status = self.shell_status_from_cookie(theme, "/train", cookie.as_deref());
+                let html = self.train_studio.render_page(&status);
                 Response::html(200, html, None).write(out)
             }
-            ("GET", "/audio/tts/clip") => self.audio_tts_clip(request, out),
-            ("POST", "/audio/tts") => self.audio_tts(request, out),
-            ("POST", "/audio/asr") => self.audio_asr(request, out),
+            ("POST", "/train/start") => self.train_start(request, out),
+            ("POST", "/train/stop") => {
+                self.train_studio.stop();
+                Response::redirect("/train", None).write(out)
+            }
             // ---------------- 模型与运行时中心（/models） ----------------
             ("GET", "/models") => self.models_page(cookie.as_deref(), theme, None, out),
             ("POST", "/models/verify") => {
@@ -974,6 +992,8 @@ impl App {
                 | "/vision/config"
                 | "/audio/tts"
                 | "/audio/asr"
+                | "/train/start"
+                | "/train/stop"
                 | "/models/verify",
             ) => Response::text(405, "method not allowed")
                 .with_allow("POST")
@@ -992,6 +1012,7 @@ impl App {
                 | "/vision/archive.json"
                 | "/audio"
                 | "/audio/tts/clip"
+                | "/train"
                 | "/models",
             ) => Response::text(405, "method not allowed")
                 .with_allow("GET")
@@ -1457,19 +1478,35 @@ impl App {
         page
     }
 
-    fn audio_tts(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+    fn audio_tts(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
         let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
             return Response::text(400, "invalid form").write(out);
         };
+        let (id, set_cookie, client) = self.client(cookie);
+        let cookie_header = set_cookie.then(|| set_cookie_header(&id));
         let text = form.text("text").ok().flatten().unwrap_or_default();
         let speaker = form.text("speaker").ok().flatten().unwrap_or_default();
         let language = form.text("language").ok().flatten().unwrap_or_default();
-        self.audio_studio
+        client
+            .audio
             .synthesize(self.speech_arc(), &text, &speaker, &language);
-        Response::redirect("/audio", None).write(out)
+        Response::redirect("/audio", cookie_header).write(out)
     }
 
-    fn audio_tts_clip(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+    fn audio_tts_clip(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let Some(client) = self.lookup_client(cookie) else {
+            return Response::text(404, "音频片段不存在或会话已过期").write(out);
+        };
         let query = request
             .target
             .split_once('?')
@@ -1480,28 +1517,54 @@ impl App {
         let Ok(id) = id_str.parse::<u64>() else {
             return Response::text(400, "id 无效").write(out);
         };
-        let Some(wav) = self.audio_studio.clip(id) else {
+        let Some(wav) = client.audio.clip(id) else {
             return Response::text(404, "音频片段不存在或已过期").write(out);
         };
         let range = header(&request.headers, "range");
         Response::audio(&wav, range).write(out)
     }
 
-    fn audio_asr(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+    fn audio_asr(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
         let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
             return Response::text(400, "invalid form").write(out);
         };
+        let (id, set_cookie, client) = self.client(cookie);
+        let cookie_header = set_cookie.then(|| set_cookie_header(&id));
         match form.file("audio") {
             Some(file) => {
                 let name = file.filename.as_deref().unwrap_or("audio");
-                self.audio_studio
+                client
+                    .audio
                     .transcribe(self.hearing_arc(), name, &file.value);
             }
             None => {
-                self.audio_studio.transcribe(self.hearing_arc(), "", &[]);
+                client.audio.transcribe(self.hearing_arc(), "", &[]);
             }
         }
-        Response::redirect("/audio", None).write(out)
+        Response::redirect("/audio", cookie_header).write(out)
+    }
+
+    fn train_start(&self, request: &Request, out: &mut dyn Write) -> io::Result<()> {
+        let Ok(form) = Form::parse(header(&request.headers, "content-type"), &request.body) else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let field = |k| form.text(k).ok().flatten().unwrap_or_default();
+        self.train_studio.start(
+            &field("mode"),
+            &field("model"),
+            &field("data"),
+            &field("out"),
+            &field("device"),
+            &field("method"),
+            &field("steps"),
+            &field("extra"),
+        );
+        Response::redirect("/train", None).write(out)
     }
 
     fn models_page(
@@ -2048,6 +2111,7 @@ fn safe_next_path(raw: Option<&str>) -> &'static str {
         Some("/vision?tab=stream") => "/vision?tab=stream",
         Some("/vision?tab=archive") => "/vision?tab=archive",
         Some("/audio") => "/audio",
+        Some("/train") => "/train",
         Some("/models") => "/models",
         _ => "/",
     }
@@ -2480,7 +2544,8 @@ pub fn usage() -> String {
          吻灵枢统一本地多模态工作台（100% 纯 Rust，零 JavaScript），打开 http://127.0.0.1:8765/ 使用：\n\
          \x20 /         智能对话（多对话历史、模型一键浮层、GPU/协同/CPU 热切、温度/Token/系统提示词实时可调）\n\
          \x20 /vision   实时视觉质检（7 步演示、批量多图、MJPEG 实时流、档案导入导出、GPU/CPU 热切）\n\
-         \x20 /audio    语音工作台（Qwen3-TTS 语音合成试听下载 · Qwen3-ASR 语音转写）\n\
+         \x20 /audio    语音工作台（Qwen3-TTS 语音合成试听下载 · Qwen3-ASR 语音转写，按会话隔离）\n\
+         \x20 /train    训练与自治进化（LLM SFT/LoRA · DPO 偏好对齐 · 无反向传播猜测式自我进化）\n\
          \x20 /models   模型中心（自动扫描全部模态模型、后台 SHA-256 校验与一键切换）\n\n\
          未传 --model 且 model/ 暂无对话模型时，将以待机模式正常启动（视觉/语音/模型中心立即可用）。\n\n\
          选项:\n\
@@ -2607,7 +2672,7 @@ pub fn serve(options: Options) -> Result<(), String> {
     let listener = TcpListener::bind((options.host.as_str(), options.port))
         .map_err(|error| format!("无法绑定 {}:{}：{error}", options.host, options.port))?;
     eprintln!(
-        "nncoss Studio 统一工作台已就绪（{}），请访问 http://{}:{}/  （/vision · /audio · /models）",
+        "nncoss Studio 统一工作台已就绪（{}），请访问 http://{}:{}/  （/vision · /audio · /train · /models）",
         app.description, options.host, options.port
     );
     struct ConnGuard(Arc<AtomicUsize>);

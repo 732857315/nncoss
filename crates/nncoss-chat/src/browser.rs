@@ -90,6 +90,8 @@ pub struct Browser {
     next: u64,
     /// 读响应时顺带收到的事件。
     events: VecDeque<Value>,
+    /// 可选 URL 安全守卫：启用 `Fetch.enable` 时自动拦截非公开地址，防止 SSRF。
+    url_guard: Option<fn(&str) -> bool>,
 }
 
 impl Browser {
@@ -163,7 +165,51 @@ impl Browser {
             socket,
             next: 0,
             events: VecDeque::new(),
+            url_guard: None,
         })
+    }
+
+    fn send_nowait(&mut self, session: Option<&str>, method: &str, params: Value) {
+        self.next += 1;
+        let mut msg = json!({ "id": self.next, "method": method, "params": params });
+        if let Some(s) = session {
+            msg["sessionId"] = json!(s);
+        }
+        let _ = self.socket.send(Message::text(msg.to_string()));
+    }
+
+    fn maybe_handle_fetch_paused(&mut self, event: &Value) -> bool {
+        if event["method"] != "Fetch.requestPaused" {
+            return false;
+        }
+        let Some(request_id) = event["params"]["requestId"].as_str() else {
+            return true;
+        };
+        let session = event["sessionId"].as_str();
+        let url = event["params"]["request"]["url"].as_str().unwrap_or("");
+        let allowed = match self.url_guard {
+            Some(guard) => {
+                url.starts_with("data:")
+                    || url.starts_with("blob:")
+                    || url == "about:blank"
+                    || guard(url)
+            }
+            None => true,
+        };
+        if allowed {
+            self.send_nowait(
+                session,
+                "Fetch.continueRequest",
+                json!({ "requestId": request_id }),
+            );
+        } else {
+            self.send_nowait(
+                session,
+                "Fetch.failRequest",
+                json!({ "requestId": request_id, "errorReason": "AccessDenied" }),
+            );
+        }
+        true
     }
 
     fn read(&mut self, deadline: Instant) -> Result<Value, String> {
@@ -219,6 +265,9 @@ impl Browser {
                 return Ok(value["result"].clone());
             }
             if value.get("method").is_some() {
+                if self.maybe_handle_fetch_paused(&value) {
+                    continue;
+                }
                 if self.events.len() >= 256 {
                     self.events.pop_front();
                 }
@@ -242,8 +291,13 @@ impl Browser {
             if matches(&value) {
                 return Ok(());
             }
-            if value.get("method").is_some() && self.events.len() < 256 {
-                self.events.push_back(value);
+            if value.get("method").is_some() {
+                if self.maybe_handle_fetch_paused(&value) {
+                    continue;
+                }
+                if self.events.len() < 256 {
+                    self.events.push_back(value);
+                }
             }
         }
     }
@@ -359,6 +413,533 @@ impl Browser {
     }
 }
 
+/// 可交互页面快照（标题、URL、正文摘要与带 CSS 选择器的可交互元素列表）。
+#[derive(Clone, Debug)]
+pub struct BrowserSnapshot {
+    pub url: String,
+    pub title: String,
+    pub text: String,
+    pub elements: Vec<InteractiveElement>,
+}
+
+/// 页面中提取出的可交互 HTML 元素（纯 Rust 扫描，无需向页面注入 JS）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InteractiveElement {
+    pub tag: String,
+    pub selector: String,
+    pub label: String,
+    pub href: Option<String>,
+}
+
+/// 受控的持久化浏览器交互会话（支持打开、跳转、点击、输入、滚动、快照与截图）。
+///
+/// 安全边界：
+/// - 全部导航与子请求经 CDP `Fetch.requestPaused` + [`crate::search::is_public_url`] 校验，
+///   即使开启 `allow_js` 也无法访问内网/回环/元数据地址；
+/// - 遇到验证码/人机校验页面直接返回错误，绝不自动绕过；
+/// - 点击、输入与滚动全部通过 CDP `DOM` / `Input` 协议完成，不向网页注入脚本。
+pub struct BrowserSession {
+    browser: Browser,
+    target_id: String,
+    session_id: String,
+}
+
+impl BrowserSession {
+    /// 启动受控浏览器并打开 `url`（`allow_js` 默认 `false`）。
+    pub fn open(url: &str, allow_js: bool, timeout: Duration) -> Result<Self, String> {
+        if !crate::search::is_public_url(url) {
+            return Err(format!("拒绝访问非公开地址：{url}"));
+        }
+        let mut browser = Browser::launch()?;
+        browser.url_guard = Some(crate::search::is_public_url);
+        let step = Duration::from_secs(10);
+        let target = browser.call(
+            None,
+            "Target.createTarget",
+            json!({ "url": "about:blank" }),
+            step,
+        )?;
+        let target_id = target["targetId"]
+            .as_str()
+            .ok_or("浏览器没有返回标签页")?
+            .to_string();
+        let attached = browser.call(
+            None,
+            "Target.attachToTarget",
+            json!({ "targetId": target_id, "flatten": true }),
+            step,
+        )?;
+        let session_id = attached["sessionId"]
+            .as_str()
+            .ok_or("浏览器没有返回会话")?
+            .to_string();
+        browser.call(Some(&session_id), "Page.enable", json!({}), step)?;
+        browser.call(Some(&session_id), "DOM.enable", json!({}), step)?;
+        browser.call(
+            Some(&session_id),
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": "*" }] }),
+            step,
+        )?;
+        let _ = browser.call(
+            Some(&session_id),
+            "Emulation.setScriptExecutionDisabled",
+            json!({ "value": !allow_js }),
+            step,
+        );
+        let mut me = Self {
+            browser,
+            target_id,
+            session_id,
+        };
+        me.navigate(url, timeout)?;
+        Ok(me)
+    }
+
+    pub fn navigate(&mut self, url: &str, timeout: Duration) -> Result<String, String> {
+        if !crate::search::is_public_url(url) {
+            return Err(format!("拒绝访问非公开地址：{url}"));
+        }
+        let step = Duration::from_secs(10);
+        let sid = self.session_id.clone();
+        let nav = self
+            .browser
+            .call(Some(&sid), "Page.navigate", json!({ "url": url }), step)?;
+        if let Some(err) = nav["errorText"].as_str().filter(|s| !s.is_empty()) {
+            return Err(format!("导航到 {url} 失败：{err}"));
+        }
+        let _ = self
+            .browser
+            .wait_event(&sid, "Page.loadEventFired", timeout);
+        self.current_url()
+    }
+
+    pub fn current_url(&mut self) -> Result<String, String> {
+        let info = self.browser.call(
+            None,
+            "Target.getTargetInfo",
+            json!({ "targetId": self.target_id }),
+            Duration::from_secs(5),
+        )?;
+        Ok(info["targetInfo"]["url"].as_str().unwrap_or("").to_string())
+    }
+
+    fn locate_center(
+        &mut self,
+        selector: &str,
+        timeout: Duration,
+    ) -> Result<(u64, f64, f64), String> {
+        let sid = self.session_id.clone();
+        let doc = self.browser.call(
+            Some(&sid),
+            "DOM.getDocument",
+            json!({ "depth": 0 }),
+            timeout,
+        )?;
+        let root_id = doc["root"]["nodeId"]
+            .as_u64()
+            .ok_or("无法读取 DOM 根节点")?;
+        let found = self.browser.call(
+            Some(&sid),
+            "DOM.querySelector",
+            json!({ "nodeId": root_id, "selector": selector }),
+            timeout,
+        )?;
+        let node_id = found["nodeId"].as_u64().unwrap_or(0);
+        if node_id == 0 {
+            return Err(format!("未找到匹配选择器“{selector}”的元素"));
+        }
+        let _ = self.browser.call(
+            Some(&sid),
+            "DOM.scrollIntoViewIfNeeded",
+            json!({ "nodeId": node_id }),
+            timeout,
+        );
+        let box_model = self.browser.call(
+            Some(&sid),
+            "DOM.getBoxModel",
+            json!({ "nodeId": node_id }),
+            timeout,
+        )?;
+        let quad = box_model["model"]["content"]
+            .as_array()
+            .filter(|a| a.len() >= 8)
+            .ok_or_else(|| format!("元素“{selector}”不可见或无布局框"))?;
+        let x = (quad[0].as_f64().unwrap_or(0.0)
+            + quad[2].as_f64().unwrap_or(0.0)
+            + quad[4].as_f64().unwrap_or(0.0)
+            + quad[6].as_f64().unwrap_or(0.0))
+            * 0.25;
+        let y = (quad[1].as_f64().unwrap_or(0.0)
+            + quad[3].as_f64().unwrap_or(0.0)
+            + quad[5].as_f64().unwrap_or(0.0)
+            + quad[7].as_f64().unwrap_or(0.0))
+            * 0.25;
+        Ok((node_id, x, y))
+    }
+
+    pub fn click_selector(
+        &mut self,
+        selector: &str,
+        timeout: Duration,
+    ) -> Result<(f64, f64), String> {
+        let (_, x, y) = self.locate_center(selector, timeout)?;
+        let sid = self.session_id.clone();
+        self.browser.call(
+            Some(&sid),
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseMoved", "x": x, "y": y }),
+            timeout,
+        )?;
+        self.browser.call(
+            Some(&sid),
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+            timeout,
+        )?;
+        self.browser.call(
+            Some(&sid),
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+            timeout,
+        )?;
+        Ok((x, y))
+    }
+
+    pub fn type_selector(
+        &mut self,
+        selector: &str,
+        text: &str,
+        submit: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let (node_id, _, _) = self.locate_center(selector, timeout)?;
+        let sid = self.session_id.clone();
+        self.browser.call(
+            Some(&sid),
+            "DOM.focus",
+            json!({ "nodeId": node_id }),
+            timeout,
+        )?;
+        self.browser.call(
+            Some(&sid),
+            "Input.insertText",
+            json!({ "text": text }),
+            timeout,
+        )?;
+        if submit {
+            self.browser.call(
+                Some(&sid),
+                "Input.dispatchKeyEvent",
+                json!({ "type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }),
+                timeout,
+            )?;
+            self.browser.call(
+                Some(&sid),
+                "Input.dispatchKeyEvent",
+                json!({ "type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }),
+                timeout,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn scroll(&mut self, delta_x: f64, delta_y: f64, timeout: Duration) -> Result<(), String> {
+        let sid = self.session_id.clone();
+        self.browser.call(
+            Some(&sid),
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseWheel",
+                "x": 600.0,
+                "y": 450.0,
+                "deltaX": delta_x,
+                "deltaY": delta_y,
+            }),
+            timeout,
+        )?;
+        Ok(())
+    }
+
+    pub fn snapshot(
+        &mut self,
+        max_chars: usize,
+        timeout: Duration,
+    ) -> Result<BrowserSnapshot, String> {
+        let sid = self.session_id.clone();
+        let doc = self.browser.call(
+            Some(&sid),
+            "DOM.getDocument",
+            json!({ "depth": 0 }),
+            timeout,
+        )?;
+        let root_id = doc["root"]["nodeId"].clone();
+        let html_val = self.browser.call(
+            Some(&sid),
+            "DOM.getOuterHTML",
+            json!({ "nodeId": root_id }),
+            timeout,
+        )?;
+        let html = html_val["outerHTML"].as_str().unwrap_or_default();
+        if html.len() > (4 << 20) {
+            return Err("网页 DOM 超过 4 MiB 上限".into());
+        }
+        let url = self.current_url()?;
+        let page = Page {
+            url: url.clone(),
+            html: html.to_string(),
+        };
+        if needs_verification(&page) {
+            return Err(format!(
+                "页面 {url} 需要人工完成验证码/人机验证，已停止自动操作"
+            ));
+        }
+        let lower = html.to_ascii_lowercase();
+        let title = lower
+            .find("<title")
+            .and_then(|s| lower[s..].find('>').map(|g| s + g + 1))
+            .and_then(|body_start| {
+                lower[body_start..]
+                    .find("</title>")
+                    .map(|e| crate::search::html_to_text(&html[body_start..body_start + e]))
+            })
+            .unwrap_or_default();
+        let raw_text = crate::search::page_text(html);
+        let text: String = raw_text.chars().take(max_chars).collect();
+        let elements = extract_interactive_elements(html, 40);
+        Ok(BrowserSnapshot {
+            url,
+            title,
+            text,
+            elements,
+        })
+    }
+
+    pub fn screenshot(
+        &mut self,
+        filename: &str,
+        timeout: Duration,
+    ) -> Result<(PathBuf, usize), String> {
+        let safe_name = sanitize_screenshot_name(filename);
+        let dir = std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join("tmp/nncoss-browser");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建截图目录失败：{e}"))?;
+        let path = dir.join(safe_name);
+        let sid = self.session_id.clone();
+        let res = self.browser.call(
+            Some(&sid),
+            "Page.captureScreenshot",
+            json!({ "format": "png" }),
+            timeout,
+        )?;
+        let b64 = res["data"].as_str().ok_or("浏览器未返回截图数据")?;
+        let png = decode_base64(b64)?;
+        if png.len() > (16 << 20) {
+            return Err("截图超过 16 MiB 上限".into());
+        }
+        std::fs::write(&path, &png).map_err(|e| format!("保存截图失败：{e}"))?;
+        Ok((path, png.len()))
+    }
+}
+
+impl Drop for BrowserSession {
+    fn drop(&mut self) {
+        let _ = self.browser.call(
+            None,
+            "Target.closeTarget",
+            json!({ "targetId": self.target_id }),
+            Duration::from_secs(2),
+        );
+    }
+}
+
+pub fn sanitize_screenshot_name(raw: &str) -> String {
+    let stem: String = raw
+        .trim()
+        .trim_end_matches(".png")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let stem = if stem.is_empty() {
+        "capture".to_string()
+    } else {
+        stem
+    };
+    format!("{stem}.png")
+}
+
+/// 纯 Rust 轻量 HTML 扫描：提取可交互元素（`a`、`button`、`input`、`textarea`、`select`）。
+pub fn extract_interactive_elements(html: &str, limit: usize) -> Vec<InteractiveElement> {
+    fn attr(tag_body: &str, key: &str) -> Option<String> {
+        let lower = tag_body.to_ascii_lowercase();
+        let needle = format!("{key}=");
+        let mut search = 0usize;
+        while let Some(rel) = lower[search..].find(&needle) {
+            let start = search + rel;
+            let boundary = start == 0 || lower.as_bytes()[start - 1].is_ascii_whitespace();
+            search = start + needle.len();
+            if !boundary {
+                continue;
+            }
+            let rest = tag_body[search..].trim_start();
+            let val = if let Some(after) = rest.strip_prefix('"') {
+                after.split('"').next()?
+            } else if let Some(after) = rest.strip_prefix('\'') {
+                after.split('\'').next()?
+            } else {
+                rest.split(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                    .next()?
+            };
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    }
+    let mut out = Vec::new();
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+    let mut counts = std::collections::HashMap::<&str, usize>::new();
+    while i < bytes.len() && out.len() < limit {
+        let Some(rel) = html[i..].find('<') else {
+            break;
+        };
+        i += rel + 1;
+        let Some(end_rel) = html[i..].find('>') else {
+            break;
+        };
+        let body = &html[i..i + end_rel];
+        i += end_rel + 1;
+        let trimmed = body.trim_start();
+        if trimmed.starts_with('/') || trimmed.starts_with('!') || trimmed.starts_with('?') {
+            continue;
+        }
+        let tag_end = trimmed
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(trimmed.len());
+        let tag = trimmed[..tag_end].to_ascii_lowercase();
+        let tag_str: &str = match tag.as_str() {
+            "a" => "a",
+            "button" => "button",
+            "input" => "input",
+            "textarea" => "textarea",
+            "select" => "select",
+            _ => continue,
+        };
+        let attrs = &trimmed[tag_end..];
+        let href = attr(attrs, "href");
+        if tag_str == "a" && href.is_none() {
+            continue;
+        }
+        if tag_str == "input"
+            && attr(attrs, "type").is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
+        {
+            continue;
+        }
+        let inner = if matches!(tag_str, "a" | "button") {
+            let close = format!("</{tag_str}>");
+            html[i..]
+                .to_ascii_lowercase()
+                .find(&close)
+                .map(|p| crate::search::html_to_text(&html[i..i + p]))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let label = [
+            inner.trim().to_string(),
+            attr(attrs, "aria-label").unwrap_or_default(),
+            attr(attrs, "placeholder").unwrap_or_default(),
+            attr(attrs, "value").unwrap_or_default(),
+            attr(attrs, "title").unwrap_or_default(),
+            attr(attrs, "name").unwrap_or_default(),
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| tag_str.to_string())
+        .chars()
+        .take(60)
+        .collect();
+        let selector = if let Some(id) = attr(attrs, "id").filter(|s| {
+            s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        }) {
+            format!("#{id}")
+        } else if let Some(name) = attr(attrs, "name").filter(|s| {
+            s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        }) {
+            format!("{tag_str}[name=\"{name}\"]")
+        } else {
+            let n = counts.entry(tag_str).or_insert(0);
+            *n += 1;
+            if *n == 1 {
+                tag_str.to_string()
+            } else {
+                format!("{tag_str}:nth-of-type({n})")
+            }
+        };
+        out.push(InteractiveElement {
+            tag: tag_str.to_string(),
+            selector,
+            label,
+            href,
+        });
+    }
+    out
+}
+
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
+            b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return Err("Base64 长度无效".into());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks_exact(4) {
+        let pad = usize::from(chunk[2] == b'=') + usize::from(chunk[3] == b'=');
+        let a = val(chunk[0]).ok_or("Base64 字符无效")?;
+        let b = val(chunk[1]).ok_or("Base64 字符无效")?;
+        let c = if chunk[2] == b'=' {
+            0
+        } else {
+            val(chunk[2]).ok_or("Base64 字符无效")?
+        };
+        let d = if chunk[3] == b'=' {
+            0
+        } else {
+            val(chunk[3]).ok_or("Base64 字符无效")?
+        };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((triple >> 16) & 0xff) as u8);
+        if pad < 2 {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if pad == 0 {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
 impl Drop for Browser {
     fn drop(&mut self) {
         let _ = self.call(None, "Browser.close", json!({}), Duration::from_secs(2));
@@ -393,5 +974,28 @@ mod tests {
             "https://www.bing.com/search?q=captcha",
             "<p>什么是 captcha</p>"
         )));
+    }
+
+    #[test]
+    fn extracts_elements_sanitizes_and_decodes_base64() {
+        let html = r#"<html><body>
+            <a id="docs" href="https://example.com/docs">查看文档</a>
+            <input type="hidden" name="csrf" value="abc">
+            <input type="text" name="q" placeholder="搜索关键词">
+            <button>提交</button>
+        </body></html>"#;
+        let elems = extract_interactive_elements(html, 10);
+        assert_eq!(elems.len(), 3);
+        assert_eq!(elems[0].selector, "#docs");
+        assert_eq!(elems[0].label, "查看文档");
+        assert_eq!(elems[1].selector, "input[name=\"q\"]");
+        assert_eq!(elems[1].label, "搜索关键词");
+        assert_eq!(elems[2].tag, "button");
+        assert_eq!(
+            sanitize_screenshot_name("../evil/shot 1.png"),
+            "___evil_shot_1.png"
+        );
+        assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
+        assert_eq!(decode_base64("YQ==").unwrap(), b"a");
     }
 }

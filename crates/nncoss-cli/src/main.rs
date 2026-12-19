@@ -18,13 +18,13 @@ nncoss：基于 WASM 与 LLVM 的跨平台神经网络框架（早期原型）
 命令:
   chat      命令行对话：交互，或用 --prompt／管道回答一次
   tui       全屏的终端对话界面
-  web       统一多模态浏览器工作台（对话 / 视觉质检 / 语音 / 模型中心，默认 http://127.0.0.1:8765/）
-  train     训练模型：从头训练、全参数微调、LoRA 或 Q4 KL 蒸馏（train distill），写出的模型可以直接对话
+  web       统一多模态浏览器工作台（对话 / 视觉质检 / 语音 / 训练与进化 / 模型中心，默认 http://127.0.0.1:8765/）
+  train     训练模型：从头训练、全参数微调、LoRA、DPO 偏好对齐（train dpo）或 Q4 KL 蒸馏（train distill），支持 CPU/GPU
   tts       文本转语音：写成 WAV 文件或直接播放（Qwen3-TTS，CPU／GPU）
   asr       语音识别：把音频文件识别成文字（Qwen3-ASR，CPU／GPU）
   vision    实时视觉质检与追踪锁定：检测、好坏与细分类、Re-ID 复检、不可逆坏果锁存与体积重量估算
   pack      把模型目录、GGUF 或 ncnn 目录转换成 nncoss 模型包（.nncoss），支持 q4/GPTQ/int8/f32
-  verify    纯 Rust 模型核验：Q4 质量对拍（KL/top-1/困惑度）、分块加载校验与模型包 SHA-256 检查
+  verify    纯 Rust 核验：Q4 质量对拍、分块加载校验、模型包 SHA-256、ONNX 检查与 Markdown 文档校验
   run       用统一的接口运行任意模型（对话、语音识别、语音合成、视觉质检），请求与结果是 JSON
   models    列出本地的模型（默认 model/ 目录；支持 --json）
   help      显示本帮助；nncoss <命令> --help 查看各命令的选项

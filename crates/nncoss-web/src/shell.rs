@@ -3,12 +3,13 @@
 use crate::markdown::escape_html;
 use crate::style::STYLE;
 
-/// 统一工作台的四个一级功能区。
+/// 统一工作台的五个一级功能区。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Chat,
     Vision,
     Audio,
+    Train,
     Models,
 }
 
@@ -55,6 +56,7 @@ pub struct ShellStatus {
     pub vision_streaming: bool,
     pub tts_ready: bool,
     pub asr_ready: bool,
+    pub train_running: bool,
     pub model_count: usize,
     pub gpu_available: bool,
     pub device_label: String,
@@ -69,6 +71,7 @@ const LOGO_SVG: &str = r##"<svg width="18" height="18" viewBox="0 0 24 24" fill=
 const ICON_CHAT: &str = r##"<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>"##;
 const ICON_VISION: &str = r##"<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>"##;
 const ICON_AUDIO: &str = r##"<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>"##;
+const ICON_TRAIN: &str = r##"<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>"##;
 const ICON_MODELS: &str = r##"<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>"##;
 
 fn nav_link(
@@ -206,6 +209,7 @@ pub fn start(
         (false, true) => Some(("ASR", false)),
         (false, false) => Some(("未配置", false)),
     };
+    let train_badge = status.train_running.then_some(("运行中", true));
     let model_count_text = (status.model_count > 0).then(|| status.model_count.to_string());
     let model_badge = model_count_text.as_deref().map(|t| (t, false));
 
@@ -251,6 +255,7 @@ pub fn start(
              {}\n\
              {}\n\
              {}\n\
+             {}\n\
            </nav>\n\
            {threads_html}\n\
            <div class=\"rail-footer\">\n\
@@ -285,6 +290,14 @@ pub fn start(
             "TTS 合成 · ASR 识别",
             audio_badge,
             active == Section::Audio,
+        ),
+        nav_link(
+            "/train",
+            ICON_TRAIN,
+            "训练与进化",
+            "SFT · DPO · 自我进化",
+            train_badge,
+            active == Section::Train,
         ),
         nav_link(
             "/models",

@@ -27,7 +27,7 @@ WASM 承载可移植的计算与扩展模块；LLVM 负责优化与目标代码�
 
 > **项目状态**：当前仓库包含设计文档、验收工具、零依赖底座 `nncoss-core`、统一因果语言模型引擎 `nncoss-llm`（含稠密快路径、分片 GGUF 与 Qwen4-MoE 模块化路径），以及基于它们的统一多模态浏览器工作台 `nncoss-web`（`nncoss Studio`）、文本转语音 `nncoss-tts`、语音识别 `nncoss-asr`、实时视觉质检 `nncoss-vision`、外部知识库 `nncoss-knowledge` 与权重改写工具 `nncoss-edit`；`nncoss-runtime` 让这些模型经同一个接口在命令行、原生 C ABI 与 WASM 上运行。公开模型与训练数据属于本地实验产物，未纳入 CI 模型验收。除[快速开始](#快速开始)、[WASM LLM 原型](#wasm-llm-推理原型)与[知识库与权重改写实验](#知识库与权重改写实验)明确列出的能力外，下文 API、平台与命令仍为设计目标或使用草案。
 >
-> **当前优先级**：框架主线先完成可复现的最小纵向原型，以 f32 张量、标量 CPU 内核和固定结构的 MLP 为边界，验证 WASM 与原生 CPU 的数值一致性，再打通 MNIST 训练闭环。`nncoss-llm` 作为独立实验原型提前验证 LLM 会话、KV Cache 与 WASM ABI，不代表框架 v0.1 已完成；GPU、通用迁移和更多平台仍在核心链路验证后分批推进。
+> **当前状态**：已完成 `nncoss-core → nncoss-gpu → nncoss-nn → nncoss-llm → 上层 crate` 五层无环架构（17 个 crate）：支持 f32／INT8（块 32／64）／Q4／分片 GGUF／Qwen4-MoE 统一因果语言模型、Qwen3-TTS、Qwen3-ASR、实时视觉质检与板栗追踪（`nncoss-vision`）、109 个纯 Rust 编译的 Vulkan SPIR-V GPU 内核（含原生 `Q4_K`/`Q5_K`/`Q6_K` 与视觉/池化/GroupNorm）、通用反向自动微分（`nncoss-nn::autograd`）、CPU/GPU 训练与 DPO 偏好对齐（`nncoss-train`）、非传统训练猜测式自治自我进化引擎（`nncoss-edit evolve`）、流匹配／DiT／VAE 通用层（`nncoss-nn::layers::diffusion`）、纯 Rust ONNX 解析器（`nncoss-nn::onnx`）、版本化算子扩展注册表（`nncoss-nn::extension`）、受控 AI 浏览器交互工具与零 JS 多模态网页工作台（`nncoss-web`）。通用 WASM→LLVM IR AOT 编译器（`nncoss-compiler`）、OpenCL／原生 Metal 后端、动态外部 WASM 算子插件加载与完整图像／视频大模型权重对拍仍为规划或草案。
 
 ## 快速开始
 
@@ -37,7 +37,7 @@ WASM 承载可移植的计算与扩展模块；LLVM 负责优化与目标代码�
 git clone https://github.com/732857315/nncoss && cd nncoss
 cargo build --release
 rustup target add wasm32-unknown-unknown
-cargo build -p nncoss-llm -p nncoss-runtime --release --target wasm32-unknown-unknown
+cargo build -p nncoss-runtime --release --target wasm32-unknown-unknown
 python3 -m pip install huggingface_hub==0.36.2 wasmtime==50.0.1
 ```
 

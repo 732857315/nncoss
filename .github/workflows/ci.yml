@@ -53,7 +53,7 @@ jobs:
       - name: Build native release libraries and CLI
         run: cargo build --release -p nncoss-runtime -p nncoss-cli
       - name: Verify pure-Rust CLI chunked loader
-        run: target/release/nncoss verify chunked --chunk-bytes 7 crates/nncoss-llm/tests/fixtures/tiny_v1.nncossllm
+        run: target/release/nncoss verify chunked --chunk-bytes 7 crates/nncoss-llm/tests/fixtures/tiny_v1.nncossllm && target/release/nncoss verify docs
       - name: Build WASM release artifacts
         run: cargo build --release -p nncoss-runtime --target wasm32-unknown-unknown
       - name: Install WASM validation host

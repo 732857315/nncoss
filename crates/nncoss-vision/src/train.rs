@@ -1114,8 +1114,10 @@ impl TrainVisionNet {
         let mut y_good = Vec::new();
         let mut y_def: Vec<Vec<usize>> = Vec::new();
         let mut pair_ids = Vec::new();
+        let mut roi_img_counts = Vec::new();
         for (b, items) in targets.iter().enumerate() {
             let group = b / 2;
+            let img_n = items.len().max(1);
             for item in items {
                 b_indices.push(b);
                 rois.push(RoiBox {
@@ -1127,7 +1129,8 @@ impl TrainVisionNet {
                 y_bad.push(item.is_bad);
                 y_good.push(item.good_type);
                 y_def.push(item.defects.clone());
-                pair_ids.push(group * 100 + item.inst_key);
+                pair_ids.push(group * 1024 + item.inst_key);
+                roi_img_counts.push(img_n);
             }
         }
         let n_rois = rois.len();
@@ -1185,8 +1188,11 @@ impl TrainVisionNet {
                 }
             }
 
-            // 1) 好/坏二分类 BCE
-            let (l_qual, mut d_qual) = bce_logits_loss_grad(&qual_logits, &y_bad, 1.0);
+            // 1) 好/坏二分类加权 BCE：按单图框数平方根反比抑制多果密集图淹没单果特写，
+            //    并在好/坏样本同时存在时自动平衡批内正负总权重（总权重恒为 1.0）。
+            let qual_weights = balanced_roi_weights(&y_bad, &roi_img_counts);
+            let (l_qual, mut d_qual) =
+                bce_weighted_logits_loss_grad(&qual_logits, &y_bad, &qual_weights);
             losses.qual = l_qual;
             for g in &mut d_qual {
                 *g *= 1.6;
@@ -1387,6 +1393,59 @@ fn bce_logits_loss_grad(logits: &[f32], targets: &[f32], pos_weight: f32) -> (f3
         grad[i] = (sig * (1.0 - y + pos_weight * y) - pos_weight * y) / n;
     }
     (loss / n, grad)
+}
+
+fn balanced_roi_weights(y_bad: &[f32], img_counts: &[usize]) -> Vec<f32> {
+    let base: Vec<f32> = img_counts
+        .iter()
+        .map(|&n| 1.0 / (n.max(1) as f32).sqrt())
+        .collect();
+    let mut sum_pos = 0.0f32;
+    let mut sum_neg = 0.0f32;
+    for (&y, &b) in y_bad.iter().zip(&base) {
+        if y >= 0.5 {
+            sum_pos += b;
+        } else {
+            sum_neg += b;
+        }
+    }
+    let mut weights = Vec::with_capacity(base.len());
+    if sum_pos > 0.0 && sum_neg > 0.0 {
+        for (&y, &b) in y_bad.iter().zip(&base) {
+            weights.push(if y >= 0.5 {
+                0.5 * b / sum_pos
+            } else {
+                0.5 * b / sum_neg
+            });
+        }
+    } else {
+        let tot = (sum_pos + sum_neg).max(1e-8);
+        for &b in &base {
+            weights.push(b / tot);
+        }
+    }
+    weights
+}
+
+fn bce_weighted_logits_loss_grad(
+    logits: &[f32],
+    targets: &[f32],
+    weights: &[f32],
+) -> (f32, Vec<f32>) {
+    let mut loss = 0.0f32;
+    let mut grad = vec![0.0f32; logits.len()];
+    for i in 0..logits.len() {
+        let x = logits[i];
+        let y = targets[i];
+        let w = weights[i];
+        let max_v = x.max(0.0);
+        let ln1p = exp(-x.abs()).ln_1p();
+        let log_sig = -max_v + x - ln1p;
+        let log_one_minus_sig = -max_v - ln1p;
+        loss += -w * (y * log_sig + (1.0 - y) * log_one_minus_sig);
+        grad[i] = w * (sigmoid_f32(x) - y);
+    }
+    (loss, grad)
 }
 
 fn smooth_l1_loss_grad(pred: f32, target: f32) -> (f32, f32) {
@@ -1980,6 +2039,169 @@ fn split_yolo_train_val(
     (samples, val)
 }
 
+#[derive(Clone, Copy)]
+struct YoloViewAug {
+    flip_x: bool,
+    flip_y: bool,
+    rgb_gain: [f32; 3],
+    contrast: f32,
+    crop_scale: Option<(f32, f32, f32)>,
+}
+
+impl YoloViewAug {
+    fn identity() -> Self {
+        Self {
+            flip_x: false,
+            flip_y: false,
+            rgb_gain: [1.0, 1.0, 1.0],
+            contrast: 1.0,
+            crop_scale: None,
+        }
+    }
+
+    fn random(rng: &mut Rng, flip_x: bool) -> Self {
+        let bright = rng.range(0.88, 1.12);
+        let crop_scale = (rng.f32() < 0.55).then(|| (rng.range(0.72, 0.98), rng.f32(), rng.f32()));
+        Self {
+            flip_x,
+            flip_y: rng.f32() < 0.5,
+            rgb_gain: [
+                bright * rng.range(0.90, 1.10),
+                bright * rng.range(0.92, 1.08),
+                bright * rng.range(0.90, 1.10),
+            ],
+            contrast: rng.range(0.88, 1.12),
+            crop_scale,
+        }
+    }
+}
+
+fn push_yolo_view(
+    sample: &YoloSample,
+    aug: YoloViewAug,
+    cfg: &VisionConfig,
+    tensor: &mut Vec<f32>,
+    targets: &mut Vec<Vec<TargetItem>>,
+) {
+    let sz = cfg.input_size;
+    let sz_f = sz as f32;
+    let n_good = cfg.good_types.len();
+    let n_bad = cfg.bad_types.len();
+    let orig_w = sample.image.width as f32;
+    let orig_h = sample.image.height as f32;
+
+    // 可选随机尺度裁剪：只有裁剪窗口内至少保留 1 个有效目标（留存面积 >= 50% 且边长 >= 4px）才生效。
+    let mut crop_box: Option<(usize, usize, usize, usize)> = None;
+    if let Some((scale, rx, ry)) = aug.crop_scale
+        && sample.image.width >= 32
+        && sample.image.height >= 32
+    {
+        let cw = ((orig_w * scale).round() as usize).clamp(16, sample.image.width);
+        let ch = ((orig_h * scale).round() as usize).clamp(16, sample.image.height);
+        let x0 = ((sample.image.width - cw) as f32 * rx).round() as usize;
+        let y0 = ((sample.image.height - ch) as f32 * ry).round() as usize;
+        let (fx0, fy0, fx1, fy1) = (x0 as f32, y0 as f32, (x0 + cw) as f32, (y0 + ch) as f32);
+        let lb_scale = (sz_f / cw as f32).min(sz_f / ch as f32);
+        let keeps_any = sample.boxes.iter().any(|&(_, [cx, cy, w, h])| {
+            let bx1 = (cx - 0.5 * w) * orig_w;
+            let bx2 = (cx + 0.5 * w) * orig_w;
+            let by1 = (cy - 0.5 * h) * orig_h;
+            let by2 = (cy + 0.5 * h) * orig_h;
+            let orig_area = ((bx2 - bx1) * (by2 - by1)).max(1.0);
+            let ix1 = bx1.max(fx0);
+            let ix2 = bx2.min(fx1);
+            let iy1 = by1.max(fy0);
+            let iy2 = by2.min(fy1);
+            let iw = (ix2 - ix1).max(0.0);
+            let ih = (iy2 - iy1).max(0.0);
+            iw * ih >= 0.5 * orig_area && iw * lb_scale >= 4.0 && ih * lb_scale >= 4.0
+        });
+        if keeps_any {
+            crop_box = Some((x0, y0, cw, ch));
+        }
+    }
+
+    let (cropped_img, crop_x0, crop_y0) = match crop_box {
+        Some((x0, y0, cw, ch)) => (
+            Some(sample.image.crop(x0, y0, cw, ch)),
+            x0 as f32,
+            y0 as f32,
+        ),
+        None => (None, 0.0f32, 0.0f32),
+    };
+    let view_img = cropped_img.as_ref().unwrap_or(&sample.image);
+    let lb = view_img.letterbox(sz);
+    let view_w = view_img.width as f32;
+    let view_h = view_img.height as f32;
+
+    for y in 0..sz {
+        let sy = if aug.flip_y { sz - 1 - y } else { y };
+        for x in 0..sz {
+            let sx = if aug.flip_x { sz - 1 - x } else { x };
+            let off = (sy * sz + sx) * 3;
+            for c in 0..3 {
+                let centered = (lb.tensor[off + c] - 0.5) * aug.contrast + 0.5;
+                tensor.push((centered * aug.rgb_gain[c]).clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    let mut items = Vec::with_capacity(sample.boxes.len());
+    for (inst_key, &(cls, [cx, cy, w, h])) in sample.boxes.iter().enumerate() {
+        let bx1 = (cx - 0.5 * w) * orig_w;
+        let bx2 = (cx + 0.5 * w) * orig_w;
+        let by1 = (cy - 0.5 * h) * orig_h;
+        let by2 = (cy + 0.5 * h) * orig_h;
+        let orig_area = ((bx2 - bx1) * (by2 - by1)).max(1.0);
+
+        let rx1 = (bx1 - crop_x0).clamp(0.0, view_w);
+        let rx2 = (bx2 - crop_x0).clamp(0.0, view_w);
+        let ry1 = (by1 - crop_y0).clamp(0.0, view_h);
+        let ry2 = (by2 - crop_y0).clamp(0.0, view_h);
+        let kept_area = (rx2 - rx1).max(0.0) * (ry2 - ry1).max(0.0);
+        if crop_box.is_some() && kept_area < 0.45 * orig_area {
+            continue;
+        }
+
+        let mut x1 = (rx1 * lb.scale + lb.pad_x).clamp(0.0, sz_f);
+        let mut x2 = (rx2 * lb.scale + lb.pad_x).clamp(0.0, sz_f);
+        let mut y1 = (ry1 * lb.scale + lb.pad_y).clamp(0.0, sz_f);
+        let mut y2 = (ry2 * lb.scale + lb.pad_y).clamp(0.0, sz_f);
+        if aug.flip_x {
+            let (nx1, nx2) = (sz_f - x2, sz_f - x1);
+            x1 = nx1;
+            x2 = nx2;
+        }
+        if aug.flip_y {
+            let (ny1, ny2) = (sz_f - y2, sz_f - y1);
+            y1 = ny1;
+            y2 = ny2;
+        }
+        if x2 - x1 < 4.0 || y2 - y1 < 4.0 {
+            continue;
+        }
+        let is_bad = cls >= n_good.max(1);
+        let good_type = if is_bad {
+            0
+        } else {
+            cls.min(n_good.saturating_sub(1))
+        };
+        let defects = if is_bad && n_bad > 0 {
+            vec![(cls - n_good.max(1)) % n_bad]
+        } else {
+            Vec::new()
+        };
+        items.push(TargetItem {
+            inst_key,
+            bbox: BBox { x1, y1, x2, y2 },
+            is_bad: if is_bad { 1.0 } else { 0.0 },
+            good_type,
+            defects,
+        });
+    }
+    targets.push(items);
+}
+
 fn build_yolo_batch(
     rng: &mut Rng,
     samples: &[YoloSample],
@@ -1993,77 +2215,35 @@ fn build_yolo_batch(
         return (tensor, targets);
     }
     let pairs = batch_size.div_ceil(2);
-    let n_good = cfg.good_types.len();
-    let n_bad = cfg.bad_types.len();
-    let push_view = |sample: &YoloSample,
-                     flip_x: bool,
-                     gain: f32,
-                     tensor: &mut Vec<f32>,
-                     targets: &mut Vec<Vec<TargetItem>>| {
-        let lb = sample.image.letterbox(sz);
-        if flip_x {
-            for y in 0..sz {
-                for x in (0..sz).rev() {
-                    let off = (y * sz + x) * 3;
-                    tensor.push((lb.tensor[off] * gain).clamp(0.0, 1.0));
-                    tensor.push((lb.tensor[off + 1] * gain).clamp(0.0, 1.0));
-                    tensor.push((lb.tensor[off + 2] * gain).clamp(0.0, 1.0));
-                }
-            }
-        } else {
-            for &v in &lb.tensor {
-                tensor.push((v * gain).clamp(0.0, 1.0));
-            }
-        }
-        let mut items = Vec::with_capacity(sample.boxes.len());
-        let ow = lb.orig_width as f32;
-        let oh = lb.orig_height as f32;
-        let sz_f = sz as f32;
-        for (inst_key, &(cls, [cx, cy, w, h])) in sample.boxes.iter().enumerate() {
-            let mut x1 = ((cx - 0.5 * w) * ow * lb.scale + lb.pad_x).clamp(0.0, sz_f);
-            let mut x2 = ((cx + 0.5 * w) * ow * lb.scale + lb.pad_x).clamp(0.0, sz_f);
-            let y1 = ((cy - 0.5 * h) * oh * lb.scale + lb.pad_y).clamp(0.0, sz_f);
-            let y2 = ((cy + 0.5 * h) * oh * lb.scale + lb.pad_y).clamp(0.0, sz_f);
-            if flip_x {
-                let nx1 = sz_f - x2;
-                let nx2 = sz_f - x1;
-                x1 = nx1;
-                x2 = nx2;
-            }
-            if x2 - x1 < 4.0 || y2 - y1 < 4.0 {
-                continue;
-            }
-            let is_bad = cls >= n_good.max(1);
-            let good_type = if is_bad {
-                0
-            } else {
-                cls.min(n_good.saturating_sub(1))
-            };
-            let defects = if is_bad && n_bad > 0 {
-                vec![(cls - n_good.max(1)) % n_bad]
-            } else {
-                Vec::new()
-            };
-            items.push(TargetItem {
-                inst_key,
-                bbox: BBox { x1, y1, x2, y2 },
-                is_bad: if is_bad { 1.0 } else { 0.0 },
-                good_type,
-                defects,
-            });
-        }
-        targets.push(items);
-    };
     for _ in 0..pairs {
         let sample = &samples[rng.usize(samples.len())];
         let flip1 = rng.f32() < 0.5;
-        let gain1 = rng.range(0.88, 1.12);
-        push_view(sample, flip1, gain1, &mut tensor, &mut targets);
+        let aug1 = YoloViewAug::random(rng, flip1);
+        push_yolo_view(sample, aug1, cfg, &mut tensor, &mut targets);
         if targets.len() < batch_size {
-            // 成对第二视图共享 inst_key（随机水平翻转 + 亮度扰动），同步训练真实图 Re-ID。
-            let gain2 = rng.range(0.85, 1.15);
-            push_view(sample, !flip1, gain2, &mut tensor, &mut targets);
+            // 成对第二视图共享 inst_key（相反水平翻转 + 独立纵翻/随机裁剪/色温对比度扰动），同步训练 Re-ID 与去背景捷径。
+            let aug2 = YoloViewAug::random(rng, !flip1);
+            push_yolo_view(sample, aug2, cfg, &mut tensor, &mut targets);
         }
+    }
+    (tensor, targets)
+}
+
+fn build_yolo_eval_batch(
+    samples: &[YoloSample],
+    cfg: &VisionConfig,
+) -> (Vec<f32>, Vec<Vec<TargetItem>>) {
+    let sz = cfg.input_size;
+    let mut tensor = Vec::with_capacity(samples.len() * sz * sz * 3);
+    let mut targets = Vec::with_capacity(samples.len());
+    for sample in samples {
+        push_yolo_view(
+            sample,
+            YoloViewAug::identity(),
+            cfg,
+            &mut tensor,
+            &mut targets,
+        );
     }
     (tensor, targets)
 }
@@ -2225,13 +2405,18 @@ fn build_paired_batch(
         return (tensor, targets);
     }
     let pairs = batch_size.div_ceil(2);
-    let bgs: [[u8; 3]; 5] = [
+    // 覆盖白托盘、浅灰、中灰、深灰黑桌与原木色，切断背景色与好/坏标签的伪相关。
+    let bgs: [[u8; 3]; 8] = [
+        [242, 244, 246],
         [228, 224, 216],
         [206, 196, 178],
-        [235, 238, 240],
+        [174, 178, 182],
+        [168, 134, 98],
         [192, 200, 198],
-        [178, 162, 140],
+        [52, 56, 62],
+        [28, 30, 34],
     ];
+    let scale_sz = (sz as f32 / 256.0).clamp(0.75, 2.0);
 
     for _ in 0..pairs {
         let bg = bgs[rng.usize(bgs.len())];
@@ -2262,19 +2447,19 @@ fn build_paired_batch(
                 };
             let (bw, bh) = match good_type {
                 0 => {
-                    let w = rng.range(54.0, 70.0) as usize;
+                    let w = (rng.range(54.0, 70.0) * scale_sz) as usize;
                     (w, (w as f32 * rng.range(0.88, 1.02)) as usize)
                 }
                 1 => {
-                    let w = rng.range(40.0, 52.0) as usize;
+                    let w = (rng.range(40.0, 52.0) * scale_sz) as usize;
                     (w, (w as f32 * rng.range(0.84, 0.98)) as usize)
                 }
                 2 => {
-                    let w = rng.range(26.0, 36.0) as usize;
+                    let w = (rng.range(26.0, 36.0) * scale_sz) as usize;
                     (w, (w as f32 * rng.range(0.82, 0.98)) as usize)
                 }
                 _ => {
-                    let w = rng.range(44.0, 58.0) as usize;
+                    let w = (rng.range(44.0, 58.0) * scale_sz) as usize;
                     (w, (w as f32 * rng.range(0.58, 0.72)) as usize)
                 }
             };
@@ -2482,6 +2667,7 @@ pub struct TrainOptions {
     pub seed: u64,
     pub dataset_dir: Option<PathBuf>,
     pub yolo_dir: Option<PathBuf>,
+    pub val_yolo_dir: Option<PathBuf>,
     pub crops_dir: Option<PathBuf>,
     pub resume: Option<PathBuf>,
 }
@@ -2497,6 +2683,7 @@ impl Default for TrainOptions {
             seed: 42,
             dataset_dir: None,
             yolo_dir: None,
+            val_yolo_dir: None,
             crops_dir: None,
             resume: None,
         }
@@ -2544,10 +2731,28 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
     let pool = CustomPool::load(&cfg, opts.dataset_dir.as_deref(), opts.crops_dir.as_deref())?;
     let mut rng = Rng::new(opts.seed);
     let mut split_rng = Rng::new(opts.seed.wrapping_add(13_371));
-    let (train_pool, val_pool) = pool.split_train_val(&mut split_rng);
-    let (train_yolo, val_yolo) = match &opts.yolo_dir {
-        Some(dir) => split_yolo_train_val(load_yolo_dataset(dir)?, &mut split_rng),
-        None => (Vec::new(), Vec::new()),
+    let (train_pool, val_pool, train_yolo, val_yolo) = match (&opts.yolo_dir, &opts.val_yolo_dir) {
+        (Some(tr_dir), Some(va_dir)) => (
+            pool,
+            CustomPool::default(),
+            load_yolo_dataset(tr_dir)?,
+            load_yolo_dataset(va_dir)?,
+        ),
+        (None, Some(va_dir)) => (
+            pool,
+            CustomPool::default(),
+            Vec::new(),
+            load_yolo_dataset(va_dir)?,
+        ),
+        (Some(tr_dir), None) => {
+            let (tp, vp) = pool.split_train_val(&mut split_rng);
+            let (ty, vy) = split_yolo_train_val(load_yolo_dataset(tr_dir)?, &mut split_rng);
+            (tp, vp, ty, vy)
+        }
+        (None, None) => {
+            let (tp, vp) = pool.split_train_val(&mut split_rng);
+            (tp, vp, Vec::new(), Vec::new())
+        }
     };
     let mut net = TrainVisionNet::new(cfg.clone(), &mut rng);
     if let Some(resume) = &opts.resume {
@@ -2604,17 +2809,21 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
         }
     }
 
-    // 独立验证集评估（优先使用留出的 YOLO 真实框，其次留出贴图样本；均为空时退回合成样本）
-    let mut eval_rng = Rng::new(opts.seed.wrapping_add(999));
+    // 独立验证集评估（优先全量确定性遍历留出 YOLO 验证集，其次留出贴图样本；均为空时退回合成样本）
     let mut eval = EvalBatchStats::default();
-    for _ in 0..10 {
-        let (imgs, targets) = if !val_yolo.is_empty() {
-            build_yolo_batch(&mut eval_rng, &val_yolo, &cfg, 8)
-        } else {
-            build_paired_batch(&mut eval_rng, &val_pool, &cfg, 8)
-        };
-        let (_, batch_stats) = net.forward_and_backward(&imgs, 8, &targets, false);
-        eval.add(&batch_stats);
+    if !val_yolo.is_empty() {
+        for chunk in val_yolo.chunks(8) {
+            let (imgs, targets) = build_yolo_eval_batch(chunk, &cfg);
+            let (_, batch_stats) = net.forward_and_backward(&imgs, chunk.len(), &targets, false);
+            eval.add(&batch_stats);
+        }
+    } else {
+        let mut eval_rng = Rng::new(opts.seed.wrapping_add(999));
+        for _ in 0..10 {
+            let (imgs, targets) = build_paired_batch(&mut eval_rng, &val_pool, &cfg, 8);
+            let (_, batch_stats) = net.forward_and_backward(&imgs, 8, &targets, false);
+            eval.add(&batch_stats);
+        }
     }
     let good_bad_acc = eval.qual_ok as f32 / eval.qual_tot.max(1) as f32;
     let good_subtype_acc = eval.good_ok as f32 / eval.good_tot.max(1) as f32;
@@ -2843,10 +3052,48 @@ mod tests {
         let (tensor, targets) = build_yolo_batch(&mut rng, &tr, &cfg, 3);
         assert_eq!(targets.len(), 3);
         assert_eq!(tensor.len(), 3 * 128 * 128 * 3);
-        assert_eq!(targets[0].len(), 2);
-        assert_eq!(targets[0][0].is_bad, 0.0);
-        assert_eq!(targets[0][1].is_bad, 1.0);
-        assert_eq!(targets[0][1].defects, vec![0]);
+        assert!(
+            tensor
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
+        for items in &targets {
+            assert!(!items.is_empty());
+            for it in items {
+                assert!(it.bbox.x1 >= 0.0 && it.bbox.x2 <= 128.0 && it.bbox.x2 > it.bbox.x1);
+                assert!(it.bbox.y1 >= 0.0 && it.bbox.y2 <= 128.0 && it.bbox.y2 > it.bbox.y1);
+            }
+        }
+        let (eval_tensor, eval_targets) = build_yolo_eval_batch(&va, &cfg);
+        assert_eq!(eval_targets.len(), 1);
+        assert_eq!(eval_tensor.len(), 128 * 128 * 3);
+        assert_eq!(eval_targets[0].len(), 2);
+        assert_eq!(eval_targets[0][0].is_bad, 0.0);
+        assert_eq!(eval_targets[0][1].is_bad, 1.0);
+        assert_eq!(eval_targets[0][1].defects, vec![0]);
+
+        // 校验加权均衡 BCE 的数值梯度与权重平衡性
+        let logits = vec![-0.8, 0.4, 1.2, -0.3];
+        let y_bad = vec![0.0, 1.0, 1.0, 1.0];
+        let w = balanced_roi_weights(&y_bad, &[1, 16, 16, 16]);
+        assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!((w[0] - 0.5).abs() < 1e-5);
+        let (_, ana) = bce_weighted_logits_loss_grad(&logits, &y_bad, &w);
+        let eps = 1e-3f32;
+        for i in 0..logits.len() {
+            let mut lp = logits.clone();
+            lp[i] += eps;
+            let (l1, _) = bce_weighted_logits_loss_grad(&lp, &y_bad, &w);
+            let mut lm = logits.clone();
+            lm[i] -= eps;
+            let (l2, _) = bce_weighted_logits_loss_grad(&lm, &y_bad, &w);
+            let num = (l1 - l2) / (2.0 * eps);
+            assert!(
+                (num - ana[i]).abs() < 1e-3,
+                "wbce[{i}] num={num} ana={}",
+                ana[i]
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

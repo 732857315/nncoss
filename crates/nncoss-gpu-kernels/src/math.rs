@@ -52,6 +52,12 @@ pub fn silu(value: f32) -> f32 {
     value / (1.0 + exp(-value))
 }
 
+/// nncoss-core `math::sigmoid`。
+#[inline(always)]
+pub fn sigmoid(value: f32) -> f32 {
+    1.0 / (1.0 + exp(-value))
+}
+
 /// `f32::round`（平局远离零），按 CPU 量化内核的做法用截断加符号修正实现。
 #[inline(always)]
 pub fn round_away(value: f32) -> f32 {

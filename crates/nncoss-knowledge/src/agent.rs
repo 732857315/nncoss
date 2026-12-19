@@ -19,7 +19,7 @@ const PAGE_CHARS: usize = 4000;
 const PREFETCH_CHARS: usize = 300;
 const MIN_SUPPORT: f32 = 0.6;
 /// 作答之后追问最终选项；模型给 A–D 的概率反映它对自己答案的把握（见 `docs/brain-experiments.md`）。
-const CONFIDENCE_PROBE: &str = "<|im_start|>user\n你的最终答案是哪个选项？只回答一个字母。<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+const CONFIDENCE_QUESTION: &str = "你的最终答案是哪个选项？只回答一个字母。";
 const CHOICES: [&str; 4] = ["A", "B", "C", "D"];
 const REFERENCE_INTRO: &str =
     "下面是按题目从课本等资料中检索到的几段内容，不一定与题目相关，仅供参考。";
@@ -111,7 +111,15 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
-pub fn system_prompt(config: &AgentConfig) -> String {
+fn format_user_turn(format: ChatFormat, content: &str) -> String {
+    format.non_assistant_turn("user", content)
+}
+
+fn format_system_turn(format: ChatFormat, content: &str) -> String {
+    format.non_assistant_turn("system", content)
+}
+
+pub fn system_prompt_for(format: ChatFormat, config: &AgentConfig) -> String {
     if !config.tools {
         return String::new();
     }
@@ -121,10 +129,27 @@ pub fn system_prompt(config: &AgentConfig) -> String {
         tools.push(BROWSE_TOOL);
         instruction.push_str(BROWSE_INSTRUCTION);
     }
-    format!(
-        "<|im_start|>system\n{instruction}\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call><|im_end|>\n",
+    let body = format!(
+        "{instruction}\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call>",
         tools.join("\n")
-    )
+    );
+    if format == ChatFormat::Mistral {
+        body
+    } else {
+        format_system_turn(format, &body)
+    }
+}
+
+pub fn system_prompt(config: &AgentConfig) -> String {
+    system_prompt_for(ChatFormat::ChatMl, config)
+}
+
+pub fn assistant_open_for(format: ChatFormat, thinking: bool) -> String {
+    let mut out = format.assistant_header().to_string();
+    if !thinking && format == ChatFormat::ChatMl {
+        out.push_str(NO_THINK);
+    }
+    out
 }
 
 pub fn assistant_open(thinking: bool) -> &'static str {
@@ -217,20 +242,49 @@ pub fn parse_tool_calls(text: &str) -> Vec<Result<ToolCall, String>> {
     calls
 }
 
-pub fn opening_prompt(config: &AgentConfig, question: &str) -> String {
+fn opening_prefix(format: ChatFormat, config: &AgentConfig, user_content: &str) -> String {
+    let mut out = String::from(format.conversation_prefix());
+    let sys = system_prompt_for(format, config);
+    if format == ChatFormat::Mistral && !sys.is_empty() {
+        out.push_str(&format_user_turn(
+            format,
+            &format!("{sys}\n\n{user_content}"),
+        ));
+    } else {
+        out.push_str(&sys);
+        out.push_str(&format_user_turn(format, user_content));
+    }
+    out
+}
+
+pub fn opening_prompt_for(format: ChatFormat, config: &AgentConfig, question: &str) -> String {
     format!(
-        "{}<|im_start|>user\n{question}<|im_end|>\n{}",
-        system_prompt(config),
-        assistant_open(config.thinking)
+        "{}{}",
+        opening_prefix(format, config, question),
+        assistant_open_for(format, config.thinking)
+    )
+}
+
+pub fn opening_prompt(config: &AgentConfig, question: &str) -> String {
+    opening_prompt_for(ChatFormat::ChatMl, config, question)
+}
+
+pub fn prefetch_turn_for(format: ChatFormat, query: &str, output: &str, thinking: bool) -> String {
+    let arguments = serde_json::json!({ "query": query }).to_string();
+    let call_body = format!(
+        "<tool_call>\n{{\"name\": \"search_knowledge\", \"arguments\": {arguments}}}\n</tool_call>"
+    );
+    let (prefix, target, tail) = format.assistant_turn(&call_body, true);
+    let response_body = format!("<tool_response>\n{output}\n</tool_response>");
+    format!(
+        "{prefix}{target}{tail}{}{}",
+        format_user_turn(format, &response_body),
+        assistant_open_for(format, thinking)
     )
 }
 
 pub fn prefetch_turn(query: &str, output: &str, thinking: bool) -> String {
-    let arguments = serde_json::json!({ "query": query }).to_string();
-    format!(
-        "<|im_start|>assistant\n{NO_THINK}<tool_call>\n{{\"name\": \"search_knowledge\", \"arguments\": {arguments}}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{output}\n</tool_response><|im_end|>\n{}",
-        assistant_open(thinking)
-    )
+    prefetch_turn_for(ChatFormat::ChatMl, query, output, thinking)
 }
 
 /// 清理题目里的 LaTeX 控制词与套话，并拆出题干与选项／分条子查询，避免截断丢失后半部分关键实体。
@@ -430,7 +484,8 @@ fn format_hits(hits: &[crate::store::Hit], query: &str, sources: &mut Vec<String
 
 /// 预取检索条件下模型开口前看到的完整提示：先用题目（含题干与选项结构化拆解 + RRF）检索一次，
 /// 把这次调用和结果写进对话。返回提示和所用的检索词。
-pub fn prefetch_prompt(
+pub fn prefetch_prompt_for(
+    format: ChatFormat,
     base: &KnowledgeBase,
     config: &AgentConfig,
     question: &str,
@@ -439,16 +494,26 @@ pub fn prefetch_prompt(
     let query: String = question.chars().take(PREFETCH_CHARS).collect();
     let output = search_output_rrf(base, question, config.search_limit, sources);
     let prompt = format!(
-        "{}<|im_start|>user\n{question}<|im_end|>\n{}",
-        system_prompt(config),
-        prefetch_turn(&query, &output, config.thinking)
+        "{}{}",
+        opening_prefix(format, config, question),
+        prefetch_turn_for(format, &query, &output, config.thinking)
     );
     (prompt, query)
 }
 
+pub fn prefetch_prompt(
+    base: &KnowledgeBase,
+    config: &AgentConfig,
+    question: &str,
+    sources: &mut Vec<String>,
+) -> (String, String) {
+    prefetch_prompt_for(ChatFormat::ChatMl, base, config, question, sources)
+}
+
 /// 参考资料条件下模型开口前看到的完整提示：用题目检索一次，把查到的段落写在问题前面。
 /// 是否另外提供工具仍由 `tools` 决定。返回提示和所用的检索词。
-pub fn reference_prompt(
+pub fn reference_prompt_for(
+    format: ChatFormat,
     base: &KnowledgeBase,
     config: &AgentConfig,
     question: &str,
@@ -457,12 +522,22 @@ pub fn reference_prompt(
     let source = config.reference_query.as_deref().unwrap_or(question);
     let query: String = source.chars().take(PREFETCH_CHARS).collect();
     let output = search_output_rrf(base, source, config.search_limit, sources);
+    let user_body = format!("{REFERENCE_INTRO}\n\n{output}\n\n题目：\n{question}");
     let prompt = format!(
-        "{}<|im_start|>user\n{REFERENCE_INTRO}\n\n{output}\n\n题目：\n{question}<|im_end|>\n{}",
-        system_prompt(config),
-        assistant_open(config.thinking)
+        "{}{}",
+        opening_prefix(format, config, &user_body),
+        assistant_open_for(format, config.thinking)
     );
     (prompt, query)
+}
+
+pub fn reference_prompt(
+    base: &KnowledgeBase,
+    config: &AgentConfig,
+    question: &str,
+    sources: &mut Vec<String>,
+) -> (String, String) {
+    reference_prompt_for(ChatFormat::ChatMl, base, config, question, sources)
 }
 
 /// 只在几个选项字母之间归一化时，概率最高的选项的概率。
@@ -480,11 +555,18 @@ pub fn choice_probabilities(logits: &[f32]) -> Vec<f32> {
 
 /// 在会话末尾（刚结束的回答之后）追问最终选项，返回 A–D 四个字母的 logits。
 fn probe_choice_logits(
+    format: ChatFormat,
     tokenizer: &Tokenizer,
     session: &mut DecoderSession,
 ) -> Result<Vec<f32>, String> {
+    let probe = format!(
+        "{}{}{}",
+        format.turn_end(),
+        format_user_turn(format, CONFIDENCE_QUESTION),
+        assistant_open_for(format, false)
+    );
     let tokens = tokenizer
-        .encode(format!("<|im_end|>\n{CONFIDENCE_PROBE}"), false)
+        .encode(probe, false)
         .map_err(|error| error.to_string())?;
     session.prefill(tokens.get_ids())?;
     let logits = session.last_logits()?;
@@ -519,8 +601,10 @@ pub fn probe_transcript_on(
     kv: Option<KvPrecision>,
     transcript: &str,
 ) -> Result<Vec<f32>, String> {
+    let format = ChatFormat::detect(tokenizer);
     let context = transcript
-        .strip_suffix("<|im_end|>\n")
+        .strip_suffix(format.turn_end())
+        .or_else(|| transcript.strip_suffix("<|im_end|>\n"))
         .unwrap_or(transcript);
     let tokens = tokenizer
         .encode(context, false)
@@ -532,6 +616,7 @@ pub fn probe_transcript_on(
     }
     session.prefill(tokens.get_ids())?;
     Ok(choice_probabilities(&probe_choice_logits(
+        format,
         tokenizer,
         &mut session,
     )?))
@@ -673,15 +758,19 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_unspecified()
+                || a == 0
+                || a >= 240
                 || (a == 100 && (64..=127).contains(&b)))
         }
         IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
+            let is_v4_compat = segs[..6] == [0; 6] && (segs[6] != 0 || segs[7] > 1);
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00
-                || (seg0 & 0xffc0) == 0xfe80
+                || is_v4_compat
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
                 || v6
                     .to_ipv4_mapped()
                     .is_some_and(|v4| !is_public_ip(IpAddr::V4(v4))))
@@ -742,41 +831,65 @@ fn check_public_url(url: &str) -> Result<(), String> {
 }
 
 pub fn fetch_page(url: &str) -> Result<String, String> {
-    check_public_url(url)?;
-    let output = Command::new("curl")
-        .args([
-            "-sSL",
-            "--globoff",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--max-redirs",
-            "3",
-            "--max-time",
-            "30",
-            "--max-filesize",
-            "8000000",
-            "-A",
-            "Mozilla/5.0 (nncoss-knowledge)",
-            "--",
-            url,
-        ])
-        .output()
-        .map_err(|error| format!("无法启动 curl：{error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "打开网页失败：{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+    const SENTINEL: &str = "\n__NNCOSS_CURL_META__:";
+    let mut current = url.to_string();
+    for _hop in 0..=5 {
+        check_public_url(&current)?;
+        let output = Command::new("curl")
+            .args([
+                "-sS",
+                "--globoff",
+                "--proto",
+                "=http,https",
+                "--max-redirs",
+                "0",
+                "--max-time",
+                "30",
+                "--max-filesize",
+                "8000000",
+                "-A",
+                "Mozilla/5.0 (nncoss-knowledge)",
+                "-w",
+                "\n__NNCOSS_CURL_META__:%{http_code}\t%{redirect_url}",
+                "--",
+                &current,
+            ])
+            .output()
+            .map_err(|error| format!("无法启动 curl：{error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "打开网页失败：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let (body, meta) = raw
+            .rsplit_once(SENTINEL)
+            .ok_or_else(|| "无法解析网页响应状态".to_string())?;
+        let (code_str, redirect) = meta.split_once('\t').unwrap_or((meta, ""));
+        let status: u16 = code_str.trim().parse().unwrap_or(0);
+        if (300..400).contains(&status) {
+            let next = redirect.trim();
+            if next.is_empty() {
+                return Err(format!("HTTP {status} 重定向缺少 Location 头"));
+            }
+            check_public_url(next)?;
+            current = next.to_string();
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("打开网页失败：HTTP {status}"));
+        }
+        return Ok(html_to_text(body));
     }
-    Ok(html_to_text(&String::from_utf8_lossy(&output.stdout)))
+    Err("重定向次数过多（超过 5 次）".to_string())
 }
 
 pub struct Agent<'a> {
     decoder: Arc<Decoder>,
     device: Device,
     tokenizer: &'a Tokenizer,
+    format: ChatFormat,
     eos: Vec<u32>,
     base: &'a mut KnowledgeBase,
     config: AgentConfig,
@@ -806,7 +919,8 @@ impl<'a> Agent<'a> {
         base: &'a mut KnowledgeBase,
         config: AgentConfig,
     ) -> Self {
-        let mut eos = ChatFormat::detect(tokenizer).eos_ids(tokenizer);
+        let format = ChatFormat::detect(tokenizer);
+        let mut eos = format.eos_ids(tokenizer);
         if eos.is_empty() {
             eos.extend(EOS_TOKENS);
         }
@@ -814,6 +928,7 @@ impl<'a> Agent<'a> {
             decoder,
             device,
             tokenizer,
+            format,
             eos,
             base,
             config,
@@ -957,6 +1072,7 @@ impl<'a> Agent<'a> {
     /// 在会话末尾（刚结束的回答之后）追问最终选项，返回 A–D 中最高的概率。
     fn choice_confidence(&self, session: &mut DecoderSession) -> Result<f32, String> {
         Ok(top_choice_probability(&probe_choice_logits(
+            self.format,
             self.tokenizer,
             session,
         )?))
@@ -975,16 +1091,20 @@ impl<'a> Agent<'a> {
         let mut answer = Answer::default();
         let mut sources = Vec::new();
         let mut seen_calls: Vec<(String, Value)> = Vec::new();
+        let format = self.format;
+        let turn_end = format.turn_end();
         let mut prompt = if self.config.reference {
-            let (prompt, query) = reference_prompt(self.base, &self.config, question, &mut sources);
+            let (prompt, query) =
+                reference_prompt_for(format, self.base, &self.config, question, &mut sources);
             answer.searches.push(query);
             prompt
         } else if self.config.prefetch && self.config.tools {
-            let (prompt, query) = prefetch_prompt(self.base, &self.config, question, &mut sources);
+            let (prompt, query) =
+                prefetch_prompt_for(format, self.base, &self.config, question, &mut sources);
             answer.searches.push(query);
             prompt
         } else {
-            opening_prompt(&self.config, question)
+            opening_prompt_for(format, &self.config, question)
         };
         answer.transcript.push_str(&prompt);
         prompt.push_str(&self.config.reply_prefix);
@@ -1019,7 +1139,7 @@ impl<'a> Agent<'a> {
                 text.push_str(&tail);
             }
             answer.transcript.push_str(&text);
-            answer.transcript.push_str("<|im_end|>\n");
+            answer.transcript.push_str(turn_end);
             let calls = if self.config.tools {
                 parse_tool_calls(visible(&text))
             } else {
@@ -1055,21 +1175,23 @@ impl<'a> Agent<'a> {
                 .map(|output| format!("<tool_response>\n{output}\n</tool_response>"))
                 .collect();
             let body = format!(
-                "<|im_start|>user\n{}<|im_end|>\n{}",
-                responses.join("\n"),
-                assistant_open(self.config.thinking)
+                "{}{}",
+                format_user_turn(format, &responses.join("\n")),
+                assistant_open_for(format, self.config.thinking)
             );
             answer.transcript.push_str(&body);
-            prompt = format!("<|im_end|>\n{body}");
+            prompt = format!("{turn_end}{body}");
         }
         if self.config.learn && !sources.is_empty() {
             let body = format!(
-                "<|im_start|>user\n{LEARN_PROMPT}<|im_end|>\n<|im_start|>assistant\n{NO_THINK}"
+                "{}{}",
+                format_user_turn(format, LEARN_PROMPT),
+                assistant_open_for(format, false)
             );
             let learn_seed = self.config.seed.wrapping_add(step_index);
             let text = self.turn(
                 &mut session,
-                &format!("<|im_end|>\n{body}"),
+                &format!("{turn_end}{body}"),
                 320,
                 learn_seed,
                 &mut answer,

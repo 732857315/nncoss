@@ -1,6 +1,6 @@
 //! 用普通 Rust 编写的 GPU 内核。
 //!
-//! `tools/build_gpu_kernels.py` 把本 crate 编译到 wasm32 的 LLVM IR（rustc -O0，只做
+//! `cargo run -p nncoss-gpuc -- build` 把本 crate 编译到 wasm32 的 LLVM IR（rustc -O0，只做
 //! `#[inline(always)]` 内联），由 `nncoss-gpuc` 换成 SPIR-V 的资源与内建量，再经 LLVM 优化并生成
 //! Vulkan 的 SPIR-V。内核的写法因此有几条约束：
 //!

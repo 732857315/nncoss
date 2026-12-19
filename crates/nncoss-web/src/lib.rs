@@ -231,6 +231,12 @@ impl Client {
     }
 }
 
+struct ScanCache {
+    at: Instant,
+    choices: Vec<ModelChoice>,
+    registered: Arc<Vec<models_view::RegisteredModel>>,
+}
+
 pub struct App {
     jobs: Mutex<Sender<Job>>,
     description: String,
@@ -250,7 +256,7 @@ pub struct App {
     /// 绑定主机名（用于校验 Host/Origin，防 DNS 重绑定与跨站 POST）。
     allowed_host: Option<String>,
     /// 本地 `model/` 扫描缓存（3 秒 TTL），避免每次页面/对话请求持锁反复打开磁盘模型头。
-    scan_cache: Mutex<Option<(Instant, Vec<ModelChoice>, usize)>>,
+    scan_cache: Mutex<Option<ScanCache>>,
     /// 朗读回答（有语音模型时；支持运行中热发现）。
     pub speech: Mutex<Option<Arc<Speech>>>,
     /// 语音输入（有识别模型时；支持运行中热发现）。
@@ -335,17 +341,17 @@ impl App {
     }
 
     /// 带 3 秒 TTL 的 `model/` 扫描缓存，同时在刷新时热发现新放入的视觉、TTS 与 ASR 模型（无需重启服务）。
-    fn cached_scan(&self) -> (Vec<ModelChoice>, usize) {
+    fn cached_scan(&self) -> (Vec<ModelChoice>, Arc<Vec<models_view::RegisteredModel>>) {
         const TTL: Duration = Duration::from_secs(3);
         if self.is_mock {
-            return (self.models.clone(), self.models.len());
+            return (self.models.clone(), Arc::new(Vec::new()));
         }
         {
             let guard = self.scan_cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((at, ref models, total)) = *guard
-                && at.elapsed() < TTL
+            if let Some(ref entry) = *guard
+                && entry.at.elapsed() < TTL
             {
-                return (models.clone(), total);
+                return (entry.choices.clone(), Arc::clone(&entry.registered));
             }
         }
         let root = Path::new(nncoss_nn::MODEL_ROOT);
@@ -358,7 +364,7 @@ impl App {
                 gpu_supported: m.runs_on_gpu(),
             })
             .collect();
-        let total = models_view::scan_all_models(root).len();
+        let registered = Arc::new(models_view::scan_all_models(root));
         if !self.vision.is_ready()
             && let Some(vpath) = nncoss_vision::find_model(root)
         {
@@ -385,8 +391,12 @@ impl App {
             }
         }
         let mut guard = self.scan_cache.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = Some((Instant::now(), choices.clone(), total));
-        (choices, total)
+        *guard = Some(ScanCache {
+            at: Instant::now(),
+            choices: choices.clone(),
+            registered: Arc::clone(&registered),
+        });
+        (choices, registered)
     }
 
     fn current_models(&self) -> Vec<ModelChoice> {
@@ -412,7 +422,7 @@ impl App {
         current_path: &str,
         state: Option<&ClientState>,
     ) -> ShellStatus {
-        let scanned_total = (!self.is_mock).then(|| self.cached_scan().1);
+        let scanned_total = (!self.is_mock).then(|| self.cached_scan().1.len());
         let vision_ready = self.vision.is_ready();
         let tts_ready = self.speech_arc().is_some();
         let asr_ready = self.hearing_arc().is_some();
@@ -1524,6 +1534,7 @@ impl App {
                 self.shell_status_for(theme, "/models", None),
             ),
         };
+        let cached_models = (!self.is_mock).then(|| self.cached_scan().1);
         let html = models_view::render_page(&models_view::ModelsPageCtx {
             current_llm_path: &path,
             current_llm_desc: &desc,
@@ -1533,6 +1544,7 @@ impl App {
             notice: notice.as_deref(),
             verify_error,
             shell_status: &status,
+            models: cached_models.as_deref().map(Vec::as_slice),
         });
         Response::html(200, html, None).write(out)
     }

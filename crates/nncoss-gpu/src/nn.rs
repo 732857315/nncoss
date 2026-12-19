@@ -14,9 +14,10 @@ use crate::{
     BF16_MATVEC, Buffer, Error, GEMM_Q4, GEMM_Q4_DOT, GEMM32, GEMM32_DOT, GEMM64, GEMM64_DOT, Gpu,
     Kernel, MATVEC_LOADED, MATVEC_LOADED_DOT, MATVEC_LOADED32, MATVEC_LOADED32_DOT,
     MATVEC_Q4_LOADED, MATVEC_Q4_LOADED_DOT, NN_ADD, NN_ADD_SCALED, NN_ATTENTION, NN_CLAMP,
-    NN_CONV1D_SINGLE, NN_DEPTHWISE1D, NN_GATED_GELU, NN_GATED_GELU_TANH, NN_GATED_RELU,
-    NN_GATED_SILU, NN_GELU, NN_GELU_TANH, NN_GEMM, NN_GEMM_CONV1D, NN_GEMM_CONV2D, NN_LAYER_NORM,
-    NN_OVERLAP_ADD, NN_RELU, NN_RMS_NORM, NN_ROPE, NN_SILU, NN_SNAKE, Pipeline, QUANTIZE_ROWS_Q4,
+    NN_CONV1D_SINGLE, NN_DEPTHWISE1D, NN_GATED_GELU, NN_GATED_GELU_TANH, NN_GATED_IDENTITY,
+    NN_GATED_RELU, NN_GATED_SIGMOID, NN_GATED_SILU, NN_GELU, NN_GELU_TANH, NN_GEMM, NN_GEMM_CONV1D,
+    NN_GEMM_CONV2D, NN_GROUPED_RMS_NORM, NN_LAYER_NORM, NN_OVERLAP_ADD, NN_RELU, NN_RMS_NORM,
+    NN_ROPE, NN_SIGMOID, NN_SILU, NN_SNAKE, Pipeline, QUANTIZE_ROWS_Q4, QUANTIZE_ROWS_Q8,
     Recording, Result, SWIGLU_ROWS, bytes_of,
 };
 
@@ -307,13 +308,15 @@ pub enum Input {
     },
 }
 
-/// 逐元素的激活函数（与 nncoss-nn 的 `Activation` 对应，恒等不需要内核）。
+/// 逐元素的激活函数（与 nncoss-nn 的 `Activation` 一一对应）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activation {
+    Identity,
     Relu,
     Gelu,
     GeluTanh,
     Silu,
+    Sigmoid,
 }
 
 /// RoPE 的配对方式。
@@ -859,31 +862,46 @@ impl Context {
                 if tokens == 0 || *rows == 0 {
                     return Ok(Some(self.output(0)?));
                 }
+                if *block != 32 && *block != 64 {
+                    return Ok(None);
+                }
                 let g_rows = rows.div_ceil(64);
                 let g_tokens = tokens.div_ceil(16);
-                if g_rows > MAX_GROUPS || g_tokens > MAX_GROUPS {
+                let g_cols = columns.div_ceil(64);
+                if g_rows > MAX_GROUPS
+                    || g_tokens > MAX_GROUPS
+                    || g_cols > MAX_GROUPS
+                    || tokens > MAX_GROUPS
+                {
                     return Ok(None);
                 }
                 let width = *blocks * *block;
                 let Some(out_len) = tokens.checked_mul(*rows) else {
                     return Ok(None);
                 };
-                if u32::try_from(out_len.max(tokens * width) + 1).is_err() {
+                let Some(val_len) = tokens.checked_mul(width) else {
+                    return Ok(None);
+                };
+                if u32::try_from(out_len.max(val_len) + 1).is_err() {
                     return Ok(None);
                 }
-                let x_host = self.download(x)?;
-                let mut activation = nncoss_core::q8::Activation8::default();
-                let mut values = Vec::with_capacity(tokens * width);
-                let mut sums = Vec::with_capacity(tokens * *blocks);
-                let mut scales = Vec::with_capacity(tokens * *blocks);
-                for row in x_host.chunks_exact(*columns) {
-                    activation.quantize(row, *block);
-                    activation.write_codes_f32(&mut values, &mut sums);
-                    scales.extend_from_slice(activation.descales());
-                }
-                let values_gpu = self.upload(&values)?;
-                let sums_gpu = self.upload(&sums)?;
-                let scales_gpu = self.upload(&scales)?;
+                let shift = if *block == 64 { 6u32 } else { 5u32 };
+                let values_gpu = self.output(val_len)?;
+                let sums_gpu = self.output(tokens * *blocks)?;
+                let scales_gpu = self.output(tokens * *blocks)?;
+                self.dispatch_with_outputs(
+                    QUANTIZE_ROWS_Q8,
+                    &[
+                        Some(&x.block),
+                        None,
+                        Some(&values_gpu.block),
+                        Some(&sums_gpu.block),
+                        Some(&scales_gpu.block),
+                    ],
+                    (1u8 << 2) | (1u8 << 3) | (1u8 << 4),
+                    &[*columns as u32, 0, shift, width as u32],
+                    [g_cols as u32, tokens as u32, 1],
+                )?;
                 let output = self.output(out_len + 1)?;
                 let kernel = match (*block, self.gpu.integer_dot()) {
                     (64, true) => GEMM64_DOT,
@@ -1126,6 +1144,50 @@ impl Context {
         Ok(output)
     }
 
+    /// 分组 RMSNorm：每 `group_size` 个元素为一组独立归一化，权重长度须为 `group_size` 的正整数倍。
+    pub fn grouped_rms_norm(
+        &self,
+        x: &DeviceArray,
+        group_size: usize,
+        weight: &DeviceArray,
+        epsilon: f32,
+    ) -> Result<DeviceArray> {
+        assert!(
+            group_size > 0 && group_size <= MAX_ROW,
+            "分组归一化的宽度 {group_size} 超出范围"
+        );
+        assert!(
+            weight.len > 0 && weight.len.is_multiple_of(group_size),
+            "分组归一化权重长度 {} 不是组宽 {group_size} 的整数倍",
+            weight.len
+        );
+        let groups_per_row = weight.len / group_size;
+        let rows = x.len / group_size;
+        let output = self.output(x.len)?;
+        if rows == 0 {
+            return Ok(output);
+        }
+        let (grid, groups_x) = Self::grid(rows, 1);
+        self.dispatch(
+            NN_GROUPED_RMS_NORM,
+            &[
+                Some(&x.block),
+                Some(&weight.block),
+                None,
+                Some(&output.block),
+            ],
+            &[
+                u32_of(rows, "分组行数")?,
+                group_size as u32,
+                epsilon.to_bits(),
+                u32_of(groups_per_row, "每行分组数")?,
+                groups_x,
+            ],
+            grid,
+        )?;
+        Ok(output)
+    }
+
     fn elementwise(
         &self,
         kernel: Kernel,
@@ -1162,10 +1224,12 @@ impl Context {
 
     pub fn activation(&self, x: &DeviceArray, activation: Activation) -> Result<DeviceArray> {
         let kernel = match activation {
+            Activation::Identity => return Ok(x.clone()),
             Activation::Relu => NN_RELU,
             Activation::Gelu => NN_GELU,
             Activation::GeluTanh => NN_GELU_TANH,
             Activation::Silu => NN_SILU,
+            Activation::Sigmoid => NN_SIGMOID,
         };
         self.elementwise(kernel, x, None, None, 1, [0, 0])
     }
@@ -1179,10 +1243,12 @@ impl Context {
     ) -> Result<DeviceArray> {
         assert_eq!(gate.len, up.len, "gate 与 up 的长度不同");
         let kernel = match activation {
+            Activation::Identity => NN_GATED_IDENTITY,
             Activation::Relu => NN_GATED_RELU,
             Activation::Gelu => NN_GATED_GELU,
             Activation::GeluTanh => NN_GATED_GELU_TANH,
             Activation::Silu => NN_GATED_SILU,
+            Activation::Sigmoid => NN_GATED_SIGMOID,
         };
         self.elementwise(kernel, gate, Some(up), None, 1, [0, 0])
     }

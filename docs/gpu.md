@@ -78,7 +78,7 @@ NNCOSS_LLVM_BIN=/path/to/llvm-23/bin NNCOSS_SPIRV_TOOLS_BIN=/path/to/spirv-tools
 cargo run -p nncoss-gpuc -- build --check    # 只核对哈希，不需要 LLVM（CI 用）
 ```
 
-LLVM 23 与 SPIRV-Tools 的取得方式不限，需要 `llc --version` 列出 `spirv` 目标。当前入库的 SPIR-V 由 conda-forge 的 LLVM 23.1.6 与 spirv-tools 2026.4 生成。给内核名作参数时只编译这些内核（调试用），不更新清单。
+LLVM 23 与 SPIRV-Tools 的取得方式不限，需要 `llc --version` 列出 `spirv` 目标。当前入库的 96 个 SPIR-V 内核由 conda-forge 的 LLVM 23.1.6 与 spirv-tools 2026.4 生成（未安装 conda 时可用单文件 `micromamba` 直接安装到 `tmp/llvm23`：`micromamba create -y -p tmp/llvm23 -c conda-forge --override-channels llvm=23.1.6 llvm-tools=23.1.6 spirv-tools=2026.4`）。给内核名作参数时只编译这些内核（调试用），不更新清单。
 
 ### LLVM 23 SPIR-V 后端的问题与绕开方法
 

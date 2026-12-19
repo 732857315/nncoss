@@ -297,7 +297,7 @@ impl GroupedRmsNorm {
         out
     }
 
-    /// 在 `x` 所在的设备上计算（分组数 > 1 时暂无独立 GPU 内核，在 CPU 上计算并写回）。
+    /// 在 `x` 所在的设备上计算（组宽 ≤ `GPU_ROW` 时直走 `NN_GROUPED_RMS_NORM` GPU 内核）。
     pub fn run(&self, x: Array) -> Result<Array, String> {
         match x {
             Array::Host(mut data) => {
@@ -307,18 +307,15 @@ impl GroupedRmsNorm {
             #[cfg(nncoss_gpu)]
             Array::Gpu(x) => {
                 let context = x.context();
-                if self.group_size == self.weight.len() && self.group_size <= GPU_ROW {
-                    return context
-                        .norm(
-                            &x,
-                            self.group_size,
-                            Some(&self.weight.on(context)?),
-                            None,
-                            self.eps,
-                            true,
-                        )
-                        .map(Array::Gpu)
-                        .map_err(gpu_error);
+                if self.group_size <= GPU_ROW {
+                    let weight = self.weight.on(context)?;
+                    return if self.group_size == self.weight.len() {
+                        context.norm(&x, self.group_size, Some(&weight), None, self.eps, true)
+                    } else {
+                        context.grouped_rms_norm(&x, self.group_size, &weight, self.eps)
+                    }
+                    .map(Array::Gpu)
+                    .map_err(gpu_error);
                 }
                 let data = self.forward(&x.download().map_err(gpu_error)?);
                 context.upload(&data).map(Array::Gpu).map_err(gpu_error)
@@ -389,8 +386,30 @@ impl RmsNormGated {
     }
 
     pub fn run(&self, x: &Array, gate: &Array) -> Result<Array, String> {
+        let width = self.weight.len();
+        if x.len() != gate.len() || !x.len().is_multiple_of(width) {
+            return Err(format!(
+                "RmsNormGated 输入长度 {} 与门控长度 {} 不匹配（行宽 {width}）",
+                x.len(),
+                gate.len()
+            ));
+        }
         match (x, gate) {
             (Array::Host(x), Array::Host(g)) => self.forward(x, g).map(Array::Host),
+            #[cfg(nncoss_gpu)]
+            (Array::Gpu(x), Array::Gpu(g))
+                if width <= GPU_ROW && x.context().id() == g.context().id() =>
+            {
+                let context = x.context();
+                let weight = self.weight.on(context)?;
+                let normed = context
+                    .norm(x, width, Some(&weight), None, self.eps, true)
+                    .map_err(gpu_error)?;
+                context
+                    .gated(g, &normed, self.activation.kernel())
+                    .map(Array::Gpu)
+                    .map_err(gpu_error)
+            }
             #[cfg(nncoss_gpu)]
             (Array::Gpu(x), gate) => {
                 let context = x.context();

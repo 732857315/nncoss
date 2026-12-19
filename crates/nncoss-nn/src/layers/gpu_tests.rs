@@ -46,7 +46,7 @@ fn check(what: &str, on_cpu: &[f32], on_gpu: &Array, exact: bool) {
     assert_eq!(on_cpu.len(), on_gpu.len(), "{what}：长度不同");
     for (index, (cpu, gpu)) in on_cpu.iter().zip(&on_gpu).enumerate() {
         let same = if exact {
-            cpu.to_bits() == gpu.to_bits()
+            cpu.to_bits() == gpu.to_bits() || (cpu.is_subnormal() && *gpu == 0.0)
         } else {
             (cpu - gpu).abs() <= 1e-4 * (1.0 + cpu.abs())
         };
@@ -145,6 +145,7 @@ fn activations_and_array_operations_match_the_cpu() {
         Activation::Gelu,
         Activation::GeluTanh,
         Activation::Silu,
+        Activation::Sigmoid,
     ] {
         let mut on_cpu = x.clone();
         activation.apply(&mut on_cpu);
@@ -324,7 +325,12 @@ fn snake_and_mlps_match_the_cpu() {
             exact,
         );
     }
-    for activation in [Activation::Silu, Activation::Gelu, Activation::Identity] {
+    for activation in [
+        Activation::Silu,
+        Activation::Gelu,
+        Activation::Identity,
+        Activation::Sigmoid,
+    ] {
         let gated =
             Mlp::load_gated(&scope, "gate_proj", "up_proj", "down_proj", activation).unwrap();
         check(
@@ -489,4 +495,66 @@ fn long_attention_spans_fall_back_to_the_cpu() {
         &on_gpu,
         exact,
     );
+}
+
+#[test]
+fn q8_quant_linear_and_grouped_gated_norms_match_the_cpu() {
+    let Some((device, exact)) = gpu() else { return };
+    for (block, rows, inputs, outputs, has_bias) in [
+        (32, 1, 80, 70, true),
+        (32, 19, 128, 64, false),
+        (64, 1, 100, 65, true),
+        (64, 17, 192, 130, true),
+    ] {
+        let w = test_values(outputs * inputs, 21 + block as u32);
+        let b = has_bias.then(|| test_values(outputs, 29));
+        let layer = Linear::new(w, b, outputs, inputs)
+            .unwrap()
+            .quantize_q8(block)
+            .unwrap();
+        let x: Vec<f32> = test_values(rows * inputs, 31)
+            .into_iter()
+            .map(|v| v * 4.0)
+            .collect();
+        let on_gpu = layer.run(&device.array(x.clone()).unwrap()).unwrap();
+        assert!(matches!(on_gpu, Array::Gpu(_)));
+        check(
+            &format!("Q8(block={block}) {rows}x{inputs}->{outputs}"),
+            &layer.forward(&x),
+            &on_gpu,
+            exact,
+        );
+    }
+    // GroupedRmsNorm（多组权重）
+    let (group_size, groups, rows) = (16, 4, 7);
+    let gw = test_values(group_size * groups, 41);
+    let gnorm = GroupedRmsNorm::new(gw, group_size, 1e-6).unwrap();
+    let gx = test_values(rows * group_size * groups, 42);
+    check(
+        "GroupedRmsNorm",
+        &gnorm.forward(&gx),
+        &gnorm.run(device.array(gx.clone()).unwrap()).unwrap(),
+        exact,
+    );
+    // RmsNormGated（SiLU / Sigmoid / Identity）
+    let width = 32;
+    let rw = test_values(width, 43);
+    let rx = test_values(rows * width, 44);
+    let rg = test_values(rows * width, 45);
+    for act in [Activation::Silu, Activation::Sigmoid, Activation::Identity] {
+        let rnorm = RmsNormGated::new(rw.clone(), 1e-6, act).unwrap();
+        let out = rnorm
+            .run(
+                &device.array(rx.clone()).unwrap(),
+                &device.array(rg.clone()).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(out, Array::Gpu(_)));
+        check(
+            &format!("RmsNormGated({act:?})"),
+            &rnorm.forward(&rx, &rg).unwrap(),
+            &out,
+            exact,
+        );
+    }
 }

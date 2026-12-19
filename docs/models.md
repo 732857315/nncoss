@@ -400,7 +400,7 @@ i7-9750H（6 核 12 线程、16 GiB RAM）+ AMD Radeon Pro 555X（4 GiB VRAM）�
 
 | 本地路径 | 生成方式 | 字节数 | SHA-256 | 说明 |
 |---|---|---:|---|---|
-| `model/chestnut-vision/chestnut-vision-v1.nncoss` | [w732857315/nncoss-chestnut-vision](https://huggingface.co/w732857315/nncoss-chestnut-vision) 直接下载，或纯 Rust `nncoss vision train --input-size 256 --steps 320 --batch 8 --lr 0.003` 训练并直接写出（基于 `nncoss-nn` AVX2 GEMM 与 `PackageBuilder::tensor_f32`，6 核 CPU 用时 377.1 s） | 3,400,064 | `5a526620c61a2d90473e7940f7f562dca401753167b138d6bceb6f0fce71e593` | 849,741 参数 f32 原生 `.nncoss`（50 个折叠后张量）；独立验证好／坏准确率 **99.4%**、好果细类 **93.0%**、坏果多标签缺陷 F1 **61.2%**（召回 **93.8%**）、Re-ID 同体 **0.959** vs 异体 **-0.010**；支持 4 种好果形态（特大圆果／标准中果／小果／扁果）与 6 种坏果多标签缺陷（虫眼／霉变／裂口破损／干瘪空壳／发芽／黑斑畸形）；面向特定产线或实拍摄像头时可用 `--dataset <实拍目录> --resume <模型>` 纯 Rust 微调 |
+| `model/chestnut-vision/chestnut-vision-v1.nncoss` | [w732857315/nncoss-chestnut-vision](https://huggingface.co/w732857315/nncoss-chestnut-vision) 直接下载，或纯 Rust `nncoss vision train --input-size 256 --steps 320 --batch 8 --lr 0.003` 训练并直接写出（基于 `nncoss-nn` AVX2 GEMM 与 `PackageBuilder::tensor_f32`，6 核 CPU 用时 377.1 s） | 3,400,064 | `5a526620c61a2d90473e7940f7f562dca401753167b138d6bceb6f0fce71e593` | 849,741 参数 f32 原生 `.nncoss`（50 个折叠后张量）；合成数据独立验证好／坏准确率 **99.4%**、好果细类 **93.0%**、坏果多标签缺陷 F1 **61.2%**（召回 **93.8%**）、Re-ID 同体 **0.959** vs 异体 **-0.010**；支持 4 种好果形态（特大圆果／标准中果／小果／扁果）与 6 种坏果多标签缺陷（虫眼／霉变／裂口破损／干瘪空壳／发芽／黑斑畸形）；面向特定产线或实拍摄像头时可用 `--yolo-dir <YOLO目录>`、`--dataset <dir>` 或 `--crops <dir>` 配合 `--resume <模型>` 纯 Rust 微调 |
 
 纯 Rust 训练、微调、实时流质检与跨目标对拍：
 
@@ -408,7 +408,7 @@ i7-9750H（6 核 12 线程、16 GiB RAM）+ AMD Radeon Pro 555X（4 GiB VRAM）�
 # 0. 直接下载已发布的原生 .nncoss 视觉质检模型包（或用下方命令纯 Rust 从零训练）
 python3 -c "from huggingface_hub import hf_hub_download; hf_hub_download('w732857315/nncoss-chestnut-vision', 'chestnut-vision-v1.nncoss', local_dir='model/chestnut-vision')"
 
-# 1. 纯 Rust 训练并直接写出原生 .nncoss（零 Python / PyTorch；支持 --dataset <dir> / --crops <dir> / --resume 微调）
+# 1. 纯 Rust 训练并直接写出原生 .nncoss（零 Python / PyTorch；支持 --yolo-dir / --dataset / --crops / --resume 微调）
 NNCOSS_THREADS=6 target/release/nncoss vision train \
   --out model/chestnut-vision/chestnut-vision-v1.nncoss --input-size 256 --steps 320 --batch 8 --lr 0.003
 

@@ -433,12 +433,27 @@ impl GatedDeltaNet {
             return device.array(out);
         }
 
-        // RmsNormGated 始终在 CPU 计算：保持 Host 避免先上传再立刻下载回 CPU 的无效往返。
-        let normed_host = self.norm.run(&Array::Host(core_out), &z)?;
-        let normed = if device.is_gpu() {
-            device.array(normed_host.into_vec()?)?
+        // 若 z 已在 GPU 且目标设备为 GPU，直接上传 core_out 一次在 GPU 完成 RmsNormGated；否则在主机端计算后再按需上传。
+        let z_on_gpu = {
+            #[cfg(nncoss_gpu)]
+            {
+                matches!(z, Array::Gpu(_))
+            }
+            #[cfg(not(nncoss_gpu))]
+            {
+                false
+            }
+        };
+        let normed = if device.is_gpu() && z_on_gpu {
+            let core_gpu = device.array(core_out)?;
+            self.norm.run(&core_gpu, &z)?
         } else {
-            normed_host
+            let normed_host = self.norm.run(&Array::Host(core_out), &z)?;
+            if device.is_gpu() {
+                device.array(normed_host.into_vec()?)?
+            } else {
+                normed_host
+            }
         };
         self.out_proj.run(&normed)
     }

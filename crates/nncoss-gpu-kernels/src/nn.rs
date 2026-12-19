@@ -12,7 +12,7 @@
 use crate::gpu::{
     F32Buffer, SharedF32, U32Buffer, barrier, from_bits, group_id, local_id, sqrt, udiv, urem,
 };
-use crate::math::{clamp, exp, gelu, gelu_tanh, max, silu, sin_squared};
+use crate::math::{clamp, exp, gelu, gelu_tanh, max, sigmoid, silu, sin_squared};
 
 /// −0.0：`Iterator::sum` 的起点。
 #[inline(always)]
@@ -263,7 +263,8 @@ type Row = SharedF32<0, 4096>;
 type Stats = SharedF32<1, 4>;
 
 /// 每组 64 个线程一行：读进共享内存后由第 0 个线程依次求和（与 CPU 的顺序相同），各线程写出。
-/// KIND 0：LayerNorm（参数 3 的第 0 位为有权重，第 1 位为有偏置）；1：RMSNorm（有权重）。
+/// KIND 0：LayerNorm（参数 3 的第 0 位为有权重，第 1 位为有偏置）；1：RMSNorm（有权重）；
+/// 2：GroupedRMSNorm（参数 3 为每行分组数 `groups_per_row`，按 `row % groups_per_row` 索引权重组）。
 /// 缓冲区：0 输入，1 权重，2 偏置，3 输出，4 参数 [rows, width, eps 的位, 标志, groups_x]。
 #[inline(always)]
 fn norm<const KIND: u32>() {
@@ -342,7 +343,12 @@ fn norm<const KIND: u32>() {
                 normalized + addend
             }
         } else {
-            weight.get(c) * (value * scale)
+            let weight_base = if KIND == 2 {
+                urem(row, flags) * width
+            } else {
+                0
+            };
+            weight.get(weight_base + c) * (value * scale)
         };
         if wanted < rows {
             output.set(base + c, result);
@@ -361,20 +367,29 @@ pub extern "C" fn nn_rms_norm() {
     norm::<1>();
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_grouped_rms_norm() {
+    norm::<2>();
+}
+
 // ---------------------------------------------------------------------------------------------
 // 逐元素运算
 
-/// 激活函数（nncoss-nn `Activation::apply_one`）：1 ReLU，2 GELU，3 tanh 近似的 GELU，4 SiLU。
+/// 激活函数（nncoss-nn `Activation::apply_one`）：0 恒等，1 ReLU，2 GELU，3 tanh 近似的 GELU，4 SiLU，5 Sigmoid。
 #[inline(always)]
 fn activate<const ACT: u32>(x: f32) -> f32 {
-    if ACT == 1 {
+    if ACT == 0 {
+        x
+    } else if ACT == 1 {
         max(x, 0.0)
     } else if ACT == 2 {
         gelu(x)
     } else if ACT == 3 {
         gelu_tanh(x)
-    } else {
+    } else if ACT == 4 {
         silu(x)
+    } else {
+        sigmoid(x)
     }
 }
 
@@ -434,6 +449,16 @@ pub extern "C" fn nn_silu() {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nn_sigmoid() {
+    elementwise::<0, 5>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_gated_identity() {
+    elementwise::<1, 0>();
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nn_gated_relu() {
     elementwise::<1, 1>();
 }
@@ -451,6 +476,11 @@ pub extern "C" fn nn_gated_gelu_tanh() {
 #[unsafe(no_mangle)]
 pub extern "C" fn nn_gated_silu() {
     elementwise::<1, 4>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_gated_sigmoid() {
+    elementwise::<1, 5>();
 }
 
 #[unsafe(no_mangle)]

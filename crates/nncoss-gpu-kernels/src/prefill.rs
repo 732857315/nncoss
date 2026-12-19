@@ -188,6 +188,32 @@ pub extern "C" fn swiglu_rows() {
     );
 }
 
+/// 组 (64 个元素, token)：把一行 f32 激活直接按块量化（CPU `Activation8::quantize`），
+/// 写出码（f32，[token][width]）、每块码之和与每块还原系数。64 个线程，支持任意列宽 `n` 与块长 32／64。
+/// 缓冲区：0 输入（[token][n]），1 未使用，2 码（f32），3 每块码之和，4 每块还原系数，
+/// 5 参数 [n, 0, block_shift, width]。
+#[unsafe(no_mangle)]
+pub extern "C" fn quantize_rows_q8() {
+    let (input, params) = (F32Buffer::<0>, U32Buffer::<5>);
+    let values = Values::<{ SWIGLU.0 }> {};
+    let local = local_id(0);
+    let (first, token) = (group_id(0) * 64, group_id(1));
+    let (n, shift, width) = (params.get(0), params.get(2), params.get(3));
+    let element = first + local;
+    let value = if element < n {
+        input.get(token * n + element)
+    } else {
+        0.0
+    };
+    values.set(padded(local), value);
+    barrier();
+    let count = if first + 64 < n { 64 } else { n - first };
+    let outputs = (F32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
+    quantize_rows::<{ SWIGLU.0 }, { SWIGLU.1 }, { SWIGLU.2 }, { SWIGLU.3 }>(
+        64, token, first, count, width, shift, outputs,
+    );
+}
+
 /// 组 (Q 头, token)：合并注意力各段（CPU `merge_partial` 按段的顺序，再 `finish_partial`）后量化。
 /// 128 个线程。缓冲区：0 partials（[token][段][头][最大值, 权重之和, head_dim 维]），1 step，
 /// 2 码，3 每块码之和，4 每块还原系数，5 参数 [heads, head_dim, block_shift, width（q_dim）, 段数]。

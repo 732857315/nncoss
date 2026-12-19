@@ -293,6 +293,7 @@ pub struct ModelsPageCtx<'a> {
     pub notice: Option<&'a str>,
     pub verify_error: Option<&'a str>,
     pub shell_status: &'a ShellStatus,
+    pub models: Option<&'a [RegisteredModel]>,
 }
 
 /// 渲染 `/models` 模型与运行时中心页面（按模态分组，全部模型网页内 1 键切换，支持设备即时切换）。
@@ -306,8 +307,16 @@ pub fn render_page(ctx: &ModelsPageCtx<'_>) -> String {
         notice,
         verify_error,
         shell_status,
+        models,
     } = *ctx;
-    let models = scan_all_models(Path::new(MODEL_ROOT));
+    let scanned;
+    let models: &[RegisteredModel] = match models {
+        Some(cached) => cached,
+        None => {
+            scanned = scan_all_models(Path::new(MODEL_ROOT));
+            &scanned
+        }
+    };
     let mut synced_status = shell_status.clone();
     synced_status.model_count = models.len();
 

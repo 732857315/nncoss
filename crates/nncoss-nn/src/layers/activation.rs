@@ -78,32 +78,26 @@ impl Activation {
         }
     }
 
-    /// GPU 内核中的激活（恒等为 None）。
+    /// GPU 内核中的激活类型（全部 6 种均有对应 SPIR-V 内核或恒等直通）。
     #[cfg(nncoss_gpu)]
-    pub(crate) fn kernel(self) -> Option<nncoss_gpu::nn::Activation> {
+    pub(crate) fn kernel(self) -> nncoss_gpu::nn::Activation {
         use nncoss_gpu::nn::Activation as Kernel;
         match self {
-            Self::Identity => None,
-            Self::Relu => Some(Kernel::Relu),
-            Self::Gelu => Some(Kernel::Gelu),
-            Self::GeluTanh => Some(Kernel::GeluTanh),
-            Self::Silu => Some(Kernel::Silu),
-            Self::Sigmoid => None,
+            Self::Identity => Kernel::Identity,
+            Self::Relu => Kernel::Relu,
+            Self::Gelu => Kernel::Gelu,
+            Self::GeluTanh => Kernel::GeluTanh,
+            Self::Silu => Kernel::Silu,
+            Self::Sigmoid => Kernel::Sigmoid,
         }
     }
 
     #[cfg(nncoss_gpu)]
     pub(crate) fn gpu(self, x: &DeviceArray) -> Result<DeviceArray, String> {
-        match self.kernel() {
-            None if self == Self::Identity => Ok(x.clone()),
-            None => {
-                // Sigmoid 暂无独立 SPIR-V 内核，在 CPU 上计算后写回以保持逐位一致。
-                let mut data = x.download().map_err(gpu_error)?;
-                self.apply(&mut data);
-                x.context().upload(&data).map_err(gpu_error)
-            }
-            Some(kernel) => x.context().activation(x, kernel).map_err(gpu_error),
+        if self == Self::Identity {
+            return Ok(x.clone());
         }
+        x.context().activation(x, self.kernel()).map_err(gpu_error)
     }
 }
 

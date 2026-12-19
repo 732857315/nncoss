@@ -70,6 +70,7 @@ kernels! {
     ATTENTION = "attention", 128, 6;
     NORM_ROWS = "norm_rows", 256, 6;
     SWIGLU_ROWS = "swiglu_rows", 64, 6;
+    QUANTIZE_ROWS_Q8 = "quantize_rows_q8", 64, 6;
     FINISH_ROWS = "finish_rows", 128, 6;
     GEMM64 = "gemm64", 64, 8;
     GEMM64_ADD = "gemm64_add", 64, 8;
@@ -121,14 +122,18 @@ kernels! {
     NN_GEMM_CONV2D = "nn_gemm_conv2d", 256, 5;
     NN_LAYER_NORM = "nn_layer_norm", 64, 5;
     NN_RMS_NORM = "nn_rms_norm", 64, 5;
+    NN_GROUPED_RMS_NORM = "nn_grouped_rms_norm", 64, 5;
     NN_RELU = "nn_relu", 256, 5;
     NN_GELU = "nn_gelu", 256, 5;
     NN_GELU_TANH = "nn_gelu_tanh", 256, 5;
     NN_SILU = "nn_silu", 256, 5;
+    NN_SIGMOID = "nn_sigmoid", 256, 5;
+    NN_GATED_IDENTITY = "nn_gated_identity", 256, 5;
     NN_GATED_RELU = "nn_gated_relu", 256, 5;
     NN_GATED_GELU = "nn_gated_gelu", 256, 5;
     NN_GATED_GELU_TANH = "nn_gated_gelu_tanh", 256, 5;
     NN_GATED_SILU = "nn_gated_silu", 256, 5;
+    NN_GATED_SIGMOID = "nn_gated_sigmoid", 256, 5;
     NN_ADD = "nn_add", 256, 5;
     NN_ADD_SCALED = "nn_add_scaled", 256, 5;
     NN_SNAKE = "nn_snake", 256, 5;

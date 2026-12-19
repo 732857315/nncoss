@@ -15,6 +15,7 @@ pub mod checkpoint;
 pub mod cli;
 pub mod data;
 pub mod distill;
+pub mod dpo;
 pub use nncoss_nn::gemm;
 pub mod network;
 pub mod optim;
@@ -103,6 +104,7 @@ pub struct Trainer {
     lora_grads: Option<Lora>,
     optimizer: AdamW,
     rope: Rope,
+    device: nncoss_nn::Device,
     options: TrainOptions,
     step: usize,
 }
@@ -139,9 +141,20 @@ impl Trainer {
             grads,
             lora_grads,
             rope,
+            device: nncoss_nn::Device::Cpu,
             options,
             step: 0,
         }
+    }
+
+    /// 绑定训练设备（GPU / Hybrid 会将大矩阵乘自动卸载到与 CPU 逐位一致的 Vulkan `nn_gemm`）。
+    pub fn with_device(mut self, device: nncoss_nn::Device) -> Self {
+        self.device = device;
+        self
+    }
+
+    pub fn device(&self) -> &nncoss_nn::Device {
+        &self.device
     }
 
     pub fn params(&self) -> &Params {
@@ -249,21 +262,23 @@ impl Trainer {
             .max(1.0);
         let mut loss = Loss::default();
         let mut tokens = 0;
-        for batch in micro_batches(examples, self.options.rows, self.rope.positions()) {
-            tokens += batch.rows();
-            let gradients = Gradients {
-                params: self.grads.as_mut(),
-                lora: self.lora_grads.as_mut(),
-            };
-            loss.add(network::run(
-                &self.params,
-                self.lora.as_ref(),
-                &batch,
-                &self.rope,
-                normalizer as f32,
-                gradients,
-            ));
-        }
+        nncoss_nn::gemm::with_device(&self.device, || {
+            for batch in micro_batches(examples, self.options.rows, self.rope.positions()) {
+                tokens += batch.rows();
+                let gradients = Gradients {
+                    params: self.grads.as_mut(),
+                    lora: self.lora_grads.as_mut(),
+                };
+                loss.add(network::run(
+                    &self.params,
+                    self.lora.as_ref(),
+                    &batch,
+                    &self.rope,
+                    normalizer as f32,
+                    gradients,
+                ));
+            }
+        });
         let learning_rate = optim::learning_rate(
             self.step,
             self.options.steps,
@@ -307,16 +322,18 @@ impl Trainer {
     pub fn evaluate(&self, examples: &[Example]) -> Loss {
         let references: Vec<&Example> = examples.iter().collect();
         let mut loss = Loss::default();
-        for batch in micro_batches(&references, self.options.rows, self.rope.positions()) {
-            loss.add(network::run(
-                &self.params,
-                self.lora.as_ref(),
-                &batch,
-                &self.rope,
-                1.0,
-                Gradients::default(),
-            ));
-        }
+        nncoss_nn::gemm::with_device(&self.device, || {
+            for batch in micro_batches(&references, self.options.rows, self.rope.positions()) {
+                loss.add(network::run(
+                    &self.params,
+                    self.lora.as_ref(),
+                    &batch,
+                    &self.rope,
+                    1.0,
+                    Gradients::default(),
+                ));
+            }
+        });
         loss
     }
 

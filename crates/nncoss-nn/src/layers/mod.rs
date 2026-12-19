@@ -7,6 +7,7 @@ mod block;
 mod causal_conv;
 mod conv;
 mod deltanet;
+pub mod diffusion;
 mod embedding;
 #[cfg(all(test, nncoss_gpu))]
 mod gpu_tests;
@@ -33,7 +34,7 @@ pub use mlp::Mlp;
 pub use moe::{
     ExpertBank, ExpertCacheStats, InMemoryExperts, PagedExpertCache, PagedQuantExperts, SparseMoe,
 };
-pub use norm::{GroupedRmsNorm, LayerNorm, Norm, NormKind, RmsNorm, RmsNormGated};
+pub use norm::{GroupNorm, GroupedRmsNorm, LayerNorm, Norm, NormKind, RmsNorm, RmsNormGated};
 pub use ple::{
     GgufNgramTable, InMemoryNgramTable, NgramPle, NgramTable, PackageNgramTable, PleConfig,
     PleState, WeightsNgramTable, build_layer_multipliers, find_nth_prime_after, splitmix64,

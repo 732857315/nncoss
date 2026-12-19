@@ -138,7 +138,7 @@ impl Response {
             headers: vec![
                 ("Content-Type".to_string(), content_type.to_string()),
                 ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
-                ("Referrer-Policy".to_string(), "no-referrer".to_string()),
+                ("Referrer-Policy".to_string(), "same-origin".to_string()),
                 (
                     "Content-Security-Policy".to_string(),
                     CONTENT_SECURITY_POLICY.to_string(),

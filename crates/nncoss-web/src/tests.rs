@@ -198,7 +198,7 @@ fn responses_include_security_headers_and_favicon() {
     assert!(page.body.contains("rel=\"icon\""));
     assert!(page.body.contains("data:image/svg+xml"));
     assert_eq!(page.header("X-Content-Type-Options"), Some("nosniff"));
-    assert_eq!(page.header("Referrer-Policy"), Some("no-referrer"));
+    assert_eq!(page.header("Referrer-Policy"), Some("same-origin"));
     assert_eq!(page.header("X-Frame-Options"), Some("DENY"));
     assert_eq!(page.header("Cache-Control"), Some("no-store"));
     let policy = page.header("Content-Security-Policy").unwrap();
@@ -1053,6 +1053,19 @@ fn security_hardening_blocks_csrf_rebinding_smuggling_and_session_flood() {
             "theme=dark"
         ),
         403
+    );
+    assert_eq!(
+        respond_with(
+            "POST",
+            "/theme",
+            &[
+                ("host", "127.0.0.1:8765"),
+                ("origin", "null"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            "theme=dark"
+        ),
+        303
     );
     assert_eq!(
         respond_with(

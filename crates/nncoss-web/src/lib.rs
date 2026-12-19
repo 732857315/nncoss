@@ -656,7 +656,8 @@ impl App {
             }
         }
         if request.method != "GET" && request.method != "HEAD" {
-            if let Some(site) = header(&request.headers, "sec-fetch-site")
+            let fetch_site = header(&request.headers, "sec-fetch-site");
+            if let Some(site) = fetch_site
                 && !site.eq_ignore_ascii_case("same-origin")
                 && !site.eq_ignore_ascii_case("none")
             {
@@ -664,6 +665,11 @@ impl App {
             }
             if let Some(origin) = header(&request.headers, "origin") {
                 if origin.eq_ignore_ascii_case("null") {
+                    // 仅当浏览器通过不可伪造的 Fetch Metadata 明确断言同源时放行（兼容旧页或特定隐私模式 POST 表单）；
+                    // 沙盒 iframe / file:// / 跨站请求均不会携带 Sec-Fetch-Site: same-origin，仍一律拒绝。
+                    if fetch_site.is_some_and(|s| s.eq_ignore_ascii_case("same-origin")) {
+                        return Ok(());
+                    }
                     return Err((403, "拒绝 null Origin 跨站请求"));
                 }
                 let origin_authority = origin

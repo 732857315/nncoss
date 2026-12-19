@@ -9,6 +9,7 @@ mod conv;
 mod deltanet;
 pub mod diffusion;
 mod embedding;
+mod gated_attn;
 #[cfg(all(test, nncoss_gpu))]
 mod gpu_tests;
 mod hyper;
@@ -28,6 +29,7 @@ pub use causal_conv::{CausalConvState, CausalDepthwiseConv1d};
 pub use conv::{Conv1d, Conv2d, ConvTranspose1d, Padding};
 pub use deltanet::{DeltaNetConfig, DeltaNetState, GatedDeltaNet, HeadGrouping};
 pub use embedding::Embedding;
+pub use gated_attn::{CausalGatedAttention, CausalGatedAttnCache, CausalGatedAttnConfig};
 pub use hyper::HyperConnection;
 pub use linear::{Linear, LinearPrecision};
 pub use mlp::Mlp;

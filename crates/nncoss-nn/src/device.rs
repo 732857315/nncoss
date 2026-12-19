@@ -646,6 +646,7 @@ pub struct WeightParam {
     weight: Box<Weight>,
     rows: usize,
     columns: usize,
+    host_released: bool,
     #[cfg_attr(not(nncoss_gpu), allow(dead_code))]
     gpu: GpuWeightCache,
 }
@@ -714,6 +715,7 @@ impl WeightParam {
             weight: Box::new(weight),
             rows,
             columns,
+            host_released: false,
             gpu: GpuWeightCache::default(),
         })
     }
@@ -741,8 +743,41 @@ impl WeightParam {
         self.columns
     }
 
+    pub fn is_host_released(&self) -> bool {
+        self.host_released
+    }
+
+    /// 将权重上传到指定 GPU（仅当其走完整 `F32`/`Quant` 路径且支持任意 batch 长度时），
+    /// 并立即释放主机内存副本。返回是否已完成卸载并释放主机内存。
+    #[cfg(nncoss_gpu)]
+    pub fn offload_to_gpu(&mut self, context: &Arc<Context>) -> Result<bool, String> {
+        if self.host_released {
+            return Ok(self
+                .gpu
+                .cell
+                .get()
+                .is_some_and(|(id, _)| *id == context.id()));
+        }
+        let uploaded = self.on(context)?;
+        if matches!(uploaded, GpuWeight::F32(_) | GpuWeight::Quant(_)) {
+            *self.weight = Weight::F32(Vec::new());
+            self.host_released = true;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     #[cfg(nncoss_gpu)]
     pub(crate) fn on(&self, context: &Arc<Context>) -> Result<GpuWeight, String> {
+        if self.host_released {
+            if let Some((cached, weight)) = self.gpu.cell.get()
+                && *cached == context.id()
+            {
+                return Ok(weight.clone());
+            }
+            return Err("权重已卸载至另一 GPU 并释放主机副本".into());
+        }
         self.gpu.get(context, || match self.weight.as_ref() {
             Weight::F32(values) => context
                 .constant(values)

@@ -30,6 +30,8 @@ pub enum ChatFormat {
     ChatMl,
     /// Llama 3：`<|start_header_id|>role<|end_header_id|>\n\ncontent<|eot_id|>`
     Llama3,
+    /// 通道式对话模板（`<|start|>role<|message|>content<|eot|>`，如 Muse Glimmer / Inkling2 等）。
+    Harmony,
     /// Mistral：`[INST] ... [/INST]`
     Mistral,
     /// 未识别到专用模板时的纯文本格式。
@@ -47,6 +49,11 @@ impl ChatFormat {
             && tokenizer.token_to_id("<|start_header_id|>").is_some()
         {
             Self::Llama3
+        } else if tokenizer.token_to_id("<|start|>").is_some()
+            && tokenizer.token_to_id("<|message|>").is_some()
+            && tokenizer.token_to_id("<|eot|>").is_some()
+        {
+            Self::Harmony
         } else if tokenizer.token_to_id("[/INST]").is_some()
             && tokenizer.token_to_id("[INST]").is_some()
         {
@@ -60,6 +67,7 @@ impl ChatFormat {
         match self {
             Self::ChatMl => "chatml",
             Self::Llama3 => "llama3",
+            Self::Harmony => "harmony",
             Self::Mistral => "mistral",
             Self::Raw => "raw",
         }
@@ -70,6 +78,7 @@ impl ChatFormat {
         let candidates: &[&str] = match self {
             Self::ChatMl => &["<|im_end|>", "<|endoftext|>"],
             Self::Llama3 => &["<|eot_id|>", "<|end_of_text|>"],
+            Self::Harmony => &["<|eot|>", "<|end_of_text|>"],
             Self::Mistral => &["</s>"],
             Self::Raw => &[
                 "<|im_end|>",
@@ -129,6 +138,27 @@ impl ChatFormat {
                     out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
                 }
             }
+            Self::Harmony => {
+                out.push_str("<|begin_of_text|>");
+                for message in messages {
+                    out.push_str("<|start|>");
+                    if message.role == "assistant" {
+                        out.push_str("assistant to=user");
+                    } else {
+                        out.push_str(&message.role);
+                    }
+                    out.push_str("<|message|>");
+                    out.push_str(&message.content);
+                    out.push_str("<|eot|>");
+                }
+                if add_generation_prompt {
+                    if no_thinking_prefix {
+                        out.push_str("<|start|>assistant to=user<|message|>");
+                    } else {
+                        out.push_str("<|start|>assistant");
+                    }
+                }
+            }
             Self::Mistral => {
                 let mut system = String::new();
                 for message in messages {
@@ -173,7 +203,7 @@ impl ChatFormat {
     /// 对话开头的公共前缀（Llama 3 为 `<|begin_of_text|>`，其余为空）。
     pub fn conversation_prefix(self) -> &'static str {
         match self {
-            Self::Llama3 => "<|begin_of_text|>",
+            Self::Llama3 | Self::Harmony => "<|begin_of_text|>",
             Self::ChatMl | Self::Mistral | Self::Raw => "",
         }
     }
@@ -183,6 +213,7 @@ impl ChatFormat {
         match self {
             Self::ChatMl => "<|im_start|>assistant\n",
             Self::Llama3 => "<|start_header_id|>assistant<|end_header_id|>\n\n",
+            Self::Harmony => "<|start|>assistant to=user<|message|>",
             Self::Mistral => "",
             Self::Raw => "assistant: ",
         }
@@ -193,6 +224,7 @@ impl ChatFormat {
         match self {
             Self::ChatMl => "<|im_end|>\n",
             Self::Llama3 => "<|eot_id|>",
+            Self::Harmony => "<|eot|>",
             Self::Mistral => "</s>",
             Self::Raw => "\n",
         }
@@ -219,6 +251,11 @@ impl ChatFormat {
                 format!("{content}<|eot_id|>"),
                 "",
             ),
+            Self::Harmony => (
+                "<|start|>assistant to=user<|message|>".to_string(),
+                format!("{content}<|eot|>"),
+                "",
+            ),
             Self::Mistral => (String::new(), format!("{content}</s>"), ""),
             Self::Raw => ("assistant: ".to_string(), content.to_string(), "\n"),
         }
@@ -231,6 +268,7 @@ impl ChatFormat {
             Self::Llama3 => {
                 format!("<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>")
             }
+            Self::Harmony => format!("<|start|>{role}<|message|>{content}<|eot|>"),
             Self::Mistral => format!("[INST] {content} [/INST]"),
             Self::Raw => format!("{role}: {content}\n"),
         }
@@ -255,5 +293,12 @@ mod tests {
         let llama = ChatFormat::Llama3.render(&messages, true, false);
         assert!(llama.starts_with("<|begin_of_text|><|start_header_id|>system"));
         assert!(llama.ends_with("<|start_header_id|>assistant<|end_header_id|>\n\n"));
+        let harmony_direct = ChatFormat::Harmony.render(&messages, true, true);
+        assert_eq!(
+            harmony_direct,
+            "<|begin_of_text|><|start|>system<|message|>你是助手<|eot|><|start|>user<|message|>你好<|eot|><|start|>assistant to=user<|message|>"
+        );
+        let harmony_think = ChatFormat::Harmony.render(&messages, true, false);
+        assert!(harmony_think.ends_with("<|start|>assistant"));
     }
 }

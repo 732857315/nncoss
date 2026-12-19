@@ -288,6 +288,7 @@ pub fn responses_text_for(template: ChatFormat, uses: &[ToolUse]) -> String {
         ChatFormat::Llama3 => {
             format!("<|start_header_id|>user<|end_header_id|>\n\n{inner}<|eot_id|>")
         }
+        ChatFormat::Harmony => format!("<|start|>user<|message|>{inner}<|eot|>"),
         ChatFormat::Mistral => format!("[INST] {inner} [/INST]"),
         ChatFormat::Raw => format!("User:\n{inner}\n"),
     }

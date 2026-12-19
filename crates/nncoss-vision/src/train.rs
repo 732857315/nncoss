@@ -1097,11 +1097,28 @@ impl TrainVisionNet {
         let (pred_p3, det3_c) = self.det_p3.forward(&p3, batch, p3_h, p3_w, training);
         let (pred_p4, det4_c) = self.det_p4.forward(&p4, batch, p4_h, p4_w, training);
 
-        // --- 检测损失与梯度 ---
-        let (loss_d3, d_pred3) =
-            det_scale_loss_grad(&pred_p3, batch, p3_h, p3_w, 8.0, 0.0, 62.0, targets);
-        let (loss_d4, d_pred4) =
-            det_scale_loss_grad(&pred_p4, batch, p4_h, p4_w, 16.0, 42.0, 999.0, targets);
+        // --- 检测损失与梯度（随输入分辨率自适应 P3/P4 尺度交界，并用 Focal Loss 消除密集网格负样本淹没） ---
+        let scale_sz = s as f32 / 256.0;
+        let (loss_d3, d_pred3) = det_scale_loss_grad(
+            &pred_p3,
+            batch,
+            p3_h,
+            p3_w,
+            8.0,
+            0.0,
+            64.0 * scale_sz,
+            targets,
+        );
+        let (loss_d4, d_pred4) = det_scale_loss_grad(
+            &pred_p4,
+            batch,
+            p4_h,
+            p4_w,
+            16.0,
+            40.0 * scale_sz,
+            999.0,
+            targets,
+        );
         let mut losses = StepLosses {
             det: loss_d3 + loss_d4,
             ..StepLosses::default()
@@ -1195,7 +1212,7 @@ impl TrainVisionNet {
                 bce_weighted_logits_loss_grad(&qual_logits, &y_bad, &qual_weights);
             losses.qual = l_qual;
             for g in &mut d_qual {
-                *g *= 1.6;
+                *g *= 2.4;
             }
 
             // 2) 好果细类 CrossEntropy（仅在好果样本上）
@@ -1205,18 +1222,18 @@ impl TrainVisionNet {
                 let (l_good, mut d_good) = ce_good_loss_grad(gl, nc, &y_good, &y_bad);
                 losses.good = l_good;
                 for g in &mut d_good {
-                    *g *= 0.9;
+                    *g *= 1.0;
                 }
                 d_good_opt = Some(d_good);
             }
 
-            // 3) 坏果多标签缺陷 BCE（聚焦坏果样本并以 pos_weight=4.0 平衡 6 类正负比，同时温和压低好果误报）
+            // 3) 坏果多标签缺陷 BCE（对称压制好果上的缺陷误报，防止好果果尖/果脐触发虫眼）
             let mut d_bad_opt = None;
             if let (Some(bl), Some(head)) = (&bad_logits, &self.roi_bad_types) {
                 let (l_def, mut d_def) = bce_bad_defects_loss_grad(bl, head.out_c, &y_def, &y_bad);
                 losses.def = l_def;
                 for g in &mut d_def {
-                    *g *= 3.0;
+                    *g *= 1.6;
                 }
                 d_bad_opt = Some(d_def);
             }
@@ -1335,9 +1352,9 @@ impl TrainVisionNet {
         }
 
         losses.total = losses.det
-            + 1.6 * losses.qual
-            + 0.9 * losses.good
-            + 3.0 * losses.def
+            + 2.4 * losses.qual
+            + 1.0 * losses.good
+            + 1.6 * losses.def
             + 0.8 * losses.reid;
 
         if training {
@@ -1377,22 +1394,32 @@ impl TrainVisionNet {
 // 4. 损失函数与精确解析梯度
 // ---------------------------------------------------------------------------
 
-fn bce_logits_loss_grad(logits: &[f32], targets: &[f32], pos_weight: f32) -> (f32, Vec<f32>) {
-    let n = logits.len().max(1) as f32;
+/// 二元 Focal Loss（`gamma = 2`，`alpha = 0.75`，按正样本数归一化）：
+/// 避免 40×40 P3 网格上上千个易判背景格把小目标检测置信度压扁，同时对高置信背景假框保持强抑制。
+fn focal_obj_loss_grad(logits: &[f32], targets: &[f32], norm: f32) -> (f32, Vec<f32>) {
+    const ALPHA: f32 = 0.75;
+    let inv = 1.0 / norm.max(1.0);
     let mut loss = 0.0f32;
     let mut grad = vec![0.0f32; logits.len()];
     for i in 0..logits.len() {
         let x = logits[i];
-        let y = targets[i];
+        let p = sigmoid_f32(x);
         let max_v = x.max(0.0);
         let ln1p = exp(-x.abs()).ln_1p();
-        let log_sig = -max_v + x - ln1p;
-        let log_one_minus_sig = -max_v - ln1p;
-        loss += -(pos_weight * y * log_sig + (1.0 - y) * log_one_minus_sig);
-        let sig = sigmoid_f32(x);
-        grad[i] = (sig * (1.0 - y + pos_weight * y) - pos_weight * y) / n;
+        if targets[i] >= 0.5 {
+            let log_p = -max_v + x - ln1p;
+            let q = 1.0 - p;
+            let q2 = q * q;
+            loss += -ALPHA * q2 * log_p;
+            grad[i] = ALPHA * q2 * (2.0 * p * log_p - q) * inv;
+        } else {
+            let log_1mp = -max_v - ln1p;
+            let p2 = p * p;
+            loss += -(1.0 - ALPHA) * p2 * log_1mp;
+            grad[i] = (1.0 - ALPHA) * p2 * (p - 2.0 * (1.0 - p) * log_1mp) * inv;
+        }
     }
-    (loss / n, grad)
+    (loss * inv, grad)
 }
 
 fn balanced_roi_weights(y_bad: &[f32], img_counts: &[usize]) -> Vec<f32> {
@@ -1494,10 +1521,9 @@ fn det_scale_loss_grad(
         }
     }
 
-    let obj_logits: Vec<f32> = (0..total_cells).map(|i| pred[i * 5]).collect();
-    let (loss_obj, d_obj) = bce_logits_loss_grad(&obj_logits, &obj_t, 6.0);
-
     let pos_count = box_t.iter().filter(|x| x.is_some()).count();
+    let obj_logits: Vec<f32> = (0..total_cells).map(|i| pred[i * 5]).collect();
+    let (loss_obj, d_obj) = focal_obj_loss_grad(&obj_logits, &obj_t, pos_count.max(batch) as f32);
     let mut loss_box = 0.0f32;
     let mut d_pred = vec![0.0f32; pred.len()];
     for cell in 0..total_cells {
@@ -1569,7 +1595,7 @@ fn ce_good_loss_grad(
 }
 
 /// 坏果多标签缺陷 BCE（与 `ce_good_loss_grad` 对偶）：
-/// 坏果上以 `pos_weight = 4.0` 平衡 1:4 正负缺陷比例，好果上施以 0.20 温和负压制防止误报。
+/// 坏果上以 `pos_weight = 2.5` 平衡正负缺陷比例，好果上施以 0.85 对称负压制，防止光滑果壳/果尖误报虫眼。
 fn bce_bad_defects_loss_grad(
     logits: &[f32],
     nd: usize,
@@ -1586,11 +1612,11 @@ fn bce_bad_defects_loss_grad(
         0.0
     };
     let good_inv = if good_cnt > 0 {
-        0.20 / (good_cnt * nd) as f32
+        0.85 / (good_cnt * nd) as f32
     } else {
         0.0
     };
-    let pos_weight = 4.0f32;
+    let pos_weight = 2.5f32;
     let mut loss = 0.0f32;
     for i in 0..n {
         let is_bad = y_bad[i] >= 0.5;
@@ -2215,8 +2241,29 @@ fn build_yolo_batch(
         return (tensor, targets);
     }
     let pairs = batch_size.div_ceil(2);
-    for _ in 0..pairs {
-        let sample = &samples[rng.usize(samples.len())];
+    let n_good = cfg.good_types.len().max(1);
+    let good_indices: Vec<usize> = samples
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.boxes.iter().any(|&(c, _)| c < n_good).then_some(i))
+        .collect();
+    let bad_indices: Vec<usize> = samples
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.boxes.iter().any(|&(c, _)| c >= n_good).then_some(i))
+        .collect();
+    for pair_idx in 0..pairs {
+        // 含好果/含坏果图像均非空时交替抽样，确保每个 batch 同时包含好/坏整图，防止先验漂移。
+        let sample = if !good_indices.is_empty() && !bad_indices.is_empty() {
+            let pool = if pair_idx % 2 == 0 {
+                &good_indices
+            } else {
+                &bad_indices
+            };
+            &samples[pool[rng.usize(pool.len())]]
+        } else {
+            &samples[rng.usize(samples.len())]
+        };
         let flip1 = rng.f32() < 0.5;
         let aug1 = YoloViewAug::random(rng, flip1);
         push_yolo_view(sample, aug1, cfg, &mut tensor, &mut targets);
@@ -3092,6 +3139,24 @@ mod tests {
                 (num - ana[i]).abs() < 1e-3,
                 "wbce[{i}] num={num} ana={}",
                 ana[i]
+            );
+        }
+        // 校验二元 Focal Loss 解析梯度
+        let f_logits = vec![-2.1, -0.4, 0.7, 1.8];
+        let f_targets = vec![0.0, 1.0, 0.0, 1.0];
+        let (_, f_ana) = focal_obj_loss_grad(&f_logits, &f_targets, 2.0);
+        for i in 0..f_logits.len() {
+            let mut lp = f_logits.clone();
+            lp[i] += eps;
+            let (l1, _) = focal_obj_loss_grad(&lp, &f_targets, 2.0);
+            let mut lm = f_logits.clone();
+            lm[i] -= eps;
+            let (l2, _) = focal_obj_loss_grad(&lm, &f_targets, 2.0);
+            let num = (l1 - l2) / (2.0 * eps);
+            assert!(
+                (num - f_ana[i]).abs() < 1e-3,
+                "focal[{i}] num={num} ana={}",
+                f_ana[i]
             );
         }
         let _ = fs::remove_dir_all(&root);

@@ -12,6 +12,7 @@ use std::fs;
 use std::time::Instant;
 
 use nncoss_core::math::{f16_to_f32, f32_to_f16};
+use nncoss_core::pool::parallel_chunks_mut;
 use nncoss_nn::gemm;
 use nncoss_nn::layers::{
     VitBackbone, VitConfig, box_sine_embed, erf, gelu, hungarian_assign, ms_deform_attn_backward,
@@ -394,31 +395,26 @@ impl TConv2d {
         }
         let col_w = self.k * self.k * self.in_c;
         let mut col = vec![0.0f32; oh * ow * col_w];
-        for oy in 0..oh {
+        let (k, stride, pad, in_c) = (self.k, self.stride, self.pad, self.in_c);
+        parallel_chunks_mut(&mut col, ow * col_w, ow * col_w * 2, &|oy, dst_row| {
             for ox in 0..ow {
-                let dst = &mut col[(oy * ow + ox) * col_w..(oy * ow + ox + 1) * col_w];
-                for ki in 0..self.k {
-                    let Some(sy) = (oy * self.stride + ki)
-                        .checked_sub(self.pad)
-                        .filter(|&v| v < h)
-                    else {
+                let dst = &mut dst_row[ox * col_w..(ox + 1) * col_w];
+                for ki in 0..k {
+                    let Some(sy) = (oy * stride + ki).checked_sub(pad).filter(|&v| v < h) else {
                         continue;
                     };
-                    for kj in 0..self.k {
-                        let Some(sx) = (ox * self.stride + kj)
-                            .checked_sub(self.pad)
-                            .filter(|&v| v < w)
+                    for kj in 0..k {
+                        let Some(sx) = (ox * stride + kj).checked_sub(pad).filter(|&v| v < w)
                         else {
                             continue;
                         };
-                        let src_off = (sy * w + sx) * self.in_c;
-                        let dst_off = (ki * self.k + kj) * self.in_c;
-                        dst[dst_off..dst_off + self.in_c]
-                            .copy_from_slice(&x[src_off..src_off + self.in_c]);
+                        let src_off = (sy * w + sx) * in_c;
+                        let dst_off = (ki * k + kj) * in_c;
+                        dst[dst_off..dst_off + in_c].copy_from_slice(&x[src_off..src_off + in_c]);
                     }
                 }
             }
-        }
+        });
         col
     }
 
@@ -2760,7 +2756,18 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
         c.score_threshold = 0.50;
         c
     } else {
+        let d_model = opts.d_model.max(64);
+        let n_heads = if d_model.is_multiple_of(8) && d_model >= 256 {
+            8
+        } else if d_model.is_multiple_of(6) {
+            6
+        } else {
+            4
+        };
         let rf_cfg = RfDetrConfig {
+            d_model,
+            n_heads,
+            ffn_dim: d_model * 4,
             num_queries: opts.num_queries.max(16),
             n_dec_layers: opts.dec_layers.max(1),
             ..RfDetrConfig::default()
@@ -2857,59 +2864,59 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
         let mut val_views: Vec<CachedDetView> = Vec::new();
         let t_ext = Instant::now();
 
-        let extract_one =
-            |img_rgb: &[f32], targets: Vec<TargetItem>| -> Result<CachedDetView, String> {
-                let norm = normalize_imagenet_hwc(img_rgb);
-                let vf = dino.forward(&device, &norm, sz, sz)?;
-                let concat = concat_vit_stages(&vf.stages, vf.grid.0 * vf.grid.1)?;
-                Ok(CachedDetView {
-                    feat_f16: pack_f16(&concat),
-                    gh: vf.grid.0,
-                    gw: vf.grid.1,
-                    targets,
-                })
-            };
+        let extract_batch = |imgs_rgb: &[f32],
+                             tgts_batch: Vec<Vec<TargetItem>>,
+                             dst: &mut Vec<CachedDetView>,
+                             limit: usize|
+         -> Result<(), String> {
+            let per_img = sz * sz * 3;
+            let mut cursor = 0usize;
+            while cursor < tgts_batch.len() && dst.len() < limit {
+                let take = (tgts_batch.len() - cursor).min(limit - dst.len()).min(4);
+                let norms: Vec<Vec<f32>> = (0..take)
+                    .map(|k| {
+                        let i = cursor + k;
+                        normalize_imagenet_hwc(&imgs_rgb[i * per_img..(i + 1) * per_img])
+                    })
+                    .collect();
+                let refs: Vec<&[f32]> = norms.iter().map(Vec::as_slice).collect();
+                let vfs = dino.forward_batch(&device, &refs, sz, sz)?;
+                for (k, vf) in vfs.into_iter().enumerate() {
+                    let concat = concat_vit_stages(&vf.stages, vf.grid.0 * vf.grid.1)?;
+                    dst.push(CachedDetView {
+                        feat_f16: pack_f16(&concat),
+                        gh: vf.grid.0,
+                        gw: vf.grid.1,
+                        targets: tgts_batch[cursor + k].clone(),
+                    });
+                }
+                cursor += take;
+            }
+            Ok(())
+        };
 
         if !train_yolo.is_empty() {
-            // 1a) 全部训练原图确定性提取
             let (orig_imgs, orig_tgts) = build_yolo_eval_batch(&train_yolo, &cfg);
-            let per_img = sz * sz * 3;
-            for (i, tgts) in orig_tgts.into_iter().enumerate() {
-                if train_views.len() >= max_train_views {
-                    break;
-                }
-                let sl = &orig_imgs[i * per_img..(i + 1) * per_img];
-                train_views.push(extract_one(sl, tgts)?);
-            }
-            // 1b) 实拍增强视角（水平/垂直翻转 + 2×2 Mosaic + 随机裁剪），补足至内存预算上限
+            extract_batch(&orig_imgs, orig_tgts, &mut train_views, max_train_views)?;
             let aug_target = (train_yolo.len() * 2).min(max_train_views);
             while train_views.len() < aug_target {
                 let batch_n = (aug_target - train_views.len()).min(8);
                 let (imgs, tgts) = build_yolo_batch(&mut rng, &train_yolo, &cfg, batch_n);
-                for (i, t) in tgts.into_iter().enumerate() {
-                    let sl = &imgs[i * per_img..(i + 1) * per_img];
-                    train_views.push(extract_one(sl, t)?);
-                }
+                extract_batch(&imgs, tgts, &mut train_views, aug_target)?;
             }
         } else {
-            // 合成板栗场景（供无外部数据集测试与 CI 闭环）
             let n_syn = 16usize;
-            let per_img = sz * sz * 3;
             while train_views.len() < n_syn {
                 let b = (n_syn - train_views.len()).min(4);
                 let (imgs, tgts) = build_paired_batch(&mut rng, &train_pool, &cfg, b);
-                for (i, t) in tgts.into_iter().enumerate() {
-                    train_views.push(extract_one(&imgs[i * per_img..(i + 1) * per_img], t)?);
-                }
+                extract_batch(&imgs, tgts, &mut train_views, n_syn)?;
             }
         }
 
         if !val_yolo.is_empty() {
             let (v_imgs, v_tgts) = build_yolo_eval_batch(&val_yolo, &cfg);
-            let per_img = sz * sz * 3;
-            for (i, tgts) in v_tgts.into_iter().enumerate() {
-                val_views.push(extract_one(&v_imgs[i * per_img..(i + 1) * per_img], tgts)?);
-            }
+            let lim = v_tgts.len();
+            extract_batch(&v_imgs, v_tgts, &mut val_views, lim)?;
         }
         eprintln!(
             "[nncoss vision train] DINOv2 多阶段特征提取完成（{:.1}s）：训练视角 {}，验证图 {}（f16 缓存 {:.1} MB）",
@@ -2936,6 +2943,7 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
             let warmup = (opts.steps / 12).clamp(1, 80);
             let mut best_f1 = -1.0f32;
             let mut best_snap: Option<Vec<Vec<f32>>> = None;
+            let t_det = Instant::now();
 
             for step in 1..=opts.steps {
                 let lr = if step <= warmup {
@@ -2965,17 +2973,20 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
                 }
                 net.step_adamw(lr, 1e-4, 1.0, step, ema_beta);
 
-                let log_every = (opts.steps / 12).max(1);
+                let log_every = (opts.steps / 20).clamp(1, 50);
                 if step == 1 || step % log_every == 0 || step == opts.steps {
                     let (vf1, viou, vmae) = eval_rfdetr_on_val(&net, &val_views, cfg.input_size);
                     if !val_views.is_empty() && vf1 >= best_f1 {
                         best_f1 = vf1;
                         best_snap = Some(net.snapshot_ema());
                     }
+                    let elapsed = t_det.elapsed().as_secs_f64();
                     eprintln!(
-                        "  rf-detr step {:>4}/{} | lr={:.5} | enc={:.3} dec={:.3} | val DetF1@50={:.1}% mIoU={:.3} cntMAE={:.2} (best={:.1}%)",
+                        "  rf-detr step {:>4}/{} ({:>5.1}s, {:.0}ms/step) | lr={:.5} | enc={:.3} dec={:.3} | val DetF1@50={:.1}% mIoU={:.3} cntMAE={:.2} (best={:.1}%)",
                         step,
                         opts.steps,
+                        elapsed,
+                        elapsed * 1000.0 / step as f64,
                         lr,
                         enc_l_sum,
                         dec_l_sum,
@@ -3061,7 +3072,7 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
         };
 
         let train_orients = [(false, false), (true, false), (false, true), (true, true)];
-        let val_orients = [(false, false)];
+        let val_orients = [(false, false), (true, false)];
         let mut tr_crops = extract_crop_pool(&train_pool, &train_orients)?;
         let va_crops = extract_crop_pool(&val_pool, &val_orients)?;
 
@@ -3162,16 +3173,37 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
                 let lr = min_c_lr + 0.5 * (c_lr - min_c_lr) * (1.0 + (PI * prog).cos());
                 let ema_beta = 0.992f32.min((1.0 + step as f32) / (10.0 + step as f32));
 
+                // 成对采样同实例不同翻转视角（好/坏 50/50），同步拉满 Re-ID 正负对比与好坏判别
                 let mut chosen = Vec::with_capacity(batch_n);
-                for slot in 0..batch_n {
-                    let idx = if slot % 2 == 0 && !tr_good_idx.is_empty() {
+                let n_pairs = (batch_n / 2).max(1);
+                for slot in 0..n_pairs {
+                    let base = if slot % 2 == 0 && !tr_good_idx.is_empty() {
                         tr_good_idx[rng.usize(tr_good_idx.len())]
                     } else if !tr_bad_idx.is_empty() {
                         tr_bad_idx[rng.usize(tr_bad_idx.len())]
                     } else {
                         rng.usize(tr_crops.len())
                     };
-                    chosen.push(idx);
+                    chosen.push(base);
+                    if chosen.len() < batch_n {
+                        // 同物理果的相邻翻转视角在 extract_crop_pool 中连续存储（步长 4）
+                        let inst_id = tr_crops[base].inst_id;
+                        let group_start = base - (base % 4);
+                        let mut mate = base;
+                        for offset in 0..4 {
+                            let cand = group_start + offset;
+                            if cand < tr_crops.len()
+                                && cand != base
+                                && tr_crops[cand].inst_id == inst_id
+                            {
+                                mate = cand;
+                                if rng.f32() < 0.5 {
+                                    break;
+                                }
+                            }
+                        }
+                        chosen.push(mate);
+                    }
                 }
                 let cls: Vec<Vec<f32>> = chosen
                     .iter()

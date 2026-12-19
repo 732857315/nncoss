@@ -74,6 +74,7 @@ const TRAIN_USAGE: &str = "\
   --arch <cnn-fpn|rf-detr>      一阶段检测架构（默认 cnn-fpn；可选 rf-detr 无 NMS DINOv2+Deformable DETR）
   --crop-arch <cnn|dinov2>      二阶段高分精分类架构（默认 cnn；可选 dinov2 共享主干补丁 MIL）
   --dinov2 <目录>               预训练 Apache-2.0 DINOv2 权重目录（如 facebook/dinov2-with-registers-small）
+  --d-model <维度>              RF-DETR 投影与解码器隐藏维（默认 192，支持 192/256 等 8 的倍数）
   --queries <数量>              RF-DETR 解码器目标查询数（默认 100）
   --dec-layers <层数>           RF-DETR Deformable DETR 解码层数（默认 3）
   --input-size <像素>           一阶段检测输入正方形边长（CNN 需为 16 倍数，RF-DETR 需为 2×patch_size 倍数）
@@ -354,6 +355,11 @@ fn run_train_cli(arguments: Vec<String>) -> Result<(), String> {
                 };
             }
             "--dinov2" => opts.dinov2_dir = Some(PathBuf::from(val("--dinov2")?)),
+            "--d-model" => {
+                opts.d_model = val("--d-model")?
+                    .parse()
+                    .map_err(|_| "--d-model 必须是正整数")?;
+            }
             "--queries" => {
                 opts.num_queries = val("--queries")?
                     .parse()

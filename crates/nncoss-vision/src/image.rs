@@ -152,6 +152,25 @@ impl RgbImage {
         self.data[off..off + 3].copy_from_slice(&color);
     }
 
+    /// 裁剪子区域 `[x0..x0+width, y0..y0+height]`（自动夹紧到图像边界内，至少 1×1）。
+    pub fn crop(&self, x0: usize, y0: usize, width: usize, height: usize) -> Self {
+        let sx = x0.min(self.width.saturating_sub(1));
+        let sy = y0.min(self.height.saturating_sub(1));
+        let cw = width.max(1).min(self.width - sx);
+        let ch = height.max(1).min(self.height - sy);
+        let row_bytes = cw * 3;
+        let mut data = Vec::with_capacity(ch * row_bytes);
+        for row in sy..(sy + ch) {
+            let off = (row * self.width + sx) * 3;
+            data.extend_from_slice(&self.data[off..off + row_bytes]);
+        }
+        Self {
+            width: cw,
+            height: ch,
+            data,
+        }
+    }
+
     /// 确定性双线性等比 Letterbox 缩放（灰边填充 0.45，等价于 PyTorch `align_corners=False`）。
     pub fn letterbox(&self, input_size: usize) -> Letterbox {
         let scale =

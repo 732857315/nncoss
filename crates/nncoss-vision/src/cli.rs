@@ -77,6 +77,7 @@ const TRAIN_USAGE: &str = "\
   --seed <种子>                 随机种子（默认 42）
   --dataset <目录>              用户实拍分类目录（支持 good/<细类>/*.jpg 与 bad/<缺陷>/*.jpg）
   --yolo-dir <目录>             YOLO 格式真实整图框标注目录（images/*.jpg + labels/*.txt，0..好果类，其余为坏果类）
+  --val-yolo-dir <目录>         可选外部 YOLO 验证集目录（传入时 --yolo-dir 100% 用于训练，不再随机切分）
   --crops <目录>                实拍板栗壳面裁剪目录（用于融合真实壳面纹理）
   --resume <模型.nncoss>        从已有 .nncoss 模型包加载权重继续微调
   -h, --help                    显示帮助";
@@ -341,6 +342,7 @@ fn run_train_cli(arguments: Vec<String>) -> Result<(), String> {
             }
             "--dataset" => opts.dataset_dir = Some(PathBuf::from(val("--dataset")?)),
             "--yolo-dir" => opts.yolo_dir = Some(PathBuf::from(val("--yolo-dir")?)),
+            "--val-yolo-dir" => opts.val_yolo_dir = Some(PathBuf::from(val("--val-yolo-dir")?)),
             "--crops" => opts.crops_dir = Some(PathBuf::from(val("--crops")?)),
             "--resume" => opts.resume = Some(PathBuf::from(val("--resume")?)),
             other => return Err(format!("vision train 未知选项：{other}")),

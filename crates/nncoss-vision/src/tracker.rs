@@ -149,14 +149,17 @@ impl QualityVerdict {
         policy: &LatchPolicy,
     ) {
         let mut active_defects = Vec::new();
-        if bad_prob >= policy.bad_threshold * 0.7 {
-            for (name, prob) in bad_type_probs {
-                if *prob >= policy.defect_label_threshold {
-                    active_defects.push((name.clone(), *prob));
-                }
+        for (name, prob) in bad_type_probs {
+            if (bad_prob >= policy.bad_threshold && *prob >= policy.defect_label_threshold)
+                || *prob >= policy.bad_instant_threshold
+            {
+                active_defects.push((name.clone(), *prob));
             }
         }
-        let is_bad_frame = bad_prob >= policy.bad_threshold || !active_defects.is_empty();
+        let is_bad_frame = bad_prob >= policy.bad_threshold
+            || active_defects
+                .iter()
+                .any(|(_, p)| *p >= policy.bad_instant_threshold);
         let instant_bad = bad_prob >= policy.bad_instant_threshold
             || active_defects
                 .iter()

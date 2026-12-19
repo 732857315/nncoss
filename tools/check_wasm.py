@@ -5,10 +5,10 @@ wasmtime 宿主桥接，统一整合原 check_wasm_llm / check_golden_llm / chec
 bench_wasm_llm / run_qwen3(--target wasm) 五个脚本。
 
 子命令：
-  abi     对拍 libnncoss_llm 与 nncoss_llm.wasm 的全部 ABI、分块加载与错误路径（CI 用）
-  golden  对拍 6 组 PyTorch 黄金夹具在原生 C ABI 与 nncoss_llm.wasm 上的一致性（CI 用）
+  abi     对拍 libnncoss_runtime 与 nncoss_runtime.wasm 的全部 nncoss_llm_* ABI、分块加载与错误路径（CI 用）
+  golden  对拍 6 组 PyTorch 黄金夹具在原生 C ABI 与 nncoss_runtime.wasm 上的一致性（CI 用）
   models  对拍 nncoss_runtime.wasm 与原生 `nncoss run`（支持 --tiny、--model、--gpu，CI 用）
-  bench   测量 nncoss_llm.wasm 在 tiny/small 合成基准上的速度
+  bench   测量 nncoss_runtime.wasm 在 tiny/small 合成基准上的速度
   run     用 nncoss_runtime.wasm 运行单个 .nncoss 模型包（单次 --prompt 或 JSON 请求）
 """
 import argparse
@@ -29,8 +29,8 @@ ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "tmp" / "check_wasm"
 TINY_FIXTURE = ROOT / "crates/nncoss-llm/tests/fixtures/tiny_v1.nncossllm"
 GOLDEN_DIR = ROOT / "crates/nncoss-llm/tests/fixtures/golden"
-DEFAULT_LLM_WASM = ROOT / "target/wasm32-unknown-unknown/release/nncoss_llm.wasm"
 DEFAULT_RUNTIME_WASM = ROOT / "target/wasm32-unknown-unknown/release/nncoss_runtime.wasm"
+DEFAULT_LLM_WASM = DEFAULT_RUNTIME_WASM
 DEFAULT_NNCOSS = ROOT / "target/release/nncoss"
 
 OK, INVALID_ARGUMENT, INVALID_MODEL, TOKEN_OUT_OF_RANGE, NO_LOGITS, OUTPUT_TOO_SMALL = 0, -1, -2, -5, -6, -7
@@ -87,8 +87,8 @@ class GoldenMismatch(AssertionError):
 
 def native_library_name():
     if sys.platform == "darwin":
-        return "libnncoss_llm.dylib"
-    return "nncoss_llm.dll" if sys.platform == "win32" else "libnncoss_llm.so"
+        return "libnncoss_runtime.dylib"
+    return "nncoss_runtime.dll" if sys.platform == "win32" else "libnncoss_runtime.so"
 
 
 class NativeTarget:
@@ -121,7 +121,7 @@ class WasmTarget:
 
     def __init__(self, path, memory_reservation=64 * 1024 * 1024):
         try:
-            from wasmtime import Config, Engine, Instance, Module, Store
+            from wasmtime import Config, Engine, FuncType, Linker, Module, Store, ValType
         except ImportError as err:
             raise SystemExit("WASM 验收依赖 wasmtime，请安装：pip install wasmtime==50.0.1") from err
         cfg = Config()
@@ -131,7 +131,11 @@ class WasmTarget:
         cfg.signals_based_traps = False
         cfg.parallel_compilation = False
         self.store = Store(Engine(cfg))
-        self.exports = Instance(self.store, Module.from_file(self.store.engine, str(path)), []).exports(self.store)
+        module = Module.from_file(self.store.engine, str(path))
+        linker = Linker(self.store.engine)
+        read_ty = FuncType([ValType.i32(), ValType.i64(), ValType.i32(), ValType.i32()], [ValType.i32()])
+        linker.define_func("nncoss_host", "read", read_ty, lambda _f, _o, _b, _l: -1)
+        self.exports = linker.instantiate(self.store, module).exports(self.store)
         self.memory = self.exports["memory"]
 
     def call(self, name, *args):
@@ -224,7 +228,7 @@ def stream_model(target, chunks, total, chunk_size):
 
 
 # ---------------------------------------------------------------------------
-# 1. ABI 与错误路径对拍（nncoss_llm.wasm vs libnncoss_llm）
+# 1. ABI 与错误路径对拍（nncoss_runtime.wasm vs libnncoss_runtime）
 # ---------------------------------------------------------------------------
 
 def run_abi_scenario(target, data):

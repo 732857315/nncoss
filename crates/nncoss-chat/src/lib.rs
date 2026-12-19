@@ -25,13 +25,18 @@ use nncoss_nn::{
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
+#[cfg(feature = "browser")]
 pub mod browser;
+#[cfg(feature = "cli")]
 pub mod cli;
+#[cfg(any(feature = "cli", feature = "tui"))]
 pub mod commands;
 pub mod options;
 pub mod search;
+#[cfg(feature = "speech")]
 pub mod speech;
 pub mod tools;
+#[cfg(feature = "tui")]
 pub mod tui;
 pub mod workbench;
 

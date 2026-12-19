@@ -308,7 +308,7 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
 fn run(args: Args) -> Result<(), String> {
     if let Some(threads) = args.threads {
         // 线程池第一次使用时读取 NNCOSS_THREADS；这里还没有其他线程。
-        unsafe { std::env::set_var("NNCOSS_THREADS", threads.to_string()) };
+        let _ = nncoss_core::pool::set_threads(threads);
     }
     let interactive = args.prompts.is_empty() && io::stdin().is_terminal();
     INTERACTIVE.store(interactive, Ordering::SeqCst);

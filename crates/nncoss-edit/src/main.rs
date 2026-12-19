@@ -2,18 +2,23 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use nncoss_edit::{Edit, ModelFile, Target, diff_models, merge_models};
+use nncoss_edit::{
+    Edit, ModelFile, PackageTensorEdit, Target, diff_models, format_package_summary, merge_models,
+    resolve_tensor_group, scale_package_tensors,
+};
 use nncoss_llm::{self as llm, Model};
 use nncoss_nn::Content;
-use nncoss_nn::package::parse_precision;
+use nncoss_nn::package::{Package, parse_precision};
 
 const USAGE: &str = "用法：
   nncoss-edit inspect <模型.nncoss>
   nncoss-edit apply --input <模型.nncoss> --output <新模型.nncoss> (--plan <改动.json> | --edit <JSON>)... [--dry-run] [--no-verify]
+  nncoss-edit scale-tensor --input <模型.nncoss> [--output <新模型.nncoss>] [--group <权重组>] --tensor <张量名> --factor <系数> [--dry-run]
   nncoss-edit diff <模型A.nncoss> <模型B.nncoss>
-  nncoss-edit merge --a <模型A.nncoss> --b <模型B.nncoss> --alpha <权重> --output <新模型.nncoss> [--precision f32|int8]
+  nncoss-edit merge --a <模型A.nncoss> --b <模型B.nncoss> --alpha <权重> --output <新模型.nncoss> [--precision f32|int8|q4]
 
-改写对话模型包中的解码器（支持 f32、Q4、INT8 块 32／64 与 bf16 嵌入），分词器等其余内容原样保留，
+改写对话模型包中的解码器（支持 f32、Q4、INT8 块 32／64 与 bf16 嵌入），分词器等其余内容原样保留；
+inspect 与 scale-tensor 同时支持任意通用 .nncoss 模型包（含 MoE、quant_tensors、视觉、ASR 与 TTS），
 并在写出模型包时附带 edits.json 或 merge.json 记录。
 
 改动计划是 JSON 数组，每项形如：
@@ -28,7 +33,17 @@ q_bias、k_bias、v_bias、token、lm_head；index 为空表示该张量的全�
 part 可选 mlp、attention。";
 
 fn inspect(path: &Path) -> Result<(), String> {
-    let file = ModelFile::parse(llm::decoder_bytes(path)?)?;
+    let mut out = std::io::stdout().lock();
+    let decoder = match llm::decoder_bytes(path) {
+        Ok(bytes) => bytes,
+        Err(dense_err) => {
+            if let Ok(package) = Package::open(path) {
+                return format_package_summary(&package, &mut out);
+            }
+            return Err(dense_err);
+        }
+    };
+    let file = ModelFile::parse(decoder)?;
     let config = file.config();
     let format = if config.quantized {
         "q4".to_string()
@@ -37,7 +52,6 @@ fn inspect(path: &Path) -> Result<(), String> {
     } else {
         "f32".to_string()
     };
-    let mut out = std::io::stdout().lock();
     let _ = writeln!(
         out,
         "vocab={} hidden={} intermediate={} layers={} heads={}/{} head_dim={} format={} bf16_embed={} tied={}",
@@ -227,7 +241,9 @@ fn merge(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let a = ModelFile::parse(llm::decoder_bytes(&a_path)?)?;
     let b = ModelFile::parse(llm::decoder_bytes(&b_path)?)?;
     let precision = precision.unwrap_or_else(|| {
-        if a.config().int8 || a.config().quantized {
+        if a.config().quantized && b.config().quantized {
+            nncoss_llm::WritePrecision::Q4
+        } else if a.config().int8 || a.config().quantized {
             nncoss_llm::WritePrecision::Int8
         } else {
             nncoss_llm::WritePrecision::F32
@@ -252,6 +268,56 @@ fn merge(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     Ok(())
 }
 
+fn scale_tensor(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let (mut input, mut output, mut group, mut tensor, mut factor, mut dry_run) =
+        (None, None, None, None, None, false);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{arg} 需要参数"));
+        match arg.as_str() {
+            "--input" => input = Some(PathBuf::from(value()?)),
+            "--output" => output = Some(PathBuf::from(value()?)),
+            "--group" => group = Some(value()?),
+            "--tensor" => tensor = Some(value()?),
+            "--factor" => {
+                let text = value()?;
+                factor = Some(
+                    text.parse::<f32>()
+                        .map_err(|_| format!("--factor 不是有效数字：{text}"))?,
+                );
+            }
+            "--dry-run" => dry_run = true,
+            other => return Err(format!("未知参数 {other}\n\n{USAGE}")),
+        }
+    }
+    let input = input.ok_or(USAGE)?;
+    let name = tensor.ok_or("缺少 --tensor <张量名>")?;
+    let factor = factor.ok_or("缺少 --factor <系数>")?;
+    if !dry_run && output.is_none() {
+        return Err(format!(
+            "需要 --output <新模型.nncoss>（或使用 --dry-run）\n\n{USAGE}"
+        ));
+    }
+    let group = match group {
+        Some(g) => g,
+        None => resolve_tensor_group(&Package::open(&input)?, &name)?,
+    };
+    let edits = [PackageTensorEdit {
+        group,
+        name: name.clone(),
+        factor,
+    }];
+    let changed = scale_package_tensors(&input, output.as_deref(), &edits, dry_run)?;
+    if dry_run {
+        println!("[dry-run] 预演成功，张量 {name} 预计修改 {changed} 个数值（未写出文件）");
+    } else {
+        println!(
+            "已缩放张量 {name}（修改 {changed} 个数值），写入 {}",
+            output.expect("checked").display()
+        );
+    }
+    Ok(())
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let result = match args.next().as_deref() {
@@ -261,6 +327,7 @@ fn main() {
             .ok_or_else(|| USAGE.to_string())
             .and_then(|path| inspect(&path)),
         Some("apply") => apply(args),
+        Some("scale-tensor") => scale_tensor(args),
         Some("diff") => diff(args),
         Some("merge") => merge(args),
         _ => Err(USAGE.to_string()),

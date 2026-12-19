@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 nncoss-asr = { path = "../nncoss-asr" }
 nncoss-audio = { path = "../nncoss-audio" }
-nncoss-chat = { path = "../nncoss-chat" }
+nncoss-chat = { path = "../nncoss-chat", default-features = false, features = ["browser"] }
 nncoss-core = { path = "../nncoss-core" }
 nncoss-knowledge = { path = "../nncoss-knowledge" }
 nncoss-nn = { path = "../nncoss-nn" }

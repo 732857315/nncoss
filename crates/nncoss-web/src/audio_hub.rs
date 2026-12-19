@@ -60,12 +60,14 @@ struct AudioState {
     last_asr: Option<Heard>,
     tts_error: Option<String>,
     asr_error: Option<String>,
+    tts_running: bool,
+    asr_running: bool,
 }
 
-/// 语音工作台状态管理（共享 TTS 合成片段缓存与最近一次识别结果）。
+/// 语音工作台状态管理（异步后台执行 TTS/ASR 避免阻塞 HTTP，零 JS 自动刷新）。
 pub struct AudioStudio {
     next_id: AtomicU64,
-    state: Mutex<AudioState>,
+    state: Arc<Mutex<AudioState>>,
 }
 
 impl Default for AudioStudio {
@@ -78,11 +80,17 @@ impl AudioStudio {
     pub fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            state: Mutex::new(AudioState::default()),
+            state: Arc::new(Mutex::new(AudioState::default())),
         }
     }
 
-    pub fn synthesize(&self, speech: Option<&Speech>, text: &str, speaker: &str, language: &str) {
+    pub fn synthesize(
+        &self,
+        speech: Option<Arc<Speech>>,
+        text: &str,
+        speaker: &str,
+        language: &str,
+    ) {
         const MAX_TTS_CHARS: usize = 2000;
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -96,9 +104,18 @@ impl AudioStudio {
         }
         let Some(speech) = speech else {
             lock(&self.state).tts_error =
-                Some("未检测到 Qwen3-TTS 模型（下载方式见 docs/models.md）。".into());
+                Some("未检测到 Qwen3-TTS 模型（放入 model/ 后会自动热发现）。".into());
             return;
         };
+        {
+            let mut st = lock(&self.state);
+            if st.tts_running {
+                st.tts_error = Some("正在合成上一条语音，请稍候…".into());
+                return;
+            }
+            st.tts_running = true;
+            st.tts_error = None;
+        }
         let voice = Voice {
             speaker: if speaker.is_empty() {
                 DEFAULT_SPEAKER.to_string()
@@ -111,28 +128,39 @@ impl AudioStudio {
                 language.to_string()
             },
         };
-        match speech.synthesize_with(trimmed, &voice) {
-            Ok((wav, duration_secs, rtf)) => {
-                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                let mut st = lock(&self.state);
-                if st.clips.len() >= MAX_CLIPS {
-                    st.clips.pop_front();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let text_owned = trimmed.to_string();
+        let state = Arc::clone(&self.state);
+        if let Err(err) = std::thread::Builder::new()
+            .name("nncoss-tts-job".into())
+            .spawn(move || {
+                let outcome = speech.synthesize_with(&text_owned, &voice);
+                let mut st = lock(&state);
+                st.tts_running = false;
+                match outcome {
+                    Ok((wav, duration_secs, rtf)) => {
+                        if st.clips.len() >= MAX_CLIPS {
+                            st.clips.pop_front();
+                        }
+                        st.clips.push_back(TtsClip {
+                            id,
+                            text: text_owned,
+                            speaker: voice.speaker,
+                            language: voice.language,
+                            duration_secs,
+                            rtf,
+                            wav,
+                        });
+                        st.last_tts_id = Some(id);
+                        st.tts_error = None;
+                    }
+                    Err(err) => st.tts_error = Some(format!("合成失败：{err}")),
                 }
-                st.clips.push_back(TtsClip {
-                    id,
-                    text: trimmed.to_string(),
-                    speaker: voice.speaker,
-                    language: voice.language,
-                    duration_secs,
-                    rtf,
-                    wav,
-                });
-                st.last_tts_id = Some(id);
-                st.tts_error = None;
-            }
-            Err(err) => {
-                lock(&self.state).tts_error = Some(format!("合成失败：{err}"));
-            }
+            })
+        {
+            let mut st = lock(&self.state);
+            st.tts_running = false;
+            st.tts_error = Some(format!("启动语音合成线程失败：{err}"));
         }
     }
 
@@ -144,30 +172,50 @@ impl AudioStudio {
             .map(|c| Arc::clone(&c.wav))
     }
 
-    pub fn transcribe(&self, hearing: Option<&Hearing>, filename: &str, bytes: &[u8]) {
+    pub fn transcribe(&self, hearing: Option<Arc<Hearing>>, filename: &str, bytes: &[u8]) {
         if bytes.is_empty() {
             lock(&self.state).asr_error = Some("请先选择一个音频文件。".into());
             return;
         }
         let Some(hearing) = hearing else {
             lock(&self.state).asr_error =
-                Some("未检测到 Qwen3-ASR 模型（下载方式见 docs/models.md）。".into());
+                Some("未检测到 Qwen3-ASR 模型（放入 model/ 后会自动热发现）。".into());
             return;
         };
+        {
+            let mut st = lock(&self.state);
+            if st.asr_running {
+                st.asr_error = Some("正在识别上一条音频，请稍候…".into());
+                return;
+            }
+            st.asr_running = true;
+            st.asr_error = None;
+        }
         let name = if filename.is_empty() {
-            "音频文件"
+            "音频文件".to_string()
         } else {
-            filename
+            filename.to_string()
         };
-        match hearing.transcribe(name, bytes) {
-            Ok(heard) => {
-                let mut st = lock(&self.state);
-                st.last_asr = Some(heard);
-                st.asr_error = None;
-            }
-            Err(err) => {
-                lock(&self.state).asr_error = Some(format!("识别失败：{err}"));
-            }
+        let payload = bytes.to_vec();
+        let state = Arc::clone(&self.state);
+        if let Err(err) = std::thread::Builder::new()
+            .name("nncoss-asr-job".into())
+            .spawn(move || {
+                let outcome = hearing.transcribe(&name, &payload);
+                let mut st = lock(&state);
+                st.asr_running = false;
+                match outcome {
+                    Ok(heard) => {
+                        st.last_asr = Some(heard);
+                        st.asr_error = None;
+                    }
+                    Err(err) => st.asr_error = Some(format!("识别失败：{err}")),
+                }
+            })
+        {
+            let mut st = lock(&self.state);
+            st.asr_running = false;
+            st.asr_error = Some(format!("启动语音识别线程失败：{err}"));
         }
     }
 
@@ -177,7 +225,7 @@ impl AudioStudio {
         hearing: Option<&Hearing>,
         shell_status: &ShellStatus,
     ) -> String {
-        let (last_clip, last_asr, tts_err, asr_err) = {
+        let (last_clip, last_asr, tts_err, asr_err, tts_running, asr_running) = {
             let st = lock(&self.state);
             let clip = st
                 .last_tts_id
@@ -186,7 +234,14 @@ impl AudioStudio {
                 .last_asr
                 .as_ref()
                 .map(|h| (h.text.clone(), h.notice.clone()));
-            (clip, asr, st.tts_error.clone(), st.asr_error.clone())
+            (
+                clip,
+                asr,
+                st.tts_error.clone(),
+                st.asr_error.clone(),
+                st.tts_running,
+                st.asr_running,
+            )
         };
 
         let tts_pill = match speech {
@@ -221,6 +276,13 @@ impl AudioStudio {
             "stage-scroll",
             shell_status,
         );
+        if tts_running || asr_running {
+            html = html.replacen(
+                "<meta charset=\"utf-8\">\n",
+                "<meta charset=\"utf-8\">\n<meta http-equiv=\"refresh\" content=\"1\">\n",
+                1,
+            );
+        }
         html.push_str(&format!(
             "<header class=\"bar\">\
                <div class=\"bar-heading\">\
@@ -275,7 +337,14 @@ impl AudioStudio {
                 })
                 .collect();
 
-            html.push_str("<p class=\"card-sub\">纯 Rust 多码本声码器合成，与对话朗读共享同一懒加载模型与缓存。</p>\n");
+            html.push_str(
+                "<p class=\"card-sub\">纯 Rust 多码本声码器合成，后台异步执行不阻塞页面。</p>\n",
+            );
+            if tts_running {
+                html.push_str(
+                    "<div class=\"banner banner-info\">正在后台合成语音，页面每秒自动刷新…</div>\n",
+                );
+            }
             if let Some(err) = tts_err {
                 html.push_str(&format!(
                     "<div class=\"banner banner-error\">{}</div>\n",
@@ -327,7 +396,7 @@ impl AudioStudio {
                 "<p class=\"card-sub\">放入 Qwen3-TTS-12Hz 模型包后，这里将自动启用多说话人语音合成与试听下载，同时为「智能对话」的每条回复开启朗读播放器。</p>\n\
                  <pre class=\"setup-cmd\"># 放入 model/ 后用统一打包命令生成 .nncoss（详见 docs/models.md）\n\
 nncoss pack model/Qwen3-TTS-12Hz-0.6B-CustomVoice\n\
-# 然后重启 nncoss web 即可自动启用</pre>\n",
+# 放入后无需重启，nncoss web 将自动热发现</pre>\n",
             );
         }
         html.push_str("</section>\n");
@@ -336,7 +405,12 @@ nncoss pack model/Qwen3-TTS-12Hz-0.6B-CustomVoice\n\
         html.push_str("<section class=\"card\">\n");
         html.push_str("<div class=\"card-head\"><h2 class=\"card-title\">语音转文字（Qwen3-ASR）</h2><span class=\"pill\">16 kHz Mono</span></div>\n");
         if hearing.is_some() {
-            html.push_str("<p class=\"card-sub\">上传 WAV / M4A / MP3 / OGG 录音，转写文本可一键发往「智能对话」继续提问。</p>\n");
+            html.push_str("<p class=\"card-sub\">上传 WAV / M4A / MP3 / OGG 录音，后台异步转写，文本可一键发往「智能对话」。</p>\n");
+            if asr_running {
+                html.push_str(
+                    "<div class=\"banner banner-info\">正在后台识别语音，页面每秒自动刷新…</div>\n",
+                );
+            }
             if let Some(err) = asr_err {
                 html.push_str(&format!(
                     "<div class=\"banner banner-error\">{}</div>\n",
@@ -371,7 +445,7 @@ nncoss pack model/Qwen3-TTS-12Hz-0.6B-CustomVoice\n\
                 "<p class=\"card-sub\">放入 Qwen3-ASR-0.6B 模型包后，这里将自动启用音频文件转写与一键对话，同时在「智能对话」输入栏开启语音输入。</p>\n\
                  <pre class=\"setup-cmd\"># 放入 model/ 后用统一打包命令生成 .nncoss（详见 docs/models.md）\n\
 nncoss pack model/Qwen3-ASR-0.6B\n\
-# 然后重启 nncoss web 即可自动启用</pre>\n",
+# 放入后无需重启，nncoss web 将自动热发现</pre>\n",
             );
         }
         html.push_str("</section>\n");

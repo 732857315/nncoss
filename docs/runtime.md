@@ -5,8 +5,8 @@
 | 入口 | 适用 | 模型包从哪里读 |
 |------|------|----------------|
 | 命令 `nncoss run` | 命令行、脚本 | 文件路径 |
-| 原生动态库与静态库的 C ABI（`libnncoss_runtime.dylib`／`.so`／`.dll` 与 `.a`／`.lib`） | 任意语言的原生程序 | 路径，或宿主提供的读取回调 |
-| WASM 模块 `nncoss_runtime.wasm`（`wasm32-unknown-unknown`） | 任意 WASM 宿主 | 宿主实现的导入函数 `nncoss_host.read`，按位置提供字节 |
+| 原生动态库与静态库的 C ABI（`libnncoss_runtime.dylib`／`.so`／`.dll` 与 `.a`／`.lib`，同时导出兼容的 `nncoss_llm_*` 低层符号） | 任意语言的原生程序 | 路径，或宿主提供的读取回调 |
+| WASM 模块 `nncoss_runtime.wasm`（`wasm32-unknown-unknown`，同时导出兼容的 `nncoss_llm_*` 符号） | 任意 WASM 宿主 | 宿主实现的导入函数 `nncoss_host.read`，按位置提供字节 |
 
 新的模型 crate 实现 `Task`，在 `crates/nncoss-runtime/src/lib.rs` 的 `MODELS` 里加一行，就在这三种入口上都可用，不需要另写绑定。
 

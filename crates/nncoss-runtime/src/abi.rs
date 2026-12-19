@@ -37,7 +37,7 @@ thread_local! {
     static LAST_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-fn set_error(message: &str) {
+pub(crate) fn set_error(message: &str) {
     LAST_ERROR.with(|last| {
         let mut last = last.borrow_mut();
         last.clear();
@@ -46,7 +46,7 @@ fn set_error(message: &str) {
     });
 }
 
-fn clear_error() {
+pub(crate) fn clear_error() {
     LAST_ERROR.with(|last| last.borrow_mut().clear());
 }
 

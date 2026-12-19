@@ -421,13 +421,13 @@ CI 验收覆盖仓库生成的 tiny decoder 和 6 个 Hugging Face 合成小模�
 ### 构建与验收
 
 ```bash
-cargo test -p nncoss-llm
-cargo build -p nncoss-llm --release
+cargo test -p nncoss-llm -p nncoss-runtime
+cargo build -p nncoss-runtime --release
 rustup target add wasm32-unknown-unknown
-cargo build -p nncoss-llm --release --target wasm32-unknown-unknown
+cargo build -p nncoss-runtime --release --target wasm32-unknown-unknown
 ```
 
-WASM 产物位于 `target/wasm32-unknown-unknown/release/nncoss_llm.wasm`。安装 Python `wasmtime==50.0.1` 后，可以实际执行原生与 WASM 跨目标验收：
+WASM 产物位于 `target/wasm32-unknown-unknown/release/nncoss_runtime.wasm`（同时导出 `nncoss_runtime_*` 统一接口与 `nncoss_llm_*` 低层兼容接口）。安装 Python `wasmtime==50.0.1` 后，可以实际执行原生与 WASM 跨目标验收：
 
 ```bash
 python3 tools/check_wasm.py abi

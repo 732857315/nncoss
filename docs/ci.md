@@ -48,7 +48,7 @@
 
   `nncoss-llm` 的测试另外覆盖以嵌入为输入的 prefill／decode 与以 token 为输入逐位相同、隐藏状态乘输出层等于 logits、关闭 logits，以及流式写出的模型与 `write_model` 逐字节相同、`encoded_length` 等于写出的长度。与 PyTorch 参考实现的对拍（`tools/check_tts.py` 与 `tools/check_asr.py`）需要本地的模型（约 2.3 GB 与 1.9 GB），只在本地执行，不构成 GitHub 验收；用真实模型生成的模型包与目录的输出是否逐字节相同，同样只在本地检查（结果见 [format.md](format.md#实测)）。
 - 执行 `cargo test -p nncoss-edit`，覆盖 f32、Q4、INT8（块长 32／64）与 bf16 嵌入模型上按神经元、门控、KV／Q 头、偏置、词嵌入、输出层和 Norm 元素的缩放、删除整层／置零子层、重复索引与浮点溢出的原子拒绝、`diff`／`merge` 及来源记录，以及改动后模型仍能被加载器正确加载。
-- 分别构建原生发布产物（`nncoss-llm` 动态库、`nncoss-runtime` 动态库与静态库 C ABI、`nncoss` CLI）与 `wasm32-unknown-unknown` 发布产物（`nncoss_llm.wasm` 与 `nncoss_runtime.wasm`），并运行纯 Rust `nncoss verify chunked --chunk-bytes 7` 核验分块加载。
+- 分别构建原生发布产物（`nncoss-runtime` 动态库与静态库 C ABI，同时导出 `nncoss_runtime_*` 与兼容的 `nncoss_llm_*` 符号，以及 `nncoss` CLI）与 `wasm32-unknown-unknown` 发布产物（`nncoss_runtime.wasm`），并运行纯 Rust `nncoss verify chunked --chunk-bytes 7` 核验分块加载。
 - 使用薄 Python `wasmtime==50.0.1` 宿主 `tools/check_wasm.py` 执行三项 WASM 对拍：
   - `python3 tools/check_wasm.py abi`：读取已提交的 tiny decoder 夹具，比较原生与 WASM 的 prefill、采样、decode、reset 行为及 logits，以及各错误路径的状态码与错误消息；同一夹具再以 7 字节分块经 `nncoss_llm_model_loader_*` 加载，要求 logits 与整块加载逐位一致，并比较截断、声明长度不足、超长写入与重复结束的错误。
   - `python3 tools/check_wasm.py golden`：对原生和 WASM 运行 6 组 PyTorch／Hugging Face golden 夹具（Llama/Qwen2/Qwen3 合成模型的逐位置 logits、prefill 切分与贪心生成），不安装 PyTorch。
@@ -73,8 +73,8 @@ lavapipe 在 CPU 上执行 Vulkan，只验证 SPIR-V 与主机代码；真实 GP
 
 [Release 工作流](../.github/workflows/release.yml)在推送 `v*` 标签或手动 `workflow_dispatch` 时运行，不占用日常 PR 的 CI 配额：
 
-- **原生构建矩阵**：在 `ubuntu-latest`（`x86_64-linux`）、`macos-latest`（`aarch64-macos`）与 `windows-latest`（`x86_64-windows`）上分别构建 release 版 `nncoss` CLI、`nncoss-llm` 动态库及 `nncoss-runtime` 动态库／静态库，并运行 `nncoss verify chunked` 冒烟验证后打包归档。
-- **WASM 构建**：在 `ubuntu-latest` 上构建 `wasm32-unknown-unknown` release 版 `nncoss_llm.wasm` 与 `nncoss_runtime.wasm` 并归档。
+- **原生构建矩阵**：在 `ubuntu-latest`（`x86_64-linux`）、`macos-latest`（`aarch64-macos`）与 `windows-latest`（`x86_64-windows`）上分别构建 release 版 `nncoss` CLI 与统一的 `nncoss-runtime` 动态库／静态库（含 `nncoss_llm_*` 兼容符号），并运行 `nncoss verify chunked` 冒烟验证后打包归档。
+- **WASM 构建**：在 `ubuntu-latest` 上构建 `wasm32-unknown-unknown` release 版 `nncoss_runtime.wasm` 并归档。
 - **发布汇总**：仅在 `refs/tags/v*` 触发时授予最小权限 `contents: write`，汇总四份压缩包并生成 `SHA256SUMS.txt` 发布到 GitHub Releases。
 
 ## GitHub 合并门禁

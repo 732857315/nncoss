@@ -679,6 +679,68 @@ impl Package {
         self.files.keys().map(String::as_str)
     }
 
+    /// 文件在存储中的 `(offset, length)`（供流式重写包时零拷贝复制）。
+    pub fn file_span(&self, name: &str) -> Option<(u64, u64)> {
+        self.files.get(name).map(|span| (span.offset, span.length))
+    }
+
+    /// 清单显式声明的 `format_label`（不含从解码器推断的值）。
+    pub fn format_label(&self) -> Option<&str> {
+        self.format_label.as_deref()
+    }
+
+    /// 权重组名列表（按字典序）。
+    pub fn groups(&self) -> impl Iterator<Item = &str> {
+        self.groups.keys().map(String::as_str)
+    }
+
+    /// 指定权重组中的全部原始浮点张量：`(name, dtype, shape, offset, length)`。
+    pub fn group_tensors(&self, key: &str) -> Vec<(&str, Dtype, &[usize], u64, u64)> {
+        self.groups
+            .get(key)
+            .map(|g| {
+                g.tensors
+                    .iter()
+                    .map(|(n, (dt, sh, sp))| (n.as_str(), *dt, sh.as_slice(), sp.offset, sp.length))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 指定权重组中的全部预量化张量。
+    pub fn group_quant_tensors(&self, key: &str) -> Vec<(&str, &QuantTensorEntry)> {
+        self.groups
+            .get(key)
+            .map(|g| {
+                g.quant_tensors
+                    .iter()
+                    .map(|(n, e)| (n.as_str(), e))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 指定权重组中的全部 MoE 连续专家页。
+    pub fn group_expert_pages(&self, key: &str) -> Vec<(&str, &ExpertPagesEntry)> {
+        self.groups
+            .get(key)
+            .map(|g| {
+                g.expert_pages
+                    .iter()
+                    .map(|(n, e)| (n.as_str(), e))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 指定权重组中的全部解码器条目。
+    pub fn group_decoders(&self, key: &str) -> Vec<(&str, &DecoderEntry)> {
+        self.groups
+            .get(key)
+            .map(|g| g.decoders.iter().map(|(n, e)| (n.as_str(), e)).collect())
+            .unwrap_or_default()
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.files.contains_key(name)
     }
@@ -1064,6 +1126,53 @@ impl Content<'_> {
     }
 }
 
+fn stream_storage_range(
+    storage: &dyn Storage,
+    offset: u64,
+    length: u64,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let mut remaining = length;
+    let mut pos = offset;
+    let buf_len = usize::try_from(remaining.min(CHUNK as u64)).unwrap_or(CHUNK);
+    let mut buf = vec![0u8; buf_len];
+    while remaining > 0 {
+        let take = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        storage.read_at(pos, &mut buf[..take])?;
+        out.write_all(&buf[..take]).map_err(|e| e.to_string())?;
+        pos = pos.checked_add(take as u64).ok_or("流式复制存储偏移溢出")?;
+        remaining -= take as u64;
+    }
+    Ok(())
+}
+
+/// 构造流式复制 `storage[offset..offset+length]` 的 [`Content`]（按 8 MiB 分块，不缓冲整段）。
+pub fn copy_storage_range(storage: Arc<dyn Storage>, offset: u64, length: u64) -> Content<'static> {
+    Content::RawStream {
+        length,
+        write: Box::new(move |out| stream_storage_range(storage.as_ref(), offset, length, out)),
+    }
+}
+
+/// 构造流式复制解码器段的 [`Content`]（保留原有格式标签）。
+pub fn copy_storage_decoder(
+    storage: Arc<dyn Storage>,
+    offset: u64,
+    length: u64,
+    format: &str,
+) -> Result<Content<'static>, String> {
+    let format = DECODER_FORMATS
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == format)
+        .ok_or_else(|| format!("不支持的解码器格式：{format}"))?;
+    Ok(Content::Stream {
+        length,
+        format,
+        write: Box::new(move |out| stream_storage_range(storage.as_ref(), offset, length, out)),
+    })
+}
+
 /// 要写的包。
 struct Plan<'a> {
     format_label: Option<String>,
@@ -1184,6 +1293,36 @@ impl<'a> PackageBuilder<'a> {
         let name = name.into();
         check_name(&name)?;
         self.plan.files.insert(name, content);
+        Ok(self)
+    }
+
+    /// 写入任意浮点类型（`F32` / `F16` / `BF16`）张量（支持 [`Content::RawStream`] 零缓冲复制）。
+    pub fn tensor(
+        &mut self,
+        group: impl Into<String>,
+        name: impl Into<String>,
+        dtype: Dtype,
+        shape: &[usize],
+        content: Content<'a>,
+    ) -> Result<&mut Self, String> {
+        let group = group.into();
+        check_name(&group)?;
+        let expected = shape
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
+            .and_then(|count| count.checked_mul(dtype.size() as u64))
+            .ok_or("张量字节长度溢出")?;
+        if content.length()? != expected {
+            return Err(format!(
+                "张量字节长度 {} 与形状 {:?} ({}) 的期望 {expected} 不符",
+                content.length()?,
+                shape,
+                dtype.name()
+            ));
+        }
+        self.plan
+            .inline_tensors
+            .insert((group, name.into()), (dtype, shape.to_vec(), content));
         Ok(self)
     }
 

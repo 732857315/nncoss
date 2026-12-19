@@ -1382,9 +1382,40 @@ fn pack_dense_gguf(
         cfg.int8_embeddings = cfg.int8;
         cfg.bf16_embeddings = false;
         let emb_f32 = model.token_embedding.clone().into_f32();
-        let mut decoder_bytes = Vec::new();
+        let parent = output.parent().unwrap_or_else(|| Path::new("."));
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("无法创建输出目录 {}：{e}", parent.display()))?;
+        }
+        let stem = output
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("model");
+        let pid = std::process::id();
+        let mut seq = 0u64;
+        let (tmp_path, tmp_file) = loop {
+            let candidate = parent.join(format!(".{stem}.{pid}.{seq}.nncossllm.tmp"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => seq += 1,
+                Err(e) => return Err(format!("创建临时解码器文件失败：{e}")),
+            }
+        };
+        struct TempGuard(std::path::PathBuf);
+        impl Drop for TempGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _tmp_guard = TempGuard(tmp_path.clone());
         {
-            let mut writer = ModelWriter::new(&cfg, write_prec, &emb_f32, &mut decoder_bytes)
+            use std::io::Write as _;
+            let mut buffered = std::io::BufWriter::with_capacity(8 << 20, tmp_file);
+            let mut writer = ModelWriter::new(&cfg, write_prec, &emb_f32, &mut buffered)
                 .map_err(|e| e.to_string())?;
             for layer in &model.layers {
                 let q = layer.q_proj.clone().into_f32();
@@ -1416,10 +1447,13 @@ fn pack_dense_gguf(
             writer
                 .finish(&model.final_norm, head_f32.as_deref())
                 .map_err(|e| e.to_string())?;
+            buffered
+                .flush()
+                .map_err(|e| format!("刷新临时解码器文件失败：{e}"))?;
         }
         let mut builder = PackageBuilder::new(KIND);
         builder.file(TOKENIZER, Content::Bytes(tokenizer_bytes))?;
-        builder.decoder(WEIGHTS, DECODER, Content::Bytes(decoder_bytes))?;
+        builder.decoder(WEIGHTS, DECODER, Content::File(tmp_path))?;
         return builder.finish(output);
     }
 

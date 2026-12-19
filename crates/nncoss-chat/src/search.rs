@@ -8,12 +8,26 @@
 //! 不带 Cookie 的程序请求常被当成机器人，返回无关结果或验证码；没有浏览器时直接发 HTTP 请求。
 //! 网站要求验证时报错，由使用者在浏览器窗口中完成，不自动绕过。请求中只有搜索词与要读的网址。
 
+#[cfg(feature = "browser")]
 use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "browser")]
 use crate::browser::{Browser, Page, find_browser, needs_verification};
+
+#[cfg(not(feature = "browser"))]
+#[allow(dead_code)]
+struct Page {
+    url: String,
+    html: String,
+}
+
+#[cfg(not(feature = "browser"))]
+fn needs_verification(_page: &Page) -> bool {
+    false
+}
 
 /// 一条搜索结果。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +363,9 @@ pub fn is_public_url(url: &str) -> bool {
     else {
         return false;
     };
+    if rest.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\') {
+        return false;
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = authority.rsplit('@').next().unwrap_or("");
     let host = if let Some(bracketed) = host.strip_prefix('[') {
@@ -356,6 +373,7 @@ pub fn is_public_url(url: &str) -> bool {
     } else {
         host.split(':').next().unwrap_or("")
     }
+    .trim_end_matches('.')
     .to_ascii_lowercase();
     if host.is_empty()
         || host == "localhost"
@@ -367,26 +385,116 @@ pub fn is_public_url(url: &str) -> bool {
         return false;
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => {
-                !(v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
-            }
-            std::net::IpAddr::V6(v6) => {
-                let first = v6.segments()[0];
-                !(v6.is_loopback()
-                    || v6.is_unspecified()
-                    || (first & 0xfe00) == 0xfc00
-                    || (first & 0xffc0) == 0xfe80
-                    || v6.to_ipv4_mapped().is_some())
-            }
-        };
+        return is_public_ip(ip);
+    }
+    // 拒绝非点分十进制的纯数字/十六进制/八进制 IPv4 绕过写法。
+    if host.split('.').all(|part| {
+        !part.is_empty()
+            && (part.bytes().all(|b| b.is_ascii_digit())
+                || part.strip_prefix("0x").is_some_and(|hex| {
+                    !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                }))
+    }) {
+        return false;
     }
     true
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b)))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            // 拒绝 IPv4-compatible IPv6 (::/96) 与保留/多播/链路本地/ULA/回环地址。
+            let is_v4_compat = segs[..6] == [0; 6] && (segs[6] != 0 || segs[7] > 1);
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_v4_compat
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// 除语法校验外再解析 DNS，确保所有解析结果均为公网 IP（防私网/元数据 SSRF）。
+fn verify_public_dns(url: &str) -> Result<(), String> {
+    if !is_public_url(url) {
+        return Err("只能打开公网上的 http／https 网址".into());
+    }
+    let (default_port, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        return Err("只支持 http／https 协议".into());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let (host, port) = if let Some(after) = host_port.strip_prefix('[') {
+        let end = after.find(']').ok_or("无效的 IPv6 地址")?;
+        let port = after[end + 1..]
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (&after[..end], port)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        (h, p.parse::<u16>().unwrap_or(default_port))
+    } else {
+        (host_port, default_port)
+    };
+    let host = host.trim_end_matches('.');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return is_public_ip(ip)
+            .then_some(())
+            .ok_or_else(|| "拒绝访问非公网 IP".into());
+    }
+    let addrs = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
+        .map_err(|e| format!("无法解析主机 {host}（拒绝访问以防绕过公网校验）：{e}"))?;
+    let mut any = false;
+    for addr in addrs {
+        any = true;
+        if !is_public_ip(addr.ip()) {
+            return Err(format!("主机 {host} 解析到非公网地址，已拒绝访问"));
+        }
+    }
+    any.then_some(())
+        .ok_or_else(|| format!("主机 {host} 未解析到任何地址"))
+}
+
+fn resolve_redirect(base: &str, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return Ok(loc.to_string());
+    }
+    let (scheme, rest) = base.split_once("://").ok_or("基础 URL 无效")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if let Some(proto_rel) = loc.strip_prefix("//") {
+        return Ok(format!("{scheme}://{proto_rel}"));
+    }
+    if loc.starts_with('/') {
+        return Ok(format!("{scheme}://{authority}{loc}"));
+    }
+    let path_only = base.split(['?', '#']).next().unwrap_or(base);
+    let prefix = match path_only.rfind('/') {
+        Some(idx) if idx >= scheme.len() + 3 + authority.len() => &path_only[..=idx],
+        _ => return Ok(format!("{scheme}://{authority}/{loc}")),
+    };
+    Ok(format!("{prefix}{loc}"))
 }
 
 /// 怎样取网页。
@@ -394,6 +502,7 @@ enum Fetcher {
     /// 直接发 HTTP 请求（失败时重试几次：网络不稳时 TLS 握手常常中断）。
     Http(ureq::Agent),
     /// 本机浏览器，第一次用到时启动，之后一直开着。
+    #[cfg(feature = "browser")]
     Browser(Mutex<Option<Box<Browser>>>),
 }
 
@@ -411,17 +520,22 @@ impl Default for Searcher {
 impl Searcher {
     /// 有浏览器时用浏览器，否则直接发 HTTP 请求；`NNCOSS_SEARCH_HTTP=1` 时总是直接请求。
     pub fn new() -> Self {
-        let http = std::env::var_os("NNCOSS_SEARCH_HTTP").is_some_and(|value| value == "1");
-        if !http && find_browser().is_some() {
-            Self::with_browser()
-        } else {
-            Self::with_http()
+        #[cfg(feature = "browser")]
+        {
+            let http = std::env::var_os("NNCOSS_SEARCH_HTTP").is_some_and(|value| value == "1");
+            if !http && find_browser().is_some() {
+                return Self::with_browser();
+            }
         }
+        Self::with_http()
     }
 
     pub fn with_http() -> Self {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(12)))
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
             .user_agent("Mozilla/5.0")
             .build()
             .into();
@@ -430,6 +544,7 @@ impl Searcher {
         }
     }
 
+    #[cfg(feature = "browser")]
     pub fn with_browser() -> Self {
         Self {
             fetcher: Fetcher::Browser(Mutex::new(None)),
@@ -440,39 +555,62 @@ impl Searcher {
     pub fn method(&self) -> &'static str {
         match self.fetcher {
             Fetcher::Http(_) => "HTTP",
+            #[cfg(feature = "browser")]
             Fetcher::Browser(_) => "浏览器",
         }
     }
 
     fn fetch(&self, url: &str) -> Result<Page, String> {
+        verify_public_dns(url)?;
         match &self.fetcher {
             Fetcher::Http(agent) => {
+                let mut current = url.to_string();
                 let mut last = String::new();
-                for _ in 0..ATTEMPTS {
-                    let response = agent
-                        .get(url)
-                        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
-                        .call();
-                    match response {
-                        Ok(mut response) => {
-                            let bytes = response
-                                .body_mut()
-                                .with_config()
-                                .limit(4 << 20)
-                                .read_to_vec()
-                                .map_err(|error| error.to_string())?;
-                            let html = String::from_utf8(bytes)
-                                .map_err(|_| "网页不是 UTF-8 编码".to_string())?;
-                            return Ok(Page {
-                                url: url.to_string(),
-                                html,
-                            });
+                for _hop in 0..=5 {
+                    let mut hop_ok = None;
+                    for _ in 0..ATTEMPTS {
+                        match agent
+                            .get(&current)
+                            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
+                            .call()
+                        {
+                            Ok(response) => {
+                                hop_ok = Some(response);
+                                break;
+                            }
+                            Err(error) => last = error.to_string(),
                         }
-                        Err(error) => last = error.to_string(),
                     }
+                    let Some(mut response) = hop_ok else {
+                        return Err(last);
+                    };
+                    if response.status().is_redirection() {
+                        let loc = response
+                            .headers()
+                            .get("location")
+                            .and_then(|v| v.to_str().ok())
+                            .ok_or("重定向缺少 Location 头")?;
+                        let next = resolve_redirect(&current, loc)?;
+                        verify_public_dns(&next)?;
+                        current = next;
+                        continue;
+                    }
+                    if !response.status().is_success() {
+                        return Err(format!("HTTP {}", response.status().as_u16()));
+                    }
+                    let bytes = response
+                        .body_mut()
+                        .with_config()
+                        .limit(4 << 20)
+                        .read_to_vec()
+                        .map_err(|error| error.to_string())?;
+                    let html =
+                        String::from_utf8(bytes).map_err(|_| "网页不是 UTF-8 编码".to_string())?;
+                    return Ok(Page { url: current, html });
                 }
-                Err(last)
+                Err("重定向次数过多（超过 5 次）".into())
             }
+            #[cfg(feature = "browser")]
             Fetcher::Browser(browser) => {
                 let mut browser = browser
                     .lock()
@@ -488,7 +626,11 @@ impl Searcher {
                     // 连接可能断了：下次重新启动。
                     *browser = None;
                 }
-                result
+                let page = result?;
+                if !page.url.is_empty() && page.url != url && !is_public_url(&page.url) {
+                    return Err("浏览器重定向到了非公网地址，已拒绝读取".into());
+                }
+                Ok(page)
             }
         }
     }
@@ -497,6 +639,7 @@ impl Searcher {
         let page = self.fetch(url)?;
         if needs_verification(&page) {
             return Err(match self.fetcher {
+                #[cfg(feature = "browser")]
                 Fetcher::Browser(_) => {
                     "网站要求验证，请在打开的浏览器窗口中完成验证后再试".to_string()
                 }
@@ -530,6 +673,7 @@ impl Searcher {
         );
         // 浏览器中 Bing 的结果相关；直接请求时 Bing 常返回无关结果，先用搜狗。
         let engines = match self.fetcher {
+            #[cfg(feature = "browser")]
             Fetcher::Browser(_) => [bing, sogou],
             Fetcher::Http(_) => [sogou, bing],
         };

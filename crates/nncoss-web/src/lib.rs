@@ -251,10 +251,13 @@ pub struct App {
     allowed_host: Option<String>,
     /// 本地 `model/` 扫描缓存（3 秒 TTL），避免每次页面/对话请求持锁反复打开磁盘模型头。
     scan_cache: Mutex<Option<(Instant, Vec<ModelChoice>, usize)>>,
-    /// 朗读回答（有语音模型时）。
-    pub speech: Option<Speech>,
-    /// 语音输入（有识别模型时）。
-    pub hearing: Option<Hearing>,
+    /// 朗读回答（有语音模型时；支持运行中热发现）。
+    pub speech: Mutex<Option<Arc<Speech>>>,
+    /// 语音输入（有识别模型时；支持运行中热发现）。
+    pub hearing: Mutex<Option<Arc<Hearing>>>,
+    /// 语音模型热发现时使用的设备选项与自动朗读开关。
+    audio_device: DeviceOptions,
+    speak: bool,
     /// 视觉质检工作台（共享同一服务与端口）。
     pub vision: Arc<VisionStudio>,
     /// 独立语音工作台（TTS 试听与 ASR 转写）。
@@ -301,8 +304,10 @@ impl App {
             session_secret: generate_session_secret(),
             allowed_host: None,
             scan_cache: Mutex::new(None),
-            speech: None,
-            hearing: None,
+            speech: Mutex::new(None),
+            hearing: Mutex::new(None),
+            audio_device: DeviceOptions::default(),
+            speak: false,
             vision: VisionStudio::new(None, DeviceOptions::default()),
             audio_studio: AudioStudio::new(),
             verifier: ModelVerifier::new(),
@@ -311,11 +316,25 @@ impl App {
         })
     }
 
+    fn speech_arc(&self) -> Option<Arc<Speech>> {
+        self.speech
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn hearing_arc(&self) -> Option<Arc<Hearing>> {
+        self.hearing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     fn invalidate_scan_cache(&self) {
         *self.scan_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
-    /// 带 3 秒 TTL 的 `model/` 扫描缓存，同时在刷新时热发现新放入的视觉模型（无需重启服务）。
+    /// 带 3 秒 TTL 的 `model/` 扫描缓存，同时在刷新时热发现新放入的视觉、TTS 与 ASR 模型（无需重启服务）。
     fn cached_scan(&self) -> (Vec<ModelChoice>, usize) {
         const TTL: Duration = Duration::from_secs(3);
         if self.is_mock {
@@ -345,6 +364,26 @@ impl App {
         {
             self.vision.attach_model_if_missing(vpath);
         }
+        if self.speech_arc().is_none()
+            && let Some(tpath) = nncoss_tts::find_model(Path::new(nncoss_tts::cli::MODEL_ROOT))
+        {
+            let mut slot = self.speech.lock().unwrap_or_else(|p| p.into_inner());
+            if slot.is_none() {
+                *slot = Some(Arc::new(Speech::new_on(
+                    &tpath,
+                    self.speak,
+                    self.audio_device,
+                )));
+            }
+        }
+        if self.hearing_arc().is_none()
+            && let Some(apath) = nncoss_asr::find_model(Path::new(nncoss_asr::cli::MODEL_ROOT))
+        {
+            let mut slot = self.hearing.lock().unwrap_or_else(|p| p.into_inner());
+            if slot.is_none() {
+                *slot = Some(Arc::new(Hearing::new_on(&apath, self.audio_device)));
+            }
+        }
         let mut guard = self.scan_cache.lock().unwrap_or_else(|p| p.into_inner());
         *guard = Some((Instant::now(), choices.clone(), total));
         (choices, total)
@@ -373,20 +412,21 @@ impl App {
         current_path: &str,
         state: Option<&ClientState>,
     ) -> ShellStatus {
+        let scanned_total = (!self.is_mock).then(|| self.cached_scan().1);
         let vision_ready = self.vision.is_ready();
-        let tts_ready = self.speech.is_some();
-        let asr_ready = self.hearing.is_some();
+        let tts_ready = self.speech_arc().is_some();
+        let asr_ready = self.hearing_arc().is_some();
         let gpu_available = self.gpu_name.is_some();
         let active_device = state
             .and_then(|s| s.effective_device.or(s.requested_device))
             .unwrap_or(self.default_device);
-        let model_count = if self.is_mock {
+        let model_count = if let Some(total) = scanned_total {
+            total
+        } else {
             self.models.len()
                 + usize::from(vision_ready)
                 + usize::from(tts_ready)
                 + usize::from(asr_ready)
-        } else {
-            self.cached_scan().1
         };
         let device_label = match (active_device, self.gpu_name.as_deref()) {
             (Device::Gpu, Some(name)) => format!("GPU：{name}"),
@@ -528,8 +568,8 @@ impl App {
 
     /// 第 `index` 轮回答的语音播放器（没有语音模型或没有可读的文字时为空）。
     fn audio(&self, index: usize, turn: &Turn, autoplay: bool) -> String {
-        self.speech
-            .as_ref()
+        self.speech_arc()
+            .as_deref()
             .and_then(|speech| speech.source(index, &turn.reply))
             .map(|source| page::audio(&source, autoplay))
             .unwrap_or_default()
@@ -547,7 +587,7 @@ impl App {
             search,
             tools,
             false,
-            self.hearing.is_some(),
+            self.hearing_arc().is_some(),
             !state.turns.is_empty(),
         ));
         if state.turns.is_empty() {
@@ -884,11 +924,11 @@ impl App {
             // ---------------- 语音工作台（/audio） ----------------
             ("GET", "/audio") => {
                 let status = self.shell_status_from_cookie(theme, "/audio", cookie.as_deref());
-                let html = self.audio_studio.render_page(
-                    self.speech.as_ref(),
-                    self.hearing.as_ref(),
-                    &status,
-                );
+                let speech = self.speech_arc();
+                let hearing = self.hearing_arc();
+                let html =
+                    self.audio_studio
+                        .render_page(speech.as_deref(), hearing.as_deref(), &status);
                 Response::html(200, html, None).write(out)
             }
             ("GET", "/audio/tts/clip") => self.audio_tts_clip(request, out),
@@ -1415,7 +1455,7 @@ impl App {
         let speaker = form.text("speaker").ok().flatten().unwrap_or_default();
         let language = form.text("language").ok().flatten().unwrap_or_default();
         self.audio_studio
-            .synthesize(self.speech.as_ref(), &text, &speaker, &language);
+            .synthesize(self.speech_arc(), &text, &speaker, &language);
         Response::redirect("/audio", None).write(out)
     }
 
@@ -1445,10 +1485,10 @@ impl App {
             Some(file) => {
                 let name = file.filename.as_deref().unwrap_or("audio");
                 self.audio_studio
-                    .transcribe(self.hearing.as_ref(), name, &file.value);
+                    .transcribe(self.hearing_arc(), name, &file.value);
             }
             None => {
-                self.audio_studio.transcribe(self.hearing.as_ref(), "", &[]);
+                self.audio_studio.transcribe(self.hearing_arc(), "", &[]);
             }
         }
         Response::redirect("/audio", None).write(out)
@@ -1586,7 +1626,7 @@ impl App {
             search,
             tools,
             true,
-            self.hearing.is_some(),
+            self.hearing_arc().is_some(),
             !state.turns.is_empty(),
         ));
         html.push_str(page::CONVERSATION_START);
@@ -1650,7 +1690,7 @@ impl App {
                     used,
                     capacity,
                 }) => {
-                    let autoplay = self.speech.as_ref().is_some_and(Speech::autoplay);
+                    let autoplay = self.speech_arc().as_deref().is_some_and(Speech::autoplay);
                     let end = streaming.finish(
                         &turn,
                         &self.audio(index, &turn, autoplay),
@@ -1693,7 +1733,7 @@ impl App {
         cookie: Option<&str>,
         out: &mut dyn Write,
     ) -> io::Result<()> {
-        let Some(speech) = &self.speech else {
+        let Some(speech) = self.speech_arc() else {
             return Response::text(404, "没有语音模型").write(out);
         };
         let query = request
@@ -1775,7 +1815,7 @@ impl App {
             && serial.is_none_or(|serial| serial == client.lock().serial)
         {
             let name = audio.filename.as_deref().unwrap_or("");
-            let heard = match &self.hearing {
+            let heard = match self.hearing_arc() {
                 Some(hearing) => hearing.transcribe(name, &audio.value),
                 None => Err("没有语音识别模型（下载方法见 docs/models.md）".into()),
             };
@@ -1857,7 +1897,7 @@ impl App {
             search,
             tools,
             true,
-            self.hearing.is_some(),
+            self.hearing_arc().is_some(),
             !state.turns.is_empty(),
         ));
         html.push_str(page::CONVERSATION_START);
@@ -1923,7 +1963,7 @@ impl App {
                     used,
                     capacity,
                 }) => {
-                    let autoplay = self.speech.as_ref().is_some_and(Speech::autoplay);
+                    let autoplay = self.speech_arc().as_deref().is_some_and(Speech::autoplay);
                     let end = streaming.finish(
                         &turn,
                         &self.audio(index, &turn, autoplay),
@@ -2474,7 +2514,7 @@ where
 pub fn serve(options: Options) -> Result<(), String> {
     if let Some(threads) = options.chat.threads {
         // 线程池第一次使用时读取 NNCOSS_THREADS；这里还没有推理线程。
-        unsafe { std::env::set_var("NNCOSS_THREADS", threads.to_string()) };
+        let _ = nncoss_core::pool::set_threads(threads);
     }
     let backend = if options.mock {
         Backend::Mock
@@ -2524,6 +2564,8 @@ pub fn serve(options: Options) -> Result<(), String> {
                 path.display()
             );
         }
+        app.audio_device = device_options;
+        app.speak = options.chat.speak;
         app.vision = VisionStudio::new(vision_path, device_options);
         match nncoss_tts::find_model(Path::new(nncoss_tts::cli::MODEL_ROOT)) {
             Some(path) => {
@@ -2531,7 +2573,9 @@ pub fn serve(options: Options) -> Result<(), String> {
                     "nncoss-web 可以朗读回答与语音合成（{}，第一次播放时加载）",
                     path.display()
                 );
-                app.speech = Some(Speech::new_on(&path, options.chat.speak, device_options));
+                *app.speech.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(
+                    Speech::new_on(&path, options.chat.speak, device_options),
+                ));
             }
             None if options.chat.speak => {
                 return Err("--speak 需要 model/ 下的 Qwen3-TTS 模型（见 docs/models.md）".into());
@@ -2543,7 +2587,8 @@ pub fn serve(options: Options) -> Result<(), String> {
                 "nncoss-web 可以识别语音输入与音频转写（{}，第一次上传时加载）",
                 path.display()
             );
-            app.hearing = Some(Hearing::new_on(&path, device_options));
+            *app.hearing.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(Arc::new(Hearing::new_on(&path, device_options)));
         }
     }
     let app = Arc::new(app);

@@ -87,11 +87,11 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
     }
     if let Some(threads) = args.threads {
         // 线程池第一次使用时读取 NNCOSS_THREADS；这里还没有其他线程。
-        unsafe { std::env::set_var("NNCOSS_THREADS", threads.to_string()) };
+        let _ = nncoss_core::pool::set_threads(threads);
     }
     let stop = Arc::new(AtomicBool::new(false));
     let device_options = args.engine.device_options();
-    let (commands, events) = worker::spawn(
+    let (commands, events, worker_handle) = worker::spawn(
         args.engine,
         args.system,
         args.tools,
@@ -111,8 +111,11 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
     let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     app.editor.save_history(Path::new(HISTORY));
-    // 退出时可能还在生成：先停下来，后台线程随进程结束。
+    // 退出时先发停止信号并释放命令发送端，等待后台线程退出以触发 Browser::drop 关闭无头浏览器。
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(app);
+    drop(events);
+    let _ = worker_handle.join();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

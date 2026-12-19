@@ -881,6 +881,7 @@ version = "0.1.0"
 dependencies = [
  "ctrlc",
  "nncoss-asr",
+ "nncoss-core",
  "nncoss-knowledge",
  "nncoss-llm",
  "nncoss-nn",
@@ -920,6 +921,7 @@ version = "0.1.0"
 name = "nncoss-edit"
 version = "0.1.0"
 dependencies = [
+ "nncoss-core",
  "nncoss-llm",
  "nncoss-nn",
  "serde",

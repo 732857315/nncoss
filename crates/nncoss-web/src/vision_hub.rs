@@ -68,6 +68,7 @@ struct VisionState {
     tracker: Option<InspectionTracker>,
     mm_per_px: f32,
     score_threshold: f32,
+    score_threshold_customized: bool,
     /// 当前步进演示位置（0 表示未开始，1..=7 表示已完成第 N 步）。
     demo_step: usize,
     last_frame: Option<FrameInspection>,
@@ -90,6 +91,7 @@ impl Default for VisionState {
             // 未经参照物标定时默认 0.0（纯像素模式，展示像素尺寸与同批相对大小分级，不虚构物理重量）。
             mm_per_px: 0.0,
             score_threshold: 0.45,
+            score_threshold_customized: false,
             demo_step: 0,
             last_frame: None,
             last_source: String::new(),
@@ -218,7 +220,15 @@ impl VisionStudio {
         if guard.is_none() {
             let opts = *lock(&self.device);
             let device = Device::open_with(&opts)?;
-            *guard = Some(VisionModel::from_path(&path)?.on_device(device));
+            let loaded = VisionModel::from_path(&path)?.on_device(device);
+            let model_thr = loaded.config().score_threshold;
+            {
+                let mut st = lock(&self.state);
+                if !st.score_threshold_customized && model_thr.is_finite() {
+                    st.score_threshold = model_thr.clamp(0.05, 0.95);
+                }
+            }
+            *guard = Some(loaded);
         }
         Ok(guard)
     }
@@ -732,6 +742,7 @@ impl VisionStudio {
         }
         if score_threshold.is_finite() {
             st.score_threshold = score_threshold.clamp(0.05, 0.95);
+            st.score_threshold_customized = true;
         }
         let cal = if st.mm_per_px > 0.0 {
             ScaleCalibration::MmPerPixel {

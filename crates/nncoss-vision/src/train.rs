@@ -3292,8 +3292,8 @@ fn push_augmented_crop(img: &RgbImage, sz: usize, rng: Option<&mut Rng>, out: &m
         out.extend_from_slice(&letterbox_crop_for_classifier(img, sz));
         return;
     };
-    let work = if img.width >= 24 && img.height >= 24 && rng.f32() < 0.70 {
-        let sc = rng.range(0.90, 1.0);
+    let work = if img.width >= 24 && img.height >= 24 && rng.f32() < 0.65 {
+        let sc = rng.range(0.92, 1.0);
         let cw = ((img.width as f32 * sc).round() as usize).clamp(16, img.width);
         let ch = ((img.height as f32 * sc).round() as usize).clamp(16, img.height);
         let x0 = rng.usize(img.width - cw + 1);
@@ -3320,37 +3320,10 @@ fn push_augmented_crop(img: &RgbImage, sz: usize, rng: Option<&mut Rng>, out: &m
             px[c] = (centered * gain).clamp(0.0, 1.0);
         }
     }
-    if rng.f32() < 0.18 {
+    if rng.f32() < 0.15 {
         apply_glare_spot(&mut lb.tensor, sz, rng);
     }
-    // 35% 概率对外缘 1–2 px 过渡环（0.88..1.05）做随机桌面反色扰动，彻底切断残余白盘/木纹/黑桌边沿捷径。
-    if rng.f32() < 0.35 {
-        let cx = lb.pad_x + 0.5 * active_w;
-        let cy = lb.pad_y + 0.5 * active_h;
-        let rx = (0.5 * active_w).max(1.0);
-        let ry = (0.5 * active_h).max(1.0);
-        let rim = [
-            rng.range(0.12, 0.90),
-            rng.range(0.12, 0.90),
-            rng.range(0.12, 0.90),
-        ];
-        for y in 0..sz {
-            let dy = (y as f32 + 0.5 - cy) / ry;
-            let dy2 = dy * dy;
-            for x in 0..sz {
-                let dx = (x as f32 + 0.5 - cx) / rx;
-                let r2 = dx * dx + dy2;
-                if r2 > 0.88 * 0.88 && r2 < 1.08 * 1.08 {
-                    let a = ((r2.sqrt() - 0.88) / 0.18).clamp(0.0, 1.0) * 0.65;
-                    let off = (y * sz + x) * 3;
-                    for (c, &rv) in rim.iter().enumerate() {
-                        lb.tensor[off + c] = lb.tensor[off + c] * (1.0 - a) + rv * a;
-                    }
-                }
-            }
-        }
-    }
-    // 确定性内切椭圆四角中和（与推理期 `letterbox_crop_for_classifier` 严格同源）。
+    // 确定性内切椭圆四角中和（完整保留 r <= 0.98 边缘虫眼与裂纹，与推理期严格同源）。
     apply_ellipse_corner_mask(&mut lb.tensor, sz, lb.pad_x, lb.pad_y, active_w, active_h);
 
     let rot = rng.usize(4);
@@ -3549,6 +3522,7 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
     let mut cfg = VisionConfig {
         input_size: opts.input_size,
         crop_size: opts.crop_size,
+        score_threshold: if opts.crop_size > 0 { 0.50 } else { 0.45 },
         ..VisionConfig::chestnut_default()
     };
     if let Some(resume) = &opts.resume {
@@ -3557,6 +3531,7 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
             .map_err(|e| format!("读取续训配置失败：{e}"))?;
         if opts.crop_size > 0 {
             cfg.crop_size = opts.crop_size;
+            cfg.score_threshold = 0.50;
         }
         if cfg.input_size != opts.input_size {
             eprintln!(

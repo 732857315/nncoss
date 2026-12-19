@@ -550,8 +550,8 @@ fn crop_box_with_margin(image: &RgbImage, bbox: BBox, margin: f32) -> RgbImage {
 }
 
 /// 对单果裁切做确定性 Letterbox + 内切椭圆四角中和掩码：
-/// 保留 `r <= 0.96` 内全部果壳/虫眼/裂纹/褶皱原像素，将 `r >= 1.08` 以外纯桌面四角（黑桌/木纹/白盘）
-/// 平滑中和为与 Letterbox 填充一致的中性灰 `0.5`，在训练与推理两端彻底消除桌面背景色捷径偏差。
+/// 完整保留 `r <= 0.98` 内全部果壳、边缘虫眼、裂纹与风干褶皱原像素，仅将 `r >= 1.14` 以外纯桌面四角
+/// 平滑中和为与 Letterbox 填充一致的中性灰 `0.5`，在训练与推理两端消除桌面背景色捷径而不损伤边缘缺陷。
 pub(crate) fn letterbox_crop_for_classifier(image: &RgbImage, crop_size: usize) -> Vec<f32> {
     let mut lb = image.letterbox(crop_size);
     apply_ellipse_corner_mask(
@@ -583,16 +583,16 @@ pub(crate) fn apply_ellipse_corner_mask(
         for x in 0..sz {
             let dx = (x as f32 + 0.5 - cx) / rx;
             let r2 = dx * dx + dy2;
-            if r2 <= 0.96 * 0.96 {
+            if r2 <= 0.98 * 0.98 {
                 continue;
             }
             let off = (y * sz + x) * 3;
-            if r2 >= 1.08 * 1.08 {
+            if r2 >= 1.14 * 1.14 {
                 tensor[off] = 0.5;
                 tensor[off + 1] = 0.5;
                 tensor[off + 2] = 0.5;
             } else {
-                let t = ((r2.sqrt() - 0.96) / 0.12).clamp(0.0, 1.0);
+                let t = ((r2.sqrt() - 0.98) / 0.16).clamp(0.0, 1.0);
                 let keep = 1.0 - t;
                 tensor[off] = tensor[off] * keep + 0.5 * t;
                 tensor[off + 1] = tensor[off + 1] * keep + 0.5 * t;

@@ -903,6 +903,7 @@ dependencies = [
  "nncoss-asr",
  "nncoss-chat",
  "nncoss-core",
+ "nncoss-edit",
  "nncoss-llm",
  "nncoss-nn",
  "nncoss-runtime",
@@ -918,9 +919,21 @@ name = "nncoss-core"
 version = "0.1.0"
 
 [[package]]
+name = "nncoss-diffusion"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "nncoss-core",
+ "nncoss-nn",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nncoss-edit"
 version = "0.1.0"
 dependencies = [
+ "ctrlc",
  "nncoss-core",
  "nncoss-llm",
  "nncoss-nn",
@@ -989,6 +1002,7 @@ name = "nncoss-runtime"
 version = "0.1.0"
 dependencies = [
  "nncoss-asr",
+ "nncoss-diffusion",
  "nncoss-llm",
  "nncoss-nn",
  "nncoss-tts",

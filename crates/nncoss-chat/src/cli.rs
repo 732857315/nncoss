@@ -820,6 +820,15 @@ impl Interactive {
                 Err(error) => self.error(&error),
             },
             Command::Listen(argument) => self.listen(&argument),
+            Command::Train(argument) => {
+                let model = self
+                    .conversation
+                    .engine()
+                    .model_path()
+                    .display()
+                    .to_string();
+                self.notice(&commands::train_summary(Some(&model), argument.as_deref()));
+            }
             Command::Set(None) => self.notice(&commands::settings(&self.options)),
             Command::Set(Some((key, value))) => {
                 match commands::set(&mut self.options, &key, &value) {

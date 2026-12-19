@@ -1142,3 +1142,109 @@ pub extern "C" fn nn_group_norm() {
         idx += 64;
     }
 }
+
+/// Gated DeltaNet 递推内核的共享内存：`0..dk` 存归一化后的 `q`，`256..256+dk` 存归一化后的 `k`（支持 `dk ≤ 256`）。
+type DnShared = SharedF32<0, 512>;
+
+/// Gated DeltaNet 逐头递推更新（`num_v_heads` 个工作组，每组 64 线程，直接原地更新 `state` 并写出
+/// `[seq_len][num_v_heads][dv]`，与 CPU `delta_step_update` 运算顺序 0-ULP 逐位一致）。
+///
+/// 绑定：0 `state`（`[num_v_heads * dk * dv]`，读写），1 `qkv`（`[seq_len * conv_dim]`），
+/// 2 `gates`（`[seq_len * num_v_heads * 2]`，每步 `[beta, decay]`），
+/// 3 `output`（`[seq_len * num_v_heads * dv]`），
+/// 4 `params`（`[seq_len, num_k_heads, num_v_heads, dk, dv, tiled, q_scale_bits, eps_bits]`）。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_deltanet_step() {
+    let (state, qkv, gates, output, params) = (
+        F32Buffer::<0>,
+        F32Buffer::<1>,
+        F32Buffer::<2>,
+        F32Buffer::<3>,
+        U32Buffer::<4>,
+    );
+    let shared = DnShared {};
+    let seq_len = params.get(0);
+    let num_k_heads = params.get(1);
+    let num_v_heads = params.get(2);
+    let dk = params.get(3);
+    let dv = params.get(4);
+    let tiled = params.get(5);
+    let q_scale = from_bits(params.get(6));
+    let eps = from_bits(params.get(7));
+
+    let v_head = group_id(0);
+    let local = local_id(0);
+    let group = udiv(num_v_heads, num_k_heads);
+    let k_head = if tiled != 0 {
+        urem(v_head, num_k_heads)
+    } else {
+        udiv(v_head, group)
+    };
+    let key_dim = num_k_heads * dk;
+    let value_dim = num_v_heads * dv;
+    let conv_dim = key_dim * 2 + value_dim;
+    let s_base = v_head * dk * dv;
+
+    let mut t = 0u32;
+    while t < seq_len {
+        let row_base = t * conv_dim;
+        if local == 0 {
+            let mut q_sq = 0.0f32;
+            let mut k_sq = 0.0f32;
+            let mut i = 0u32;
+            while i < dk {
+                let qv = qkv.get(row_base + k_head * dk + i);
+                let kv = qkv.get(row_base + key_dim + k_head * dk + i);
+                q_sq += qv * qv;
+                k_sq += kv * kv;
+                i += 1;
+            }
+            let q_inv = (1.0 / sqrt(q_sq + eps)) * q_scale;
+            let k_inv = 1.0 / sqrt(k_sq + eps);
+            let mut i = 0u32;
+            while i < dk {
+                let qv = qkv.get(row_base + k_head * dk + i);
+                let kv = qkv.get(row_base + key_dim + k_head * dk + i);
+                shared.set(i, qv * q_inv);
+                shared.set(256 + i, kv * k_inv);
+                i += 1;
+            }
+        }
+        barrier();
+
+        let g_idx = (t * num_v_heads + v_head) * 2;
+        let beta = gates.get(g_idx);
+        let decay = gates.get(g_idx + 1);
+        let v_base = row_base + key_dim * 2 + v_head * dv;
+        let o_base = (t * num_v_heads + v_head) * dv;
+
+        let mut j = local;
+        while j < dv {
+            let mut acc = 0.0f32;
+            let mut i = 0u32;
+            while i < dk {
+                let sv = state.get(s_base + i * dv + j);
+                let ki = shared.get(256 + i);
+                acc += (sv * decay) * ki;
+                i += 1;
+            }
+            let delta = (qkv.get(v_base + j) - acc) * beta;
+            let mut out_v = 0.0f32;
+            let mut i = 0u32;
+            while i < dk {
+                let pos = s_base + i * dv + j;
+                let sv = state.get(pos);
+                let ki = shared.get(256 + i);
+                let qi = shared.get(i);
+                let updated = (sv * decay) + ki * delta;
+                state.set(pos, updated);
+                out_v += updated * qi;
+                i += 1;
+            }
+            output.set(o_base + j, out_v);
+            j += 64;
+        }
+        barrier();
+        t += 1;
+    }
+}

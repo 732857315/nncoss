@@ -11,8 +11,8 @@
 //! - f16 KV Cache：每个 KV 头 [容量][head_dim] 个 f16，两个打包成一个 u32。
 
 use crate::gpu::{
-    F32Buffer, SharedF32, SharedU32, U32Buffer, U32x4Buffer, barrier, dot4_i8, from_bits, group_id,
-    local_id, sqrt, thread_id, to_bits, to_i32, unpack_half,
+    F32Buffer, SharedF32, SharedU32, U32Buffer, U32x4Buffer, barrier, dot4_i8, fma, from_bits,
+    group_id, local_id, sqrt, thread_id, to_bits, to_i32, unpack_half,
 };
 use crate::math::{abs, exp, f32_to_f16, max, min, round_away, silu};
 use core::marker::PhantomData;
@@ -46,21 +46,24 @@ pub(crate) trait Dot4 {
     fn dot4(left: u32, right: u32) -> i32;
 }
 
-/// 逐字节展开，任何设备都能用。
+/// 逐字节展开并借助 `f32` FMA 精确求和，任何设备都能用（Polaris 等无 `shaderIntegerDotProduct`
+/// 且 32 位整数乘法吞吐为 1/4 的架构上显著更快）。
+/// 4 项乘积之和 ∈ `[-65536, 65536] ≪ 2^24`，在 IEEE-754 `f32` 下 0-ULP 逐位精确。
 pub(crate) struct Expanded;
 
 impl Dot4 for Expanded {
     #[inline(always)]
     fn dot4(left: u32, right: u32) -> i32 {
-        let a0 = ((left << 24) as i32) >> 24;
-        let a1 = ((left << 16) as i32) >> 24;
-        let a2 = ((left << 8) as i32) >> 24;
-        let a3 = (left as i32) >> 24;
-        let b0 = ((right << 24) as i32) >> 24;
-        let b1 = ((right << 16) as i32) >> 24;
-        let b2 = ((right << 8) as i32) >> 24;
-        let b3 = (right as i32) >> 24;
-        a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3
+        let a0 = (((left << 24) as i32) >> 24) as f32;
+        let a1 = (((left << 16) as i32) >> 24) as f32;
+        let a2 = (((left << 8) as i32) >> 24) as f32;
+        let a3 = ((left as i32) >> 24) as f32;
+        let b0 = (((right << 24) as i32) >> 24) as f32;
+        let b1 = (((right << 16) as i32) >> 24) as f32;
+        let b2 = (((right << 8) as i32) >> 24) as f32;
+        let b3 = ((right as i32) >> 24) as f32;
+        let sum = fma(a3, b3, fma(a2, b2, fma(a1, b1, a0 * b0)));
+        to_i32(sum)
     }
 }
 

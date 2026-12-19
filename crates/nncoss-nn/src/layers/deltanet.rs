@@ -49,6 +49,8 @@ pub struct DeltaNetState {
     pub conv: CausalConvState,
     /// `[num_v_heads][head_k_dim][head_v_dim]`，行主序。
     pub recurrent: Vec<f32>,
+    #[cfg(nncoss_gpu)]
+    recurrent_gpu: Option<crate::device::DeviceArray>,
     num_v_heads: usize,
     head_k_dim: usize,
     head_v_dim: usize,
@@ -61,6 +63,8 @@ impl DeltaNetState {
         Self {
             conv: CausalConvState::new(conv_dim, config.conv_kernel_size, 1),
             recurrent: vec![0.0; config.num_v_heads * config.head_k_dim * config.head_v_dim],
+            #[cfg(nncoss_gpu)]
+            recurrent_gpu: None,
             num_v_heads: config.num_v_heads,
             head_k_dim: config.head_k_dim,
             head_v_dim: config.head_v_dim,
@@ -70,6 +74,10 @@ impl DeltaNetState {
     pub fn reset(&mut self) {
         self.conv.reset();
         self.recurrent.fill(0.0);
+        #[cfg(nncoss_gpu)]
+        {
+            self.recurrent_gpu = None;
+        }
     }
 }
 
@@ -331,10 +339,63 @@ impl GatedDeltaNet {
         };
 
         // 2. 因果深度卷积 + SiLU
-        let conv_out = self
-            .conv1d
-            .run(&qkv_proj, Some(&mut state.conv))?
-            .into_vec()?;
+        let conv_arr = self.conv1d.run(&qkv_proj, Some(&mut state.conv))?;
+
+        // 全 GPU 路径（非单 token CPU 重叠路径）：直接把递推状态常驻显存并调用 `nn_deltanet_step`，
+        // 与 CPU 运算顺序 0-ULP 逐位一致，避免每步往返拷贝递推矩阵。
+        #[cfg(nncoss_gpu)]
+        if !use_gpu_out
+            && device.is_gpu()
+            && cfg.head_k_dim <= 256
+            && let Some(context) = device.gpu_context()
+            && let Some(z_arr) = z_opt.as_ref()
+            && matches!(z_arr, Array::Gpu(_))
+        {
+            let dk = cfg.head_k_dim;
+            let dv = cfg.head_v_dim;
+            let q_scale = 1.0 / (dk as f32).sqrt();
+            let mut gates = Vec::with_capacity(seq_len * cfg.num_v_heads * 2);
+            for t in 0..seq_len {
+                for v_head in 0..cfg.num_v_heads {
+                    let idx = t * cfg.num_v_heads + v_head;
+                    let beta_t = sigmoid(b_host[idx]);
+                    let g_t = self.neg_exp_a[v_head] * softplus(a_host[idx] + self.dt_bias[v_head]);
+                    gates.push(beta_t);
+                    gates.push(exp(g_t));
+                }
+            }
+            let same_ctx = state
+                .recurrent_gpu
+                .as_ref()
+                .is_some_and(|g| std::sync::Arc::ptr_eq(g.context(), context));
+            if !same_ctx {
+                state.recurrent_gpu = Some(context.upload(&state.recurrent).map_err(gpu_error)?);
+            }
+            let state_gpu = state.recurrent_gpu.as_ref().expect("just initialized");
+            let qkv_gpu = conv_arr.on_gpu(context)?;
+            let gates_gpu = context.upload(&gates).map_err(gpu_error)?;
+            let core_gpu = Array::Gpu(
+                context
+                    .deltanet_step(
+                        state_gpu,
+                        &qkv_gpu,
+                        &gates_gpu,
+                        seq_len,
+                        cfg.num_k_heads,
+                        cfg.num_v_heads,
+                        dk,
+                        dv,
+                        cfg.head_grouping == HeadGrouping::Tiled,
+                        q_scale,
+                        L2_NORM_EPS,
+                    )
+                    .map_err(gpu_error)?,
+            );
+            let normed = self.norm.run(&core_gpu, z_arr)?;
+            return self.out_proj.run(&normed);
+        }
+
+        let conv_out = conv_arr.into_vec()?;
 
         // 3. 按 value 头并行执行 Gated Delta Rule 递推（各头完全独立）
         let dk = cfg.head_k_dim;
@@ -867,6 +928,90 @@ mod tests {
                 dst_fast.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                 "dst ({dk}x{dv}) 应 0-ULP 逐位一致"
             );
+        }
+    }
+
+    #[test]
+    fn deltanet_gpu_matches_cpu_bit_for_bit() {
+        let Ok(gpu) = Device::gpu() else {
+            return;
+        };
+        if !gpu.bit_exact() {
+            return;
+        }
+        for grouping in [HeadGrouping::Grouped, HeadGrouping::Tiled] {
+            let cfg = DeltaNetConfig {
+                hidden_size: 16,
+                num_k_heads: 2,
+                num_v_heads: 4,
+                head_k_dim: 8,
+                head_v_dim: 12,
+                conv_kernel_size: 4,
+                rms_norm_eps: 1e-6,
+                output_gate: Activation::Sigmoid,
+                head_grouping: grouping,
+            };
+            let key_dim = cfg.num_k_heads * cfg.head_k_dim;
+            let val_dim = cfg.num_v_heads * cfg.head_v_dim;
+            let conv_dim = key_dim * 2 + val_dim;
+            let layer = GatedDeltaNet::new(
+                cfg,
+                Linear::new(test_values(conv_dim * 16, 1), None, conv_dim, 16).unwrap(),
+                Linear::new(test_values(val_dim * 16, 2), None, val_dim, 16).unwrap(),
+                Linear::new(test_values(4 * 16, 3), None, 4, 16).unwrap(),
+                Linear::new(test_values(4 * 16, 4), None, 4, 16).unwrap(),
+                CausalDepthwiseConv1d::new(
+                    test_values(conv_dim * 4, 5),
+                    None,
+                    conv_dim,
+                    4,
+                    1,
+                    Activation::Silu,
+                )
+                .unwrap(),
+                test_values(4, 6),
+                test_values(4, 7),
+                RmsNormGated::new(test_values(12, 8), 1e-6, Activation::Sigmoid).unwrap(),
+                Linear::new(test_values(16 * val_dim, 9), None, 16, val_dim).unwrap(),
+            )
+            .unwrap();
+            let prefill = test_values(3 * 16, 11);
+            let decode = test_values(16, 12);
+            let mut s_cpu = layer.new_state();
+            let mut s_gpu = layer.new_state();
+            let c1 = layer
+                .run(&Array::Host(prefill.clone()), &mut s_cpu)
+                .unwrap()
+                .into_vec()
+                .unwrap();
+            let g1 = layer
+                .run(&gpu.array(prefill).unwrap(), &mut s_gpu)
+                .unwrap()
+                .into_vec()
+                .unwrap();
+            assert_eq!(c1.len(), g1.len());
+            for (i, (&c, &g)) in c1.iter().zip(&g1).enumerate() {
+                assert!(
+                    (c - g).abs() <= 1e-5 * (1.0 + c.abs()),
+                    "prefill {grouping:?}[{i}] cpu={c} gpu={g}"
+                );
+            }
+            let c2 = layer
+                .run(&Array::Host(decode.clone()), &mut s_cpu)
+                .unwrap()
+                .into_vec()
+                .unwrap();
+            let g2 = layer
+                .run(&gpu.array(decode).unwrap(), &mut s_gpu)
+                .unwrap()
+                .into_vec()
+                .unwrap();
+            for (i, (&c, &g)) in c2.iter().zip(&g2).enumerate() {
+                assert!(
+                    (c - g).abs() <= 1e-5 * (1.0 + c.abs()),
+                    "decode {grouping:?}[{i}] cpu={c} gpu={g}"
+                );
+            }
         }
     }
 }

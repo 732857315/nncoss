@@ -774,6 +774,10 @@ impl App {
             }
             Slash::Speak(setting) => self.speak(setting),
             Slash::Listen(argument) => self.listen(&argument),
+            Slash::Train(argument) => {
+                let model = (!self.model.is_empty()).then_some(self.model.as_str());
+                self.notice(commands::train_summary(model, argument.as_deref()));
+            }
             Slash::Set(None) => self.notice(commands::settings(&self.options)),
             Slash::Set(Some((key, value))) => {
                 match commands::set(&mut self.options, &key, &value) {

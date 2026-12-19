@@ -191,6 +191,7 @@ impl Task for VisionTask {
             "input_size": cfg.input_size,
             "good_types": cfg.good_types,
             "bad_types": cfg.bad_types,
+            "variety_types": cfg.variety_types,
             "physical": cfg.physical,
             "latch": cfg.latch,
             "request": describe_fields(&FIELDS),

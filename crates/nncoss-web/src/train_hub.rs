@@ -106,6 +106,7 @@ impl TrainStudio {
         out: &str,
         device: &str,
         method: &str,
+        proposer: &str,
         steps_str: &str,
         extra: &str,
     ) {
@@ -172,12 +173,23 @@ impl TrainStudio {
                 }
                 "evolve" => {
                     let model_p = Self::safe_rel_path(model, "基础模型")?;
+                    let prop_arg = match proposer.trim() {
+                        "" | "mutate" => "mutate".to_string(),
+                        "self" => "self".to_string(),
+                        other => {
+                            let ext = other.strip_prefix("external:").unwrap_or(other);
+                            let safe = Self::safe_rel_path(ext, "外部裁判模型")?;
+                            format!("external:{safe}")
+                        }
+                    };
                     let mut args = vec![
                         "evolve".into(),
                         "--model".into(),
                         model_p,
                         "--probes".into(),
                         data_p,
+                        "--proposer".into(),
+                        prop_arg,
                         "--workdir".into(),
                         "tmp/evolve-web".into(),
                         "--generations".into(),
@@ -190,7 +202,25 @@ impl TrainStudio {
                         args.push("--goal".into());
                         args.push(goal.to_string());
                     }
-                    Ok((Self::sibling_exe("nncoss-edit"), args))
+                    Ok((Self::sibling_exe("nncoss"), args))
+                }
+                "vision" => {
+                    let mut args = vec![
+                        "vision".into(),
+                        "train".into(),
+                        "--dataset".into(),
+                        data_p,
+                        "--steps".into(),
+                        steps.to_string(),
+                        "--out".into(),
+                        out_p,
+                    ];
+                    if !model.trim().is_empty() {
+                        let resume_p = Self::safe_rel_path(model, "续训基础模型")?;
+                        args.push("--resume".into());
+                        args.push(resume_p);
+                    }
+                    Ok((Self::sibling_exe("nncoss"), args))
                 }
                 other => Err(format!("不支持的训练模式：{other}")),
             }
@@ -370,28 +400,31 @@ impl TrainStudio {
         } else {
             ""
         };
+        let ledger_html = render_ledger_summary(Path::new("tmp/evolve-web/ledger.jsonl"));
         html.push_str(&format!(
             "<div class=\"grid-2\">\
                <section class=\"card\">\
                  <h2>启动任务</h2>\
-                 <p class=\"muted\">支持传统 SFT/LoRA、DPO 偏好对齐（含 GPU 矩阵乘），以及非传统训练的猜测式自治自我进化（带宕机自动复原与适者生存）。</p>\
+                 <p class=\"muted\">支持传统 SFT/LoRA、DPO 偏好对齐（含 GPU 矩阵乘）、视觉质检训练，以及非传统训练的猜测式自治自我进化（带宕机自动复原与适者生存）。</p>\
                  <form method=\"post\" action=\"/train/start\" class=\"stack\">\
                    <label>模式<select name=\"mode\">\
-                     <option value=\"evolve\">自治自我进化（nncoss-edit evolve · 无反向传播）</option>\
+                     <option value=\"evolve\">自治自我进化（nncoss evolve · 无反向传播）</option>\
                      <option value=\"llm-sft\">LLM 微调 / SFT（nncoss train）</option>\
                      <option value=\"llm-dpo\">LLM 偏好对齐 / DPO（nncoss train dpo）</option>\
+                     <option value=\"vision\">视觉质检模型训练（nncoss vision train）</option>\
                    </select></label>\
-                   <label>基础模型（相对路径）<input type=\"text\" name=\"model\" placeholder=\"model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss\" required></label>\
-                   <label>数据 / 探针文件（相对路径）<input type=\"text\" name=\"data\" placeholder=\"tmp/probes.jsonl\" required></label>\
+                   <label>基础模型 / 视觉续训模型（相对路径；视觉从头训练可留空）<input type=\"text\" name=\"model\" placeholder=\"model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss\"></label>\
+                   <label>数据 / 探针 / 视觉数据集路径（相对路径）<input type=\"text\" name=\"data\" placeholder=\"tmp/probes.jsonl\" required></label>\
                    <label>输出模型包（相对路径）<input type=\"text\" name=\"out\" value=\"tmp/evolved.nncoss\" required></label>\
                    <div class=\"grid-2\">\
                      <label>设备<select name=\"device\"><option value=\"cpu\">CPU</option><option value=\"gpu\">GPU</option><option value=\"hybrid\">Hybrid</option></select></label>\
                      <label>训练方式<select name=\"method\"><option value=\"lora\">LoRA</option><option value=\"full\">全参数</option></select></label>\
                    </div>\
                    <div class=\"grid-2\">\
+                     <label>进化提案器（mutate / self / external:路径）<input type=\"text\" name=\"proposer\" value=\"mutate\" placeholder=\"mutate 或 self 或 external:model/ref.nncoss\"></label>\
                      <label>步数 / 世代数<input type=\"number\" name=\"steps\" value=\"20\" min=\"1\" max=\"100000\"></label>\
-                     <label>进化目标 / DPO β<input type=\"text\" name=\"extra\" placeholder=\"提升准确率并减少重复 / 0.1\"></label>\
                    </div>\
+                   <label>进化目标 / DPO β<input type=\"text\" name=\"extra\" placeholder=\"提升准确率并减少重复 / 0.1\"></label>\
                    <div><button class=\"btn btn-primary\" type=\"submit\">开始运行</button> {stop_btn}</div>\
                  </form>\
                </section>\
@@ -400,13 +433,66 @@ impl TrainStudio {
                  <p class=\"muted\">{}</p>\
                  <pre class=\"code-block\" style=\"max-height:420px;overflow:auto;white-space:pre-wrap\">{}</pre>\
                </section>\
-             </div>\n</main>\n{}",
+             </div>\n{ledger_html}</main>\n{}",
             escape_html(if preview.is_empty() { "尚未启动任务。" } else { &preview }),
             escape_html(if logs.is_empty() { "等待输出…" } else { &logs }),
             shell::END
         ));
         html
     }
+}
+
+fn render_ledger_summary(path: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let records: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+        .collect();
+    if records.is_empty() {
+        return String::new();
+    }
+    let (mut promoted, mut rejected, mut rolled_back) = (0usize, 0, 0);
+    for r in &records {
+        match r["verdict"].as_str() {
+            Some("promoted") => promoted += 1,
+            Some("rejected") => rejected += 1,
+            Some("rolled_back") => rolled_back += 1,
+            _ => {}
+        }
+    }
+    let last = records.last().expect("non-empty");
+    let gens = last["generation"].as_u64().unwrap_or(records.len() as u64);
+    let score = last["champion_score"]
+        .as_f64()
+        .map_or_else(|| "-".into(), |s| format!("{s:.5}"));
+    let layers = last["layers"]
+        .as_u64()
+        .map_or_else(|| "-".into(), |l| l.to_string());
+    let mut rows = String::new();
+    for r in records.iter().rev().take(12) {
+        let g = r["generation"].as_u64().unwrap_or(0);
+        let verdict = escape_html(r["verdict"].as_str().unwrap_or("-"));
+        let sc = r["score"]
+            .as_f64()
+            .map_or_else(|| "-".into(), |s| format!("{s:.5}"));
+        let cs = r["champion_score"]
+            .as_f64()
+            .map_or_else(|| "-".into(), |s| format!("{s:.5}"));
+        let hyp = escape_html(r["hypothesis"].as_str().unwrap_or(""));
+        let note = escape_html(r["note"].as_str().unwrap_or(""));
+        rows.push_str(&format!(
+            "<tr><td>{g}</td><td>{verdict}</td><td>{sc}</td><td>{cs}</td><td>{hyp}</td><td>{note}</td></tr>"
+        ));
+    }
+    format!(
+        "<section class=\"card\" style=\"margin-top:16px\">\
+           <h2>自治进化账本（tmp/evolve-web/ledger.jsonl）</h2>\
+           <p class=\"muted\">总世代：<strong>{gens}</strong> · 晋升：<strong>{promoted}</strong> · 淘汰：<strong>{rejected}</strong> · 宕机回滚：<strong>{rolled_back}</strong> · 最优分：<strong>{score}</strong> · 层数：<strong>{layers}</strong></p>\
+           <div style=\"overflow:auto\"><table class=\"table\"><thead><tr><th>世代</th><th>判决</th><th>候选分</th><th>最优分</th><th>假设</th><th>说明</th></tr></thead><tbody>{rows}</tbody></table></div>\
+         </section>\n"
+    )
 }
 
 impl Drop for TrainStudio {

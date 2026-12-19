@@ -1,6 +1,6 @@
 # 统一运行接口（nncoss-runtime）
 
-每种模型（对话 llm、语音识别 asr、语音合成 tts、视觉质检 vision……）都在自己的 crate 里实现同一个接口 `Task`，`nncoss-runtime` 只有一张“种类 → 加载函数”的注册表。加载后的模型都用同样的方式调用：请求是 JSON 加上可选的输入字节，结果是 JSON 加上可选的输出字节。同一份代码有三种入口：
+每种模型（对话 llm、语音识别 asr、语音合成 tts、视觉质检 vision、扩散生成 diffusion……）都在自己的 crate 里实现同一个接口 `Task`，`nncoss-runtime` 只有一张“种类 → 加载函数”的注册表。加载后的模型都用同样的方式调用：请求是 JSON 加上可选的输入字节，结果是 JSON 加上可选的输出字节。同一份代码有三种入口：
 
 | 入口 | 适用 | 模型包从哪里读 |
 |------|------|----------------|
@@ -36,7 +36,7 @@ nncoss run --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss --stream '{"prompt": "T
 nncoss run --model model/chestnut-vision/chestnut-vision-v1.nncoss --input 板栗.jpg --out 标注.png '{"mm_per_px": 0.15, "annotate": true}'
 ```
 
-结果的 JSON 写到标准输出，结果的字节（例如 WAV 或标注 PNG）写进 `--out`；加上 `--stream` 时按行输出每段增量 JSON，最后输出汇总 JSON。目录加载没有记录模型的种类，要加 `--kind llm|asr|tts|vision`；`--precision int8|f32` 是由目录加载时解码器的精度；`--device cpu|gpu|hybrid`（或简写 `--gpu` / `--hybrid`）选择设备（默认 cpu，GPU 经 Vulkan，macOS 上需要 MoltenVK 的环境变量，见 [GPU](gpu.md#用法)），并支持 `--approximate`（允许近似 GPU 舍入）与 `--gpu-preference discrete|integrated`。`--info` 中的 `device` 是实际的设备，`gpu_unsupported` 不为空时解码器超出 GPU 内核的支持范围，在 CPU 上运行。
+结果的 JSON 写到标准输出，结果的字节（例如 WAV 或标注 PNG）写进 `--out`；加上 `--stream` 时按行输出每段增量 JSON，最后输出汇总 JSON。目录加载没有记录模型的种类，要加 `--kind llm|asr|tts|vision|diffusion`；`--precision int8|f32` 是由目录加载时解码器的精度；`--device cpu|gpu|hybrid`（或简写 `--gpu` / `--hybrid`）选择设备（默认 cpu，GPU 经 Vulkan，macOS 上需要 MoltenVK 的环境变量，见 [GPU](gpu.md#用法)），并支持 `--approximate`（允许近似 GPU 舍入）与 `--gpu-preference discrete|integrated`。`--info` 中的 `device` 是实际的设备，`gpu_unsupported` 不为空时解码器超出 GPU 内核的支持范围，在 CPU 上运行。
 
 ## 请求与结果
 
@@ -46,6 +46,7 @@ nncoss run --model model/chestnut-vision/chestnut-vision-v1.nncoss --input 板�
 | asr | `language`（默认由模型判断）、`context`、`max_new_tokens`、`chunk_seconds` | WAV（任意采样率与声道） | `language`、`text`、`raw`、`tokens`、`audio_seconds`、`truncated` |
 | tts | `text`（必填）、`speaker`（默认 vivian）、`language`（默认 auto）、`seed`、`temperature`、`top_k`、`top_p`、`greedy`、`max_frames`、`format`（wav 或 f32）、`codes` | 不用 | 字节为 WAV（16 位 PCM）或小端 f32 采样；JSON 有 `sample_rate`、`frames`、`seconds`、`truncated`，`codes` 为 true 时附上每句的码 |
 | vision | `score_threshold`、`raw_width`/`raw_height`、`mm_per_px`（或 `ref_mm`/`ref_px`）、`reset`、`archive_tracks`、`annotate`、`import_archive`、`export_archive` | PNG／JPEG／BMP／PNM 或原始 RGB24 | JSON 含 `frame_index`、`inference_ms`、`objects`（锁定 ID、是否之前板栗 `is_previous_instance`、不可逆坏果锁存 `quality`、物理尺寸／体积／理论重量 `physical`）与 `summary`；`annotate` 为 true 时字节返回标注 PNG |
+| diffusion | `prompt`、`cond`（浮点条件向量）、`width`、`height`、`steps`、`shift`、`guidance`、`seed`、`format`（`png` 或 `raw`） | 不用 | 字节为 PNG（默认）或 RGB24；JSON 含 `family`、`width`、`height`、`steps`、`shift`、`guidance`、`seed`、`format`、`bytes`、`device`；`--stream` 逐采样步输出 `step`/`steps`/`sigma` |
 
 字段写错或多出未知的字段时报错，不会悄悄忽略。`--info`（C ABI 为 `nncoss_runtime_model_info`）返回同样内容的说明。对话模型的 `prompt` 原样续写；传入 `messages` 时由 `nncoss_nn::chat_template::ChatFormat` 按分词器自动套用聊天模板（ChatML、Llama 3、Mistral 或 Raw）。
 

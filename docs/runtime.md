@@ -33,6 +33,7 @@ nncoss run --model model/Qwen3-TTS-12Hz-0.6B-CustomVoice-int8.nncoss --out 你�
 nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --info      # 请求的字段、输入与输出
 nncoss run --model model/Qwen3-ASR-0.6B-int8.nncoss --device gpu --input 录音.wav
 nncoss run --model model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss --stream '{"prompt": "The capital of France is", "max_tokens": 16}'
+nncoss run --model model/Muse-Glimmer-1.5-30B/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --device gpu --input 图片.jpg '{"messages": [{"role": "user", "content": "描述图片内容"}], "max_image_tokens": 256, "max_tokens": 64}'
 nncoss run --model model/chestnut-vision/chestnut-vision-v1.nncoss --input 板栗.jpg --out 标注.png '{"mm_per_px": 0.15, "annotate": true}'
 ```
 

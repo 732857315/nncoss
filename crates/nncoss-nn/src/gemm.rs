@@ -363,7 +363,7 @@ unsafe fn kernel_avx2(kc: usize, a: &[f32], b: &[f32], block: &mut [f32; MR * NR
 }
 
 #[cfg(all(nncoss_gpu, not(test)))]
-const GPU_GEMM_WORK: usize = 1 << 23;
+const GPU_GEMM_WORK: usize = 1 << 25;
 #[cfg(all(nncoss_gpu, test))]
 const GPU_GEMM_WORK: usize = 1 << 16;
 

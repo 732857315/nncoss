@@ -7,6 +7,8 @@
 //!   全原生反向传播训练；
 //! - 匈牙利匹配算法零 `unsafe`、零外部依赖、确定性，支持任意矩形代价矩阵。
 
+use nncoss_core::pool::parallel_chunks_mut;
+
 use super::linear::Linear;
 use crate::device::{Array, Device};
 use crate::math::{exp, pow64, sin_cos64};
@@ -112,10 +114,9 @@ pub fn ms_deform_attn_forward(
     );
 
     let mut out = vec![0.0f32; n_queries * d_model];
-    for q in 0..n_queries {
+    parallel_chunks_mut(&mut out, d_model, d_model * 4, &|q, q_out| {
         for h_idx in 0..n_heads {
-            let out_base = q * d_model + h_idx * head_dim;
-            let dst = &mut out[out_base..out_base + head_dim];
+            let dst = &mut q_out[h_idx * head_dim..(h_idx + 1) * head_dim];
             for l in 0..n_levels {
                 let (lh, lw) = spatial_shapes[l];
                 let l_start = level_starts[l];
@@ -154,7 +155,7 @@ pub fn ms_deform_attn_forward(
                 }
             }
         }
-    }
+    });
     out
 }
 
@@ -181,13 +182,22 @@ pub fn ms_deform_attn_backward(
         level_starts.push(cursor);
         cursor += h * w;
     }
+    let total_spatial = cursor;
+    let lp = n_levels * n_points;
 
     let mut d_value = vec![0.0f32; value.len()];
     let mut d_locs = vec![0.0f32; sampling_locations.len()];
     let mut d_weights = vec![0.0f32; attention_weights.len()];
 
-    for q in 0..n_queries {
-        for h_idx in 0..n_heads {
+    // 各注意力头在 d_value 通道维度与 d_locs/d_weights 槽位上严格正交，零锁零 unsafe 按头并行
+    let mut per_head: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = (0..n_heads)
+        .map(|_| (Vec::new(), Vec::new(), Vec::new()))
+        .collect();
+    parallel_chunks_mut(&mut per_head, 1, 1, &|h_idx, slot| {
+        let mut dv_h = vec![0.0f32; total_spatial * head_dim];
+        let mut dl_h = vec![0.0f32; n_queries * lp * 2];
+        let mut dw_h = vec![0.0f32; n_queries * lp];
+        for q in 0..n_queries {
             let g_base = q * d_model + h_idx * head_dim;
             let g_out = &d_out[g_base..g_base + head_dim];
             for l in 0..n_levels {
@@ -196,6 +206,7 @@ pub fn ms_deform_attn_backward(
                 let fw = lw as f32;
                 let fh = lh as f32;
                 for p in 0..n_points {
+                    let local_i = q * lp + l * n_points + p;
                     let w_idx = ((q * n_heads + h_idx) * n_levels + l) * n_points + p;
                     let attn_w = attention_weights[w_idx];
                     let loc_x = sampling_locations[w_idx * 2];
@@ -224,23 +235,39 @@ pub fn ms_deform_attn_backward(
                         if cy >= 0 && cy < lh as isize && cx >= 0 && cx < lw as isize {
                             let spatial = l_start + cy as usize * lw + cx as usize;
                             let v_off = spatial * d_model + h_idx * head_dim;
+                            let dv_off = spatial * head_dim;
                             let mut dot = 0.0f32;
                             let scale = attn_w * cw;
                             for c in 0..head_dim {
                                 let g = g_out[c];
                                 dot += g * value[v_off + c];
-                                d_value[v_off + c] += g * scale;
+                                dv_h[dv_off + c] += g * scale;
                             }
                             grad_w += dot * cw;
                             grad_ix += dot * attn_w * dwdx;
                             grad_iy += dot * attn_w * dwdy;
                         }
                     }
-                    d_weights[w_idx] = grad_w;
-                    d_locs[w_idx * 2] = grad_ix * fw;
-                    d_locs[w_idx * 2 + 1] = grad_iy * fh;
+                    dw_h[local_i] = grad_w;
+                    dl_h[local_i * 2] = grad_ix * fw;
+                    dl_h[local_i * 2 + 1] = grad_iy * fh;
                 }
             }
+        }
+        slot[0] = (dv_h, dl_h, dw_h);
+    });
+
+    for (h_idx, (dv_h, dl_h, dw_h)) in per_head.into_iter().enumerate() {
+        for spatial in 0..total_spatial {
+            let dst = &mut d_value
+                [spatial * d_model + h_idx * head_dim..spatial * d_model + (h_idx + 1) * head_dim];
+            dst.copy_from_slice(&dv_h[spatial * head_dim..(spatial + 1) * head_dim]);
+        }
+        for q in 0..n_queries {
+            let w_dst = (q * n_heads + h_idx) * lp;
+            d_weights[w_dst..w_dst + lp].copy_from_slice(&dw_h[q * lp..(q + 1) * lp]);
+            d_locs[w_dst * 2..(w_dst + lp) * 2]
+                .copy_from_slice(&dl_h[q * lp * 2..(q + 1) * lp * 2]);
         }
     }
     (d_value, d_locs, d_weights)

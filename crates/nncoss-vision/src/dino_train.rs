@@ -423,33 +423,47 @@ impl TConv2d {
             return d_col.to_vec();
         }
         let col_w = self.k * self.k * self.in_c;
-        let mut dx = vec![0.0f32; h * w * self.in_c];
-        for oy in 0..oh {
-            for ox in 0..ow {
-                let row = &d_col[(oy * ow + ox) * col_w..(oy * ow + ox + 1) * col_w];
-                for ki in 0..self.k {
-                    let Some(sy) = (oy * self.stride + ki)
-                        .checked_sub(self.pad)
-                        .filter(|&v| v < h)
-                    else {
+        let (k, stride, pad, in_c) = (self.k, self.stride, self.pad, self.in_c);
+        let mut dx = vec![0.0f32; h * w * in_c];
+        // 按输出行 sy 并行归集（零锁零 unsafe，与串行相加严格一致）
+        parallel_chunks_mut(&mut dx, w * in_c, w * in_c * 2, &|sy, dst_row| {
+            let sy_p = sy + pad;
+            for sx in 0..w {
+                let sx_p = sx + pad;
+                let dst = &mut dst_row[sx * in_c..(sx + 1) * in_c];
+                for ki in 0..k {
+                    if sy_p < ki {
                         continue;
-                    };
-                    for kj in 0..self.k {
-                        let Some(sx) = (ox * self.stride + kj)
-                            .checked_sub(self.pad)
-                            .filter(|&v| v < w)
-                        else {
+                    }
+                    let num_y = sy_p - ki;
+                    if !num_y.is_multiple_of(stride) {
+                        continue;
+                    }
+                    let oy = num_y / stride;
+                    if oy >= oh {
+                        continue;
+                    }
+                    for kj in 0..k {
+                        if sx_p < kj {
                             continue;
-                        };
-                        let dst_off = (sy * w + sx) * self.in_c;
-                        let src_off = (ki * self.k + kj) * self.in_c;
-                        for c in 0..self.in_c {
-                            dx[dst_off + c] += row[src_off + c];
+                        }
+                        let num_x = sx_p - kj;
+                        if !num_x.is_multiple_of(stride) {
+                            continue;
+                        }
+                        let ox = num_x / stride;
+                        if ox >= ow {
+                            continue;
+                        }
+                        let src_off = (oy * ow + ox) * col_w + (ki * k + kj) * in_c;
+                        let src = &d_col[src_off..src_off + in_c];
+                        for c in 0..in_c {
+                            dst[c] += src[c];
                         }
                     }
                 }
             }
-        }
+        });
         dx
     }
 
@@ -657,47 +671,61 @@ impl TSelfAttn {
         let v = self.v_proj.forward_with(x, total, use_ema);
         let scale = 1.0 / (self.head_dim as f32).sqrt();
 
-        let mut probs = vec![0.0f32; groups * self.n_heads * g_len * g_len];
-        let mut attended = vec![0.0f32; total * d];
-
-        for g in 0..groups {
+        let n_gh = groups * self.n_heads;
+        let n_heads = self.n_heads;
+        let hd = self.head_dim;
+        let mut per_gh: Vec<(Vec<f32>, Vec<f32>)> =
+            (0..n_gh).map(|_| (Vec::new(), Vec::new())).collect();
+        parallel_chunks_mut(&mut per_gh, 1, 1, &|gh_idx, slot| {
+            let g = gh_idx / n_heads;
+            let h = gh_idx % n_heads;
             let row_base = g * g_len;
-            for h in 0..self.n_heads {
-                let h_off = h * self.head_dim;
-                let p_base = (g * self.n_heads + h) * g_len * g_len;
-                for i in 0..g_len {
-                    let qi =
-                        &q[(row_base + i) * d + h_off..(row_base + i) * d + h_off + self.head_dim];
-                    let p_row = &mut probs[p_base + i * g_len..p_base + (i + 1) * g_len];
-                    let mut m = f32::NEG_INFINITY;
-                    for j in 0..g_len {
-                        let kj = &k[(row_base + j) * d + h_off
-                            ..(row_base + j) * d + h_off + self.head_dim];
-                        let s: f32 = qi.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale;
-                        p_row[j] = s;
-                        if s > m {
-                            m = s;
-                        }
-                    }
-                    let mut sum = 0.0f32;
-                    for p in p_row.iter_mut() {
-                        *p = exp((*p - m).clamp(-30.0, 0.0));
-                        sum += *p;
-                    }
-                    let inv = 1.0 / sum.max(1e-12);
-                    for p in p_row.iter_mut() {
-                        *p *= inv;
-                    }
-                    let dst = &mut attended
-                        [(row_base + i) * d + h_off..(row_base + i) * d + h_off + self.head_dim];
-                    for (j, &pw) in p_row.iter().enumerate() {
-                        let vj = &v[(row_base + j) * d + h_off
-                            ..(row_base + j) * d + h_off + self.head_dim];
-                        for c in 0..self.head_dim {
-                            dst[c] += pw * vj[c];
-                        }
+            let h_off = h * hd;
+            let mut p_head = vec![0.0f32; g_len * g_len];
+            let mut a_head = vec![0.0f32; g_len * hd];
+            for i in 0..g_len {
+                let qi = &q[(row_base + i) * d + h_off..(row_base + i) * d + h_off + hd];
+                let p_row = &mut p_head[i * g_len..(i + 1) * g_len];
+                let mut m = f32::NEG_INFINITY;
+                for j in 0..g_len {
+                    let kj = &k[(row_base + j) * d + h_off..(row_base + j) * d + h_off + hd];
+                    let s: f32 = qi.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    p_row[j] = s;
+                    if s > m {
+                        m = s;
                     }
                 }
+                let mut sum = 0.0f32;
+                for p in p_row.iter_mut() {
+                    *p = exp((*p - m).clamp(-30.0, 0.0));
+                    sum += *p;
+                }
+                let inv = 1.0 / sum.max(1e-12);
+                for p in p_row.iter_mut() {
+                    *p *= inv;
+                }
+                let dst = &mut a_head[i * hd..(i + 1) * hd];
+                for (j, &pw) in p_row.iter().enumerate() {
+                    let vj = &v[(row_base + j) * d + h_off..(row_base + j) * d + h_off + hd];
+                    for c in 0..hd {
+                        dst[c] += pw * vj[c];
+                    }
+                }
+            }
+            slot[0] = (p_head, a_head);
+        });
+        let mut probs = vec![0.0f32; n_gh * g_len * g_len];
+        let mut attended = vec![0.0f32; total * d];
+        for (gh_idx, (p_head, a_head)) in per_gh.into_iter().enumerate() {
+            let g = gh_idx / n_heads;
+            let h = gh_idx % n_heads;
+            let row_base = g * g_len;
+            let h_off = h * hd;
+            let p_base = gh_idx * g_len * g_len;
+            probs[p_base..p_base + g_len * g_len].copy_from_slice(&p_head);
+            for i in 0..g_len {
+                attended[(row_base + i) * d + h_off..(row_base + i) * d + h_off + hd]
+                    .copy_from_slice(&a_head[i * hd..(i + 1) * hd]);
             }
         }
         let out = self.o_proj.forward_with(&attended, total, use_ema);
@@ -722,41 +750,65 @@ impl TSelfAttn {
         let hd = self.head_dim;
         let scale = 1.0 / (hd as f32).sqrt();
         let d_att = self.o_proj.backward(&c.attended, dy, total);
+        let n_heads = self.n_heads;
+        let g_len = c.g_len;
+        let n_gh = c.groups * n_heads;
+        let mut per_gh: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = (0..n_gh)
+            .map(|_| (Vec::new(), Vec::new(), Vec::new()))
+            .collect();
+        parallel_chunks_mut(&mut per_gh, 1, 1, &|gh_idx, slot| {
+            let g = gh_idx / n_heads;
+            let h = gh_idx % n_heads;
+            let row_base = g * g_len;
+            let h_off = h * hd;
+            let p_base = gh_idx * g_len * g_len;
+            let mut dq_h = vec![0.0f32; g_len * hd];
+            let mut dk_h = vec![0.0f32; g_len * hd];
+            let mut dv_h = vec![0.0f32; g_len * hd];
+            let mut dp = vec![0.0f32; g_len];
+            for i in 0..g_len {
+                let g_out = &d_att[(row_base + i) * d + h_off..(row_base + i) * d + h_off + hd];
+                let p_row = &c.probs[p_base + i * g_len..p_base + (i + 1) * g_len];
+                let mut dot_p = 0.0f32;
+                for j in 0..g_len {
+                    let v_off = (row_base + j) * d + h_off;
+                    let dv_off = j * hd;
+                    let mut s = 0.0f32;
+                    let pw = p_row[j];
+                    for cc in 0..hd {
+                        s += g_out[cc] * c.v[v_off + cc];
+                        dv_h[dv_off + cc] += pw * g_out[cc];
+                    }
+                    dp[j] = s;
+                    dot_p += pw * s;
+                }
+                let q_off = (row_base + i) * d + h_off;
+                let dq_off = i * hd;
+                for j in 0..g_len {
+                    let ds = p_row[j] * (dp[j] - dot_p) * scale;
+                    let k_off = (row_base + j) * d + h_off;
+                    let dk_off = j * hd;
+                    for cc in 0..hd {
+                        dq_h[dq_off + cc] += ds * c.k[k_off + cc];
+                        dk_h[dk_off + cc] += ds * c.q[q_off + cc];
+                    }
+                }
+            }
+            slot[0] = (dq_h, dk_h, dv_h);
+        });
         let mut dq = vec![0.0f32; total * d];
         let mut dk = vec![0.0f32; total * d];
         let mut dv = vec![0.0f32; total * d];
-
-        for g in 0..c.groups {
-            let row_base = g * c.g_len;
-            for h in 0..self.n_heads {
-                let h_off = h * hd;
-                let p_base = (g * self.n_heads + h) * c.g_len * c.g_len;
-                for i in 0..c.g_len {
-                    let g_out = &d_att[(row_base + i) * d + h_off..(row_base + i) * d + h_off + hd];
-                    let p_row = &c.probs[p_base + i * c.g_len..p_base + (i + 1) * c.g_len];
-                    let mut dp = vec![0.0f32; c.g_len];
-                    let mut dot_p = 0.0f32;
-                    for j in 0..c.g_len {
-                        let v_off = (row_base + j) * d + h_off;
-                        let mut s = 0.0f32;
-                        let pw = p_row[j];
-                        for cc in 0..hd {
-                            s += g_out[cc] * c.v[v_off + cc];
-                            dv[v_off + cc] += pw * g_out[cc];
-                        }
-                        dp[j] = s;
-                        dot_p += pw * s;
-                    }
-                    let q_off = (row_base + i) * d + h_off;
-                    for j in 0..c.g_len {
-                        let ds = p_row[j] * (dp[j] - dot_p) * scale;
-                        let k_off = (row_base + j) * d + h_off;
-                        for cc in 0..hd {
-                            dq[q_off + cc] += ds * c.k[k_off + cc];
-                            dk[k_off + cc] += ds * c.q[q_off + cc];
-                        }
-                    }
-                }
+        for (gh_idx, (dq_h, dk_h, dv_h)) in per_gh.into_iter().enumerate() {
+            let g = gh_idx / n_heads;
+            let h = gh_idx % n_heads;
+            let row_base = g * g_len;
+            let h_off = h * hd;
+            for i in 0..g_len {
+                let off = (row_base + i) * d + h_off;
+                dq[off..off + hd].copy_from_slice(&dq_h[i * hd..(i + 1) * hd]);
+                dk[off..off + hd].copy_from_slice(&dk_h[i * hd..(i + 1) * hd]);
+                dv[off..off + hd].copy_from_slice(&dv_h[i * hd..(i + 1) * hd]);
             }
         }
         let mut dx = self.q_proj.backward(&c.x, &dq, total);
@@ -1258,7 +1310,7 @@ struct DecLayerCache {
 impl TDecoderLayer {
     fn new(cfg: &RfDetrConfig, rng: &mut Rng) -> Self {
         let d = cfg.d_model;
-        // Focal Loss 先验偏置 -ln((1-0.01)/0.01) ≈ -4.595，防止首步梯度爆炸
+        // 匹配约 10% 查询正例先验（-ln((1-0.12)/0.12) ≈ -2.0），既防首步误报又避免正例冷启动卡死
         Self {
             norm1: TLayerNorm::new(d),
             self_attn: TSelfAttn::new(d, cfg.n_heads, rng),
@@ -1266,7 +1318,7 @@ impl TDecoderLayer {
             cross_attn: TMsDeformAttn::new(d, cfg.n_heads, 3, cfg.n_points, rng),
             norm3: TLayerNorm::new(d),
             ffn: TMlpGelu::new(d, cfg.ffn_dim, rng),
-            class_head: TLinear::new(d, 1, 0.2, -3.5, rng),
+            class_head: TLinear::new(d, 1, 0.2, -2.0, rng),
             bbox_head: TBoxMlp::new(d, rng),
         }
     }
@@ -1339,7 +1391,7 @@ impl TrainRfDetr {
             proj: TProjector::new(in_channels, d, rng),
             enc_output: TLinear::new(d, d, 1.0, 0.0, rng),
             enc_output_norm: TLayerNorm::new(d),
-            enc_class: TLinear::new(d, 1, 0.2, -3.5, rng),
+            enc_class: TLinear::new(d, 1, 0.2, -2.5, rng),
             enc_bbox: TBoxMlp::new(d, rng),
             query_embed: EmaParam::new(qe, false),
             ref_l0: TLinear::new(d, d, 1.0, 0.0, rng),
@@ -1418,13 +1470,13 @@ impl TrainRfDetr {
     }
 
     /// 推理评估单张已缓存的多阶段 DINOv2 特征（使用 EMA 权重，与 `RfDetrDetector::run` 逐位一致）。
-    fn eval_image(
+    fn eval_image_with_enc(
         &self,
         concat_stages: &[f32],
         gh: usize,
         gw: usize,
         score_thr: f32,
-    ) -> Vec<([f32; 4], f32)> {
+    ) -> EvalImageOut {
         let d = self.rf.d_model;
         let (memory, shapes, _) = self.proj.forward_with(concat_stages, gh, gw, true);
         let n_mem: usize = shapes.iter().map(|&(h, w)| h * w).sum();
@@ -1455,6 +1507,7 @@ impl TrainRfDetr {
                 ],
             ));
         }
+        let enc_proposals = ref_boxes.clone();
 
         let mut last_logits = Vec::new();
         for layer in &self.layers {
@@ -1504,14 +1557,22 @@ impl TrainRfDetr {
         }
 
         let mut dets = Vec::new();
+        let mut max_s = 0.0f32;
         for (i, &logit) in last_logits.iter().enumerate() {
             let s = sigmoid_f32(logit);
+            if s > max_s {
+                max_s = s;
+            }
             if s >= score_thr {
                 dets.push((ref_boxes[i], s));
             }
         }
         dets.sort_by(|a, b| b.1.total_cmp(&a.1));
-        dets
+        EvalImageOut {
+            dets,
+            enc_proposals,
+            max_score: max_s,
+        }
     }
 
     /// 对单张训练图执行完整前向 + 两阶段提议损失 + Group-DETR 匈牙利匹配深度监督 + 解析反向传播。
@@ -1955,15 +2016,15 @@ fn detr_set_loss_grad(
         let g_xy = cxcywh_to_xyxy(gb);
         let iou = box_iou_xyxy(p_xy, g_xy);
 
-        // IA-BCE：目标随真实 IoU 校准（下限 0.30 防止早期零 IoU 死梯度，后期满 IoU 冲向 1.0）
-        let target = 0.30 + 0.70 * iou;
+        // IA-BCE：目标随真实 IoU 校准（下限 0.60 始终高于推理阈值 0.45，避免早期低 IoU 将正例锁死在阈值以下）
+        let target = 0.60 + 0.40 * iou;
         let logit = logits[q];
         let p = sigmoid_f32(logit);
         let max_v = logit.max(0.0);
         let ln1p = exp(-logit.abs()).ln_1p();
         let bce = max_v - logit * target + ln1p;
-        total_loss += 2.0 * bce / norm;
-        d_logits[q] = 2.0 * (p - target) * scale / norm;
+        total_loss += 3.0 * bce / norm;
+        d_logits[q] = 3.0 * (p - target) * scale / norm;
 
         // L1 框回归
         let mut d_pb = [0.0f32; 4];
@@ -1988,12 +2049,12 @@ fn detr_set_loss_grad(
         }
     }
 
-    // 3) 负样本：标准 Focal 抑制未匹配查询
+    // 3) 负样本：均衡 Focal 抑制未匹配查询（alpha_neg=0.25 避免单果图 119:1 负例洪流压死正例）
     for q in 0..q_n {
         if matched[q] {
             continue;
         }
-        let (ln, gn) = focal_neg_loss_grad(logits[q], 0.75, 2.0);
+        let (ln, gn) = focal_neg_loss_grad(logits[q], 0.25, 2.0);
         total_loss += 2.0 * ln / norm;
         d_logits[q] = 2.0 * gn * scale / norm;
     }
@@ -2001,7 +2062,8 @@ fn detr_set_loss_grad(
     (total_loss, d_logits, d_deltas, pairs)
 }
 
-/// 两阶段编码器提议损失：为每个 GT 分配多尺度最近邻 2 个锚点，快速拉起高召回初始参考框。
+/// 两阶段编码器提议损失：每 GT 分配 2 个尺度匹配中心峰值锚点，并在同果中心椭圆内施加
+/// CenterNet 风格高斯软容差 `(1 - gauss)^4`，避免 `P_hi` 相邻像素互相打架同时保住全盘高召回。
 fn encoder_proposal_loss_grad(
     enc_logits: &[f32],
     enc_boxes: &[[f32; 4]],
@@ -2013,9 +2075,12 @@ fn encoder_proposal_loss_grad(
     let mut d_logits = vec![0.0f32; n];
     let mut d_deltas = vec![0.0f32; n * 4];
     let mut assigned: Vec<Option<usize>> = vec![None; n];
+    let mut gauss = vec![0.0f32; n];
 
     for (gi, &gb) in gt_boxes.iter().enumerate() {
         let g_size = (gb[2] * gb[3]).sqrt();
+        let rx = (0.28 * gb[2]).max(0.025);
+        let ry = (0.28 * gb[3]).max(0.025);
         let mut best: Vec<(f32, usize)> = Vec::with_capacity(4);
         for (ai, &ab) in anchors.iter().enumerate() {
             let dx = ab[0] - gb[0];
@@ -2028,6 +2093,13 @@ fn encoder_proposal_loss_grad(
             } else if dist < best[1].0 {
                 best[1] = (dist, ai);
                 best.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
+            let r2 = (dx / rx) * (dx / rx) + (dy / ry) * (dy / ry);
+            if r2 < 4.5 {
+                let g = exp(-0.5 * r2).min(0.95);
+                if g > gauss[ai] {
+                    gauss[ai] = g;
+                }
             }
         }
         for (_, ai) in best {
@@ -2045,12 +2117,12 @@ fn encoder_proposal_loss_grad(
             let p_xy = cxcywh_to_xyxy(pb);
             let g_xy = cxcywh_to_xyxy(gb);
             let iou = box_iou_xyxy(p_xy, g_xy);
-            let target = 0.35 + 0.65 * iou;
+            let target = 0.60 + 0.40 * iou;
             let logit = enc_logits[i];
             let p = sigmoid_f32(logit);
             let bce = logit.max(0.0) - logit * target + exp(-logit.abs()).ln_1p();
-            loss += 1.5 * bce / pos_cnt;
-            d_logits[i] = 1.5 * (p - target) * scale / pos_cnt;
+            loss += 2.5 * bce / pos_cnt;
+            d_logits[i] = 2.5 * (p - target) * scale / pos_cnt;
 
             let mut d_pb = [0.0f32; 4];
             let mut l1 = 0.0f32;
@@ -2069,9 +2141,10 @@ fn encoder_proposal_loss_grad(
                 d_deltas[i * 4 + c] = d_pb[c] * pb[c] * (1.0 - pb[c]) * scale / pos_cnt;
             }
         } else {
-            let (ln, gn) = focal_neg_loss_grad(enc_logits[i], 0.75, 2.0);
-            loss += 1.5 * ln / pos_cnt;
-            d_logits[i] = 1.5 * gn * scale / pos_cnt;
+            let soft_w = (1.0 - gauss[i]).powi(4);
+            let (ln, gn) = focal_neg_loss_grad(enc_logits[i], 0.25, 2.0);
+            loss += 1.5 * soft_w * ln / pos_cnt;
+            d_logits[i] = 1.5 * soft_w * gn * scale / pos_cnt;
         }
     }
     (loss, d_logits, d_deltas)
@@ -2660,70 +2733,138 @@ fn copy_cnn_detector_weights(
     Ok(total)
 }
 
+struct EvalImageOut {
+    dets: Vec<([f32; 4], f32)>,
+    enc_proposals: Vec<[f32; 4]>,
+    max_score: f32,
+}
+
+#[derive(Default, Clone, Copy)]
+struct RfDetrValStats {
+    f1_50: f32,
+    f1_30: f32,
+    mean_iou: f32,
+    cnt_mae: f32,
+    enc_recall: f32,
+    max_score: f32,
+    avg_dets: f32,
+}
+
 fn eval_rfdetr_on_val(
     net: &TrainRfDetr,
     val: &[CachedDetView],
     input_size: usize,
-) -> (f32, f32, f32) {
+) -> RfDetrValStats {
     if val.is_empty() {
-        return (0.0, 0.0, 0.0);
+        return RfDetrValStats::default();
     }
     let inp_f = input_size as f32;
-    let mut tp = 0usize;
-    let mut fp = 0usize;
-    let mut fn_ = 0usize;
+    let (mut tp50, mut fp50, mut fn50) = (0usize, 0usize, 0usize);
+    let (mut tp30, mut fp30, mut fn30) = (0usize, 0usize, 0usize);
     let mut iou_sum = 0.0f64;
     let mut cnt_abs_err = 0usize;
+    let mut enc_hit = 0usize;
+    let mut gt_total = 0usize;
+    let mut max_score = 0.0f32;
+    let mut det_total = 0usize;
 
     for v in val {
         let feat = unpack_f16(&v.feat_f16);
-        let dets = net.eval_image(&feat, v.gh, v.gw, 0.45);
+        let EvalImageOut {
+            dets,
+            enc_proposals: enc_props,
+            max_score: ms,
+        } = net.eval_image_with_enc(&feat, v.gh, v.gw, 0.45);
+        if ms > max_score {
+            max_score = ms;
+        }
+        det_total += dets.len();
         cnt_abs_err += dets.len().abs_diff(v.targets.len());
-        let mut matched_gt = vec![false; v.targets.len()];
-        for (pb, _) in &dets {
-            let p_xy = cxcywh_to_xyxy(*pb);
-            let mut best_iou = 0.0f32;
-            let mut best_g = None;
-            for (gi, gt) in v.targets.iter().enumerate() {
-                if matched_gt[gi] {
-                    continue;
-                }
-                let g_xy = [
+        gt_total += v.targets.len();
+
+        let gt_xy: Vec<[f32; 4]> = v
+            .targets
+            .iter()
+            .map(|gt| {
+                [
                     gt.bbox.x1 / inp_f,
                     gt.bbox.y1 / inp_f,
                     gt.bbox.x2 / inp_f,
                     gt.bbox.y2 / inp_f,
-                ];
-                let iou = box_iou_xyxy(p_xy, g_xy);
-                if iou > best_iou {
-                    best_iou = iou;
-                    best_g = Some(gi);
-                }
-            }
-            if best_iou >= 0.50
-                && let Some(gi) = best_g
+                ]
+            })
+            .collect();
+        for &g in &gt_xy {
+            if enc_props
+                .iter()
+                .any(|&ep| box_iou_xyxy(cxcywh_to_xyxy(ep), g) >= 0.30)
             {
-                matched_gt[gi] = true;
-                tp += 1;
-                iou_sum += best_iou as f64;
-            } else {
-                fp += 1;
+                enc_hit += 1;
             }
         }
-        fn_ += matched_gt.iter().filter(|&&m| !m).count();
+
+        let mut matched50 = vec![false; gt_xy.len()];
+        let mut matched30 = vec![false; gt_xy.len()];
+        for (pb, _) in &dets {
+            let p_xy = cxcywh_to_xyxy(*pb);
+            let (mut b50, mut g50) = (0.0f32, None);
+            let (mut b30, mut g30) = (0.0f32, None);
+            for (gi, &g) in gt_xy.iter().enumerate() {
+                let iou = box_iou_xyxy(p_xy, g);
+                if !matched50[gi] && iou > b50 {
+                    b50 = iou;
+                    g50 = Some(gi);
+                }
+                if !matched30[gi] && iou > b30 {
+                    b30 = iou;
+                    g30 = Some(gi);
+                }
+            }
+            if b50 >= 0.50
+                && let Some(gi) = g50
+            {
+                matched50[gi] = true;
+                tp50 += 1;
+            } else {
+                fp50 += 1;
+            }
+            if b30 >= 0.30
+                && let Some(gi) = g30
+            {
+                matched30[gi] = true;
+                tp30 += 1;
+                iou_sum += b30 as f64;
+            } else {
+                fp30 += 1;
+            }
+        }
+        fn50 += matched50.iter().filter(|&&m| !m).count();
+        fn30 += matched30.iter().filter(|&&m| !m).count();
     }
-    let f1 = if 2 * tp + fp + fn_ == 0 {
-        0.0
-    } else {
-        (2 * tp) as f32 / (2 * tp + fp + fn_) as f32
+    let f1 = |tp: usize, fp: usize, fn_: usize| {
+        if 2 * tp + fp + fn_ == 0 {
+            0.0
+        } else {
+            (2 * tp) as f32 / (2 * tp + fp + fn_) as f32
+        }
     };
-    let mean_iou = if tp == 0 {
-        0.0
-    } else {
-        (iou_sum / tp as f64) as f32
-    };
-    let cnt_mae = cnt_abs_err as f32 / val.len() as f32;
-    (f1, mean_iou, cnt_mae)
+    RfDetrValStats {
+        f1_50: f1(tp50, fp50, fn50),
+        f1_30: f1(tp30, fp30, fn30),
+        mean_iou: if tp30 == 0 {
+            0.0
+        } else {
+            (iou_sum / tp30 as f64) as f32
+        },
+        cnt_mae: cnt_abs_err as f32 / val.len() as f32,
+        enc_recall: if gt_total == 0 {
+            0.0
+        } else {
+            enc_hit as f32 / gt_total as f32
+        },
+        max_score,
+        avg_dets: det_total as f32 / val.len() as f32,
+    }
 }
 
 /// 100% 原生 Rust + Vulkan GPU 训练 RF-DETR 与/或共享主干 DINOv2 补丁 MIL 视觉质检模型。
@@ -2926,7 +3067,7 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
             (train_views.len() + val_views.len()) as f64 * bytes_per_view as f64 / 1e6,
         );
 
-        let train_groups = if opts.steps >= 100 { 3 } else { 1 };
+        let train_groups = if opts.steps >= 100 { 2 } else { 1 };
         let mut net = TrainRfDetr::new(cfg.clone(), in_ch, train_groups, &mut rng);
         let det_params = net.param_count();
         eprintln!(
@@ -2940,8 +3081,8 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
 
         gemm::with_device(&device, || -> Result<(), String> {
             let min_lr = opts.lr * 0.05;
-            let warmup = (opts.steps / 12).clamp(1, 80);
-            let mut best_f1 = -1.0f32;
+            let warmup = (opts.steps / 16).clamp(1, 40);
+            let mut best_score = -1.0f32;
             let mut best_snap: Option<Vec<Vec<f32>>> = None;
             let t_det = Instant::now();
 
@@ -2952,7 +3093,7 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
                     let prog = (step - warmup) as f32 / (opts.steps - warmup).max(1) as f32;
                     min_lr + 0.5 * (opts.lr - min_lr) * (1.0 + (PI * prog).cos())
                 };
-                let ema_beta = 0.992f32.min((1.0 + step as f32) / (10.0 + step as f32));
+                let ema_beta = 0.990f32.min((1.0 + step as f32) / (10.0 + step as f32));
                 net.zero_grad();
 
                 let bsz = opts.batch_size.min(train_views.len()).max(1);
@@ -2963,26 +3104,27 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
                     let idx = rng.usize(train_views.len());
                     let view = &train_views[idx];
                     let mut feat = unpack_f16(&view.feat_f16);
-                    // 轻量特征微扰抑制过拟合
+                    // 轻量均匀微扰（与 σ=0.014 等效，省去数百万次 Box-Muller 超越函数开销）
                     for v in &mut feat {
-                        *v += rng.normal() * 0.015;
+                        *v += (rng.f32() - 0.5) * 0.05;
                     }
                     let (el, dl) = net.train_image(&feat, view.gh, view.gw, &view.targets, scale);
                     enc_l_sum += el * scale;
                     dec_l_sum += dl * scale;
                 }
-                net.step_adamw(lr, 1e-4, 1.0, step, ema_beta);
+                net.step_adamw(lr, 1e-4, 2.0, step, ema_beta);
 
                 let log_every = (opts.steps / 20).clamp(1, 50);
                 if step == 1 || step % log_every == 0 || step == opts.steps {
-                    let (vf1, viou, vmae) = eval_rfdetr_on_val(&net, &val_views, cfg.input_size);
-                    if !val_views.is_empty() && vf1 >= best_f1 {
-                        best_f1 = vf1;
+                    let st = eval_rfdetr_on_val(&net, &val_views, cfg.input_size);
+                    let score = st.f1_50 * 0.65 + st.f1_30 * 0.30 + st.enc_recall * 0.05;
+                    if !val_views.is_empty() && score >= best_score {
+                        best_score = score;
                         best_snap = Some(net.snapshot_ema());
                     }
                     let elapsed = t_det.elapsed().as_secs_f64();
                     eprintln!(
-                        "  rf-detr step {:>4}/{} ({:>5.1}s, {:.0}ms/step) | lr={:.5} | enc={:.3} dec={:.3} | val DetF1@50={:.1}% mIoU={:.3} cntMAE={:.2} (best={:.1}%)",
+                        "  rf-detr step {:>4}/{} ({:>5.1}s, {:.0}ms/step) | lr={:.5} | enc={:.3} dec={:.3} | val F1@50={:.1}% F1@30={:.1}% encR={:.1}% mIoU={:.3} nDet={:.1} maxP={:.2} cntMAE={:.2}",
                         step,
                         opts.steps,
                         elapsed,
@@ -2990,10 +3132,13 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
                         lr,
                         enc_l_sum,
                         dec_l_sum,
-                        vf1 * 100.0,
-                        viou,
-                        vmae,
-                        best_f1.max(0.0) * 100.0,
+                        st.f1_50 * 100.0,
+                        st.f1_30 * 100.0,
+                        st.enc_recall * 100.0,
+                        st.mean_iou,
+                        st.avg_dets,
+                        st.max_score,
+                        st.cnt_mae,
                     );
                 }
             }

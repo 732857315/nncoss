@@ -17,6 +17,7 @@ pub mod format;
 pub mod gguf;
 pub mod linear;
 pub mod math;
+pub mod mem;
 pub mod pool;
 pub mod q4;
 pub mod q8;

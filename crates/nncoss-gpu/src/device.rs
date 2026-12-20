@@ -1367,8 +1367,8 @@ impl Gpu {
                 device.destroy_descriptor_pool(batch.descriptors, None);
                 batch.descriptors = new_pool;
                 batch.capacity = wanted;
-            } else if let Err(e) =
-                device.reset_descriptor_pool(batch.descriptors, vk::DescriptorPoolResetFlags::empty())
+            } else if let Err(e) = device
+                .reset_descriptor_pool(batch.descriptors, vk::DescriptorPoolResetFlags::empty())
             {
                 if let Some(qp) = query_pool {
                     device.destroy_query_pool(qp, None);
@@ -1407,7 +1407,12 @@ impl Gpu {
             let cmd = batch.command;
             let mut write_ts = |idx: u32| {
                 if let Some(qp) = query_pool {
-                    device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, idx);
+                    device.cmd_write_timestamp(
+                        cmd,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        qp,
+                        idx,
+                    );
                 }
             };
             if let Err(err) = record(&mut recorder, &mut write_ts) {

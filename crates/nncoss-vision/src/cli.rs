@@ -37,6 +37,7 @@ const USAGE: &str = "\
   nncoss vision train [训练选项]               纯 Rust 训练／微调（支持 RF-DETR/DINOv2/JEPA/无标注自训练）
   nncoss vision self-train [自训练选项]        纯 Rust 基于已有模型执行双轨 JEPA 融合与无标注半监督自训练
   nncoss vision verify --model <路径> [--gpu]  纯 Rust 端到端闭环验收（追踪/不可逆锁存/Re-ID/GPU）
+  nncoss vision bench [选项]                   可复现视觉基准（首帧/预热/P50/P95/FPS/峰值 RSS）
 
 质检输入模式（任选其一）:
   --image <路径>...             检测一张或多张图像（支持 PNG/JPEG/BMP/PNM）
@@ -500,6 +501,171 @@ fn run_train_cli(arguments: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+fn run_bench_cli(arguments: Vec<String>) -> Result<(), String> {
+    let mut model_path: Option<PathBuf> = None;
+    let mut image_path: Option<PathBuf> = None;
+    let mut device_opts = DeviceOptions::default();
+    let mut warmup = 3usize;
+    let mut iters = 30usize;
+    let mut score_override: Option<f32> = None;
+    let mut json_out = false;
+    let mut out_path: Option<PathBuf> = None;
+    let mut iter = arguments.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "用法: nncoss vision bench --model <路径> --image <路径> [--device cpu|gpu] [--approximate] [--warmup 3] [--iters 30] [--score 阈值] [--out 文件] [--json]"
+                );
+                return Ok(());
+            }
+            "--model" => model_path = Some(PathBuf::from(iter.next().ok_or("--model 缺少路径")?)),
+            "--image" => image_path = Some(PathBuf::from(iter.next().ok_or("--image 缺少路径")?)),
+            "--gpu" => device_opts.kind = DeviceKind::Gpu,
+            "--device" => {
+                let d = iter.next().ok_or("--device 缺少值")?;
+                device_opts.kind = match d.as_str() {
+                    "cpu" => DeviceKind::Cpu,
+                    "gpu" => DeviceKind::Gpu,
+                    other => return Err(format!("不支持的设备 {other}")),
+                };
+            }
+            "--gpu-preference" => {
+                device_opts.preference =
+                    GpuPreference::parse(&iter.next().ok_or("--gpu-preference 缺少值")?)?;
+            }
+            "--approximate" => device_opts.precision = GpuPrecision::Approximate,
+            "--warmup" => {
+                warmup = iter
+                    .next()
+                    .ok_or("--warmup 缺少值")?
+                    .parse()
+                    .map_err(|_| "--warmup 需为非负整数")?;
+            }
+            "--iters" => {
+                iters = iter
+                    .next()
+                    .ok_or("--iters 缺少值")?
+                    .parse()
+                    .map_err(|_| "--iters 需为正整数")?;
+            }
+            "--score" => {
+                score_override = Some(
+                    iter.next()
+                        .ok_or("--score 缺少值")?
+                        .parse()
+                        .map_err(|_| "--score 需为浮点数")?,
+                );
+            }
+            "--out" => out_path = Some(PathBuf::from(iter.next().ok_or("--out 缺少路径")?)),
+            "--json" => json_out = true,
+            other => return Err(format!("vision bench 未知选项：{other}")),
+        }
+    }
+    let model_path = model_path.ok_or("缺少 --model")?;
+    let image_path = image_path.ok_or("缺少 --image")?;
+    if iters == 0 {
+        return Err("--iters 必须大于 0".into());
+    }
+    let img_bytes = fs::read(&image_path).map_err(|e| format!("读取图像失败：{e}"))?;
+    let img = RgbImage::decode(&img_bytes)?;
+    let device_kind = match device_opts.kind {
+        DeviceKind::Cpu => "cpu",
+        DeviceKind::Gpu => "gpu",
+        DeviceKind::Hybrid => "hybrid",
+    };
+    let precision = match device_opts.precision {
+        GpuPrecision::Exact => "exact",
+        GpuPrecision::Approximate => "approximate",
+    };
+    let model = VisionModel::from_path(&model_path)?.on_device_options(&device_opts)?;
+    let device_name = model.device().name().to_string();
+    let model_name = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown");
+    let image_name = image_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown");
+    let threads = nncoss_core::pool::threads();
+
+    let total = 1 + warmup + iters;
+    let mut cold_ms = 0.0;
+    let mut steady = Vec::with_capacity(iters);
+    let mut objects = 0usize;
+    for i in 0..total {
+        let det = model.detect(&img, score_override)?;
+        if i == 0 {
+            cold_ms = det.inference_ms;
+            objects = det.observations.len();
+        } else if i > warmup {
+            steady.push(det.inference_ms);
+        }
+    }
+    let mut sorted = steady.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let pct = |p: f64| -> f64 {
+        let idx = (sorted.len() - 1) as f64 * (p / 100.0);
+        let lo = idx.floor() as usize;
+        let hi = idx.ceil() as usize;
+        let f = idx - lo as f64;
+        sorted[lo] * (1.0 - f) + sorted[hi] * f
+    };
+    let p50 = pct(50.0);
+    let p95 = pct(95.0);
+    let mean = steady.iter().sum::<f64>() / steady.len() as f64;
+    let var = if steady.len() > 1 {
+        steady.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (steady.len() - 1) as f64
+    } else {
+        0.0
+    };
+    let std = var.sqrt();
+    let cv = if mean > 0.0 { std / mean } else { 0.0 };
+    let rss_mb = nncoss_core::mem::peak_rss_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
+    let payload = serde_json::json!({
+        "kind": "vision",
+        "key": format!("vision|{model_name}|{image_name}|{device_kind}|{precision}|t{threads}"),
+        "model": model_name,
+        "image": image_name,
+        "device": device_kind,
+        "device_name": device_name,
+        "precision": precision,
+        "threads": threads,
+        "warmup": warmup,
+        "iters": iters,
+        "objects": objects,
+        "cold_ms": cold_ms,
+        "p50_ms": p50,
+        "p95_ms": p95,
+        "mean_ms": mean,
+        "std_ms": std,
+        "cv": cv,
+        "fps_p50": if p50 > 0.0 { 1000.0 / p50 } else { 0.0 },
+        "fps_mean": if mean > 0.0 { 1000.0 / mean } else { 0.0 },
+        "peak_rss_mb": rss_mb,
+        "samples_ms": steady,
+    });
+    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    if let Some(p) = out_path {
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+        }
+        fs::write(&p, format!("{text}\n")).map_err(|e| format!("写入结果失败：{e}"))?;
+    }
+    if json_out {
+        println!("{text}");
+    } else {
+        println!(
+            "[vision bench] 模型={model_name} | 图={image_name} ({objects} 颗) | 设备={device_name} ({precision}, {threads}T) | 首帧={cold_ms:.2}ms | P50={p50:.2}ms ({:.2} FPS) | P95={p95:.2}ms | 均值={mean:.2}ms (CV={:.1}%) | 峰值RSS={}",
+            if p50 > 0.0 { 1000.0 / p50 } else { 0.0 },
+            cv * 100.0,
+            rss_mb.map_or("-".into(), |m| format!("{m:.1} MiB")),
+        );
+    }
+    Ok(())
+}
+
 fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
     let mut model_path = None;
     let mut check_gpu = false;
@@ -561,9 +727,12 @@ fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
             .map_err(|e| format!("读取对拍目录 {} 失败：{e}", dir.display()))?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp" | "ppm"))
+                p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "jpg" | "jpeg" | "png" | "bmp" | "ppm"
+                    )
+                })
             })
             .collect();
         entries.sort();
@@ -606,7 +775,11 @@ fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
         }
         let summarize = |xs: &[f64]| -> (f64, f64, f64) {
             let first = xs[0];
-            let mut rest = if xs.len() > 1 { xs[1..].to_vec() } else { xs.to_vec() };
+            let mut rest = if xs.len() > 1 {
+                xs[1..].to_vec()
+            } else {
+                xs.to_vec()
+            };
             rest.sort_by(|a, b| a.total_cmp(b));
             let p50 = rest[rest.len() / 2];
             let p95 = rest[((rest.len() - 1) * 95) / 100];
@@ -1751,6 +1924,15 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("nncoss vision verify：{err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        if first == "bench" {
+            return match run_bench_cli(arguments.into_iter().skip(1).collect()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("nncoss vision bench：{err}");
                     ExitCode::from(2)
                 }
             };

@@ -20,6 +20,7 @@ REQUIRED = {
     "docs/format.md",
     "docs/runtime.md",
     "docs/benchmarks.md",
+    "docs/performance-goals.md",
     "docs/brain-experiments.md",
     "docs/decisions.md",
     "docs/gpu.md",

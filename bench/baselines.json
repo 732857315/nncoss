@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "platforms": {
+    "windows-x86_64": {
+      "long_term_baseline": null,
+      "previous": null,
+      "notes": "Phase 1 in progress on i7-13700H / RTX 4060 Laptop"
+    },
+    "macos-x86_64": {
+      "long_term_baseline": null,
+      "previous": null,
+      "notes": "Historical 2026-11-28 CPU comparison in docs/benchmarks.md; awaiting post-#65 re-run"
+    },
+    "linux-x86_64": {
+      "long_term_baseline": null,
+      "previous": null,
+      "notes": "Unmeasured (no native host)"
+    },
+    "wasm32": {
+      "long_term_baseline": null,
+      "previous": null,
+      "notes": "Tiny parity verified; real-model post-simd128 benchmark pending"
+    }
+  }
+}

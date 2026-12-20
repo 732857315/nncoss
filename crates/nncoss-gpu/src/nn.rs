@@ -641,7 +641,8 @@ impl Context {
                     let dt = (ts[i + 1] - ts[i]).max(0.0);
                     match op {
                         Op::Dispatch { entry, groups, .. } => {
-                            let wg = u64::from(groups[0]) * u64::from(groups[1]) * u64::from(groups[2]);
+                            let wg =
+                                u64::from(groups[0]) * u64::from(groups[1]) * u64::from(groups[2]);
                             let e = by_kernel.entry(*entry).or_insert((0, 0.0, 0));
                             e.0 += 1;
                             e.1 += dt;

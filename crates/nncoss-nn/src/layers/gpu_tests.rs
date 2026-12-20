@@ -874,7 +874,10 @@ fn exact_optimized_paths_match_gpu_bit_for_bit() {
     let l1 = Linear::new(test_values(64 * k, 111), Some(test_values(64, 112)), 64, k).unwrap();
     let l2 = Linear::new(test_values(80 * k, 113), Some(test_values(80, 114)), 80, k).unwrap();
     let l3 = Linear::new(test_values(96 * k, 115), None, 96, k).unwrap();
-    let lx: Vec<f32> = test_values(m * k, 116).into_iter().map(|v| v * 0.25).collect();
+    let lx: Vec<f32> = test_values(m * k, 116)
+        .into_iter()
+        .map(|v| v * 0.25)
+        .collect();
     let lx_gpu = device.array(lx.clone()).unwrap();
     let (p1, p2) = Linear::forward_pair(&l1, &l2, &lx);
     let (t1, t2, t3) = Linear::forward_triple(&l1, &l2, &l3, &lx);
@@ -909,9 +912,17 @@ fn exact_optimized_paths_match_gpu_bit_for_bit() {
         1e-6,
     )
     .unwrap();
-    let ax: Vec<f32> = test_values(seq * dim, 117).into_iter().map(|v| v * 0.15).collect();
+    let ax: Vec<f32> = test_values(seq * dim, 117)
+        .into_iter()
+        .map(|v| v * 0.15)
+        .collect();
     let ax_gpu = device.array(ax.clone()).unwrap();
-    for mask in [Mask::Full, Mask::Causal, Mask::SlidingWindow(25), Mask::Blocks(vec![37, 36])] {
+    for mask in [
+        Mask::Full,
+        Mask::Causal,
+        Mask::SlidingWindow(25),
+        Mask::Blocks(vec![37, 36]),
+    ] {
         check(
             &format!("Exact Attention(hd=64,{mask:?})"),
             &attn64.forward(&ax, &mask, None),
@@ -951,7 +962,10 @@ fn exact_optimized_paths_match_gpu_bit_for_bit() {
         (1, 1),
     )
     .unwrap();
-    let x1x1: Vec<f32> = test_values(19 * 23 * 32, 124).into_iter().map(|v| v * 0.25).collect();
+    let x1x1: Vec<f32> = test_values(19 * 23 * 32, 124)
+        .into_iter()
+        .map(|v| v * 0.25)
+        .collect();
     let (o_cpu, _, _) = c1x1.forward(&x1x1, 19, 23);
     let (o_gpu, _, _) = c1x1.run(&device.array(x1x1).unwrap(), 19, 23).unwrap();
     check("Exact Conv2d 1x1 direct", &o_cpu, &o_gpu, exact);
@@ -966,7 +980,10 @@ fn exact_optimized_paths_match_gpu_bit_for_bit() {
     .unwrap()
     .padding((2, 2))
     .dilation((2, 2));
-    let xdil: Vec<f32> = test_values(27 * 29 * 16, 127).into_iter().map(|v| v * 0.25).collect();
+    let xdil: Vec<f32> = test_values(27 * 29 * 16, 127)
+        .into_iter()
+        .map(|v| v * 0.25)
+        .collect();
     let (o_cpu, _, _) = cdil.forward(&xdil, 27, 29);
     let (o_gpu, _, _) = cdil.run(&device.array(xdil).unwrap(), 27, 29).unwrap();
     check("Exact Conv2d dilation=(2,2)", &o_cpu, &o_gpu, exact);
@@ -981,7 +998,10 @@ fn exact_optimized_paths_match_gpu_bit_for_bit() {
     )
     .unwrap()
     .padding((1, 1));
-    let xdw: Vec<f32> = test_values(23 * 25 * 19, 130).into_iter().map(|v| v * 0.25).collect();
+    let xdw: Vec<f32> = test_values(23 * 25 * 19, 130)
+        .into_iter()
+        .map(|v| v * 0.25)
+        .collect();
     let (o_cpu, _, _) = cdw.forward(&xdw, 23, 25);
     let (o_gpu, _, _) = cdw.run(&device.array(xdw).unwrap(), 23, 25).unwrap();
     check("Exact Conv2d depthwise C=19(AVX2)", &o_cpu, &o_gpu, exact);

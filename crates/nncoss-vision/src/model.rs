@@ -1117,7 +1117,11 @@ pub fn verify_f32_slice_bit_exact(
         return Err(format!("{label}：结果为空（预期非空）"));
     }
     if a.len() != b.len() {
-        return Err(format!("{label}：长度不匹配（左 {} vs 右 {}）", a.len(), b.len()));
+        return Err(format!(
+            "{label}：长度不匹配（左 {} vs 右 {}）",
+            a.len(),
+            b.len()
+        ));
     }
     let mut ftz = 0usize;
     for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
@@ -1181,7 +1185,11 @@ pub fn verify_observations_bit_exact(
             ("ellipse.cy", c.ellipse.cy, g.ellipse.cy),
             ("ellipse.major_px", c.ellipse.major_px, g.ellipse.major_px),
             ("ellipse.minor_px", c.ellipse.minor_px, g.ellipse.minor_px),
-            ("ellipse.angle_rad", c.ellipse.angle_rad, g.ellipse.angle_rad),
+            (
+                "ellipse.angle_rad",
+                c.ellipse.angle_rad,
+                g.ellipse.angle_rad,
+            ),
             ("ellipse.area_px2", c.ellipse.area_px2, g.ellipse.area_px2),
             ("ellipse.solidity", c.ellipse.solidity, g.ellipse.solidity),
             ("bad_prob", c.bad_prob, g.bad_prob),
@@ -1198,11 +1206,8 @@ pub fn verify_observations_bit_exact(
                 g.good_type_probs.len()
             ));
         }
-        for (k, ((cl, cv), (gl, gv))) in c
-            .good_type_probs
-            .iter()
-            .zip(&g.good_type_probs)
-            .enumerate()
+        for (k, ((cl, cv), (gl, gv))) in
+            c.good_type_probs.iter().zip(&g.good_type_probs).enumerate()
         {
             if cl != gl {
                 return Err(format!(
@@ -1219,7 +1224,8 @@ pub fn verify_observations_bit_exact(
                 g.bad_type_probs.len()
             ));
         }
-        for (k, ((cl, cv), (gl, gv))) in c.bad_type_probs.iter().zip(&g.bad_type_probs).enumerate() {
+        for (k, ((cl, cv), (gl, gv))) in c.bad_type_probs.iter().zip(&g.bad_type_probs).enumerate()
+        {
             if cl != gl {
                 return Err(format!(
                     "obj[{i}].bad_type_probs[{k}] 标签不一致：{cl} vs {gl}"
@@ -1281,8 +1287,12 @@ mod parity_tests {
     #[test]
     fn parity_checker_rejects_empty_missing_extra_nonfinite_and_1ulp() {
         let obs = sample_obs();
-        let (fields, ftz) = verify_observations_bit_exact(1, &[obs.clone()], &[obs.clone()])
-            .expect("完全一致的非空观测应通过");
+        let (fields, ftz) = verify_observations_bit_exact(
+            1,
+            std::slice::from_ref(&obs),
+            std::slice::from_ref(&obs),
+        )
+        .expect("完全一致的非空观测应通过");
         assert_eq!(fields, 24);
         assert_eq!(ftz, 0);
 
@@ -1291,8 +1301,22 @@ mod parity_tests {
         assert!(verify_f32_slice_bit_exact("empty", &[], &[], true).is_err());
 
         // 2) 缺项 / 多项必须失败（禁止 zip 截短）
-        assert!(verify_observations_bit_exact(1, &[obs.clone(), obs.clone()], &[obs.clone()]).is_err());
-        assert!(verify_observations_bit_exact(1, &[obs.clone()], &[obs.clone(), obs.clone()]).is_err());
+        assert!(
+            verify_observations_bit_exact(
+                1,
+                &[obs.clone(), obs.clone()],
+                std::slice::from_ref(&obs)
+            )
+            .is_err()
+        );
+        assert!(
+            verify_observations_bit_exact(
+                1,
+                std::slice::from_ref(&obs),
+                &[obs.clone(), obs.clone()]
+            )
+            .is_err()
+        );
 
         // 3) 非有限值（NaN / +Inf / -Inf）即使双边相同也必须失败
         for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -1307,15 +1331,19 @@ mod parity_tests {
         // 4) 1-ULP 原始浮点位差异必须失败（包含 bad_prob、bbox、embedding、jepa_latent）
         let mut o_ulp = obs.clone();
         o_ulp.bad_prob = f32::from_bits(o_ulp.bad_prob.to_bits() + 1);
-        assert!(verify_observations_bit_exact(1, &[obs.clone()], &[o_ulp]).is_err());
+        assert!(verify_observations_bit_exact(1, std::slice::from_ref(&obs), &[o_ulp]).is_err());
 
         let mut o_emb_ulp = obs.clone();
         o_emb_ulp.embedding[0] = f32::from_bits(o_emb_ulp.embedding[0].to_bits() + 1);
-        assert!(verify_observations_bit_exact(1, &[obs.clone()], &[o_emb_ulp]).is_err());
+        assert!(
+            verify_observations_bit_exact(1, std::slice::from_ref(&obs), &[o_emb_ulp]).is_err()
+        );
 
         let mut o_jepa_ulp = obs.clone();
         o_jepa_ulp.jepa_latent[1] = f32::from_bits(o_jepa_ulp.jepa_latent[1].to_bits() + 1);
-        assert!(verify_observations_bit_exact(1, &[obs.clone()], &[o_jepa_ulp]).is_err());
+        assert!(
+            verify_observations_bit_exact(1, std::slice::from_ref(&obs), &[o_jepa_ulp]).is_err()
+        );
 
         // 5) 细类标签顺序/名称不一致必须失败
         let mut o_lbl = obs.clone();

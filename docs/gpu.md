@@ -371,6 +371,23 @@ Windows 实测（12-19，[#29](https://github.com/732857315/nncoss/issues/29)，
 - 两块显卡均报告 `与 CPU 逐位相同：true（NoContraction：true，修正除法与开方：true，整数点积：true）`，4 个 `greedy_checksum` 跨设备完全一致；RTX 4060 上 `--release` 单元测试（`NNCOSS_GPU_REQUIRED=1 -- --test-threads=1`：`nncoss-gpu` 8+14、`nncoss-nn` 10、`nncoss-diffusion` 4、`nncoss-vision` 11）全部通过。
 - 在具备硬件整数点积指令的设备上，Q4 在 decode 阶段明显快于 Q8_0（RTX 4060 快 31.3%，Iris Xe 快 86.2%），但在 prefill 阶段仍慢于 Q8_0（`Qwen3-0.6B Q4` 的 `--profile` 运行测得 RTX 4060 为 `2244.9 / 317.8`，2.94 ms；Iris Xe 为 `604.2 / 76.1`，12.94 ms）。
 
+## RTX 4060 Exact 剖析（2026-12-21，`0e51e7a`）
+
+通过 `NNCOSS_GPU_PROFILE=1`（Vulkan 硬件时间戳）在 Windows `i7-13700H` + `NVIDIA GeForce RTX 4060 Laptop GPU`（驱动 `610.78`）实测三款视觉模型（实拍 14 颗板栗图 `微信图片_20261011121218.jpg`）：
+
+- **冷启动误判澄清**：此前记录的 `v10-dinocrop-jepa` RTX 4060 Exact `240.2 ms` 为**首帧冷启动**（含 `82.77 MB` H2D 权重上传与 SPIR-V 管线编译）；热态实测仅 **`51.10 ms`（19.6 FPS）**，显著快于 CPU Exact（`140.5–156.6 ms`）。
+- **逐帧与热点分解**（`exact_no_contract=true`, `rounding_fix=true`；括号内为占所在 flush 的 GPU 硬件时间比例）：
+
+| 模型 | 模式 | 首帧冷态 | 热态端到端 | `Σwait` / CPU 侧 | 主要 GPU 算子热点（热态单帧 `gpu_ts`） |
+|---|---|---:|---:|---:|---|
+| `v10-dinocrop-jepa`（14 颗） | Exact | `147.98 ms` | `51.10 ms` | `32.43 / 18.67 ms` | `nn_gemm` `14.68 ms`（57.1% ViT）+ `nn_gemm_conv2d` `3.48 ms`、`nn_attention` `8.80 ms`（34.2% ViT，~0.16 TFLOP/s）、`nn_layer_norm` `1.37 ms`（5.3%） |
+| `v10-dinocrop-jepa`（14 颗） | Approx | `128.25 ms` | `39.69 ms` | `28.27 / 11.42 ms` | `nn_gemm_fast` `13.86 ms`（仅比 Exact 快 5.9%）、`nn_attention_fast` `7.98 ms`、`nn_layer_norm_fast` `0.50 ms`（快 2.75×） |
+| `v10-cnn448`（14 颗） | Exact | `95.48 ms` | `22.29 ms` | `15.13 / 7.16 ms` | 二阶段 `nn_gemm_conv2d` `9.83 ms`（91.2%，**168 次串行小调用 / 420 屏障**）+ 检测 `3.26 ms` |
+| `v10-cnn448`（14 颗） | Approx | `90.14 ms` | `18.99 ms` | `14.28 / 4.71 ms` | 二阶段 `nn_gemm_conv2d_fast` `9.34 ms` + 检测 `3.17 ms` |
+| `v9-rfdetr-jepa`（18 颗） | Exact | `265.40 ms` | `141.43 ms` | `~105 / ~36 ms` | `nn_attention` **共 `~54.8 ms`（主干 `34.97 ms` 73.9% + 二阶段 `19.83 ms` 39.7%）**、`nn_gemm` `36.51 ms`、`nn_layer_norm` `3.46 ms` |
+
+- **根因结论**：Exact 的 `NoContraction` 与除法/开方修正对 `nn_gemm` 仅造成 **~5.9%** 差额；真正制约 RTX 4060 的是：① `nn_attention` 声明 `MAX_SPAN=4096` 共享内存（19 KB/wg）、无 K/V 分块共享、串行读全局 `key`；② `nn_gemm_conv2d` 在 CNN 精分类中按单果串行派发 168 次小调度；③ `nn_gemm` 采用 `64×64` 瓦片/`DEPTH=16`（约 2.5 TFLOP/s，远低于 4060 峰值）；④ `nn_layer_norm` 63/64 线程空转；⑤ GPU 路径 CPU 侧仍占 `~18.7 ms`。
+
 ## 为什么不更快
 
 - **每次调度的固定开销**：Metal 在 555X 上顺序执行各次调度，极小的调度每次约 8–25 µs（随 GPU 频率变化，`examples/overhead.rs`），去掉调度之间的内存屏障也一样。decode 每个 token 约 170 次调度。

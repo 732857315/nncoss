@@ -1457,8 +1457,16 @@ mod tests {
 
         let (c2_exact_par, _, _) = conv2.forward(&x2, h, w);
         let c1_exact_par = conv1.forward(&x1);
-        assert!(c2_exact_ser.iter().all(|v| v.to_bits() == expected_exact.to_bits()));
-        assert!(c1_exact_ser.iter().all(|v| v.to_bits() == expected_exact.to_bits()));
+        assert!(
+            c2_exact_ser
+                .iter()
+                .all(|v| v.to_bits() == expected_exact.to_bits())
+        );
+        assert!(
+            c1_exact_ser
+                .iter()
+                .all(|v| v.to_bits() == expected_exact.to_bits())
+        );
         assert_eq!(
             c2_exact_par.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             c2_exact_ser.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -1508,7 +1516,8 @@ mod tests {
                 .filter(|(p, s)| p.to_bits() != s.to_bits())
                 .count();
             assert_eq!(
-                c2_mismatches, 0,
+                c2_mismatches,
+                0,
                 "Conv2d Approximate 第 {round} 轮有 {c2_mismatches}/{} 个元素与串行 FMA 不一致（工作线程回落 Exact 或调度漂移）",
                 c2_approx_par.len()
             );
@@ -1518,7 +1527,8 @@ mod tests {
                 .filter(|(p, s)| p.to_bits() != s.to_bits())
                 .count();
             assert_eq!(
-                c1_mismatches, 0,
+                c1_mismatches,
+                0,
                 "Conv1d Approximate 第 {round} 轮有 {c1_mismatches}/{} 个元素与串行 FMA 不一致（工作线程回落 Exact 或调度漂移）",
                 c1_approx_par.len()
             );
@@ -1527,8 +1537,16 @@ mod tests {
         // 退出 with_cpu_approximate 后，主线程与工作线程均须干净恢复 Exact（0-ULP）。
         let (c2_after, _, _) = conv2.forward(&x2, h, w);
         let c1_after = conv1.forward(&x1);
-        assert!(c2_after.iter().all(|v| v.to_bits() == expected_exact.to_bits()));
-        assert!(c1_after.iter().all(|v| v.to_bits() == expected_exact.to_bits()));
+        assert!(
+            c2_after
+                .iter()
+                .all(|v| v.to_bits() == expected_exact.to_bits())
+        );
+        assert!(
+            c1_after
+                .iter()
+                .all(|v| v.to_bits() == expected_exact.to_bits())
+        );
 
         // 3) 补充覆盖 Conv2d 1x1、ConvTranspose1d、Linear::forward_pair 及并行闭包内 gemm_serial（同 MoE 路径）
         let mut w1x1 = vec![0.0_f32; outputs * inputs];
@@ -1538,21 +1556,45 @@ mod tests {
         }
         let conv1x1 = Conv2d::new(&w1x1, None, inputs, outputs, (1, 1)).unwrap();
         let (c1x1_ex, _, _) = conv1x1.forward(&x2, h, w);
-        assert!(c1x1_ex.iter().all(|v| v.to_bits() == expected_exact.to_bits()));
+        assert!(
+            c1x1_ex
+                .iter()
+                .all(|v| v.to_bits() == expected_exact.to_bits())
+        );
         let (c1x1_ap, _, _) =
             crate::gemm::with_cpu_approximate(true, || conv1x1.forward(&x2, h, w));
-        assert!(c1x1_ap.iter().all(|v| v.to_bits() == expected_approx.to_bits()));
+        assert!(
+            c1x1_ap
+                .iter()
+                .all(|v| v.to_bits() == expected_approx.to_bits())
+        );
 
         let lin_a = crate::layers::Linear::new(w1x1.clone(), None, outputs, inputs).unwrap();
         let lin_b = crate::layers::Linear::new(w1x1.clone(), None, outputs, inputs).unwrap();
         let (pa_ex, pb_ex) = crate::layers::Linear::forward_pair(&lin_a, &lin_b, &x2);
-        assert!(pa_ex.iter().all(|v| v.to_bits() == expected_exact.to_bits()));
-        assert!(pb_ex.iter().all(|v| v.to_bits() == expected_exact.to_bits()));
+        assert!(
+            pa_ex
+                .iter()
+                .all(|v| v.to_bits() == expected_exact.to_bits())
+        );
+        assert!(
+            pb_ex
+                .iter()
+                .all(|v| v.to_bits() == expected_exact.to_bits())
+        );
         let (pa_ap, pb_ap) = crate::gemm::with_cpu_approximate(true, || {
             crate::layers::Linear::forward_pair(&lin_a, &lin_b, &x2)
         });
-        assert!(pa_ap.iter().all(|v| v.to_bits() == expected_approx.to_bits()));
-        assert!(pb_ap.iter().all(|v| v.to_bits() == expected_approx.to_bits()));
+        assert!(
+            pa_ap
+                .iter()
+                .all(|v| v.to_bits() == expected_approx.to_bits())
+        );
+        assert!(
+            pb_ap
+                .iter()
+                .all(|v| v.to_bits() == expected_approx.to_bits())
+        );
 
         // 模拟 MoE：外层 parallel_for 工作线程内部调用 gemm_serial
         let expert_rows = 32usize;

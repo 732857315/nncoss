@@ -386,6 +386,33 @@ impl Array {
         }
     }
 
+    /// 批量将多个数组读回主机：当全部位于同一 GPU 上下文时合并为单次命令缓冲提交与栅栏等待。
+    pub fn to_vecs(arrays: &[&Array]) -> Result<Vec<Vec<f32>>, String> {
+        if arrays.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(nncoss_gpu)]
+        if let Array::Gpu(first) = arrays[0] {
+            let ctx = first.context();
+            let ctx_id = ctx.id();
+            let mut dev_arrays = Vec::with_capacity(arrays.len());
+            let mut same_gpu = true;
+            for arr in arrays {
+                match arr {
+                    Array::Gpu(da) if da.context().id() == ctx_id => dev_arrays.push(da),
+                    _ => {
+                        same_gpu = false;
+                        break;
+                    }
+                }
+            }
+            if same_gpu {
+                return ctx.download_many(&dev_arrays).map_err(gpu_error);
+            }
+        }
+        arrays.iter().map(|a| a.to_vec()).collect()
+    }
+
     /// 放到 `device` 上（已经在上面时不复制）。
     pub fn on(&self, device: &Device) -> Result<Array, String> {
         match device {

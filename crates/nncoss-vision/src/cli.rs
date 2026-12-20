@@ -405,6 +405,7 @@ fn run_train_cli(arguments: Vec<String>) -> Result<(), String> {
                 opts.input_size = val("--input-size")?
                     .parse()
                     .map_err(|_| "--input-size 必须是整数")?;
+                opts.input_size_explicit = true;
             }
             "--crop-size" => {
                 opts.crop_size = val("--crop-size")?
@@ -415,6 +416,11 @@ fn run_train_cli(arguments: Vec<String>) -> Result<(), String> {
                 opts.crop_steps = val("--crop-steps")?
                     .parse()
                     .map_err(|_| "--crop-steps 必须是整数")?;
+            }
+            "--unfreeze-dino" => {
+                opts.unfreeze_dino_blocks = val("--unfreeze-dino")?
+                    .parse()
+                    .map_err(|_| "--unfreeze-dino 必须是整数")?;
             }
             "--steps" => {
                 opts.steps = val("--steps")?
@@ -468,6 +474,9 @@ fn run_train_cli(arguments: Vec<String>) -> Result<(), String> {
             }
             "--gpu-preference" => {
                 opts.device.preference = GpuPreference::parse(&val("--gpu-preference")?)?;
+            }
+            "--approximate" => {
+                opts.device.precision = GpuPrecision::Approximate;
             }
             other => return Err(format!("vision train 未知选项：{other}")),
         }

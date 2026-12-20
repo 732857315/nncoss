@@ -43,10 +43,15 @@ impl BoxMlp {
         Ok(Self { l0, l1, l2 })
     }
 
-    pub(crate) fn run(&self, x: &Array) -> Result<Vec<f32>, String> {
+    pub(crate) fn run_array(&self, x: &Array) -> Result<Array, String> {
         let h0 = Activation::Silu.run(self.l0.run(x)?)?;
         let h1 = Activation::Silu.run(self.l1.run(&h0)?)?;
-        self.l2.run(&h1)?.into_vec()
+        self.l2.run(&h1)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn run(&self, x: &Array) -> Result<Vec<f32>, String> {
+        self.run_array(x)?.into_vec()
     }
 }
 
@@ -140,17 +145,20 @@ impl MultiScaleProjector {
         // P_hi (2× 上采样，步长 = patch_size / 2，专攻密集小板栗)
         let (up, hi_h, hi_w) = Upsample2d::new((2, 2)).run(&base, gh, gw, self.d_model)?;
         let (p_hi, _, _) = self.hi_conv.run(&up, hi_h, hi_w)?;
-        let p_hi = Activation::Silu.run(self.hi_norm.run(p_hi)?)?.into_vec()?;
+        let p_hi_arr = Activation::Silu.run(self.hi_norm.run(p_hi)?)?;
 
         // P_mid (1× 原网格)
         let (p_mid, _, _) = self.mid_conv.run(&base, gh, gw)?;
-        let p_mid = Activation::Silu
-            .run(self.mid_norm.run(p_mid)?)?
-            .into_vec()?;
+        let p_mid_arr = Activation::Silu.run(self.mid_norm.run(p_mid)?)?;
 
         // P_lo (0.5× 步长 2 下采样，专攻大单果与全局语境)
         let (p_lo, lo_h, lo_w) = self.lo_conv.run(&base, gh, gw)?;
-        let p_lo = Activation::Silu.run(self.lo_norm.run(p_lo)?)?.into_vec()?;
+        let p_lo_arr = Activation::Silu.run(self.lo_norm.run(p_lo)?)?;
+
+        let mut levels = Array::to_vecs(&[&p_hi_arr, &p_mid_arr, &p_lo_arr])?;
+        let p_lo = levels.pop().unwrap_or_default();
+        let p_mid = levels.pop().unwrap_or_default();
+        let p_hi = levels.pop().unwrap_or_default();
 
         let shapes = vec![(hi_h, hi_w), (gh, gw), (lo_h, lo_w)];
         let d = self.d_model;
@@ -319,8 +327,12 @@ impl RfDetrDetector {
 
         // 两阶段编码器提议（Two-Stage Proposal）：为多尺度每个格点预测候选目标分与归一化框
         let enc_feat = self.enc_output_norm.run(self.enc_output.run(&memory)?)?;
-        let enc_logits = self.enc_class.run(&enc_feat)?.into_vec()?;
-        let enc_deltas = self.enc_bbox.run(&enc_feat)?;
+        let enc_logits_arr = self.enc_class.run(&enc_feat)?;
+        let enc_deltas_arr = self.enc_bbox.run_array(&enc_feat)?;
+        let mut enc_vecs = Array::to_vecs(&[&enc_logits_arr, &enc_deltas_arr, &enc_feat])?;
+        let enc_host = enc_vecs.pop().unwrap_or_default();
+        let enc_deltas = enc_vecs.pop().unwrap_or_default();
+        let enc_logits = enc_vecs.pop().unwrap_or_default();
         let anchors = build_multiscale_anchors(&spatial_shapes);
         let n_mem = anchors.len();
         debug_assert_eq!(enc_logits.len(), n_mem);
@@ -337,7 +349,6 @@ impl RfDetrDetector {
         order.sort_by(|&a, &b| enc_logits[b].total_cmp(&enc_logits[a]).then(a.cmp(&b)));
         order.truncate(enc_k);
 
-        let enc_host = enc_feat.into_vec()?;
         let mut q_init = Vec::with_capacity(k * d);
         let mut ref_boxes: Vec<[f32; 4]> = Vec::with_capacity(k);
         // 1) 前 `enc_k` 槽保留给编码器高分新入场提议
@@ -368,7 +379,8 @@ impl RfDetrDetector {
         // N 层 Deformable DETR 解码器 + 逐层迭代框精修
         let mut q_arr = device.array(q_init)?;
         let mut last_logits = Vec::new();
-        for layer in &self.layers {
+        let n_dec = self.layers.len();
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
             let q_pos = self.ref_point_head.run(device, &ref_boxes, d)?;
             let q1 = layer.norm1.run(q_arr.clone())?.add(&q_pos)?;
             let sa = layer.self_attn.run(&q1, &Mask::Full, None)?;
@@ -385,7 +397,15 @@ impl RfDetrDetector {
             q_arr = q_arr.add(&ffn_out)?;
 
             let normed_q = self.dec_norm.run(q_arr.clone())?;
-            let deltas = layer.bbox_head.run(&normed_q)?;
+            let deltas_arr = layer.bbox_head.run_array(&normed_q)?;
+            let deltas = if layer_idx + 1 == n_dec {
+                let logits_arr = layer.class_head.run(&normed_q)?;
+                let mut pair = Array::to_vecs(&[&deltas_arr, &logits_arr])?;
+                last_logits = pair.pop().unwrap_or_default();
+                pair.pop().unwrap_or_default()
+            } else {
+                deltas_arr.into_vec()?
+            };
             for (qi, rb) in ref_boxes.iter_mut().enumerate() {
                 *rb = refine_box(
                     *rb,
@@ -397,21 +417,42 @@ impl RfDetrDetector {
                     ],
                 );
             }
-            last_logits = layer.class_head.run(&normed_q)?.into_vec()?;
         }
 
         let final_q = self.dec_norm.run(q_arr)?;
         let hidden = Activation::Silu.run(self.head_fc.run(&final_q)?)?;
-        let qual_logits = self.quality.run(&hidden)?.into_vec()?;
-        let good_logits = match &self.good_types {
-            Some(h) => Some(h.run(&hidden)?.into_vec()?),
+        let qual_arr = self.quality.run(&hidden)?;
+        let good_arr = match &self.good_types {
+            Some(h) => Some(h.run(&hidden)?),
             None => None,
         };
-        let bad_logits = match &self.bad_types {
-            Some(h) => Some(h.run(&hidden)?.into_vec()?),
+        let bad_arr = match &self.bad_types {
+            Some(h) => Some(h.run(&hidden)?),
             None => None,
         };
-        let embeds = self.embed.run(&hidden)?.into_vec()?;
+        let embed_arr = self.embed.run(&hidden)?;
+        let mut head_refs: Vec<&Array> = Vec::with_capacity(4);
+        head_refs.push(&qual_arr);
+        if let Some(a) = &good_arr {
+            head_refs.push(a);
+        }
+        if let Some(a) = &bad_arr {
+            head_refs.push(a);
+        }
+        head_refs.push(&embed_arr);
+        let mut head_vecs = Array::to_vecs(&head_refs)?;
+        let embeds = head_vecs.pop().unwrap_or_default();
+        let bad_logits = if bad_arr.is_some() {
+            head_vecs.pop()
+        } else {
+            None
+        };
+        let good_logits = if good_arr.is_some() {
+            head_vecs.pop()
+        } else {
+            None
+        };
+        let qual_logits = head_vecs.pop().unwrap_or_default();
 
         let input_f = config.input_size as f32;
         let edim = config.embed_dim;
@@ -545,20 +586,14 @@ impl DinoCropClassifier {
             })
             .collect();
         let crop_refs: Vec<&[f32]> = crops_norm.iter().map(Vec::as_slice).collect();
-        let feats = dino.forward_batch(device, &crop_refs, csz, csz)?;
+        let feats = dino.forward_batch_final_only(device, &crop_refs, csz, csz)?;
         let mut preds = self.predict_from_features(device, &feats, config)?;
         if let Some(jepa_world) = jepa
             && let Some(patch_pred) = &jepa_world.patch
         {
             let jcfg = jepa_world.config();
-            for (pred, feat) in preds.iter_mut().zip(&feats) {
-                let rep = patch_pred.score_patches(
-                    device,
-                    &feat.patches,
-                    feat.grid.0,
-                    feat.grid.1,
-                    jcfg,
-                )?;
+            let reports = patch_pred.score_patches_batch(device, &feats, jcfg)?;
+            for (pred, rep) in preds.iter_mut().zip(reports) {
                 pred.patch_anomaly = rep.z_score;
                 pred.bad_prob = fuse_anomaly_bad_prob(pred.bad_prob, rep.z_score, jcfg);
             }
@@ -566,7 +601,7 @@ impl DinoCropClassifier {
         Ok(preds)
     }
 
-    /// 给定已提取的 DINOv2 特征批执行门控补丁 MIL 池化与多任务分类头（推理与训练验证共用）。
+    /// 给定已提取的 DINOv2 特征批执行门控补丁 MIL 池化与多任务分类头（整批 GPU 一次分发，推理与训练验证共用）。
     pub(crate) fn predict_from_features(
         &self,
         device: &Device,
@@ -577,20 +612,33 @@ impl DinoCropClassifier {
             return Ok(Vec::new());
         }
         let c_dim = feats[0].cls.len();
-        let mut fused_batch = Vec::with_capacity(feats.len() * c_dim * 4);
+        let total_patches: usize = feats.iter().map(|f| f.grid.0 * f.grid.1).sum();
+        let mut all_patches = Vec::with_capacity(total_patches * c_dim);
+        for feat in feats {
+            all_patches.extend_from_slice(&feat.patches);
+        }
 
+        // 将全部 N 颗板栗的补丁拼成单一批次跑 mil_v/mil_u/mil_w，把 3×N 次 GPU 同步压到仅 2 次。
+        let p_arr = device.array(all_patches)?;
+        let v_arr = self.mil_v.run(&p_arr)?;
+        let u_arr = self.mil_u.run(&p_arr)?;
+        let mut vu = Array::to_vecs(&[&v_arr, &u_arr])?;
+        let u_out = vu.pop().unwrap_or_default();
+        let v_out = vu.pop().unwrap_or_default();
+        let gated: Vec<f32> = v_out
+            .iter()
+            .zip(&u_out)
+            .map(|(&vv, &uu)| tanh(vv) * sigmoid(uu))
+            .collect();
+        let g_arr = device.array(gated)?;
+        let all_attn_logits = self.mil_w.run(&g_arr)?.into_vec()?;
+
+        let mut fused_batch = Vec::with_capacity(feats.len() * c_dim * 4);
+        let mut patch_cursor = 0usize;
         for feat in feats {
             let n_patches = feat.grid.0 * feat.grid.1;
-            let p_arr = device.array(feat.patches.clone())?;
-            let v_out = self.mil_v.run(&p_arr)?.into_vec()?;
-            let u_out = self.mil_u.run(&p_arr)?.into_vec()?;
-            let gated: Vec<f32> = v_out
-                .iter()
-                .zip(&u_out)
-                .map(|(&vv, &uu)| tanh(vv) * sigmoid(uu))
-                .collect();
-            let g_arr = device.array(gated)?;
-            let attn_logits = self.mil_w.run(&g_arr)?.into_vec()?;
+            let attn_logits = &all_attn_logits[patch_cursor..patch_cursor + n_patches];
+            patch_cursor += n_patches;
 
             let a_max = attn_logits
                 .iter()
@@ -598,7 +646,7 @@ impl DinoCropClassifier {
                 .fold(f32::NEG_INFINITY, f32::max);
             let mut attn_w = Vec::with_capacity(n_patches);
             let mut sum = 0.0f32;
-            for &l in &attn_logits {
+            for &l in attn_logits {
                 let e = exp((l - a_max).clamp(-30.0, 0.0));
                 attn_w.push(e);
                 sum += e;
@@ -633,16 +681,38 @@ impl DinoCropClassifier {
         let fused_arr = device.array(fused_batch)?;
         let normed = self.norm.run(fused_arr)?;
         let hidden = Activation::Gelu.run(self.fc.run(&normed)?)?;
-        let qual_logits = self.quality.run(&hidden)?.into_vec()?;
-        let good_logits = match &self.good_types {
-            Some(h) => Some(h.run(&hidden)?.into_vec()?),
+        let qual_arr = self.quality.run(&hidden)?;
+        let good_arr = match &self.good_types {
+            Some(h) => Some(h.run(&hidden)?),
             None => None,
         };
-        let bad_logits = match &self.bad_types {
-            Some(h) => Some(h.run(&hidden)?.into_vec()?),
+        let bad_arr = match &self.bad_types {
+            Some(h) => Some(h.run(&hidden)?),
             None => None,
         };
-        let embeds = self.embed.run(&hidden)?.into_vec()?;
+        let embed_arr = self.embed.run(&hidden)?;
+        let mut head_refs: Vec<&Array> = Vec::with_capacity(4);
+        head_refs.push(&qual_arr);
+        if let Some(a) = &good_arr {
+            head_refs.push(a);
+        }
+        if let Some(a) = &bad_arr {
+            head_refs.push(a);
+        }
+        head_refs.push(&embed_arr);
+        let mut head_vecs = Array::to_vecs(&head_refs)?;
+        let embeds = head_vecs.pop().unwrap_or_default();
+        let bad_logits = if bad_arr.is_some() {
+            head_vecs.pop()
+        } else {
+            None
+        };
+        let good_logits = if good_arr.is_some() {
+            head_vecs.pop()
+        } else {
+            None
+        };
+        let qual_logits = head_vecs.pop().unwrap_or_default();
         let edim = config.embed_dim;
 
         let mut out = Vec::with_capacity(feats.len());

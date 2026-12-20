@@ -12,7 +12,7 @@
    - 仅用于**零外部依赖、零 FFI**、具有强安全边界或严格数学不变量的微型逻辑核（如不可逆坏果锁存状态机 `QualityVerdict`、自治进化宕机复原锚点环、GGUF/`.nncoss` 二进制头防溢出校验、标量真值核）。
    - 采用双轨闭环：一方面保留官方 `anthropics/rattle` 规范的 `MODULE.bazel` / `BUILD.bazel` / `specs/Lib.antt` 供 `x86-64 Linux` 原生 AnTT 机器码证明；另一方面将等价零 `unsafe` 逻辑同步到 `nncoss-core::verified`（附 `#[cfg(kani)]` 形式化证明钩子与属性测试），保障 macOS / Windows / Linux / ARM64 / WASM 全平台一致编译。
 2. **编译器与 GPU 算子生成层（`nncoss-gpuc`、`nncoss-gpu-kernels`）—— Rust 主前端 + 可选 C++（LLVM / MLIR 原生 API）与 Slang / WGSL**：
-   - 保持现有纯 Rust 编译的 110 个 0-ULP SPIR-V 核稳定基线；扩展多 GPU 后端（Vulkan / CUDA / Metal）与自动算子融合时，允许引入 C++（LLVM / MLIR）或 Slang / WGSL 算子源，产物经 `spirv-val` 与 CPU 标量核对拍后接入运行时，同时服务推理与 `nncoss` 自身 GPU 训练。
+   - 保持现有纯 Rust 编译的 110 个 0-ULP SPIR-V 核稳定基线（另含 5 个 `--approximate` 快速路径核，共 115 个）；扩展多 GPU 后端（Vulkan / CUDA / Metal）与自动算子融合时，允许引入 C++（LLVM / MLIR）或 Slang / WGSL 算子源，产物经 `spirv-val` 与 CPU 标量核对拍后接入运行时，同时服务推理与 `nncoss` 自身 GPU 训练。
 3. **跨端推理与原生训练核心层（`nncoss-core` → `nncoss-gpu` → `nncoss-nn` → `nncoss-llm` → 上层模态 crate 与 `nncoss-runtime`）—— Rust**：
    - **训练铁律：不允许使用外部语言或外部框架（如 PyTorch / JAX）承担模型训练，`nncoss` 必须自身完整支持训练**（含 `nncoss-nn::autograd`、`nncoss-train` 的 SFT/DPO/GPU 卸载、`nncoss-vision` 原生多任务 CPU/GPU 级联训练，以及 `nncoss-edit evolve` 非传统自治进化）。
    - 推理与训练核心继续坚守 Rust 底座，保证单二进制分发、零依赖底座、CPU / GPU / WASM 0-ULP 逐位一致以及稳定的 C ABI / WASM 接口。

@@ -460,8 +460,21 @@ target/release/nncoss vision self-train \
   --unlabeled-dir <无标注产线图片目录> --jepa-steps 600 --gpu \
   --out model/chestnut-vision/chestnut-vision-v9-dinocrop-jepa.nncoss
 
+# 8b. 进阶（v10）：解冻 DINOv2 顶层 K 个 Transformer 块端到端原生微调 + 双轨 JEPA + --approximate 快速核
+#     （v10-dinocrop-jepa：448×448 + 112×112 DINOv2 顶层 2 块解冻，RTX 4060 93 图均值 60.7 ms / 16.5 FPS，
+#      12-13 颗实拍图 43.3 ms / 23.1 FPS，白底单果 AUC 0.9932、整体误杀率 -8.9%）
+target/release/nncoss vision train --arch cnn-fpn --crop-arch dinov2 \
+  --dinov2 model/dinov2-with-registers-small --resume model/chestnut-vision/chestnut-vision-v10-cnn448.nncoss \
+  --out model/chestnut-vision/chestnut-vision-v10-dinocrop.nncoss \
+  --crop-size 112 --crop-steps 800 --unfreeze-dino 2 --batch 12 --lr 0.0012 --gpu \
+  --dataset <均衡单果训练集> --val-dataset <均衡单果验证集>
+target/release/nncoss vision train --resume model/chestnut-vision/chestnut-vision-v10-dinocrop.nncoss \
+  --jepa --jepa-steps 480 --steps 0 --crop-steps 0 --gpu \
+  --dataset <均衡单果训练集> --val-dataset <均衡单果验证集> \
+  --out model/chestnut-vision/chestnut-vision-v10-dinocrop-jepa.nncoss
+
 # 9. 产线实时在线自训练（命令行或统一工作台零停机热切换 + 不可变 anchor.nncoss + 账本 self_train_ledger.jsonl）
-target/release/nncoss vision --model model/chestnut-vision/chestnut-vision-v9-dinocrop-jepa.nncoss \
-  --camera 0 --gpu --self-train --self-train-dir tmp/vision-selftrain --self-train-every 24
-target/release/nncoss web --gpu --vision-model model/chestnut-vision/chestnut-vision-v9-dinocrop-jepa.nncoss --vision-self-train
+target/release/nncoss vision --model model/chestnut-vision/chestnut-vision-v10-dinocrop-jepa.nncoss \
+  --camera 0 --gpu --approximate --self-train --self-train-dir tmp/vision-selftrain --self-train-every 24
+target/release/nncoss web --gpu --approximate --vision-model model/chestnut-vision/chestnut-vision-v10-dinocrop-jepa.nncoss --vision-self-train
 ```

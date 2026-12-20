@@ -297,6 +297,11 @@ impl TLayerNorm {
         })
     }
 
+    pub(crate) fn with_eps(mut self, eps: f32) -> Self {
+        self.eps = eps;
+        self
+    }
+
     pub(crate) fn forward_with(
         &self,
         x: &[f32],
@@ -896,6 +901,434 @@ impl TSelfAttn {
         self.k_proj.export(b, &format!("{name}.k_proj"), use_ema)?;
         self.v_proj.export(b, &format!("{name}.v_proj"), use_ema)?;
         self.o_proj.export(b, &format!("{name}.o_proj"), use_ema)
+    }
+
+    /// 按 Hugging Face DINOv2 命名加载自注意力层权重（`attention.{query,key,value}` + `output.dense`）。
+    fn load_dinov2(scope: &nncoss_nn::Scope<'_>, n_heads: usize) -> Result<Self, String> {
+        let q_proj = TLinear::load_from_scope(scope, "attention.query")?;
+        let k_proj = TLinear::load_from_scope(scope, "attention.key")?;
+        let v_proj = TLinear::load_from_scope(scope, "attention.value")?;
+        let o_proj = TLinear::load_from_scope(scope, "output.dense")?;
+        let d = q_proj.out_c;
+        if n_heads == 0 || !d.is_multiple_of(n_heads) {
+            return Err(format!("DINOv2 自注意力维度 {d} 无法被头数 {n_heads} 整除"));
+        }
+        Ok(Self {
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            n_heads,
+            head_dim: d / n_heads,
+        })
+    }
+
+    /// 按 Hugging Face DINOv2 命名导出自注意力层权重（零额外参数、直接替换原冻结层）。
+    fn export_dinov2(
+        &self,
+        b: &mut PackageBuilder<'_>,
+        name: &str,
+        use_ema: bool,
+    ) -> Result<(), String> {
+        self.q_proj
+            .export(b, &format!("{name}.attention.query"), use_ema)?;
+        self.k_proj
+            .export(b, &format!("{name}.attention.key"), use_ema)?;
+        self.v_proj
+            .export(b, &format!("{name}.attention.value"), use_ema)?;
+        self.o_proj
+            .export(b, &format!("{name}.output.dense"), use_ema)
+    }
+}
+
+/// 可微 DINOv2 Transformer 块（Pre-LayerNorm + 多头自注意力 + LayerScale1 + Pre-LayerNorm + GELU MLP + LayerScale2）。
+///
+/// 权重命名、运算顺序与 `nncoss_nn::layers::VitBackbone` 严格一致：训练期解冻最后 `K` 层与 `layernorm`，
+/// 导出后直接覆写 `.nncoss` 内 `dino.encoder.layer.{i}.*`，零新增参数、零额外推理耗时。
+struct TDinoBlock {
+    layer_idx: usize,
+    norm1: TLayerNorm,
+    attn: TSelfAttn,
+    ls1: Option<EmaParam>,
+    norm2: TLayerNorm,
+    fc1: TLinear,
+    fc2: TLinear,
+    ls2: Option<EmaParam>,
+    dim: usize,
+}
+
+struct DinoBlockCache {
+    ln1: LnCache,
+    sa: SelfAttnCache,
+    sa_out: Vec<f32>,
+    ln2: LnCache,
+    n2: Vec<f32>,
+    z1: Vec<f32>,
+    h1: Vec<f32>,
+    mlp_out: Vec<f32>,
+    batch: usize,
+    seq_len: usize,
+}
+
+impl TDinoBlock {
+    fn load_from_scope(
+        scope: &nncoss_nn::Scope<'_>,
+        layer_idx: usize,
+        n_heads: usize,
+        eps: f32,
+    ) -> Result<Self, String> {
+        let s = scope.scope(&format!("encoder.layer.{layer_idx}"));
+        let norm1 = TLayerNorm::load_from_scope(&s, "norm1")?.with_eps(eps);
+        let dim = norm1.dim;
+        let attn = TSelfAttn::load_dinov2(&s.scope("attention"), n_heads)?;
+        let ls1 = s
+            .optional("layer_scale1.lambda1", &[dim])?
+            .map(|v| EmaParam::new(v, false));
+        let norm2 = TLayerNorm::load_from_scope(&s, "norm2")?.with_eps(eps);
+        let mlp_scope = s.scope("mlp");
+        let fc1 = TLinear::load_from_scope(&mlp_scope, "fc1")?;
+        let fc2 = TLinear::load_from_scope(&mlp_scope, "fc2")?;
+        let ls2 = s
+            .optional("layer_scale2.lambda1", &[dim])?
+            .map(|v| EmaParam::new(v, false));
+        Ok(Self {
+            layer_idx,
+            norm1,
+            attn,
+            ls1,
+            norm2,
+            fc1,
+            fc2,
+            ls2,
+            dim,
+        })
+    }
+
+    fn forward_with(
+        &self,
+        x: &[f32],
+        batch: usize,
+        seq_len: usize,
+        use_ema: bool,
+    ) -> (Vec<f32>, DinoBlockCache) {
+        let total = batch * seq_len;
+        let d = self.dim;
+        let (n1, ln1) = self.norm1.forward_with(x, total, use_ema);
+        let (sa_out, sa) = self.attn.forward_with(&n1, batch, seq_len, use_ema);
+        let mut x1 = vec![0.0f32; total * d];
+        if let Some(ls1) = &self.ls1 {
+            let s = if use_ema { &ls1.ema } else { &ls1.data };
+            for r in 0..total {
+                let off = r * d;
+                for c in 0..d {
+                    x1[off + c] = x[off + c] + s[c] * sa_out[off + c];
+                }
+            }
+        } else {
+            for i in 0..total * d {
+                x1[i] = x[i] + sa_out[i];
+            }
+        }
+
+        let (n2, ln2) = self.norm2.forward_with(&x1, total, use_ema);
+        let z1 = self.fc1.forward_with(&n2, total, use_ema);
+        let h1 = gelu_forward(&z1);
+        let mlp_out = self.fc2.forward_with(&h1, total, use_ema);
+        let mut out = vec![0.0f32; total * d];
+        if let Some(ls2) = &self.ls2 {
+            let s = if use_ema { &ls2.ema } else { &ls2.data };
+            for r in 0..total {
+                let off = r * d;
+                for c in 0..d {
+                    out[off + c] = x1[off + c] + s[c] * mlp_out[off + c];
+                }
+            }
+        } else {
+            for i in 0..total * d {
+                out[i] = x1[i] + mlp_out[i];
+            }
+        }
+        (
+            out,
+            DinoBlockCache {
+                ln1,
+                sa,
+                sa_out,
+                ln2,
+                n2,
+                z1,
+                h1,
+                mlp_out,
+                batch,
+                seq_len,
+            },
+        )
+    }
+
+    fn backward(&mut self, dy: &[f32], c: &DinoBlockCache) -> Vec<f32> {
+        let total = c.batch * c.seq_len;
+        let d = self.dim;
+        let mut d_mlp = vec![0.0f32; total * d];
+        if let Some(ls2) = &mut self.ls2 {
+            for r in 0..total {
+                let off = r * d;
+                for ch in 0..d {
+                    let g = dy[off + ch];
+                    ls2.grad[ch] += g * c.mlp_out[off + ch];
+                    d_mlp[off + ch] = g * ls2.data[ch];
+                }
+            }
+        } else {
+            d_mlp.copy_from_slice(dy);
+        }
+        let d_h1 = self.fc2.backward(&c.h1, &d_mlp, total);
+        let d_z1 = gelu_backward(&c.z1, &d_h1);
+        let d_n2 = self.fc1.backward(&c.n2, &d_z1, total);
+        let d_x1_mlp = self.norm2.backward(&d_n2, &c.ln2, total);
+        let mut d_x1 = vec![0.0f32; total * d];
+        for i in 0..total * d {
+            d_x1[i] = dy[i] + d_x1_mlp[i];
+        }
+
+        let mut d_sa = vec![0.0f32; total * d];
+        if let Some(ls1) = &mut self.ls1 {
+            for r in 0..total {
+                let off = r * d;
+                for ch in 0..d {
+                    let g = d_x1[off + ch];
+                    ls1.grad[ch] += g * c.sa_out[off + ch];
+                    d_sa[off + ch] = g * ls1.data[ch];
+                }
+            }
+        } else {
+            d_sa.copy_from_slice(&d_x1);
+        }
+        let d_n1 = self.attn.backward(&d_sa, &c.sa);
+        let d_x_sa = self.norm1.backward(&d_n1, &c.ln1, total);
+        for i in 0..total * d {
+            d_x1[i] += d_x_sa[i];
+        }
+        d_x1
+    }
+
+    fn visit(&mut self, f: &mut impl FnMut(&mut EmaParam)) {
+        self.norm1.visit(f);
+        self.attn.visit(f);
+        if let Some(ls1) = &mut self.ls1 {
+            f(ls1);
+        }
+        self.norm2.visit(f);
+        self.fc1.visit(f);
+        self.fc2.visit(f);
+        if let Some(ls2) = &mut self.ls2 {
+            f(ls2);
+        }
+    }
+
+    fn export(&self, b: &mut PackageBuilder<'_>, use_ema: bool) -> Result<(), String> {
+        let p = format!("dino.encoder.layer.{}", self.layer_idx);
+        self.norm1.export(b, &format!("{p}.norm1"), use_ema)?;
+        self.attn
+            .export_dinov2(b, &format!("{p}.attention"), use_ema)?;
+        if let Some(ls1) = &self.ls1 {
+            let v = if use_ema { &ls1.ema } else { &ls1.data };
+            b.tensor_f32(
+                "model.safetensors",
+                format!("{p}.layer_scale1.lambda1"),
+                &[self.dim],
+                v,
+            )?;
+        }
+        self.norm2.export(b, &format!("{p}.norm2"), use_ema)?;
+        self.fc1.export(b, &format!("{p}.mlp.fc1"), use_ema)?;
+        self.fc2.export(b, &format!("{p}.mlp.fc2"), use_ema)?;
+        if let Some(ls2) = &self.ls2 {
+            let v = if use_ema { &ls2.ema } else { &ls2.data };
+            b.tensor_f32(
+                "model.safetensors",
+                format!("{p}.layer_scale2.lambda1"),
+                &[self.dim],
+                v,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// 可微 DINOv2 顶层尾部（最后 `K` 个 Transformer 块 + `layernorm`），用于板栗域原生端到端微调。
+struct TDinoTail {
+    blocks: Vec<TDinoBlock>,
+    final_norm: TLayerNorm,
+    prefix: usize,
+    hidden: usize,
+}
+
+struct DinoTailCache {
+    blocks: Vec<DinoBlockCache>,
+    final_ln: LnCache,
+    batch: usize,
+    seq_len: usize,
+}
+
+impl TDinoTail {
+    fn load(
+        dino_src: &Source,
+        dino_prefix: &str,
+        vit_cfg: &VitConfig,
+        unfreeze_blocks: usize,
+    ) -> Result<Self, String> {
+        let n_layers = vit_cfg.num_hidden_layers;
+        let k = unfreeze_blocks.clamp(1, n_layers);
+        let start = n_layers - k;
+        let weights = dino_src.weights("model.safetensors")?;
+        let scope = weights.scope(dino_prefix);
+        let mut blocks = Vec::with_capacity(k);
+        for idx in start..n_layers {
+            blocks.push(TDinoBlock::load_from_scope(
+                &scope,
+                idx,
+                vit_cfg.num_attention_heads,
+                vit_cfg.layer_norm_eps,
+            )?);
+        }
+        let final_norm =
+            TLayerNorm::load_from_scope(&scope, "layernorm")?.with_eps(vit_cfg.layer_norm_eps);
+        Ok(Self {
+            blocks,
+            final_norm,
+            prefix: 1 + vit_cfg.num_register_tokens,
+            hidden: vit_cfg.hidden_size,
+        })
+    }
+
+    fn stop_layer(&self) -> usize {
+        self.blocks.first().map(|b| b.layer_idx).unwrap_or(0)
+    }
+
+    fn overridden_rel_prefixes(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .blocks
+            .iter()
+            .map(|b| format!("encoder.layer.{}.", b.layer_idx))
+            .collect();
+        out.push("layernorm.".into());
+        out
+    }
+
+    fn visit(&mut self, mut f: impl FnMut(&mut EmaParam)) {
+        for blk in &mut self.blocks {
+            blk.visit(&mut f);
+        }
+        self.final_norm.visit(&mut f);
+    }
+
+    fn zero_grad(&mut self) {
+        self.visit(|p| p.zero_grad());
+    }
+
+    fn param_count(&mut self) -> usize {
+        let mut n = 0usize;
+        self.visit(|p| n += p.data.len());
+        n
+    }
+
+    fn step_adamw(&mut self, lr: f32, wd: f32, max_norm: f32, step: u32, ema_beta: f32) {
+        let mut sq = 0.0f64;
+        self.visit(|p| sq += p.grad_norm_sq());
+        let norm = sq.sqrt() as f32;
+        let scale = if norm > max_norm {
+            max_norm / norm
+        } else {
+            1.0
+        };
+        self.visit(|p| p.adamw_ema_step(lr, wd, scale, step, ema_beta));
+    }
+
+    fn snapshot_ema(&mut self) -> Vec<Vec<f32>> {
+        let mut out = Vec::new();
+        self.visit(|p| out.push(p.ema.clone()));
+        out
+    }
+
+    fn restore_ema(&mut self, snap: &[Vec<f32>]) {
+        let mut idx = 0usize;
+        self.visit(|p| {
+            p.ema.copy_from_slice(&snap[idx]);
+            idx += 1;
+        });
+    }
+
+    /// 输入一批 `[B][seq_len * C]` 中间 token，返回 `(batch_cls, batch_patches, cache)`。
+    fn forward_with(
+        &self,
+        batch_tokens: &[Vec<f32>],
+        use_ema: bool,
+    ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>, DinoTailCache) {
+        let b = batch_tokens.len();
+        let d = self.hidden;
+        let seq_len = batch_tokens[0].len() / d;
+        let total = b * seq_len;
+        let mut state = Vec::with_capacity(total * d);
+        for tok in batch_tokens {
+            state.extend_from_slice(tok);
+        }
+        let mut block_caches = Vec::with_capacity(self.blocks.len());
+        for blk in &self.blocks {
+            let (next, bc) = blk.forward_with(&state, b, seq_len, use_ema);
+            state = next;
+            block_caches.push(bc);
+        }
+        let (normed, final_ln) = self.final_norm.forward_with(&state, total, use_ema);
+        let n_patches = seq_len.saturating_sub(self.prefix);
+        let mut cls_out = Vec::with_capacity(b);
+        let mut patches_out = Vec::with_capacity(b);
+        for bi in 0..b {
+            let base = bi * seq_len * d;
+            cls_out.push(normed[base..base + d].to_vec());
+            let p_base = base + self.prefix * d;
+            patches_out.push(normed[p_base..p_base + n_patches * d].to_vec());
+        }
+        (
+            cls_out,
+            patches_out,
+            DinoTailCache {
+                blocks: block_caches,
+                final_ln,
+                batch: b,
+                seq_len,
+            },
+        )
+    }
+
+    /// 由分类头回传的 `(d_cls, d_patches)` 反向传播穿过 `final_norm` 与全部解冻 DINOv2 块。
+    fn backward(
+        &mut self,
+        d_cls: &[Vec<f32>],
+        d_patches: &[Vec<f32>],
+        c: &DinoTailCache,
+    ) -> Vec<f32> {
+        let d = self.hidden;
+        let total = c.batch * c.seq_len;
+        let n_patches = c.seq_len.saturating_sub(self.prefix);
+        let mut d_normed = vec![0.0f32; total * d];
+        for bi in 0..c.batch {
+            let base = bi * c.seq_len * d;
+            d_normed[base..base + d].copy_from_slice(&d_cls[bi]);
+            let p_base = base + self.prefix * d;
+            d_normed[p_base..p_base + n_patches * d].copy_from_slice(&d_patches[bi]);
+        }
+        let mut dx = self.final_norm.backward(&d_normed, &c.final_ln, total);
+        for (blk, bc) in self.blocks.iter_mut().rev().zip(c.blocks.iter().rev()) {
+            dx = blk.backward(&dx, bc);
+        }
+        dx
+    }
+
+    fn export(&self, b: &mut PackageBuilder<'_>, use_ema: bool) -> Result<(), String> {
+        for blk in &self.blocks {
+            blk.export(b, use_ema)?;
+        }
+        self.final_norm.export(b, "dino.layernorm", use_ema)
     }
 }
 
@@ -2366,8 +2799,39 @@ impl TrainDinoCrop {
         pair_ids: &[usize],
         training: bool,
         use_ema: bool,
-        mut rng: Option<&mut Rng>,
+        rng: Option<&mut Rng>,
     ) -> (f32, CropEvalMetrics) {
+        let (loss, m, _, _) = self.forward_backward_with_input_grad(
+            batch_cls,
+            batch_patches,
+            y_bad,
+            y_good,
+            y_def,
+            pair_ids,
+            training,
+            use_ema,
+            false,
+            rng,
+        );
+        (loss, m)
+    }
+
+    /// 同 [`forward_backward`](Self::forward_backward)，当 `need_input_grad == true` 时同时返回
+    /// 对输入 `(batch_cls, batch_patches)` 的精确解析梯度，供解冻 DINOv2 顶层块端到端反向传播。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_backward_with_input_grad(
+        &mut self,
+        batch_cls: &[Vec<f32>],
+        batch_patches: &[Vec<f32>],
+        y_bad: &[f32],
+        y_good: &[usize],
+        y_def: &[Vec<usize>],
+        pair_ids: &[usize],
+        training: bool,
+        use_ema: bool,
+        need_input_grad: bool,
+        mut rng: Option<&mut Rng>,
+    ) -> (f32, CropEvalMetrics, Vec<Vec<f32>>, Vec<Vec<f32>>) {
         let b = batch_cls.len();
         let c = self.c_dino;
         let mut fused = Vec::with_capacity(b * 4 * c);
@@ -2375,7 +2839,7 @@ impl TrainDinoCrop {
 
         for i in 0..b {
             let n_p = batch_patches[i].len() / c;
-            // 训练期轻度特征扰动（σ=0.025）+ 随机 12% 补丁掩码，显著提升跨桌面泛化
+            // 训练期轻度特征扰动（σ=0.02）+ 随机 12% 补丁掩码，显著提升跨桌面泛化
             let mut patches = batch_patches[i].clone();
             let mut cls = batch_cls[i].clone();
             let mut keep_mask = vec![true; n_p];
@@ -2425,6 +2889,7 @@ impl TrainDinoCrop {
 
             let mut avg = vec![0.0f32; c];
             let mut max_p = vec![f32::NEG_INFINITY; c];
+            let mut max_idx = vec![0usize; c];
             let mut mil = vec![0.0f32; c];
             let kept_n = keep_mask.iter().filter(|&&k| k).count().max(1) as f32;
             let inv_n = 1.0 / kept_n;
@@ -2439,6 +2904,7 @@ impl TrainDinoCrop {
                     avg[ch] += val * inv_n;
                     if val > max_p[ch] {
                         max_p[ch] = val;
+                        max_idx[ch] = p;
                     }
                     mil[ch] += val * aw;
                 }
@@ -2447,7 +2913,7 @@ impl TrainDinoCrop {
             fused.extend_from_slice(&avg);
             fused.extend_from_slice(&max_p);
             fused.extend_from_slice(&mil);
-            mil_caches.push((patches, tv, su, gated, attn, n_p));
+            mil_caches.push((patches, tv, su, gated, attn, keep_mask, max_idx, inv_n, n_p));
         }
 
         let (normed, ln_c) = self.norm.forward_with(&fused, b, use_ema);
@@ -2576,6 +3042,8 @@ impl TrainDinoCrop {
             }
         }
 
+        let mut d_batch_cls = Vec::new();
+        let mut d_batch_patches = Vec::new();
         if training {
             let mut d_raw_emb = vec![0.0f32; b * edim];
             for i in 0..b {
@@ -2608,8 +3076,17 @@ impl TrainDinoCrop {
             let d_normed = self.fc.backward(&normed, &d_fc_pre, b);
             let d_fused = self.norm.backward(&d_normed, &ln_c, b);
 
-            // 反传穿过门控补丁 MIL 注意力（只取第 4 段 `mil` 梯度 `[3*c..4*c]`）
-            for (i, (patches, tv, su, gated, attn, n_p)) in mil_caches.iter().enumerate() {
+            if need_input_grad {
+                d_batch_cls.reserve(b);
+                d_batch_patches.reserve(b);
+            }
+            // 反传穿过门控补丁 MIL 注意力（必要时一并回传对 CLS 与补丁特征的精确梯度给 DINOv2 顶层块）
+            for (i, (patches, tv, su, gated, attn, keep_mask, max_idx, inv_n, n_p)) in
+                mil_caches.iter().enumerate()
+            {
+                let d_cls_i = &d_fused[i * 4 * c..i * 4 * c + c];
+                let d_avg_i = &d_fused[i * 4 * c + c..i * 4 * c + 2 * c];
+                let d_max_i = &d_fused[i * 4 * c + 2 * c..i * 4 * c + 3 * c];
                 let d_mil = &d_fused[i * 4 * c + 3 * c..(i + 1) * 4 * c];
                 let mut d_attn = vec![0.0f32; *n_p];
                 let mut dot_a = 0.0f32;
@@ -2633,12 +3110,34 @@ impl TrainDinoCrop {
                     .zip(su)
                     .map(|((&dg, &t), &s)| dg * t * s * (1.0 - s))
                     .collect();
-                let _ = self.mil_v.backward(patches, &d_v, *n_p);
-                let _ = self.mil_u.backward(patches, &d_u, *n_p);
+                let dp_v = self.mil_v.backward(patches, &d_v, *n_p);
+                let dp_u = self.mil_u.backward(patches, &d_u, *n_p);
+                if need_input_grad {
+                    let mut dp = vec![0.0f32; n_p * c];
+                    for p in 0..*n_p {
+                        let base = p * c;
+                        let kept = keep_mask[p];
+                        let aw = attn[p];
+                        for ch in 0..c {
+                            let mut g = dp_v[base + ch] + dp_u[base + ch];
+                            if kept {
+                                g += d_avg_i[ch] * *inv_n + d_mil[ch] * aw;
+                            }
+                            dp[base + ch] = g;
+                        }
+                    }
+                    for (ch, &mp) in max_idx.iter().enumerate() {
+                        if mp < *n_p && keep_mask[mp] {
+                            dp[mp * c + ch] += d_max_i[ch];
+                        }
+                    }
+                    d_batch_cls.push(d_cls_i.to_vec());
+                    d_batch_patches.push(dp);
+                }
             }
         }
 
-        (total_loss, m)
+        (total_loss, m, d_batch_cls, d_batch_patches)
     }
 
     pub(crate) fn export(&self, b: &mut PackageBuilder<'_>, use_ema: bool) -> Result<(), String> {
@@ -2722,8 +3221,10 @@ struct CachedDetView {
 }
 
 struct CachedCropView {
+    /// 冻结模式缓存末层 `[cls, patches]`；解冻 DINOv2 尾部模式缓存 `stop_layer` 输出的完整 `[seq_len * C]` token 序列。
     cls_f16: Vec<u16>,
     patches_f16: Vec<u16>,
+    tokens_f16: Vec<u16>,
     is_bad: f32,
     good_type: usize,
     defects: Vec<usize>,
@@ -2751,6 +3252,79 @@ pub(crate) fn flip_rgb_image(img: &RgbImage, flip_x: bool, flip_y: bool) -> RgbI
         }
     }
     RgbImage::new(w, h, data).expect("翻转图像尺寸有效")
+}
+
+/// 面向真实产线与黑底反光场景的单果视图增广：
+/// - `view_idx == 0` 保持原图干净锚点；
+/// - `view_idx > 0` 叠加翻转 + 随机偏移裁剪（模拟一阶段检测框偏移与邻果边缘干扰）+ 曝光/色温/对比度抖动
+///   + 可选柔和反光斑，彻底消除训练集“干净真值框 + 固定白底”与真实推理解耦断层。
+fn augment_crop_rgb(img: &RgbImage, view_idx: usize, rng: &mut Rng) -> RgbImage {
+    if view_idx == 0 {
+        return img.clone();
+    }
+    let (fx, fy) = match view_idx % 4 {
+        1 => (true, false),
+        2 => (false, true),
+        3 => (true, true),
+        _ => (false, false),
+    };
+    let mut work = flip_rgb_image(img, fx, fy);
+    let (w, h) = (work.width, work.height);
+    // 1) 随机偏移/微缩裁剪（保留 88%–100% 边长，模拟检测框 ±6% 偏移与边界切入）
+    if w >= 20 && h >= 20 && (view_idx % 2 == 1 || rng.f32() < 0.65) {
+        let keep_w = ((w as f32 * rng.range(0.88, 1.0)).round() as usize).clamp(12, w);
+        let keep_h = ((h as f32 * rng.range(0.88, 1.0)).round() as usize).clamp(12, h);
+        let x0 = if w > keep_w {
+            rng.usize(w - keep_w + 1)
+        } else {
+            0
+        };
+        let y0 = if h > keep_h {
+            rng.usize(h - keep_h + 1)
+        } else {
+            0
+        };
+        work = work.crop(x0, y0, keep_w, keep_h);
+    }
+    // 2) 曝光/色温/对比度轻度扰动（保留虫眼/霉斑/发暗等真实缺陷色差，同时覆盖黑底闪光与暗光）
+    let bright = rng.range(0.84, 1.16);
+    let contrast = rng.range(0.88, 1.14);
+    let gain = [
+        bright * rng.range(0.93, 1.07),
+        bright * rng.range(0.95, 1.05),
+        bright * rng.range(0.93, 1.07),
+    ];
+    let add_glare = view_idx == 2 && rng.f32() < 0.30;
+    let (gw, gh) = (work.width as f32, work.height as f32);
+    let g_cx = rng.range(0.18, 0.82) * gw;
+    let g_cy = rng.range(0.18, 0.82) * gh;
+    let g_rad = rng.range(0.10, 0.22) * gw.min(gh);
+    let g_str = rng.range(0.25, 0.58);
+    let inv_2r2 = 0.5 / (g_rad * g_rad).max(1.0);
+
+    let (ww, wh) = (work.width, work.height);
+    for y in 0..wh {
+        let dy = y as f32 + 0.5 - g_cy;
+        for x in 0..ww {
+            let off = (y * ww + x) * 3;
+            let glare = if add_glare {
+                let dx = x as f32 + 0.5 - g_cx;
+                let a = g_str * exp(-(dx * dx + dy * dy) * inv_2r2);
+                if a > 0.01 { a } else { 0.0 }
+            } else {
+                0.0
+            };
+            for (px, &g) in work.data[off..off + 3].iter_mut().zip(&gain) {
+                let mut v = *px as f32 * (1.0 / 255.0);
+                v = ((v - 0.5) * contrast + 0.5) * g;
+                if glare > 0.0 {
+                    v = v * (1.0 - glare) + glare;
+                }
+                *px = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+    work
 }
 
 /// 打开 DINOv2 预训练权重目录或已有 `.nncoss`（解析 `VitConfig` 与 `VitBackbone`）。
@@ -2786,11 +3360,12 @@ fn load_dino_source(
     Err("使用 --arch rf-detr 或 --crop-arch dinov2 时必须提供 --dinov2 <目录>（或含 DINOv2 的 --resume 模型）".into())
 }
 
-/// 将源 DINOv2 权重全部无损复制到 `.nncoss` 包的 `dino.*` 命名空间。
-fn copy_dino_weights(
+/// 将源 DINOv2 权重无损复制到 `.nncoss` 包的 `dino.*` 命名空间，跳过已由微调尾部覆写的前缀。
+fn copy_dino_weights_excluding(
     builder: &mut PackageBuilder<'_>,
     dino_src: &Source,
     src_prefix: &str,
+    skip_rel_prefixes: &[String],
 ) -> Result<usize, String> {
     let weights = dino_src.weights("model.safetensors")?;
     let mut names: Vec<String> = weights.names().map(ToString::to_string).collect();
@@ -2806,8 +3381,8 @@ fn copy_dino_weights(
             continue;
         }
         let rel = name.strip_prefix(&strip).unwrap_or(&name);
-        // 跳过仅掩码预训练用的 mask_token，其余全部保留
-        if rel == "embeddings.mask_token" {
+        // 跳过仅掩码预训练用的 mask_token，以及本次解冻微调已更新的顶层块与 layernorm
+        if rel == "embeddings.mask_token" || skip_rel_prefixes.iter().any(|p| rel.starts_with(p)) {
             continue;
         }
         let t = weights.load(&name)?;
@@ -3100,6 +3675,7 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
 
     let mut rfdetr_net: Option<TrainRfDetr> = None;
     let mut crop_net: Option<TrainDinoCrop> = None;
+    let mut dino_tail: Option<TDinoTail> = None;
     let mut final_metrics = CropEvalMetrics::default();
 
     // ---------------- Stage 1: RF-DETR 训练 ----------------
@@ -3262,7 +3838,7 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
         rfdetr_net = Some(net);
     }
 
-    // ---------------- Stage 2: 共享主干 DINOv2 门控补丁 MIL 精判训练 ----------------
+    // ---------------- Stage 2: 共享主干 DINOv2 门控补丁 MIL 精判训练（可选解冻顶层 K 个 Transformer 块端到端微调） ----------------
     if cfg.crop_arch == CropArch::Dinov2 && cfg.crop_size > 0 {
         let csz = cfg.crop_size;
         let crop_steps = if opts.crop_steps > 0 {
@@ -3270,10 +3846,39 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
         } else {
             1000
         };
+        let unfreeze_k = if opts.unfreeze_dino_blocks > 0 {
+            if cfg.detector_arch == DetectorArch::RfDetr && opts.steps > 0 {
+                eprintln!(
+                    "[nncoss vision train] 提示：联合训练 RF-DETR 时保持 DINOv2 特征一致，自动跳过解冻；如需先微调 DINOv2 请先单独运行 --arch cnn-fpn --unfreeze-dino {}",
+                    opts.unfreeze_dino_blocks
+                );
+                0
+            } else {
+                opts.unfreeze_dino_blocks.min(vit_cfg.num_hidden_layers)
+            }
+        } else {
+            0
+        };
+        let mut tail_opt = if unfreeze_k > 0 {
+            let mut tail = TDinoTail::load(&dino_src, &dino_prefix, &vit_cfg, unfreeze_k)?;
+            eprintln!(
+                "[nncoss vision train] 解冻 DINOv2 顶层 {} 个 Transformer 块（layer.{}..{} + layernorm，可训参数 {}）",
+                unfreeze_k,
+                tail.stop_layer(),
+                vit_cfg.num_hidden_layers,
+                tail.param_count(),
+            );
+            Some(tail)
+        } else {
+            None
+        };
+        let stop_layer = tail_opt.as_ref().map(|t| t.stop_layer());
         let t_c = Instant::now();
 
         let extract_crop_pool = |pool: &CustomPool,
-                                 orientations: &[(bool, bool)]|
+                                 n_views: usize,
+                                 training_aug: bool,
+                                 aug_rng: &mut Rng|
          -> Result<Vec<CachedCropView>, String> {
             let mut raw_imgs: Vec<Vec<f32>> = Vec::new();
             let mut meta: Vec<(f32, usize, Vec<usize>, usize)> = Vec::new();
@@ -3282,9 +3887,11 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
             for (im, g_idx) in &pool.good {
                 let inst = next_inst;
                 next_inst += 1;
-                for &(fx, fy) in orientations {
-                    let aug = if fx || fy {
-                        flip_rgb_image(im, fx, fy)
+                for vi in 0..n_views {
+                    let aug = if training_aug {
+                        augment_crop_rgb(im, vi, aug_rng)
+                    } else if vi == 1 {
+                        flip_rgb_image(im, true, false)
                     } else {
                         im.clone()
                     };
@@ -3296,9 +3903,11 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
             for (im, defs) in &pool.bad {
                 let inst = next_inst;
                 next_inst += 1;
-                for &(fx, fy) in orientations {
-                    let aug = if fx || fy {
-                        flip_rgb_image(im, fx, fy)
+                for vi in 0..n_views {
+                    let aug = if training_aug {
+                        augment_crop_rgb(im, vi, aug_rng)
+                    } else if vi == 1 {
+                        flip_rgb_image(im, true, false)
                     } else {
                         im.clone()
                     };
@@ -3311,27 +3920,45 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
                 return Ok(Vec::new());
             }
             let refs: Vec<&[f32]> = raw_imgs.iter().map(Vec::as_slice).collect();
-            let feats = dino.forward_batch(&device, &refs, csz, csz)?;
-            Ok(feats
-                .into_iter()
-                .zip(meta)
-                .map(
-                    |(f, (is_bad, good_type, defects, inst_id))| CachedCropView {
-                        cls_f16: pack_f16(&f.cls),
-                        patches_f16: pack_f16(&f.patches),
-                        is_bad,
-                        good_type,
-                        defects,
-                        inst_id,
-                    },
-                )
-                .collect())
+            if let Some(stop) = stop_layer {
+                let toks = dino.forward_batch_up_to(&device, &refs, csz, csz, stop)?;
+                Ok(toks
+                    .into_iter()
+                    .zip(meta)
+                    .map(
+                        |(tok, (is_bad, good_type, defects, inst_id))| CachedCropView {
+                            cls_f16: Vec::new(),
+                            patches_f16: Vec::new(),
+                            tokens_f16: pack_f16(&tok),
+                            is_bad,
+                            good_type,
+                            defects,
+                            inst_id,
+                        },
+                    )
+                    .collect())
+            } else {
+                let feats = dino.forward_batch_final_only(&device, &refs, csz, csz)?;
+                Ok(feats
+                    .into_iter()
+                    .zip(meta)
+                    .map(
+                        |(f, (is_bad, good_type, defects, inst_id))| CachedCropView {
+                            cls_f16: pack_f16(&f.cls),
+                            patches_f16: pack_f16(&f.patches),
+                            tokens_f16: Vec::new(),
+                            is_bad,
+                            good_type,
+                            defects,
+                            inst_id,
+                        },
+                    )
+                    .collect())
+            }
         };
 
-        let train_orients = [(false, false), (true, false), (false, true), (true, true)];
-        let val_orients = [(false, false), (true, false)];
-        let mut tr_crops = extract_crop_pool(&train_pool, &train_orients)?;
-        let va_crops = extract_crop_pool(&val_pool, &val_orients)?;
+        let mut tr_crops = extract_crop_pool(&train_pool, 4, true, &mut rng)?;
+        let va_crops = extract_crop_pool(&val_pool, 2, false, &mut rng)?;
 
         // 无外部单果目录时，由合成板栗构造 16 个最小训练样本（供单测 / CI 闭环）
         if tr_crops.is_empty() {
@@ -3354,21 +3981,41 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
                 }
             }
             let refs: Vec<&[f32]> = synth_imgs.iter().map(Vec::as_slice).collect();
-            let feats = dino.forward_batch(&device, &refs, csz, csz)?;
-            tr_crops = feats
-                .into_iter()
-                .zip(synth_meta)
-                .map(
-                    |(f, (is_bad, good_type, defects, inst_id))| CachedCropView {
-                        cls_f16: pack_f16(&f.cls),
-                        patches_f16: pack_f16(&f.patches),
-                        is_bad,
-                        good_type,
-                        defects,
-                        inst_id,
-                    },
-                )
-                .collect();
+            if let Some(stop) = stop_layer {
+                let toks = dino.forward_batch_up_to(&device, &refs, csz, csz, stop)?;
+                tr_crops = toks
+                    .into_iter()
+                    .zip(synth_meta)
+                    .map(
+                        |(tok, (is_bad, good_type, defects, inst_id))| CachedCropView {
+                            cls_f16: Vec::new(),
+                            patches_f16: Vec::new(),
+                            tokens_f16: pack_f16(&tok),
+                            is_bad,
+                            good_type,
+                            defects,
+                            inst_id,
+                        },
+                    )
+                    .collect();
+            } else {
+                let feats = dino.forward_batch_final_only(&device, &refs, csz, csz)?;
+                tr_crops = feats
+                    .into_iter()
+                    .zip(synth_meta)
+                    .map(
+                        |(f, (is_bad, good_type, defects, inst_id))| CachedCropView {
+                            cls_f16: pack_f16(&f.cls),
+                            patches_f16: pack_f16(&f.patches),
+                            tokens_f16: Vec::new(),
+                            is_bad,
+                            good_type,
+                            defects,
+                            inst_id,
+                        },
+                    )
+                    .collect();
+            }
         }
 
         if tr_crops.is_empty() {
@@ -3389,7 +4036,7 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
             .collect();
 
         eprintln!(
-            "[nncoss vision train] Stage-2 DINOv2 单果补丁特征提取完成（{:.1}s）：训练视角 {}（好{}/坏{}），验证 {}，crop={}×{}",
+            "[nncoss vision train] Stage-2 DINOv2 单果特征提取完成（{:.1}s）：训练视角 {}（好{}/坏{}），验证 {}，crop={}×{}，解冻块={}",
             t_c.elapsed().as_secs_f64(),
             tr_crops.len(),
             tr_good_idx.len(),
@@ -3397,6 +4044,7 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
             va_crops.len(),
             csz,
             csz,
+            unfreeze_k,
         );
 
         let mil_dim = cfg.rfdetr.as_ref().map(|r| r.mil_dim).unwrap_or(128);
@@ -3404,11 +4052,42 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
         let c_lr = (opts.lr * 1.5).min(3e-3);
         let min_c_lr = c_lr * 0.04;
 
-        let eval_crop_slice =
-            |net: &mut TrainDinoCrop, items: &[CachedCropView]| -> CropEvalMetrics {
-                if items.is_empty() {
-                    return CropEvalMetrics::default();
+        let eval_crop_slice = |net: &mut TrainDinoCrop,
+                               tail: Option<&TDinoTail>,
+                               items: &[CachedCropView]|
+         -> CropEvalMetrics {
+            if items.is_empty() {
+                return CropEvalMetrics::default();
+            }
+            if let Some(t) = tail {
+                let mut acc = CropEvalMetrics::default();
+                for chunk in items.chunks(32) {
+                    let toks: Vec<Vec<f32>> =
+                        chunk.iter().map(|it| unpack_f16(&it.tokens_f16)).collect();
+                    let (cls, patches, _) = t.forward_with(&toks, true);
+                    let yb: Vec<f32> = chunk.iter().map(|it| it.is_bad).collect();
+                    let yg: Vec<usize> = chunk.iter().map(|it| it.good_type).collect();
+                    let yd: Vec<Vec<usize>> = chunk.iter().map(|it| it.defects.clone()).collect();
+                    let pids: Vec<usize> = chunk.iter().map(|it| it.inst_id).collect();
+                    let m = net
+                        .forward_backward(&cls, &patches, &yb, &yg, &yd, &pids, false, true, None)
+                        .1;
+                    acc.tp_bad += m.tp_bad;
+                    acc.fp_bad += m.fp_bad;
+                    acc.tn_good += m.tn_good;
+                    acc.fn_bad += m.fn_bad;
+                    acc.good_sub_ok += m.good_sub_ok;
+                    acc.good_sub_tot += m.good_sub_tot;
+                    acc.def_tp += m.def_tp;
+                    acc.def_fp += m.def_fp;
+                    acc.def_fn += m.def_fn;
+                    acc.pos_sim_sum += m.pos_sim_sum;
+                    acc.pos_sim_cnt += m.pos_sim_cnt;
+                    acc.neg_sim_sum += m.neg_sim_sum;
+                    acc.neg_sim_cnt += m.neg_sim_cnt;
                 }
+                acc
+            } else {
                 let cls: Vec<Vec<f32>> = items.iter().map(|it| unpack_f16(&it.cls_f16)).collect();
                 let patches: Vec<Vec<f32>> =
                     items.iter().map(|it| unpack_f16(&it.patches_f16)).collect();
@@ -3418,19 +4097,30 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
                 let pids: Vec<usize> = items.iter().map(|it| it.inst_id).collect();
                 net.forward_backward(&cls, &patches, &yb, &yg, &yd, &pids, false, true, None)
                     .1
-            };
+            }
+        };
 
         gemm::with_device(&device, || -> Result<(), String> {
             let mut best_score = -1.0f32;
             let mut best_snap: Option<Vec<Vec<f32>>> = None;
-            let batch_n = opts.batch_size.clamp(8, 32);
+            let mut best_tail_snap: Option<Vec<Vec<f32>>> = None;
+            let batch_n = if tail_opt.is_some() {
+                opts.batch_size.clamp(4, 16)
+            } else {
+                opts.batch_size.clamp(8, 32)
+            };
+            let warmup = (crop_steps / 15).clamp(1, 30);
 
             for step in 1..=crop_steps {
-                let prog = (step - 1) as f32 / crop_steps.max(1) as f32;
-                let lr = min_c_lr + 0.5 * (c_lr - min_c_lr) * (1.0 + (PI * prog).cos());
+                let lr = if step <= warmup {
+                    c_lr * (step as f32 / warmup as f32)
+                } else {
+                    let prog = (step - warmup) as f32 / (crop_steps - warmup).max(1) as f32;
+                    min_c_lr + 0.5 * (c_lr - min_c_lr) * (1.0 + (PI * prog).cos())
+                };
                 let ema_beta = 0.992f32.min((1.0 + step as f32) / (10.0 + step as f32));
 
-                // 成对采样同实例不同翻转视角（好/坏 50/50），同步拉满 Re-ID 正负对比与好坏判别
+                // 成对采样同实例不同增广视角（好/坏 50/50），同步拉满 Re-ID 正负对比与好坏判别
                 let mut chosen = Vec::with_capacity(batch_n);
                 let n_pairs = (batch_n / 2).max(1);
                 for slot in 0..n_pairs {
@@ -3443,7 +4133,6 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
                     };
                     chosen.push(base);
                     if chosen.len() < batch_n {
-                        // 同物理果的相邻翻转视角在 extract_crop_pool 中连续存储（步长 4）
                         let inst_id = tr_crops[base].inst_id;
                         let group_start = base - (base % 4);
                         let mut mate = base;
@@ -3462,14 +4151,6 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
                         chosen.push(mate);
                     }
                 }
-                let cls: Vec<Vec<f32>> = chosen
-                    .iter()
-                    .map(|&i| unpack_f16(&tr_crops[i].cls_f16))
-                    .collect();
-                let patches: Vec<Vec<f32>> = chosen
-                    .iter()
-                    .map(|&i| unpack_f16(&tr_crops[i].patches_f16))
-                    .collect();
                 let yb: Vec<f32> = chosen.iter().map(|&i| tr_crops[i].is_bad).collect();
                 let yg: Vec<usize> = chosen.iter().map(|&i| tr_crops[i].good_type).collect();
                 let yd: Vec<Vec<usize>> = chosen
@@ -3479,30 +4160,68 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
                 let pids: Vec<usize> = chosen.iter().map(|&i| tr_crops[i].inst_id).collect();
 
                 cnet.zero_grad();
-                let (loss, _) = cnet.forward_backward(
-                    &cls,
-                    &patches,
-                    &yb,
-                    &yg,
-                    &yd,
-                    &pids,
-                    true,
-                    false,
-                    Some(&mut rng),
-                );
-                cnet.step_adamw(lr, 1e-2, 2.0, step, ema_beta);
+                let loss = if let Some(tail) = &mut tail_opt {
+                    tail.zero_grad();
+                    let toks: Vec<Vec<f32>> = chosen
+                        .iter()
+                        .map(|&i| unpack_f16(&tr_crops[i].tokens_f16))
+                        .collect();
+                    let (cls, patches, tcache) = tail.forward_with(&toks, false);
+                    let (loss, _, d_cls, d_patches) = cnet.forward_backward_with_input_grad(
+                        &cls,
+                        &patches,
+                        &yb,
+                        &yg,
+                        &yd,
+                        &pids,
+                        true,
+                        false,
+                        true,
+                        Some(&mut rng),
+                    );
+                    let _ = tail.backward(&d_cls, &d_patches, &tcache);
+                    // 差分学习率：DINOv2 顶层块使用 0.08× 主学习率温和适配板栗壳面纹理，防止灾难性遗忘
+                    tail.step_adamw(lr * 0.08, 1e-2, 1.5, step, ema_beta);
+                    cnet.step_adamw(lr, 1e-2, 2.0, step, ema_beta);
+                    loss
+                } else {
+                    let cls: Vec<Vec<f32>> = chosen
+                        .iter()
+                        .map(|&i| unpack_f16(&tr_crops[i].cls_f16))
+                        .collect();
+                    let patches: Vec<Vec<f32>> = chosen
+                        .iter()
+                        .map(|&i| unpack_f16(&tr_crops[i].patches_f16))
+                        .collect();
+                    let (loss, _) = cnet.forward_backward(
+                        &cls,
+                        &patches,
+                        &yb,
+                        &yg,
+                        &yd,
+                        &pids,
+                        true,
+                        false,
+                        Some(&mut rng),
+                    );
+                    cnet.step_adamw(lr, 1e-2, 2.0, step, ema_beta);
+                    loss
+                };
 
                 let log_every = (crop_steps / 10).max(1);
                 if step == 1 || step % log_every == 0 || step == crop_steps {
                     let ev = if !va_crops.is_empty() {
-                        eval_crop_slice(&mut cnet, &va_crops)
+                        eval_crop_slice(&mut cnet, tail_opt.as_ref(), &va_crops)
                     } else {
-                        eval_crop_slice(&mut cnet, &tr_crops)
+                        eval_crop_slice(&mut cnet, tail_opt.as_ref(), &tr_crops)
                     };
                     let score = ev.balanced_acc() * 0.7 + ev.def_f1() * 0.3;
                     if score >= best_score {
                         best_score = score;
                         best_snap = Some(cnet.snapshot_ema());
+                        if let Some(tail) = &mut tail_opt {
+                            best_tail_snap = Some(tail.snapshot_ema());
+                        }
                         final_metrics = ev;
                     }
                     eprintln!(
@@ -3521,9 +4240,13 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
             if let Some(snap) = best_snap {
                 cnet.restore_ema(&snap);
             }
+            if let (Some(tail), Some(snap)) = (&mut tail_opt, &best_tail_snap) {
+                tail.restore_ema(snap);
+            }
             Ok(())
         })?;
         crop_net = Some(cnet);
+        dino_tail = tail_opt;
     }
 
     // ---------------- 导出单个自包含 `.nncoss` 模型包 ----------------
@@ -3538,7 +4261,16 @@ pub(crate) fn train_dino_vision(opts: &TrainOptions) -> Result<TrainReport, Stri
     builder.format_label("f32");
     builder.file("config.json", Content::Bytes(cfg_bytes))?;
 
-    let mut total_params = copy_dino_weights(&mut builder, &dino_src, &dino_prefix)?;
+    let skip_prefixes = dino_tail
+        .as_ref()
+        .map(TDinoTail::overridden_rel_prefixes)
+        .unwrap_or_default();
+    let mut total_params =
+        copy_dino_weights_excluding(&mut builder, &dino_src, &dino_prefix, &skip_prefixes)?;
+    if let Some(tail) = &mut dino_tail {
+        tail.export(&mut builder, true)?;
+        total_params += tail.param_count();
+    }
     if cfg.detector_arch == DetectorArch::CnnFpn
         && let Some(resume) = &opts.resume
     {
@@ -3917,6 +4649,123 @@ mod tests {
             }
         } else if std::env::var("NNCOSS_GPU_REQUIRED").is_ok() {
             panic!("NNCOSS_GPU_REQUIRED 已设置但未找到 Vulkan GPU");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tdino_tail_unfreeze_gradcheck_and_export_parity() {
+        let root =
+            std::env::temp_dir().join(format!("nncoss_tdino_tail_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dino_dir = root.join("dino");
+        let vit_cfg = VitConfig {
+            hidden_size: 16,
+            num_attention_heads: 2,
+            num_hidden_layers: 3,
+            patch_size: 8,
+            image_size: 16,
+            num_register_tokens: 1,
+            layer_norm_eps: 1e-6,
+            window_block_indexes: Vec::new(),
+            num_windows: 1,
+            out_indices: vec![3],
+        };
+        write_tiny_dinov2_dir(&dino_dir, &vit_cfg);
+
+        // 1) TDinoTail + TrainDinoCrop 联合端到端解析梯度有限差分校验
+        let src = Source::open(&dino_dir).unwrap();
+        let mut tail = TDinoTail::load(&src, "", &vit_cfg, 2).unwrap();
+        let cfg = VisionConfig {
+            crop_arch: CropArch::Dinov2,
+            crop_size: 16,
+            dino: Some(DinoBackboneConfig::from_vit_config(&vit_cfg)),
+            ..VisionConfig::chestnut_default()
+        };
+        let mut rng = Rng::new(404);
+        let mut cnet = TrainDinoCrop::new(cfg.clone(), vit_cfg.hidden_size, 8, &mut rng);
+        let seq_len = 1 + vit_cfg.num_register_tokens + 4; // 16x16 / 8 -> 2x2 patches
+        let toks: Vec<Vec<f32>> = (0..2)
+            .map(|_| {
+                (0..seq_len * vit_cfg.hidden_size)
+                    .map(|_| rng.normal() * 0.4)
+                    .collect()
+            })
+            .collect();
+        let yb = [0.0f32, 1.0];
+        let yg = [0usize, 0];
+        let yd = [Vec::new(), vec![0usize]];
+        let pids = [1usize, 2];
+
+        tail.zero_grad();
+        cnet.zero_grad();
+        let (cls, patches, tcache) = tail.forward_with(&toks, false);
+        let (_, _, d_cls, d_patches) = cnet.forward_backward_with_input_grad(
+            &cls, &patches, &yb, &yg, &yd, &pids, true, false, true, None,
+        );
+        let _ = tail.backward(&d_cls, &d_patches, &tcache);
+
+        let eval_loss = |t: &TDinoTail, c: &mut TrainDinoCrop| -> f32 {
+            let (cls, patches, _) = t.forward_with(&toks, false);
+            c.forward_backward(&cls, &patches, &yb, &yg, &yd, &pids, false, false, None)
+                .0
+        };
+        let eps = 1e-3f32;
+        // 抽样核对解冻块 0 的 q_proj 权重、layer_scale1、fc1 权重与 final_norm 权重
+        let probes: [(&str, f32, usize); 4] = [
+            ("blk0.q_proj", tail.blocks[0].attn.q_proj.weight.grad[3], 0),
+            ("blk0.ls1", tail.blocks[0].ls1.as_ref().unwrap().grad[2], 1),
+            ("blk1.fc1", tail.blocks[1].fc1.weight.grad[5], 2),
+            ("final_norm", tail.final_norm.weight.grad[1], 3),
+        ];
+        for (label, ana, which) in probes {
+            let mut bump = |delta: f32| -> f32 {
+                match which {
+                    0 => tail.blocks[0].attn.q_proj.weight.data[3] += delta,
+                    1 => tail.blocks[0].ls1.as_mut().unwrap().data[2] += delta,
+                    2 => tail.blocks[1].fc1.weight.data[5] += delta,
+                    _ => tail.final_norm.weight.data[1] += delta,
+                }
+                let l = eval_loss(&tail, &mut cnet);
+                match which {
+                    0 => tail.blocks[0].attn.q_proj.weight.data[3] -= delta,
+                    1 => tail.blocks[0].ls1.as_mut().unwrap().data[2] -= delta,
+                    2 => tail.blocks[1].fc1.weight.data[5] -= delta,
+                    _ => tail.final_norm.weight.data[1] -= delta,
+                }
+                l
+            };
+            let num = (bump(eps) - bump(-eps)) / (2.0 * eps);
+            assert!(
+                (num - ana).abs() < 4e-3 * (1.0 + num.abs()),
+                "TDinoTail gradcheck {label} 失配：num={num} ana={ana}"
+            );
+        }
+
+        // 2) 验证 TDinoTail 前向与原生 VitBackbone::forward_batch_final_only 严格一致
+        let vit_w = src.weights("model.safetensors").unwrap();
+        let vit = VitBackbone::load(&vit_w.scope(""), &vit_cfg).unwrap();
+        let img_norm: Vec<f32> = (0..16 * 16 * 3).map(|i| (i as f32 * 0.017).sin()).collect();
+        let full_vf = vit
+            .forward_batch_final_only(&Device::Cpu, &[img_norm.as_slice()], 16, 16)
+            .unwrap()
+            .remove(0);
+        let mid_toks = vit
+            .forward_batch_up_to(
+                &Device::Cpu,
+                &[img_norm.as_slice()],
+                16,
+                16,
+                tail.stop_layer(),
+            )
+            .unwrap();
+        let (t_cls, t_patches, _) = tail.forward_with(&mid_toks, true);
+        for (a, b) in full_vf.cls.iter().zip(&t_cls[0]) {
+            assert!((a - b).abs() < 1e-5, "CLS 不一致：{a} vs {b}");
+        }
+        for (a, b) in full_vf.patches.iter().zip(&t_patches[0]) {
+            assert!((a - b).abs() < 1e-5, "Patch 不一致：{a} vs {b}");
         }
 
         let _ = fs::remove_dir_all(&root);

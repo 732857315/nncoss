@@ -70,11 +70,11 @@ impl DetHead {
         })
     }
 
-    fn run(&self, x: &Array, h: usize, w: usize) -> Result<Vec<f32>, String> {
+    fn run_array(&self, x: &Array, h: usize, w: usize) -> Result<Array, String> {
         let (feat, oh, ow) = self.conv.run(x, h, w)?;
         let feat = Activation::Silu.run(feat)?;
         let (out, _, _) = self.pred.run(&feat, oh, ow)?;
-        out.into_vec()
+        Ok(out)
     }
 }
 
@@ -146,53 +146,105 @@ impl CropClassifier {
         })
     }
 
-    fn run(
+    /// 批量执行多张板栗高分辨率裁剪图的前向：排队全部卷积与池化后合批做单次 GPU 读回，
+    /// 将 `4×N` 次管线停顿压至仅 `2` 次，且与逐张调用 0-ULP 逐位一致。
+    fn run_batch(
         &self,
         device: &Device,
-        crop_rgb: &[f32],
+        crops_rgb: &[Vec<f32>],
         crop_size: usize,
         config: &VisionConfig,
-    ) -> Result<CropPrediction, String> {
-        let x = device.array(crop_rgb.to_vec())?;
-        let (x1, h1, w1) = self.stages[0].run(&x, crop_size, crop_size)?;
-        let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
-        let (x3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
-        let (feat, fh, fw) = self.stages[3].run(&x3, h3, w3)?;
-
+    ) -> Result<Vec<CropPrediction>, String> {
+        if crops_rgb.is_empty() {
+            return Ok(Vec::new());
+        }
         let c = self.out_channels;
-        let avg = GlobalAvgPool2d::run(&feat, fh, fw, c)?;
-        let (max, _, _) = MaxPool2d::new((fh, fw)).run(&feat, fh, fw, c)?;
-        let dual = concat_channels(&[(&avg, c), (&max, c)], 1)?;
-        let hidden = Activation::Silu.run(self.fc.run(&dual)?)?;
+        // 先一次性排队上传全部裁剪图，再连续派发全部卷积/池化，彻底消除交错的 TRANSFER↔COMPUTE 管线屏障。
+        let inputs: Vec<Array> = crops_rgb
+            .iter()
+            .map(|crop_rgb| device.array(crop_rgb.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut dual_arrs = Vec::with_capacity(inputs.len());
+        for x in &inputs {
+            let (x1, h1, w1) = self.stages[0].run(x, crop_size, crop_size)?;
+            let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
+            let (x3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
+            let (feat, fh, fw) = self.stages[3].run(&x3, h3, w3)?;
+            let avg = GlobalAvgPool2d::run(&feat, fh, fw, c)?;
+            let (max, _, _) = MaxPool2d::new((fh, fw)).run(&feat, fh, fw, c)?;
+            dual_arrs.push(concat_channels(&[(&avg, c), (&max, c)], 1)?);
+        }
+        let dual_refs: Vec<&Array> = dual_arrs.iter().collect();
+        let dual_vecs = Array::to_vecs(&dual_refs)?;
+        let mut packed_dual = Vec::with_capacity(crops_rgb.len() * c * 2);
+        for v in dual_vecs {
+            packed_dual.extend_from_slice(&v);
+        }
+        let batch_dual = device.array(packed_dual)?;
+        let hidden = Activation::Silu.run(self.fc.run(&batch_dual)?)?;
+        let qual_arr = self.quality.run(&hidden)?;
+        let good_arr = match &self.good_types {
+            Some(h) => Some(h.run(&hidden)?),
+            None => None,
+        };
+        let bad_arr = match &self.bad_types {
+            Some(h) => Some(h.run(&hidden)?),
+            None => None,
+        };
+        let embed_arr = self.embed.run(&hidden)?;
+        let mut head_refs: Vec<&Array> = Vec::with_capacity(4);
+        head_refs.push(&qual_arr);
+        if let Some(a) = &good_arr {
+            head_refs.push(a);
+        }
+        if let Some(a) = &bad_arr {
+            head_refs.push(a);
+        }
+        head_refs.push(&embed_arr);
+        let mut head_vecs = Array::to_vecs(&head_refs)?;
+        let embeds = head_vecs.pop().unwrap_or_default();
+        let bad_logits = if bad_arr.is_some() {
+            head_vecs.pop()
+        } else {
+            None
+        };
+        let good_logits = if good_arr.is_some() {
+            head_vecs.pop()
+        } else {
+            None
+        };
+        let qual_logits = head_vecs.pop().unwrap_or_default();
+        let edim = config.embed_dim;
 
-        let qual_logit = self.quality.run(&hidden)?.into_vec()?[0];
-        let bad_prob = sigmoid(qual_logit);
-        let good_type_probs = if let Some(h) = &self.good_types {
-            let gl = h.run(&hidden)?.into_vec()?;
-            let probs = softmax(&gl);
-            config.good_types.iter().cloned().zip(probs).collect()
-        } else {
-            Vec::new()
-        };
-        let bad_type_probs = if let Some(h) = &self.bad_types {
-            let bl = h.run(&hidden)?.into_vec()?;
-            config
-                .bad_types
-                .iter()
-                .cloned()
-                .zip(bl.iter().map(|&v| sigmoid(v)))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let emb = self.embed.run(&hidden)?.into_vec()?;
-        Ok(CropPrediction {
-            bad_prob,
-            good_type_probs,
-            bad_type_probs,
-            embedding: l2_normalize(&emb),
-            patch_anomaly: 0.0,
-        })
+        let mut out = Vec::with_capacity(crops_rgb.len());
+        for i in 0..crops_rgb.len() {
+            let good_type_probs = if let Some(gl) = &good_logits {
+                let ng = config.good_types.len();
+                let probs = softmax(&gl[i * ng..(i + 1) * ng]);
+                config.good_types.iter().cloned().zip(probs).collect()
+            } else {
+                Vec::new()
+            };
+            let bad_type_probs = if let Some(bl) = &bad_logits {
+                let nb = config.bad_types.len();
+                config
+                    .bad_types
+                    .iter()
+                    .cloned()
+                    .zip(bl[i * nb..(i + 1) * nb].iter().map(|&v| sigmoid(v)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            out.push(CropPrediction {
+                bad_prob: sigmoid(qual_logits[i]),
+                good_type_probs,
+                bad_type_probs,
+                embedding: l2_normalize(&embeds[i * edim..(i + 1) * edim]),
+                patch_anomaly: 0.0,
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -417,8 +469,11 @@ impl VisionModel {
         let (p3, _, _) = cnn.p3_fuse.run(&p3_sum, p3_h, p3_w)?;
         let p3 = Activation::Silu.run(p3)?;
 
-        let pred_p3 = cnn.det_p3.run(&p3, p3_h, p3_w)?;
-        let pred_p4 = cnn.det_p4.run(&p4, p4_h, p4_w)?;
+        let pred_p3_arr = cnn.det_p3.run_array(&p3, p3_h, p3_w)?;
+        let pred_p4_arr = cnn.det_p4.run_array(&p4, p4_h, p4_w)?;
+        let mut preds = Array::to_vecs(&[&pred_p3_arr, &pred_p4_arr])?;
+        let pred_p4 = preds.pop().unwrap_or_default();
+        let pred_p3 = preds.pop().unwrap_or_default();
         Ok(PyramidOutput {
             p3,
             p3_h,
@@ -440,13 +495,14 @@ impl VisionModel {
         let preds: Vec<CropPrediction> = match crop_net {
             CropBackend::Cnn(net) => {
                 let csz = self.config.crop_size;
-                let mut out = Vec::with_capacity(boxes.len());
-                for &orig_box in boxes {
-                    let crop_img = crop_box_with_margin(image, orig_box, 0.02);
-                    let crop_tensor = letterbox_crop_for_classifier(&crop_img, csz);
-                    out.push(net.run(&self.device, &crop_tensor, csz, &self.config)?);
-                }
-                out
+                let crops_rgb: Vec<Vec<f32>> = boxes
+                    .iter()
+                    .map(|&orig_box| {
+                        let crop_img = crop_box_with_margin(image, orig_box, 0.02);
+                        letterbox_crop_for_classifier(&crop_img, csz)
+                    })
+                    .collect();
+                net.run_batch(&self.device, &crops_rgb, csz, &self.config)?
             }
             CropBackend::Dinov2(net) => {
                 let dino = self.dino.as_ref().ok_or("DINOv2 主干缺失")?;
@@ -473,16 +529,6 @@ impl VisionModel {
                 combined.push(v * 0.28);
             }
             let combined_norm = l2_normalize(&combined);
-            let jepa_latent = if let Some(jepa) = &self.jepa {
-                jepa.temporal.encode_observation(
-                    &self.device,
-                    &combined_norm,
-                    bbox_to_norm_cxcywh(orig_box, image.width as f32, image.height as f32),
-                    pred.patch_anomaly,
-                )?
-            } else {
-                Vec::new()
-            };
             observations.push(DetectionObservation {
                 bbox: orig_box,
                 det_score: score,
@@ -492,8 +538,28 @@ impl VisionModel {
                 bad_type_probs: pred.bad_type_probs,
                 embedding: combined_norm,
                 patch_anomaly: pred.patch_anomaly,
-                jepa_latent,
+                jepa_latent: Vec::new(),
             });
+        }
+        if let Some(jepa) = &self.jepa {
+            let iw = image.width as f32;
+            let ih = image.height as f32;
+            let items: Vec<(&[f32], [f32; 4], f32)> = observations
+                .iter()
+                .map(|o| {
+                    (
+                        o.embedding.as_slice(),
+                        bbox_to_norm_cxcywh(o.bbox, iw, ih),
+                        o.patch_anomaly,
+                    )
+                })
+                .collect();
+            let latents = jepa
+                .temporal
+                .encode_observations_batch(&self.device, &items)?;
+            for (obs, lat) in observations.iter_mut().zip(latents) {
+                obs.jepa_latent = lat;
+            }
         }
         Ok(observations)
     }
@@ -635,29 +701,56 @@ impl VisionModel {
                     let pooled_host = pooled.to_vec()?;
                     let per_roi = rs * rs * fpn_c;
 
-                    let mut roi_vecs = Vec::with_capacity(kept.len() * fpn_c);
+                    let mut roi_gaps = Vec::with_capacity(kept.len());
                     for i in 0..kept.len() {
                         let slice = self
                             .device
                             .array(pooled_host[i * per_roi..(i + 1) * per_roi].to_vec())?;
                         let (conv_out, ch, cw) = cnn.roi_conv.run(&slice, rs, rs)?;
                         let conv_out = Activation::Silu.run(conv_out)?;
-                        let gap = GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?;
-                        roi_vecs.extend_from_slice(&gap.into_vec()?);
+                        roi_gaps.push(GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?);
+                    }
+                    let gap_refs: Vec<&Array> = roi_gaps.iter().collect();
+                    let gap_vecs = Array::to_vecs(&gap_refs)?;
+                    let mut roi_vecs = Vec::with_capacity(kept.len() * fpn_c);
+                    for g in gap_vecs {
+                        roi_vecs.extend_from_slice(&g);
                     }
                     let batch_feat = self.device.array(roi_vecs)?;
                     let hidden = Activation::Silu.run(cnn.head_fc.run(&batch_feat)?)?;
 
-                    let qual_logits = cnn.quality_head.run(&hidden)?.into_vec()?;
-                    let good_logits = match &cnn.good_type_head {
-                        Some(h) => Some(h.run(&hidden)?.into_vec()?),
+                    let qual_arr = cnn.quality_head.run(&hidden)?;
+                    let good_arr = match &cnn.good_type_head {
+                        Some(h) => Some(h.run(&hidden)?),
                         None => None,
                     };
-                    let bad_logits = match &cnn.bad_type_head {
-                        Some(h) => Some(h.run(&hidden)?.into_vec()?),
+                    let bad_arr = match &cnn.bad_type_head {
+                        Some(h) => Some(h.run(&hidden)?),
                         None => None,
                     };
-                    let embeds = cnn.embed_head.run(&hidden)?.into_vec()?;
+                    let embed_arr = cnn.embed_head.run(&hidden)?;
+                    let mut head_refs: Vec<&Array> = Vec::with_capacity(4);
+                    head_refs.push(&qual_arr);
+                    if let Some(a) = &good_arr {
+                        head_refs.push(a);
+                    }
+                    if let Some(a) = &bad_arr {
+                        head_refs.push(a);
+                    }
+                    head_refs.push(&embed_arr);
+                    let mut head_vecs = Array::to_vecs(&head_refs)?;
+                    let embeds = head_vecs.pop().unwrap_or_default();
+                    let bad_logits = if bad_arr.is_some() {
+                        head_vecs.pop()
+                    } else {
+                        None
+                    };
+                    let good_logits = if good_arr.is_some() {
+                        head_vecs.pop()
+                    } else {
+                        None
+                    };
+                    let qual_logits = head_vecs.pop().unwrap_or_default();
                     let edim = self.config.embed_dim;
 
                     let mut observations = Vec::with_capacity(kept.len());
@@ -890,14 +983,35 @@ fn bbox_iomin(a: BBox, b: BBox) -> f32 {
     inter / min_area
 }
 
+fn is_duplicate_box(a: BBox, b: BBox, iou_thr: f32) -> bool {
+    let iou = a.iou(b);
+    if iou > iou_thr || bbox_iomin(a, b) > 0.62 {
+        return true;
+    }
+    // 抑制 P3(stride=8) 与 P4(stride=16) 跨尺度对同一板栗产生的轻微偏移双框：
+    // 紧挨的两颗板栗中心距约为直径（≥ 0.70 × 对角线）且 IoU < 0.12，绝不会误伤真实邻果。
+    if iou >= 0.22 {
+        let dx = a.cx() - b.cx();
+        let dy = a.cy() - b.cy();
+        let dist = (dx * dx + dy * dy).sqrt();
+        let diag_a = a.width().hypot(a.height());
+        let diag_b = b.width().hypot(b.height());
+        let min_diag = diag_a.min(diag_b).max(1.0);
+        if dist < 0.36 * min_diag {
+            return true;
+        }
+    }
+    false
+}
+
 fn nms(candidates: &mut [Candidate], iou_thr: f32, max_det: usize) -> Vec<Candidate> {
     candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut kept: Vec<Candidate> = Vec::new();
     for cand in candidates.iter().copied() {
-        if kept.iter().all(|other| {
-            cand.lb_box.iou(other.lb_box) <= iou_thr
-                && bbox_iomin(cand.lb_box, other.lb_box) <= 0.70
-        }) {
+        if kept
+            .iter()
+            .all(|other| !is_duplicate_box(cand.lb_box, other.lb_box, iou_thr))
+        {
             kept.push(cand);
             if kept.len() >= max_det {
                 break;

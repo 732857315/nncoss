@@ -334,9 +334,13 @@ impl MultiScaleDeformAttn {
     ) -> Result<Array, String> {
         let n_queries = ref_boxes.len();
         let head_dim = self.d_model / self.n_heads;
-        let value = self.value_proj.run(memory)?.into_vec()?;
-        let offsets = self.sampling_offsets.run(query)?.into_vec()?;
-        let raw_w = self.attention_weights.run(query)?.into_vec()?;
+        let value_arr = self.value_proj.run(memory)?;
+        let offsets_arr = self.sampling_offsets.run(query)?;
+        let raw_w_arr = self.attention_weights.run(query)?;
+        let mut fetched = Array::to_vecs(&[&value_arr, &offsets_arr, &raw_w_arr])?;
+        let raw_w = fetched.pop().unwrap_or_default();
+        let offsets = fetched.pop().unwrap_or_default();
+        let value = fetched.pop().unwrap_or_default();
 
         let lp = self.n_levels * self.n_points;
         let mut weights = vec![0.0f32; raw_w.len()];

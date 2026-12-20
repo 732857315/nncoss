@@ -2198,8 +2198,8 @@ impl YoloViewAug {
     }
 
     fn random(rng: &mut Rng, flip_x: bool) -> Self {
-        let bright = rng.range(0.88, 1.12);
-        let crop_scale = (rng.f32() < 0.55).then(|| (rng.range(0.72, 0.98), rng.f32(), rng.f32()));
+        let bright = rng.range(0.78, 1.18);
+        let crop_scale = (rng.f32() < 0.55).then(|| (rng.range(0.68, 0.98), rng.f32(), rng.f32()));
         Self {
             flip_x,
             flip_y: rng.f32() < 0.5,
@@ -2208,7 +2208,7 @@ impl YoloViewAug {
                 bright * rng.range(0.92, 1.08),
                 bright * rng.range(0.90, 1.10),
             ],
-            contrast: rng.range(0.88, 1.12),
+            contrast: rng.range(0.82, 1.18),
             crop_scale,
         }
     }
@@ -3459,8 +3459,12 @@ pub struct TrainOptions {
     pub num_queries: usize,
     pub dec_layers: usize,
     pub input_size: usize,
+    /// 用户是否显式指定了 `--input-size`（允许在全卷积 CNN-FPN 续训时平滑升分辨率微调，如 320→448）。
+    pub input_size_explicit: bool,
     pub crop_size: usize,
     pub crop_steps: u32,
+    /// Stage-2 DINOv2 微调解冻的顶层 Transformer 块数量（0 表示全冻结，推荐 2 解冻最后两层与 final_norm）。
+    pub unfreeze_dino_blocks: usize,
     pub steps: u32,
     pub batch_size: usize,
     pub lr: f32,
@@ -3495,8 +3499,10 @@ impl Default for TrainOptions {
             num_queries: 100,
             dec_layers: 3,
             input_size: 256,
+            input_size_explicit: false,
             crop_size: 0,
             crop_steps: 0,
+            unfreeze_dino_blocks: 0,
             steps: 240,
             batch_size: 8,
             lr: 3e-3,
@@ -3572,10 +3578,21 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
             cfg.score_threshold = 0.50;
         }
         if cfg.input_size != opts.input_size {
-            eprintln!(
-                "[nncoss vision train] 提示：续训权重使用输入尺寸 {}×{}，已忽略命令行指定的 {}×{}。",
-                cfg.input_size, cfg.input_size, opts.input_size, opts.input_size
-            );
+            if opts.input_size_explicit
+                && opts.input_size >= 128
+                && opts.input_size.is_multiple_of(16)
+            {
+                eprintln!(
+                    "[nncoss vision train] 全卷积 CNN-FPN 续训升分辨率：{}×{} → {}×{}",
+                    cfg.input_size, cfg.input_size, opts.input_size, opts.input_size
+                );
+                cfg.input_size = opts.input_size;
+            } else {
+                eprintln!(
+                    "[nncoss vision train] 提示：续训权重使用输入尺寸 {}×{}，已忽略默认 {}×{}。",
+                    cfg.input_size, cfg.input_size, opts.input_size, opts.input_size
+                );
+            }
         }
     }
     cfg.validate()?;

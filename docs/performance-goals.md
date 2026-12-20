@@ -64,8 +64,8 @@
 
 | 平台 | 架构 / 后端 | 参考硬件 | 第一阶段横评状态 | 第二阶段基线 |
 |---|---|---|---|---|
-| Windows | x86-64 CPU + Vulkan GPU（+ 混合） | i7-13700H / RTX 4060 Laptop 8 GB | **进行中（第一优先）** | 待达成 |
-| macOS | x86-64 CPU + MoltenVK GPU（+ 混合） | i7-9750H / Radeon Pro 555X 4 GB | 已有 2026-11-28 历史对照，待新版复测 | 待达成 |
+| Windows | x86-64 CPU + Vulkan GPU（+ 混合） | i7-13700H / RTX 4060 Laptop 8 GB | **首轮四框架 25 任务 + ncnn 算子横评已归档**（CPU 短上下文与 `ncnn_llm` 领先；长 Prefill 与 Vulkan 待攻关） | 待达成 |
+| macOS | x86-64 CPU + MoltenVK GPU（+ 混合） | i7-9750H / Radeon Pro 555X 4 GB | 2026-12-21 120 条算子基线已归档；LLM 历史对照见 `benchmarks.md`，真实模型新版待补权重 | 待达成 |
 | Linux | x86-64 CPU + Vulkan GPU | 未配置原生机（可评估 WSL2 CPU） | 未实测 | 待达成 |
 | WASM | `wasm32` + SIMD128（`wasmtime`） | macOS / Windows 宿主 | 已有 tiny 验收，缺真实大模型新版对照 | 待达成 |
 | Android | ARM64 CPU + Vulkan GPU | 缺设备 | 缺设备未测 | 待达成 |

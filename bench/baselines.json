@@ -4,12 +4,12 @@
     "windows-x86_64": {
       "long_term_baseline": null,
       "previous": "bench/results/windows-x86_64/20261221-3508e44",
-      "notes": "Phase 1 in progress on i7-13700H / RTX 4060 Laptop"
+      "notes": "Phase 1 Windows 4-framework comparison archived in bench/results/windows-x86_64/20261221-3508e44-compare/ (i7-13700H / RTX 4060 Laptop); CPU p=24 & ncnn_llm INT8 lead, CPU long-prefill & Vulkan prefill/decode vs llama.cpp remain to optimize before locking long_term_baseline"
     },
     "macos-x86_64": {
       "long_term_baseline": null,
-      "previous": null,
-      "notes": "Historical 2026-11-28 CPU comparison in docs/benchmarks.md; awaiting post-#65 re-run"
+      "previous": "bench/results/macos-x86_64/20261221-fb803d0",
+      "notes": "Ops baseline archived (i7-9750H CPU t=1/6/10 + MoltenVK Radeon Pro 555X Exact/Approx); historical 2026-11-28 LLM comparison in docs/benchmarks.md; local LLM/vision weights cleared on macOS so real-model post-#65 re-run pending"
     },
     "linux-x86_64": {
       "long_term_baseline": null,

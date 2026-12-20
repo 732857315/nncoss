@@ -979,14 +979,35 @@ fn bbox_iomin(a: BBox, b: BBox) -> f32 {
     inter / min_area
 }
 
+fn is_duplicate_box(a: BBox, b: BBox, iou_thr: f32) -> bool {
+    let iou = a.iou(b);
+    if iou > iou_thr || bbox_iomin(a, b) > 0.62 {
+        return true;
+    }
+    // 抑制 P3(stride=8) 与 P4(stride=16) 跨尺度对同一板栗产生的轻微偏移双框：
+    // 紧挨的两颗板栗中心距约为直径（≥ 0.70 × 对角线）且 IoU < 0.12，绝不会误伤真实邻果。
+    if iou >= 0.22 {
+        let dx = a.cx() - b.cx();
+        let dy = a.cy() - b.cy();
+        let dist = (dx * dx + dy * dy).sqrt();
+        let diag_a = a.width().hypot(a.height());
+        let diag_b = b.width().hypot(b.height());
+        let min_diag = diag_a.min(diag_b).max(1.0);
+        if dist < 0.36 * min_diag {
+            return true;
+        }
+    }
+    false
+}
+
 fn nms(candidates: &mut [Candidate], iou_thr: f32, max_det: usize) -> Vec<Candidate> {
     candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut kept: Vec<Candidate> = Vec::new();
     for cand in candidates.iter().copied() {
-        if kept.iter().all(|other| {
-            cand.lb_box.iou(other.lb_box) <= iou_thr
-                && bbox_iomin(cand.lb_box, other.lb_box) <= 0.70
-        }) {
+        if kept
+            .iter()
+            .all(|other| !is_duplicate_box(cand.lb_box, other.lb_box, iou_thr))
+        {
             kept.push(cand);
             if kept.len() >= max_det {
                 break;

@@ -1496,10 +1496,10 @@ pub(crate) fn train_jepa_and_self_train(opts: &TrainOptions) -> Result<TrainRepo
             jcfg.anomaly_std = var.sqrt().max(0.01);
         }
         patch_auroc = compute_auroc(&good_res, &bad_res);
-        // 仅在零样本 AUROC > 0.58 时启用正向异常概率增益，避免噪声特征反向干扰
-        jcfg.anomaly_weight = if patch_auroc >= 0.65 {
+        // 仅当留出验证集零样本 AUROC ≥ 0.72（强区分度）时才开启异常概率增益，彻底杜绝跨域反相残差干扰好坏主分类器。
+        jcfg.anomaly_weight = if patch_auroc >= 0.80 {
             0.12
-        } else if patch_auroc >= 0.58 {
+        } else if patch_auroc >= 0.72 {
             0.06
         } else {
             0.0

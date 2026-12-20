@@ -525,6 +525,106 @@ impl VitBackbone {
 
         Ok(results)
     }
+
+    /// 对一批同尺寸 ImageNet 归一化图像仅执行到第 `stop_layer` 个 Transformer 块之前，返回每张图
+    /// 的中间 token 序列 `[1 + num_register_tokens + gh*gw, hidden_size]`。
+    ///
+    /// 供原生 Rust 训练引擎冻结前部 `0..stop_layer` 层并仅对最后 `num_layers - stop_layer` 层与
+    /// `final_norm` 执行端到端微调（反向传播 + EMA）使用。
+    pub fn forward_batch_up_to(
+        &self,
+        device: &Device,
+        images_hwc: &[&[f32]],
+        height: usize,
+        width: usize,
+        stop_layer: usize,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if images_hwc.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ps = self.config.patch_size;
+        if height == 0 || width == 0 || !height.is_multiple_of(ps) || !width.is_multiple_of(ps) {
+            return Err(format!(
+                "ViT 输入尺寸 {height}×{width} 必须大于 0 且能被 patch_size={ps} 整除"
+            ));
+        }
+        let stop = stop_layer.min(self.blocks.len());
+        let hidden = self.config.hidden_size;
+        let prefix = 1 + self.config.num_register_tokens;
+        let gh = height / ps;
+        let gw = width / ps;
+        let seq_len = prefix + gh * gw;
+        let pos = interpolate_pos_embed_2d(
+            &self.pos_embed,
+            self.orig_grid.0,
+            self.orig_grid.1,
+            gh,
+            gw,
+            hidden,
+        );
+        let max_batch = (4096 / seq_len.max(1)).clamp(1, 32);
+        let use_windows = self.config.num_windows > 1
+            && !self.config.window_block_indexes.is_empty()
+            && gh.is_multiple_of(self.config.num_windows)
+            && gw.is_multiple_of(self.config.num_windows);
+
+        let mut results = Vec::with_capacity(images_hwc.len());
+        for chunk in images_hwc.chunks(max_batch) {
+            let b = chunk.len();
+            let (packed, ig, iw) = self.embed_tokens_batch(device, chunk, height, width, &pos)?;
+            debug_assert_eq!((ig, iw), (gh, gw));
+            if stop == 0 {
+                for bi in 0..b {
+                    let base = bi * seq_len * hidden;
+                    results.push(packed[base..base + seq_len * hidden].to_vec());
+                }
+                continue;
+            }
+            let mut state = device.array(packed)?;
+            let batch_mask = if b == 1 {
+                Mask::Full
+            } else {
+                Mask::Blocks(vec![seq_len; b])
+            };
+            for (layer_idx, block) in self.blocks.iter().enumerate().take(stop) {
+                let is_window_layer =
+                    use_windows && self.config.window_block_indexes.contains(&layer_idx);
+                if is_window_layer {
+                    let host = state.into_vec()?;
+                    let (win_packed, win_len, n_win) = partition_windows(
+                        &host,
+                        b,
+                        gh,
+                        gw,
+                        prefix,
+                        hidden,
+                        self.config.num_windows,
+                    );
+                    let win_mask = Mask::Blocks(vec![win_len; b * n_win]);
+                    let win_arr = device.array(win_packed)?;
+                    let win_out = block.run(win_arr, &win_mask, None)?.into_vec()?;
+                    let restored = unpartition_windows(
+                        &win_out,
+                        b,
+                        gh,
+                        gw,
+                        prefix,
+                        hidden,
+                        self.config.num_windows,
+                    );
+                    state = device.array(restored)?;
+                } else {
+                    state = block.run(state, &batch_mask, None)?;
+                }
+            }
+            let host = state.into_vec()?;
+            for bi in 0..b {
+                let base = bi * seq_len * hidden;
+                results.push(host[base..base + seq_len * hidden].to_vec());
+            }
+        }
+        Ok(results)
+    }
 }
 
 /// 将 `[B, prefix + gh*gw, C]` 拆分为 `[B * nw * nw, prefix + wh*ww, C]` 窗口序列（供 `Mask::Blocks` 使用）。

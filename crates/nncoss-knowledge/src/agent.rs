@@ -1199,17 +1199,63 @@ impl<'a> Agent<'a> {
             answer.transcript.push_str(&body);
             answer.transcript.push_str(&text);
             let note = visible(&text).to_string();
-            if parse_tool_calls(&note).is_empty() {
-                self.record_note(&note, &sources, question, &mut answer);
+            for learned in extract_learn_notes(&note) {
+                self.record_note(&learned, &sources, question, &mut answer);
             }
         }
         Ok((answer, session))
     }
 }
 
+fn extract_learn_notes(visible_text: &str) -> Vec<String> {
+    let calls = parse_tool_calls(visible_text);
+    if calls.is_empty() {
+        let trimmed = visible_text.trim();
+        return if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_string()]
+        };
+    }
+    let mut notes = Vec::new();
+    for call in calls.into_iter().flatten() {
+        if call.name != "write_note" {
+            continue;
+        }
+        let body = call
+            .arguments
+            .get("content")
+            .or_else(|| call.arguments.get("note"))
+            .or_else(|| call.arguments.get("text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(s) = body {
+            notes.push(s.to_string());
+        }
+    }
+    notes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_learn_notes_handles_plain_text_and_write_note_tool_call() {
+        assert_eq!(
+            extract_learn_notes("  牛顿第二定律：F=ma  "),
+            vec!["牛顿第二定律：F=ma".to_string()]
+        );
+        let tc = r#"<tool_call>{"name": "write_note", "arguments": {"content": "光合作用将光能转化为化学能"}}</tool_call>"#;
+        assert_eq!(
+            extract_learn_notes(tc),
+            vec!["光合作用将光能转化为化学能".to_string()]
+        );
+        let other =
+            r#"<tool_call>{"name": "search_knowledge", "arguments": {"query": "x"}}</tool_call>"#;
+        assert!(extract_learn_notes(other).is_empty());
+    }
 
     #[test]
     fn tool_calls_are_parsed_outside_thinking_only() {

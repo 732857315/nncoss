@@ -180,14 +180,24 @@ fn scale_quant_tensor(
     bytes: &mut [u8],
     factor: f32,
 ) -> Result<usize, String> {
-    let scale_count = match encoding {
-        QuantEncoding::Q8_32 => rows
-            .checked_mul(q8_blocks(cols, 32))
-            .ok_or("Q8_32 scale 数量溢出")?,
-        QuantEncoding::Q8_64 => rows
-            .checked_mul(q8_blocks(cols, 64))
-            .ok_or("Q8_64 scale 数量溢出")?,
-        QuantEncoding::Q4 => rows,
+    if !factor.is_finite() {
+        return Err("量化张量缩放因子必须是有限数".into());
+    }
+    if matches!(encoding, QuantEncoding::Q4) && factor < 0.0 {
+        return Err("Q4 量化张量的缩放因子必须是非负数".into());
+    }
+    let (scale_count, int8_block) = match encoding {
+        QuantEncoding::Q8_32 => (
+            rows.checked_mul(q8_blocks(cols, 32))
+                .ok_or("Q8_32 scale 数量溢出")?,
+            Some(32usize),
+        ),
+        QuantEncoding::Q8_64 => (
+            rows.checked_mul(q8_blocks(cols, 64))
+                .ok_or("Q8_64 scale 数量溢出")?,
+            Some(64usize),
+        ),
+        QuantEncoding::Q4 => (rows, None),
         QuantEncoding::Ggml(ty) => {
             return Err(format!(
                 "暂不支持直接缩放 GGML {} 量化张量（请先转换为原生 Q4/Q8 或 f32 模型包）",
@@ -199,13 +209,33 @@ fn scale_quant_tensor(
     if scale_bytes > bytes.len() {
         return Err("量化张量字节数不足以容纳全部 scale".into());
     }
+    let scale_factor = if int8_block.is_some() {
+        factor.abs()
+    } else {
+        factor
+    };
+    // 原子预检：先确认全部 scale 有限后再修改任何字节。
     for i in 0..scale_count {
         let off = i * 4;
-        let v = read_f32(bytes, off) * factor;
+        let v = read_f32(bytes, off) * scale_factor;
         if !v.is_finite() {
             return Err(format!("第 {i} 个量化 scale 缩放后溢出或为 NaN"));
         }
+    }
+    for i in 0..scale_count {
+        let off = i * 4;
+        let v = read_f32(bytes, off) * scale_factor;
         write_f32(bytes, off, v);
+    }
+    if int8_block.is_some() {
+        let codes = &mut bytes[scale_bytes..];
+        if factor == 0.0 {
+            codes.fill(0);
+        } else if factor < 0.0 {
+            for b in codes.iter_mut() {
+                *b = (*b as i8).saturating_neg() as u8;
+            }
+        }
     }
     Ok(scale_count)
 }
@@ -534,5 +564,24 @@ mod tests {
 
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&dst);
+    }
+
+    #[test]
+    fn scale_quant_tensor_rejects_negative_q4_and_negates_q8_codes() {
+        let mut q4 = vec![0u8; 8 + 16];
+        q4[0..4].copy_from_slice(&1.5f32.to_le_bytes());
+        q4[4..8].copy_from_slice(&2.0f32.to_le_bytes());
+        let before = q4.clone();
+        assert!(scale_quant_tensor(QuantEncoding::Q4, 2, 32, &mut q4, -1.0).is_err());
+        assert_eq!(q4, before);
+
+        let mut q8 = vec![0u8; 4 + 32];
+        q8[0..4].copy_from_slice(&0.5f32.to_le_bytes());
+        q8[4] = 10u8;
+        q8[5] = (-128i8) as u8;
+        scale_quant_tensor(QuantEncoding::Q8_32, 1, 32, &mut q8, -2.0).unwrap();
+        assert!((read_f32(&q8, 0) - 1.0).abs() < 1e-6);
+        assert_eq!(q8[4] as i8, -10);
+        assert_eq!(q8[5] as i8, 127);
     }
 }

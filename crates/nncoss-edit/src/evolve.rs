@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use nncoss_core::sha256::sha256_bytes;
+use nncoss_core::verified::{RecoveryRing, commit_generation, recovery_new};
 use nncoss_llm::{Model, Session};
 use nncoss_nn::tokenizer::Tokenizer;
 use serde::{Deserialize, Serialize};
@@ -184,7 +185,18 @@ pub trait Evaluator {
     fn evaluate(&mut self, model: &Arc<Model>, max_context: usize) -> Result<EvalScore, String>;
 }
 
-/// 类人脑安全快照环：永久锁定 `anchor` 与 `champion`，维护最近 `K` 代历史与 SHA-256 校验。
+/// 持久化到 `workdir/manifest.json` 的快照环元数据（重启后核验 SHA-256 锚点与最优代）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RingManifest {
+    anchor_sha: String,
+    champion_sha: String,
+    champion_score: f64,
+    champion_layers: usize,
+    rollbacks: u32,
+}
+
+/// 类人脑安全快照环：永久锁定 `anchor` 与 `champion`，维护最近 `K` 代历史与 SHA-256 校验，
+/// 并由形式化验证微核 [`RecoveryRing`] 约束锚点不可变与单调晋升状态转移。
 pub struct CheckpointRing {
     workdir: PathBuf,
     anchor: Vec<u8>,
@@ -195,6 +207,36 @@ pub struct CheckpointRing {
     champion_layers: usize,
     ring: VecDeque<(usize, PathBuf)>,
     capacity: usize,
+    kernel: RecoveryRing,
+}
+
+fn score_to_bp(score: f64) -> u32 {
+    // 映射到 [0, 1_000_000] 的有序单调基点值供形式化微核状态机跟踪。
+    if !score.is_finite() {
+        return 0;
+    }
+    let shifted = (score + 100.0).clamp(0.0, 200.0);
+    (shifted * 5_000.0).round() as u32
+}
+
+fn parse_ring_gen(path: &Path) -> Option<usize> {
+    let stem = path.file_stem()?.to_str()?;
+    let digits = stem.strip_prefix("gen_")?;
+    digits.parse::<usize>().ok()
+}
+
+fn scan_existing_ring(ring_dir: &Path) -> VecDeque<(usize, PathBuf)> {
+    let mut found: Vec<(usize, PathBuf)> = fs::read_dir(ring_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+        .filter_map(|p| parse_ring_gen(&p).map(|g| (g, p)))
+        .collect();
+    found.sort_by_key(|(g, _)| *g);
+    found.into_iter().collect()
 }
 
 fn sha_hex(bytes: &[u8]) -> String {
@@ -222,6 +264,19 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 impl CheckpointRing {
+    fn save_manifest(&self) -> Result<(), String> {
+        let manifest = RingManifest {
+            anchor_sha: self.anchor_sha.clone(),
+            champion_sha: self.champion_sha.clone(),
+            champion_score: self.champion_score,
+            champion_layers: self.champion_layers,
+            rollbacks: self.kernel.rollbacks,
+        };
+        let json =
+            serde_json::to_vec_pretty(&manifest).map_err(|e| format!("序列化快照清单失败：{e}"))?;
+        write_atomic(&self.workdir.join("manifest.json"), &json)
+    }
+
     pub fn open_or_init(
         workdir: &Path,
         initial_bytes: &[u8],
@@ -229,35 +284,76 @@ impl CheckpointRing {
         initial_layers: usize,
         capacity: usize,
     ) -> Result<Self, String> {
-        fs::create_dir_all(workdir.join("ring"))
-            .map_err(|e| format!("创建进化工作目录失败：{e}"))?;
+        let ring_dir = workdir.join("ring");
+        fs::create_dir_all(&ring_dir).map_err(|e| format!("创建进化工作目录失败：{e}"))?;
         let anchor_path = workdir.join("anchor.bin");
         let champ_path = workdir.join("champion.bin");
+        let manifest_path = workdir.join("manifest.json");
+        let persisted: Option<RingManifest> = fs::read(&manifest_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+
         let anchor = if anchor_path.is_file() {
             fs::read(&anchor_path).map_err(|e| format!("读取 anchor.bin 失败：{e}"))?
         } else {
             write_atomic(&anchor_path, initial_bytes)?;
             initial_bytes.to_vec()
         };
-        let champion = if champ_path.is_file() {
+        let anchor_sha = sha_hex(&anchor);
+        if let Some(m) = &persisted
+            && m.anchor_sha != anchor_sha
+        {
+            return Err("anchor.bin SHA-256 与 manifest.json 不一致，拒绝在损坏锚点上续跑".into());
+        }
+
+        let mut champion = if champ_path.is_file() {
             fs::read(&champ_path).map_err(|e| format!("读取 champion.bin 失败：{e}"))?
         } else {
             write_atomic(&champ_path, initial_bytes)?;
             initial_bytes.to_vec()
         };
-        let anchor_sha = sha_hex(&anchor);
-        let champion_sha = sha_hex(&champion);
-        Ok(Self {
+        let mut champion_sha = sha_hex(&champion);
+        let mut champion_score = initial_score;
+        let mut champion_layers = initial_layers;
+        let mut rollbacks = 0u32;
+
+        if let Some(m) = &persisted {
+            rollbacks = m.rollbacks;
+            if m.champion_sha != champion_sha {
+                // 磁盘上的 champion.bin 校验失败，自动回退到已校验的 anchor.bin。
+                champion = anchor.clone();
+                champion_sha = anchor_sha.clone();
+                write_atomic(&champ_path, &champion)?;
+                rollbacks = rollbacks.saturating_add(1);
+            } else {
+                champion_score = m.champion_score;
+                champion_layers = m.champion_layers;
+            }
+        }
+
+        let cap = capacity.max(1);
+        let mut ring = scan_existing_ring(&ring_dir);
+        while ring.len() > cap {
+            if let Some((_, old)) = ring.pop_front() {
+                let _ = fs::remove_file(old);
+            }
+        }
+        let mut kernel = recovery_new(0, score_to_bp(champion_score));
+        kernel.rollbacks = rollbacks;
+        let out = Self {
             workdir: workdir.to_path_buf(),
             anchor,
             anchor_sha,
             champion,
             champion_sha,
-            champion_score: initial_score,
-            champion_layers: initial_layers,
-            ring: VecDeque::new(),
-            capacity: capacity.max(1),
-        })
+            champion_score,
+            champion_layers,
+            ring,
+            capacity: cap,
+            kernel,
+        };
+        out.save_manifest()?;
+        Ok(out)
     }
 
     pub fn champion_bytes(&self) -> &[u8] {
@@ -300,7 +396,23 @@ impl CheckpointRing {
         self.champion = bytes;
         self.champion_score = score;
         self.champion_layers = layers;
+        self.kernel = commit_generation(
+            self.kernel,
+            generation as u64,
+            true,
+            score_to_bp(score).max(self.kernel.champion_score_bp),
+        );
+        self.save_manifest()?;
         Ok(())
+    }
+
+    pub fn record_rollback(&mut self, generation: usize) {
+        self.kernel = commit_generation(self.kernel, generation as u64, false, 0);
+        let _ = self.save_manifest();
+    }
+
+    pub fn kernel_state(&self) -> RecoveryRing {
+        self.kernel
     }
 
     /// 校验 `champion` 完整性；若损坏则自动回退到磁盘 `champion.bin` 或初始 `anchor.bin`。
@@ -386,6 +498,9 @@ pub fn run_health_check(
             Session::new(Arc::clone(&model), max_ctx).map_err(|e| format!("创建会话失败：{e}"))?;
         let mut std_sum = 0.0f64;
         let mut std_cnt = 0usize;
+        let mut ce_sum = 0.0f64;
+        let mut ce_cnt = 0usize;
+        let vocab = model.config().vocab_size;
         for probe in probes.iter().take(4) {
             if probe.prompt.is_empty() {
                 continue;
@@ -396,7 +511,7 @@ pub fn run_health_check(
                 .iter()
                 .copied()
                 .take(max_ctx.saturating_sub(1))
-                .map(|t| t % model.config().vocab_size as u32)
+                .map(|t| t % vocab as u32)
                 .collect();
             session
                 .prefill(&prompt)
@@ -422,6 +537,14 @@ pub fn run_health_check(
                 / n;
             std_sum += var.sqrt();
             std_cnt += 1;
+            if let Some(&raw_t) = probe.target.first() {
+                let ce = -log_prob_of(logits, (raw_t as usize) % vocab);
+                if !ce.is_finite() {
+                    return Err("健康探针交叉熵非有限".into());
+                }
+                ce_sum += ce;
+                ce_cnt += 1;
+            }
         }
         let logit_std = if std_cnt > 0 {
             std_sum / std_cnt as f64
@@ -431,18 +554,35 @@ pub fn run_health_check(
         if std_cnt > 0 && logit_std < cfg.min_logit_std {
             return Err(format!("logits 方差塌缩（std={logit_std:e}）"));
         }
+        if ce_cnt > 0 && cfg.max_cross_entropy.is_finite() {
+            let mean_ce = ce_sum / ce_cnt as f64;
+            if mean_ce > cfg.max_cross_entropy {
+                return Err(format!(
+                    "探针交叉熵超限（ce={mean_ce:.3} > {:.3}）",
+                    cfg.max_cross_entropy
+                ));
+            }
+        }
 
         let mut repeat_ratio = 0.0f64;
         if cfg.loop_check_steps >= 4
             && let Some(first) = probes.first().filter(|p| !p.prompt.is_empty())
         {
             session.reset();
-            let seed_tok = first.prompt[0] % model.config().vocab_size as u32;
+            let gen_steps = cfg.loop_check_steps.min(max_ctx.saturating_sub(2));
+            let prompt_cap = max_ctx.saturating_sub(gen_steps + 1).max(1);
+            let seed_prompt: Vec<u32> = first
+                .prompt
+                .iter()
+                .copied()
+                .take(prompt_cap)
+                .map(|t| t % vocab as u32)
+                .collect();
             session
-                .prefill(&[seed_tok])
+                .prefill(&seed_prompt)
                 .map_err(|e| format!("循环探针 prefill 失败：{e}"))?;
-            let mut generated = Vec::with_capacity(cfg.loop_check_steps);
-            for _ in 0..cfg.loop_check_steps.min(max_ctx.saturating_sub(2)) {
+            let mut generated = Vec::with_capacity(gen_steps);
+            for _ in 0..gen_steps {
                 let logits = session
                     .last_logits()
                     .map_err(|e| format!("循环探针 logits 失败：{e}"))?;
@@ -586,16 +726,11 @@ impl Evaluator for ProbeEvaluator {
                 }
             }
         }
-        let mean_ce = if weight_sum > 0.0 {
-            ce_sum / weight_sum
-        } else {
-            0.0
-        };
-        let exact_rate = if weight_sum > 0.0 {
-            exact_hits / weight_sum
-        } else {
-            0.0
-        };
+        if weight_sum <= 0.0 {
+            return Err("无有效探针可评测（全部为空或超出 max_context）".into());
+        }
+        let mean_ce = ce_sum / weight_sum;
+        let exact_rate = exact_hits / weight_sum;
         let score = -mean_ce + self.exact_bonus * exact_rate;
         Ok(EvalScore {
             score,
@@ -1080,6 +1215,9 @@ impl EvolutionEngine {
             }
         };
 
+        if verdict == Verdict::RolledBack {
+            self.ring.record_rollback(generation);
+        }
         let record = GenerationRecord {
             generation,
             hypothesis: proposal.hypothesis,
@@ -1508,5 +1646,61 @@ mod tests {
         let err = load_probes(&path).unwrap_err();
         assert!(err.contains("分词器"));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn health_check_enforces_max_cross_entropy_and_empty_probe_eval_errors() {
+        let bytes = tiny_bytes();
+        let probes = vec![Probe {
+            prompt: vec![1, 2],
+            target: vec![3],
+            weight: 1.0,
+        }];
+        let cfg = HealthConfig {
+            loop_check_steps: 0,
+            max_cross_entropy: 0.001,
+            ..Default::default()
+        };
+        let (rep, m) = run_health_check(&bytes, &probes, &cfg);
+        assert!(!rep.healthy && m.is_none());
+        assert!(
+            rep.failure_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("交叉熵超限")
+        );
+
+        let model = Arc::new(Model::from_bytes(&bytes).unwrap());
+        let mut eval = ProbeEvaluator::new(vec![Probe {
+            prompt: vec![1; 32],
+            target: vec![2],
+            weight: 1.0,
+        }]);
+        assert!(eval.evaluate(&model, 8).is_err());
+    }
+
+    #[test]
+    fn checkpoint_ring_scans_existing_snapshots_and_recovers_corrupt_champion() {
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tmp"))
+            .join(format!("nncoss-ring-restart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let init = b"anchor-model-v0";
+        let mut ring = CheckpointRing::open_or_init(&dir, init, -2.0, 2, 2).unwrap();
+        ring.promote(1, b"gen-1".to_vec(), -1.5, 2).unwrap();
+        ring.promote(2, b"gen-2".to_vec(), -1.2, 2).unwrap();
+        ring.promote(3, b"gen-3".to_vec(), -1.0, 2).unwrap();
+        assert!(!dir.join("ring/gen_000001.bin").exists());
+        assert!(dir.join("ring/gen_000002.bin").exists());
+        assert!(dir.join("ring/gen_000003.bin").exists());
+
+        // 模拟磁盘 champion.bin 损坏，重启应回退到已校验的 anchor.bin 并恢复 ring 列表。
+        fs::write(dir.join("champion.bin"), b"corrupted").unwrap();
+        let mut reopened = CheckpointRing::open_or_init(&dir, init, -2.0, 2, 2).unwrap();
+        assert_eq!(reopened.champion_bytes(), init);
+        assert!(reopened.kernel_state().rollbacks >= 1);
+        reopened.promote(4, b"gen-4".to_vec(), -0.9, 2).unwrap();
+        assert!(!dir.join("ring/gen_000002.bin").exists());
+        assert!(dir.join("ring/gen_000004.bin").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

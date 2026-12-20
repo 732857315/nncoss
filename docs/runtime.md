@@ -8,7 +8,7 @@
 | 原生动态库与静态库的 C ABI（`libnncoss_runtime.dylib`／`.so`／`.dll` 与 `.a`／`.lib`，同时导出兼容的 `nncoss_llm_*` 低层符号） | 任意语言的原生程序 | 路径，或宿主提供的读取回调 |
 | WASM 模块 `nncoss_runtime.wasm`（`wasm32-unknown-unknown`，同时导出兼容的 `nncoss_llm_*` 符号） | 任意 WASM 宿主 | 宿主实现的导入函数 `nncoss_host.read`，按位置提供字节 |
 
-新的模型 crate 实现 `Task`，在 `crates/nncoss-runtime/src/lib.rs` 的 `MODELS` 里加一行，就在这三种入口上都可用，不需要另写绑定。
+新的模型 crate 实现 `Task`，在 `crates/nncoss-runtime/src/lib.rs` 的 `MODELS` 里加一行即可作为零开销静态内置种类在三种入口上可用；如需在不重新编译主程序的情况下扩展外部业务任务或自定义算子，可经 `nncoss-plugin` 安装受信任原生动态库（`.dll`/`.dylib`/`.so`）或 WASM 沙箱插件（详见 [插件架构](plugins.md)）。此外 `nncoss-runtime` 支持按 Cargo feature（`llm`/`asr`/`tts`/`vision`/`diffusion`/`plugins`）裁剪实现静态精简构建。
 
 设备也不需要每个模型分别处理：模型的前向用 `nncoss-nn` 的 `Array` 与量化感知通用层的 `run` 写一次，因果语言模型统一用 `nncoss-llm` 的 `Decoder` 会话（覆盖标准稠密模型、Qwen4-MoE 等混合／MoE 架构以及纯 Rust 读取的单文件／多分片 `.gguf`），加载选项 `device`（`cpu`、`gpu` 或 `hybrid`）决定在哪里计算。原生入口可以选 GPU 或 CPU+GPU 协同，WASM 模块只有 CPU。各层与解码器在 GPU 上的实现见 [GPU](gpu.md#各种层与所有模型)。
 

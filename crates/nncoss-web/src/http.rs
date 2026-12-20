@@ -62,6 +62,7 @@ pub(super) fn safe_next_path(raw: Option<&str>) -> &'static str {
         Some("/audio") => "/audio",
         Some("/train") => "/train",
         Some("/models") => "/models",
+        Some("/plugins") => "/plugins",
         _ => "/",
     }
 }

@@ -17,6 +17,7 @@ mod listen;
 mod markdown;
 mod models_view;
 mod page;
+mod plugins_view;
 mod shell;
 mod speech;
 mod style;
@@ -983,6 +984,22 @@ impl App {
             ("POST", "/models/verify") => {
                 self.models_verify(request, cookie.as_deref(), theme, out)
             }
+            // ---------------- 插件中心（/plugins） ----------------
+            ("GET", "/plugins") => {
+                self.plugins_page(cookie.as_deref(), theme, None, None, None, out)
+            }
+            ("POST", "/plugins/enable") => {
+                self.plugins_toggle(request, cookie.as_deref(), theme, true, out)
+            }
+            ("POST", "/plugins/disable") => {
+                self.plugins_toggle(request, cookie.as_deref(), theme, false, out)
+            }
+            ("POST", "/plugins/rollback") => {
+                self.plugins_rollback(request, cookie.as_deref(), theme, out)
+            }
+            ("POST", "/plugins/run-op") => {
+                self.plugins_run_op(request, cookie.as_deref(), theme, out)
+            }
             (
                 _,
                 "/theme"
@@ -1013,7 +1030,11 @@ impl App {
                 | "/audio/asr"
                 | "/train/start"
                 | "/train/stop"
-                | "/models/verify",
+                | "/models/verify"
+                | "/plugins/enable"
+                | "/plugins/disable"
+                | "/plugins/rollback"
+                | "/plugins/run-op",
             ) => Response::text(405, "method not allowed")
                 .with_allow("POST")
                 .write(out),
@@ -1032,7 +1053,8 @@ impl App {
                 | "/audio"
                 | "/audio/tts/clip"
                 | "/train"
-                | "/models",
+                | "/models"
+                | "/plugins",
             ) => Response::text(405, "method not allowed")
                 .with_allow("GET")
                 .write(out),
@@ -1735,6 +1757,134 @@ impl App {
         match self.verifier.request(&path) {
             Ok(_) => Response::redirect("/models", None).write(out),
             Err(err) => self.models_page(cookie, theme, Some(&err), out),
+        }
+    }
+
+    fn plugins_page(
+        &self,
+        cookie: Option<&str>,
+        theme: Theme,
+        notice: Option<&str>,
+        error: Option<&str>,
+        op_output: Option<&str>,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let status = self.shell_status_from_cookie(theme, "/plugins", cookie);
+        let store = nncoss_plugin::PluginStore::open(nncoss_plugin::PluginStore::default_root());
+        let (plugins, list_err) = match store.list() {
+            Ok(list) => (list, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        let err_ref = error.or(list_err.as_deref());
+        let root_str = store.root().display().to_string();
+        let builtins = nncoss_runtime::kinds();
+        let html = plugins_view::render_page(&plugins_view::PluginsPageCtx {
+            plugin_root: &root_str,
+            builtin_kinds: &builtins,
+            plugins: &plugins,
+            notice,
+            error: err_ref,
+            op_output,
+            shell_status: &status,
+        });
+        Response::html(200, html, None).write(out)
+    }
+
+    fn plugins_toggle(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        theme: Theme,
+        enable: bool,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let Ok(Some(id)) = form_value(&request.body, "id") else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let store = nncoss_plugin::PluginStore::open(nncoss_plugin::PluginStore::default_root());
+        let builtins = nncoss_runtime::kinds();
+        let res = if enable {
+            store.enable(&id, &builtins)
+        } else {
+            store.disable(&id, false)
+        };
+        match res {
+            Ok(()) => Response::redirect("/plugins", None).write(out),
+            Err(err) => self.plugins_page(cookie, theme, None, Some(&err), None, out),
+        }
+    }
+
+    fn plugins_rollback(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        theme: Theme,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let Ok(Some(id)) = form_value(&request.body, "id") else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let store = nncoss_plugin::PluginStore::open(nncoss_plugin::PluginStore::default_root());
+        let builtins = nncoss_runtime::kinds();
+        match store.rollback(&id, &builtins) {
+            Ok(rec) => {
+                let msg = format!("已回滚插件 {} 至版本 {}", rec.id, rec.active_version);
+                self.plugins_page(cookie, theme, Some(&msg), None, None, out)
+            }
+            Err(err) => self.plugins_page(cookie, theme, None, Some(&err), None, out),
+        }
+    }
+
+    fn plugins_run_op(
+        &self,
+        request: &Request,
+        cookie: Option<&str>,
+        theme: Theme,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let Ok(Some(op)) = form_value(&request.body, "op") else {
+            return Response::text(400, "invalid form").write(out);
+        };
+        let input_raw = form_value(&request.body, "input")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let attrs = form_value(&request.body, "attrs")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let parsed: Result<Vec<f32>, String> = input_raw
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                s.trim()
+                    .parse::<f32>()
+                    .map_err(|_| format!("无效浮点数：{s}"))
+            })
+            .collect();
+        let vals = match parsed {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => {
+                return self.plugins_page(cookie, theme, None, Some("输入向量不能为空"), None, out);
+            }
+            Err(e) => return self.plugins_page(cookie, theme, None, Some(&e), None, out),
+        };
+        let store = nncoss_plugin::PluginStore::open(nncoss_plugin::PluginStore::default_root());
+        let reg = nncoss_plugin::PluginRegistry::with_store(store);
+        let result = reg.resolve_op(&op).and_then(|found| {
+            if !found {
+                return Err(format!("未找到已启用算子：{op}"));
+            }
+            let arr = nncoss_nn::Array::Host(vals);
+            let out_arrs = reg.ops().invoke(&op, &[&arr], &attrs)?;
+            let out_vals = out_arrs[0].to_vec()?;
+            Ok(format!("{op} => {out_vals:?}"))
+        });
+        match result {
+            Ok(txt) => {
+                self.plugins_page(cookie, theme, Some("算子执行成功"), None, Some(&txt), out)
+            }
+            Err(err) => self.plugins_page(cookie, theme, None, Some(&err), None, out),
         }
     }
 

@@ -1,0 +1,22 @@
+[package]
+name = "nncoss-plugin"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "nncoss 统一插件清单、版本化 C ABI、原生动态库与 WASM 沙箱插件加载器及扩展注册表"
+
+[features]
+default = ["native-plugins", "wasm-plugins"]
+native-plugins = []
+wasm-plugins = ["dep:wasmi"]
+
+[dependencies]
+nncoss-core = { path = "../nncoss-core" }
+nncoss-nn = { path = "../nncoss-nn" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libloading = "0.8"
+wasmi = { version = "0.40", optional = true }

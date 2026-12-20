@@ -14,6 +14,8 @@ const USAGE: &str = "\
 用法:
   nncoss bench llm --model <路径> [选项]    分测 TTFT、prefill、decode（支持多上下文与 Exact/近似）
   nncoss bench ops [选项]                  通用算子微基准（GEMV/GEMM/Conv2d/LayerNorm/RMSNorm/拷贝）
+  nncoss bench task --model <路径> --image <图> --path <direct|registry|plugin> [选项]
+                                           同提交同内核隔离对比直接调用、内置注册表与外部插件路径开销
 
 LLM 选项:
   --model <路径>              模型包（.nncoss）或 GGUF 文件
@@ -613,6 +615,271 @@ fn run_ops(raw: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+fn fnv1a_bytes(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn hash_tracked_objects(objs: &[nncoss_vision::TrackedObject]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |b: &[u8]| {
+        for &x in b {
+            h ^= u64::from(x);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(&(objs.len() as u64).to_le_bytes());
+    for o in objs {
+        for f in [
+            o.bbox.x1,
+            o.bbox.y1,
+            o.bbox.x2,
+            o.bbox.y2,
+            o.det_score,
+            o.bad_prob,
+            o.patch_anomaly,
+        ] {
+            mix(&f.to_bits().to_le_bytes());
+        }
+    }
+    format!("{h:016x}")
+}
+
+fn hash_task_vision_json(val: &serde_json::Value) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |b: &[u8]| {
+        for &x in b {
+            h ^= u64::from(x);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let objs = val["objects"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    mix(&(objs.len() as u64).to_le_bytes());
+    for o in objs {
+        for f in [
+            o["bbox"]["x1"].as_f64().unwrap_or(0.0) as f32,
+            o["bbox"]["y1"].as_f64().unwrap_or(0.0) as f32,
+            o["bbox"]["x2"].as_f64().unwrap_or(0.0) as f32,
+            o["bbox"]["y2"].as_f64().unwrap_or(0.0) as f32,
+            o["det_score"].as_f64().unwrap_or(0.0) as f32,
+            o["bad_prob"].as_f64().unwrap_or(0.0) as f32,
+            o["patch_anomaly"].as_f64().unwrap_or(0.0) as f32,
+        ] {
+            mix(&f.to_bits().to_le_bytes());
+        }
+    }
+    format!("{h:016x}")
+}
+
+fn run_task_bench(raw: Vec<String>) -> Result<(), String> {
+    let (dev_opts, rest) = parse_device_opts(&raw)?;
+    let mut model: Option<PathBuf> = None;
+    let mut image_path: Option<PathBuf> = None;
+    let mut path_mode = "direct".to_string();
+    let mut kind_override: Option<String> = None;
+    let mut plugin_dir: Option<PathBuf> = None;
+    let mut warmup = 3usize;
+    let mut rounds = 15usize;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--model" => {
+                i += 1;
+                model = Some(PathBuf::from(rest.get(i).ok_or("--model 缺少路径")?));
+            }
+            "--image" => {
+                i += 1;
+                image_path = Some(PathBuf::from(rest.get(i).ok_or("--image 缺少路径")?));
+            }
+            "--path" => {
+                i += 1;
+                path_mode = rest.get(i).ok_or("--path 缺少值")?.clone();
+            }
+            "--kind" => {
+                i += 1;
+                kind_override = Some(rest.get(i).ok_or("--kind 缺少值")?.clone());
+            }
+            "--plugin-dir" => {
+                i += 1;
+                plugin_dir = Some(PathBuf::from(rest.get(i).ok_or("--plugin-dir 缺少目录")?));
+            }
+            "--warmup" => {
+                i += 1;
+                warmup = rest
+                    .get(i)
+                    .ok_or("--warmup 缺少值")?
+                    .parse()
+                    .map_err(|_| "--warmup 需为非负整数")?;
+            }
+            "--rounds" => {
+                i += 1;
+                rounds = rest
+                    .get(i)
+                    .ok_or("--rounds 缺少值")?
+                    .parse()
+                    .map_err(|_| "--rounds 需为正整数")?;
+            }
+            "--json" => json_out = true,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            other => return Err(format!("bench task 未知选项：{other}")),
+        }
+        i += 1;
+    }
+
+    let model_path = model.ok_or("bench task 缺少 --model <路径>")?;
+    let image_path = image_path.ok_or("bench task 缺少 --image <图像路径>")?;
+    let img_bytes = std::fs::read(&image_path)
+        .map_err(|e| format!("读取图像 {} 失败：{e}", image_path.display()))?;
+    let decoded_img = nncoss_vision::RgbImage::decode(&img_bytes)?;
+    let raw_rgb = decoded_img.data.clone();
+    let req_raw = json!({
+        "raw_width": decoded_img.width,
+        "raw_height": decoded_img.height,
+        "reset": true,
+    });
+
+    let load_opts = nncoss_runtime::Options {
+        precision: None,
+        device: dev_opts.kind,
+        gpu_precision: dev_opts.precision,
+        gpu_preference: dev_opts.preference,
+        mmproj: None,
+    };
+
+    let t_load = Instant::now();
+    let (load_ms, first_ms, warm_samples, output_hash, obj_count) = match path_mode.as_str() {
+        "direct" => {
+            let source = Source::open(&model_path)?;
+            let mut m = nncoss_vision::VisionModel::from_source(&source)?;
+            m = m.on_device_options(&dev_opts)?;
+            let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
+            let cfg = m.config().clone();
+            let mut tracker = nncoss_vision::InspectionTracker::new(
+                cfg.latch,
+                cfg.physical,
+                nncoss_vision::ScaleCalibration::PixelsOnly,
+            );
+            let mut first_ms = 0.0;
+            let mut samples = Vec::with_capacity(rounds);
+            let mut hash = String::new();
+            let mut n_obj = 0usize;
+            for r in 0..(warmup + rounds) {
+                let t0 = Instant::now();
+                tracker.reset();
+                let det = m.detect(&decoded_img, None)?;
+                let frame = tracker.step_with_model(
+                    &det.observations,
+                    det.inference_ms,
+                    (decoded_img.width, decoded_img.height),
+                    Some(&m),
+                );
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                if r == 0 {
+                    first_ms = ms;
+                    hash = hash_tracked_objects(&frame.objects);
+                    n_obj = frame.objects.len();
+                }
+                if r >= warmup {
+                    samples.push(ms);
+                }
+            }
+            (load_ms, first_ms, samples, hash, n_obj)
+        }
+        "registry" | "plugin" => {
+            let source = Source::open(&model_path)?;
+            let reg = plugin_dir.map(|dir| {
+                nncoss_plugin::PluginRegistry::with_store(nncoss_plugin::PluginStore::open(dir))
+            });
+            let kind = if path_mode == "plugin" {
+                kind_override
+                    .as_deref()
+                    .ok_or("--path plugin 需要通过 --kind <插件任务种类> 指定外部插件")?
+            } else {
+                kind_override.as_deref().unwrap_or("vision")
+            };
+            let task = match &reg {
+                Some(r) => nncoss_runtime::open_with_registry(r, &source, Some(kind), &load_opts)?,
+                None => nncoss_runtime::open(&source, Some(kind), &load_opts)?,
+            };
+            let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
+            let mut first_ms = 0.0;
+            let mut samples = Vec::with_capacity(rounds);
+            let mut hash = String::new();
+            let mut n_obj = 0usize;
+            for r in 0..(warmup + rounds) {
+                let t0 = Instant::now();
+                let out = task.run(&req_raw, &raw_rgb)?;
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                if r == 0 {
+                    first_ms = ms;
+                    hash = if out.json["objects"].is_array() {
+                        hash_task_vision_json(&out.json)
+                    } else {
+                        fnv1a_bytes(&serde_json::to_vec(&out.json).unwrap_or_default())
+                    };
+                    n_obj = out.json["objects"].as_array().map(Vec::len).unwrap_or(0);
+                }
+                if r >= warmup {
+                    samples.push(ms);
+                }
+            }
+            (load_ms, first_ms, samples, hash, n_obj)
+        }
+        other => {
+            return Err(format!(
+                "无效 --path '{other}'（可选：direct、registry、plugin）"
+            ));
+        }
+    };
+
+    let (p50, p95, mean, std, cv) = stats(&warm_samples);
+    let fps = if p50 > 0.0 { 1000.0 / p50 } else { 0.0 };
+    let payload = json!({
+        "kind": "task_bench",
+        "path": path_mode,
+        "task_kind": kind_override.unwrap_or_else(|| "vision".into()),
+        "model": model_path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+        "device": format!("{:?}", dev_opts.kind).to_lowercase(),
+        "precision": format!("{:?}", dev_opts.precision).to_lowercase(),
+        "threads": nncoss_core::pool::threads(),
+        "warmup": warmup,
+        "rounds": rounds,
+        "load_ms": (load_ms * 100.0).round() / 100.0,
+        "first_frame_ms": (first_ms * 100.0).round() / 100.0,
+        "p50_ms": (p50 * 1000.0).round() / 1000.0,
+        "p95_ms": (p95 * 1000.0).round() / 1000.0,
+        "mean_ms": (mean * 1000.0).round() / 1000.0,
+        "std_ms": (std * 1000.0).round() / 1000.0,
+        "cv": (cv * 10000.0).round() / 10000.0,
+        "fps": (fps * 100.0).round() / 100.0,
+        "objects": obj_count,
+        "output_hash": output_hash,
+        "peak_rss_mb": peak_rss_bytes().map(|b| (b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0),
+        "samples_ms": warm_samples.iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
+    });
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "[bench task] path={:<8} load={:6.1}ms first={:6.2}ms p50={:6.2}ms p95={:6.2}ms fps={:5.1} obj={} hash={}",
+            path_mode, load_ms, first_ms, p50, p95, fps, obj_count, output_hash
+        );
+    }
+    Ok(())
+}
+
 pub fn main(arguments: Vec<String>) -> ExitCode {
     let Some((first, rest)) = arguments.split_first() else {
         println!("{USAGE}");
@@ -621,6 +888,7 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
     let result = match first.as_str() {
         "llm" => run_llm(rest.to_vec()),
         "ops" => run_ops(rest.to_vec()),
+        "task" => run_task_bench(rest.to_vec()),
         "-h" | "--help" => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;

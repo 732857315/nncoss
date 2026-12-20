@@ -577,14 +577,22 @@ impl DinoCropClassifier {
             return Ok(Vec::new());
         }
         let csz = config.crop_size;
-        let crops_norm: Vec<Vec<f32>> = boxes
-            .iter()
-            .map(|&b| {
-                let crop_img = crop_box_with_margin(image, b, 0.03);
+        let crops_norm: Vec<Vec<f32>> = if boxes.len() >= 2 {
+            nncoss_core::pool::parallel_map(boxes.len(), csz * csz * 12, &|idx| {
+                let crop_img = crop_box_with_margin(image, boxes[idx], 0.03);
                 let lb_rgb = letterbox_crop_for_classifier(&crop_img, csz);
                 normalize_imagenet_hwc(&lb_rgb)
             })
-            .collect();
+        } else {
+            boxes
+                .iter()
+                .map(|&b| {
+                    let crop_img = crop_box_with_margin(image, b, 0.03);
+                    let lb_rgb = letterbox_crop_for_classifier(&crop_img, csz);
+                    normalize_imagenet_hwc(&lb_rgb)
+                })
+                .collect()
+        };
         let crop_refs: Vec<&[f32]> = crops_norm.iter().map(Vec::as_slice).collect();
         let feats = dino.forward_batch_final_only(device, &crop_refs, csz, csz)?;
         let mut preds = self.predict_from_features(device, &feats, config)?;
@@ -618,10 +626,9 @@ impl DinoCropClassifier {
             all_patches.extend_from_slice(&feat.patches);
         }
 
-        // 将全部 N 颗板栗的补丁拼成单一批次跑 mil_v/mil_u/mil_w，把 3×N 次 GPU 同步压到仅 2 次。
+        // 将全部 N 颗板栗的补丁拼成单一批次跑 mil_v/mil_u/mil_w，CPU 端共享输入打包融合、GPU 端仅 2 次读回。
         let p_arr = device.array(all_patches)?;
-        let v_arr = self.mil_v.run(&p_arr)?;
-        let u_arr = self.mil_u.run(&p_arr)?;
+        let (v_arr, u_arr) = Linear::run_pair(&self.mil_v, &self.mil_u, &p_arr)?;
         let mut vu = Array::to_vecs(&[&v_arr, &u_arr])?;
         let u_out = vu.pop().unwrap_or_default();
         let v_out = vu.pop().unwrap_or_default();

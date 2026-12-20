@@ -11,7 +11,9 @@ use nncoss_core::linear::sum_lanes_wasm;
 use nncoss_core::linear::{dot, sum, sum_squares};
 #[cfg(target_arch = "x86_64")]
 use nncoss_core::linear::{horizontal_sum, sum_lanes};
-pub(crate) use nncoss_core::math::{exp, silu};
+pub(crate) use nncoss_core::math::exp;
+#[cfg(test)]
+pub(crate) use nncoss_core::math::silu;
 
 const LANES: usize = 8;
 
@@ -81,150 +83,10 @@ pub(crate) fn rms_norm(input: &[f32], weight: &[f32], epsilon: f32) -> Vec<f32> 
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn exp_avx2(value: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
-    use std::arch::x86_64::*;
-    use std::f32::consts::LOG2_E;
-
-    // _mm256_max_ps(value, -87) 在 value 为 NaN 时返回 -87（与 f32::max 相同），
-    // 末尾 + value * 0.0 再还原 NaN，对任意 f32 逐位等于标量 exp。
-    let clamped = _mm256_min_ps(
-        _mm256_max_ps(value, _mm256_set1_ps(-87.0)),
-        _mm256_set1_ps(88.0),
-    );
-    let exponent = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-        _mm256_mul_ps(clamped, _mm256_set1_ps(LOG2_E)),
-    );
-    let reduced = _mm256_sub_ps(
-        _mm256_sub_ps(
-            clamped,
-            _mm256_mul_ps(exponent, _mm256_set1_ps(0.693_359_4)),
-        ),
-        _mm256_mul_ps(exponent, _mm256_set1_ps(-2.121_944_4e-4)),
-    );
-    let mut series = _mm256_set1_ps(1.987_569_1e-4);
-    series = _mm256_add_ps(
-        _mm256_mul_ps(series, reduced),
-        _mm256_set1_ps(1.398_199_9e-3),
-    );
-    series = _mm256_add_ps(_mm256_mul_ps(series, reduced), _mm256_set1_ps(8.333_452e-3));
-    series = _mm256_add_ps(
-        _mm256_mul_ps(series, reduced),
-        _mm256_set1_ps(4.166_579_6e-2),
-    );
-    series = _mm256_add_ps(
-        _mm256_mul_ps(series, reduced),
-        _mm256_set1_ps(1.666_666_5e-1),
-    );
-    series = _mm256_add_ps(_mm256_mul_ps(series, reduced), _mm256_set1_ps(5.0e-1));
-    let result = _mm256_add_ps(
-        _mm256_add_ps(
-            _mm256_mul_ps(series, _mm256_mul_ps(reduced, reduced)),
-            reduced,
-        ),
-        _mm256_set1_ps(1.0),
-    );
-    let power = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(
-        _mm256_cvtps_epi32(exponent),
-        _mm256_set1_epi32(127),
-    )));
-    _mm256_add_ps(
-        _mm256_mul_ps(result, power),
-        _mm256_mul_ps(value, _mm256_setzero_ps()),
-    )
-}
-
+use nncoss_core::math::exp_avx2;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn exp_wasm(value: std::arch::wasm32::v128) -> std::arch::wasm32::v128 {
-    use std::arch::wasm32::*;
-    use std::f32::consts::LOG2_E;
-
-    // f32x4_pmax(-87, value) 在 value 为 NaN 时取 -87，与 f32::max 逐位一致。
-    let clamped = f32x4_pmin(f32x4_splat(88.0), f32x4_pmax(f32x4_splat(-87.0), value));
-    let exponent = f32x4_nearest(f32x4_mul(clamped, f32x4_splat(LOG2_E)));
-    let reduced = f32x4_sub(
-        f32x4_sub(clamped, f32x4_mul(exponent, f32x4_splat(0.693_359_4))),
-        f32x4_mul(exponent, f32x4_splat(-2.121_944_4e-4)),
-    );
-    let mut series = f32x4_splat(1.987_569_1e-4);
-    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(1.398_199_9e-3));
-    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(8.333_452e-3));
-    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(4.166_579_6e-2));
-    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(1.666_666_5e-1));
-    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(5.0e-1));
-    let result = f32x4_add(
-        f32x4_add(f32x4_mul(series, f32x4_mul(reduced, reduced)), reduced),
-        f32x4_splat(1.0),
-    );
-    let power = u32x4_shl(
-        i32x4_add(i32x4_trunc_sat_f32x4(exponent), i32x4_splat(127)),
-        23,
-    );
-    f32x4_add(f32x4_mul(result, power), f32x4_mul(value, f32x4_splat(0.0)))
-}
-
-pub(crate) fn swiglu(gate: &mut [f32], up: &[f32]) {
-    let length = gate.len().min(up.len());
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        unsafe { swiglu_avx2(&mut gate[..length], &up[..length]) };
-        return;
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        unsafe { swiglu_wasm(&mut gate[..length], &up[..length]) };
-        return;
-    }
-    #[allow(unreachable_code)]
-    for (gate, up) in gate[..length].iter_mut().zip(&up[..length]) {
-        *gate = silu(*gate) * up;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn swiglu_avx2(gate: &mut [f32], up: &[f32]) {
-    use std::arch::x86_64::*;
-
-    let blocks = gate.len() / LANES;
-    let one = _mm256_set1_ps(1.0);
-    let sign = _mm256_set1_ps(-0.0);
-    for block in 0..blocks {
-        unsafe {
-            let g_ptr = gate.as_mut_ptr().add(block * LANES);
-            let u_ptr = up.as_ptr().add(block * LANES);
-            let g = _mm256_loadu_ps(g_ptr);
-            let neg = _mm256_xor_ps(g, sign);
-            let s = _mm256_div_ps(g, _mm256_add_ps(one, exp_avx2(neg)));
-            _mm256_storeu_ps(g_ptr, _mm256_mul_ps(s, _mm256_loadu_ps(u_ptr)));
-        }
-    }
-    for index in blocks * LANES..gate.len() {
-        gate[index] = silu(gate[index]) * up[index];
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-unsafe fn swiglu_wasm(gate: &mut [f32], up: &[f32]) {
-    use std::arch::wasm32::*;
-
-    let blocks = gate.len() / 4;
-    let one = f32x4_splat(1.0);
-    for block in 0..blocks {
-        unsafe {
-            let g_ptr = gate.as_mut_ptr().add(block * 4);
-            let u_ptr = up.as_ptr().add(block * 4);
-            let g = v128_load(g_ptr.cast());
-            let s = f32x4_div(g, f32x4_add(one, exp_wasm(f32x4_neg(g))));
-            v128_store(g_ptr.cast(), f32x4_mul(s, v128_load(u_ptr.cast())));
-        }
-    }
-    for index in blocks * 4..gate.len() {
-        gate[index] = silu(gate[index]) * up[index];
-    }
-}
+use nncoss_core::math::exp_wasm;
+pub(crate) use nncoss_core::math::swiglu_in_place as swiglu;
 
 simd_fn! {
     pub(crate) fn add_assign(state: &mut [f32], delta: &[f32]) {

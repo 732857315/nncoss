@@ -56,14 +56,18 @@ impl Activation {
     }
 
     pub fn apply(self, x: &mut [f32]) {
-        if self != Self::Identity {
-            const BLOCK: usize = 4096;
-            parallel_chunks_mut(x, BLOCK, BLOCK, &|_, chunk| {
-                for value in chunk {
-                    *value = self.apply_one(*value);
-                }
-            });
+        if self == Self::Identity {
+            return;
         }
+        const BLOCK: usize = 4096;
+        parallel_chunks_mut(x, BLOCK, BLOCK, &|_, chunk| match self {
+            Self::Identity => {}
+            Self::Relu => math::relu_in_place(chunk),
+            Self::Gelu => math::gelu_in_place(chunk),
+            Self::GeluTanh => math::gelu_tanh_in_place(chunk),
+            Self::Silu => math::silu_in_place(chunk),
+            Self::Sigmoid => math::sigmoid_in_place(chunk),
+        });
     }
 
     /// 在 `x` 所在的设备上计算（在主机上时原地）。

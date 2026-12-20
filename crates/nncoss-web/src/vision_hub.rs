@@ -260,8 +260,7 @@ impl VisionStudio {
             return Ok(Arc::clone(existing));
         }
         let opts = *lock(&self.device);
-        let device = Device::open_with(&opts)?;
-        let loaded = Arc::new(VisionModel::from_path(&path)?.on_device(device));
+        let loaded = Arc::new(VisionModel::from_path(&path)?.on_device_options(&opts)?);
         self.sync_default_threshold(&loaded);
         *guard = Some(Arc::clone(&loaded));
         Ok(loaded)

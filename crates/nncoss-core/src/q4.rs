@@ -392,7 +392,8 @@ impl Q4Matrix {
             }
             return;
         }
-        // 每条带约 128 KB 权重，使多组 token 在 L2 中命中同一段权重行。
+        // 每条带约 128 KB 权重，使多组 token 在 L2 中命中同一段权重行；
+        // 每组最多 8 个 token 共享一次半字节解包与组缩放转换，将 prefill 解包与权重带宽减半（0-ULP 逐位一致）。
         let strip = (131_072 / row_bytes.max(1)).clamp(32, 256);
         let mut strip_offset = 0;
         while strip_offset < rows.len() {
@@ -400,14 +401,17 @@ impl Q4Matrix {
             let mut first = 0;
             while first < activations.len() {
                 let tile = &activations[first..];
-                let width = tile.len().min(4);
+                let width = tile.len().min(8);
+                let do_prefetch = first == 0;
                 for offset in strip_offset..strip_end {
                     let row = rows.start + offset;
-                    let nibbles = self.row_nibbles(row).as_ptr();
-                    for line in 0..row_bytes.div_ceil(64) {
-                        _mm_prefetch::<_MM_HINT_T0>(
-                            nibbles.wrapping_add(PREFETCH_BYTES + line * 64).cast(),
-                        );
+                    if do_prefetch {
+                        let nibbles = self.row_nibbles(row).as_ptr();
+                        for line in 0..row_bytes.div_ceil(64) {
+                            _mm_prefetch::<_MM_HINT_T0>(
+                                nibbles.wrapping_add(PREFETCH_BYTES + line * 64).cast(),
+                            );
+                        }
                     }
                     let target = unsafe { output.add(first * stride + offset) };
                     unsafe {
@@ -415,7 +419,11 @@ impl Q4Matrix {
                             1 => self.row_tile_avx2::<1>(tile, row, bias, target, stride),
                             2 => self.row_tile_avx2::<2>(tile, row, bias, target, stride),
                             3 => self.row_tile_avx2::<3>(tile, row, bias, target, stride),
-                            _ => self.row_tile_avx2::<4>(tile, row, bias, target, stride),
+                            4 => self.row_tile_avx2::<4>(tile, row, bias, target, stride),
+                            5 => self.row_tile_avx2::<5>(tile, row, bias, target, stride),
+                            6 => self.row_tile_avx2::<6>(tile, row, bias, target, stride),
+                            7 => self.row_tile_avx2::<7>(tile, row, bias, target, stride),
+                            _ => self.row_tile_avx2::<8>(tile, row, bias, target, stride),
                         }
                     };
                 }

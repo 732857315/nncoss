@@ -42,10 +42,45 @@ pub fn transpose(data: &[f32], rows: usize, columns: usize) -> Vec<f32> {
     permute(data, &[rows, columns], &[1, 0])
 }
 
-/// target += source（逐元素）。
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    use std::sync::OnceLock;
+    static DETECTED: OnceLock<bool> = OnceLock::new();
+    *DETECTED.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+/// target += source（逐元素，AVX2 与标量 0-ULP 逐位一致）。
 pub fn add(target: &mut [f32], source: &[f32]) {
-    for (target, source) in target.iter_mut().zip(source) {
+    let len = target.len().min(source.len());
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        unsafe { add_avx2(&mut target[..len], &source[..len]) };
+        return;
+    }
+    for (target, source) in target[..len].iter_mut().zip(&source[..len]) {
         *target += source;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_avx2(target: &mut [f32], source: &[f32]) {
+    use std::arch::x86_64::*;
+
+    let (tp, sp) = (target.as_mut_ptr(), source.as_ptr());
+    let mut i = 0;
+    while i + 8 <= target.len() {
+        unsafe {
+            let t = _mm256_loadu_ps(tp.add(i));
+            let s = _mm256_loadu_ps(sp.add(i));
+            _mm256_storeu_ps(tp.add(i), _mm256_add_ps(t, s));
+        }
+        i += 8;
+    }
+    while i < target.len() {
+        target[i] += source[i];
+        i += 1;
     }
 }
 
@@ -59,15 +94,45 @@ pub fn add_parallel(target: &mut [f32], source: &[f32]) {
     });
 }
 
-/// 每一行（`scale.len()` 个值）：target += scale ⊙ update（层缩放的残差连接）。
+/// 每一行（`scale.len()` 个值）：target += scale ⊙ update（层缩放的残差连接，AVX2 0-ULP 逐位一致）。
 pub fn add_scaled(target: &mut [f32], update: &[f32], scale: &[f32]) {
     let width = scale.len();
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = has_avx2();
     parallel_chunks_mut(target, width, width, &|row, dst| {
         let src = &update[row * width..row * width + dst.len()];
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            unsafe { add_scaled_avx2(dst, src, scale) };
+            return;
+        }
         for ((target, update), scale) in dst.iter_mut().zip(src).zip(scale) {
             *target += scale * update;
         }
     });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_scaled_avx2(target: &mut [f32], update: &[f32], scale: &[f32]) {
+    use std::arch::x86_64::*;
+
+    let len = target.len().min(update.len()).min(scale.len());
+    let (tp, up, sp) = (target.as_mut_ptr(), update.as_ptr(), scale.as_ptr());
+    let mut i = 0;
+    while i + 8 <= len {
+        unsafe {
+            let t = _mm256_loadu_ps(tp.add(i));
+            let u = _mm256_loadu_ps(up.add(i));
+            let s = _mm256_loadu_ps(sp.add(i));
+            _mm256_storeu_ps(tp.add(i), _mm256_add_ps(t, _mm256_mul_ps(s, u)));
+        }
+        i += 8;
+    }
+    while i < len {
+        target[i] += scale[i] * update[i];
+        i += 1;
+    }
 }
 
 /// 每一行加上同一个向量（例如位置编码之外的偏置）。

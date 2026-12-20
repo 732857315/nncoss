@@ -129,8 +129,14 @@ impl Mlp {
                 parallel_chunks_mut(&mut gated, BLOCK, BLOCK, &|idx, dst| {
                     let start = idx * BLOCK;
                     let len = dst.len();
-                    for (g, &u) in dst.iter_mut().zip(&up[start..start + len]) {
-                        *g = activation.apply_one(*g) * u;
+                    let up_slice = &up[start..start + len];
+                    if *activation == Activation::Silu {
+                        crate::math::swiglu_in_place(dst, up_slice);
+                    } else {
+                        activation.apply(dst);
+                        for (g, &u) in dst.iter_mut().zip(up_slice) {
+                            *g *= u;
+                        }
                     }
                 });
                 down.forward(&gated)

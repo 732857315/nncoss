@@ -20,7 +20,9 @@ use crate::device::{
     Context, DeviceArray, GpuMatvecRunner, GpuWeight, PendingGpu, build_matvec_runner, gpu_error,
     optional_on,
 };
-use crate::gemm::{Matrix, gemm, gemm_serial};
+use crate::gemm::{
+    Matrix, PackedBCache, PackedBJob, gemm_packed_b, gemm_packed_b_many, gemm_packed_b_serial,
+};
 use crate::weights::Scope;
 
 /// 线性层加载精度：按需在读取时直读 BF16 或逐矩阵流式量化为 Q8 / Q4，避免全模型膨胀为 f32。
@@ -75,6 +77,7 @@ pub struct Linear {
     bias: Option<Param>,
     inputs: usize,
     outputs: usize,
+    packed_b: PackedBCache,
     #[cfg_attr(not(nncoss_gpu), allow(dead_code))]
     hybrid: HybridLinearCache,
 }
@@ -105,6 +108,7 @@ impl Linear {
             bias: bias.map(Param::from),
             inputs,
             outputs,
+            packed_b: PackedBCache::default(),
             hybrid: HybridLinearCache::default(),
         })
     }
@@ -200,6 +204,7 @@ impl Linear {
             bias: self.bias.clone(),
             inputs: self.inputs,
             outputs: self.outputs,
+            packed_b: PackedBCache::default(),
             hybrid: HybridLinearCache::default(),
         }
     }
@@ -299,6 +304,7 @@ impl Linear {
             }
         };
         self.weight = WeightParam::new(weight, self.outputs, self.inputs)?;
+        self.packed_b = PackedBCache::default();
         self.hybrid = HybridLinearCache::default();
         Ok(())
     }
@@ -325,12 +331,38 @@ impl Linear {
         }
     }
 
-    /// 融合两个共享同一输入 `x` 的线性层：在主机端只做一次激活量化与一次线程池分发。
+    /// 融合两个共享同一输入 `x` 的线性层：量化权重走单次激活量化融合，F32 多行走共享 `A` 预打包 BLIS 融合。
     pub fn forward_pair(a: &Self, b: &Self, x: &[f32]) -> (Vec<f32>, Vec<f32>) {
         debug_assert_eq!(a.inputs, b.inputs);
         let rows = x.len() / a.inputs;
         if rows == 0 {
             return (Vec::new(), Vec::new());
+        }
+        if let (Weight::F32(wa), Weight::F32(wb)) = (a.weight.weight(), b.weight.weight()) {
+            let mut out_a = vec![0.0_f32; rows * a.outputs];
+            let mut out_b = vec![0.0_f32; rows * b.outputs];
+            let pa = a.packed_b.get_or_pack(wa, a.inputs, a.outputs, true);
+            let pb = b.packed_b.get_or_pack(wb, b.inputs, b.outputs, true);
+            gemm_packed_b_many(
+                rows,
+                a.inputs,
+                Matrix::rows(x, a.inputs),
+                &mut [
+                    PackedBJob {
+                        packed_b: pa,
+                        bias: a.bias.as_deref(),
+                        c: &mut out_a,
+                        ldc: a.outputs,
+                    },
+                    PackedBJob {
+                        packed_b: pb,
+                        bias: b.bias.as_deref(),
+                        c: &mut out_b,
+                        ldc: b.outputs,
+                    },
+                ],
+            );
+            return (out_a, out_b);
         }
         if can_fuse_host(&[a, b], rows) {
             let mut out_a = vec![0.0_f32; rows * a.outputs];
@@ -359,7 +391,7 @@ impl Linear {
         }
     }
 
-    /// 融合三个共享同一输入 `x` 的线性层：在主机端只做一次激活量化与一次线程池分发。
+    /// 融合三个共享同一输入 `x` 的线性层：量化权重走单次激活量化融合，F32 多行走共享 `A` 预打包 BLIS 融合。
     pub fn forward_triple(
         a: &Self,
         b: &Self,
@@ -371,6 +403,42 @@ impl Linear {
         let rows = x.len() / a.inputs;
         if rows == 0 {
             return (Vec::new(), Vec::new(), Vec::new());
+        }
+        if let (Weight::F32(wa), Weight::F32(wb), Weight::F32(wc)) =
+            (a.weight.weight(), b.weight.weight(), c.weight.weight())
+        {
+            let mut out_a = vec![0.0_f32; rows * a.outputs];
+            let mut out_b = vec![0.0_f32; rows * b.outputs];
+            let mut out_c = vec![0.0_f32; rows * c.outputs];
+            let pa = a.packed_b.get_or_pack(wa, a.inputs, a.outputs, true);
+            let pb = b.packed_b.get_or_pack(wb, b.inputs, b.outputs, true);
+            let pc = c.packed_b.get_or_pack(wc, c.inputs, c.outputs, true);
+            gemm_packed_b_many(
+                rows,
+                a.inputs,
+                Matrix::rows(x, a.inputs),
+                &mut [
+                    PackedBJob {
+                        packed_b: pa,
+                        bias: a.bias.as_deref(),
+                        c: &mut out_a,
+                        ldc: a.outputs,
+                    },
+                    PackedBJob {
+                        packed_b: pb,
+                        bias: b.bias.as_deref(),
+                        c: &mut out_b,
+                        ldc: b.outputs,
+                    },
+                    PackedBJob {
+                        packed_b: pc,
+                        bias: c.bias.as_deref(),
+                        c: &mut out_c,
+                        ldc: c.outputs,
+                    },
+                ],
+            );
+            return (out_a, out_b, out_c);
         }
         if can_fuse_host(&[a, b, c], rows) {
             let mut out_a = vec![0.0_f32; rows * a.outputs];
@@ -405,7 +473,7 @@ impl Linear {
         }
     }
 
-    /// 融合四个共享同一输入 `x` 的线性层：在主机端只做一次激活量化与一次线程池分发。
+    /// 融合四个共享同一输入 `x` 的线性层：量化权重走单次激活量化融合，F32 多行走共享 `A` 预打包 BLIS 融合。
     pub fn forward_quad(
         a: &Self,
         b: &Self,
@@ -419,6 +487,53 @@ impl Linear {
         let rows = x.len() / a.inputs;
         if rows == 0 {
             return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        }
+        if let (Weight::F32(wa), Weight::F32(wb), Weight::F32(wc), Weight::F32(wd)) = (
+            a.weight.weight(),
+            b.weight.weight(),
+            c.weight.weight(),
+            d.weight.weight(),
+        ) {
+            let mut out_a = vec![0.0_f32; rows * a.outputs];
+            let mut out_b = vec![0.0_f32; rows * b.outputs];
+            let mut out_c = vec![0.0_f32; rows * c.outputs];
+            let mut out_d = vec![0.0_f32; rows * d.outputs];
+            let pa = a.packed_b.get_or_pack(wa, a.inputs, a.outputs, true);
+            let pb = b.packed_b.get_or_pack(wb, b.inputs, b.outputs, true);
+            let pc = c.packed_b.get_or_pack(wc, c.inputs, c.outputs, true);
+            let pd = d.packed_b.get_or_pack(wd, d.inputs, d.outputs, true);
+            gemm_packed_b_many(
+                rows,
+                a.inputs,
+                Matrix::rows(x, a.inputs),
+                &mut [
+                    PackedBJob {
+                        packed_b: pa,
+                        bias: a.bias.as_deref(),
+                        c: &mut out_a,
+                        ldc: a.outputs,
+                    },
+                    PackedBJob {
+                        packed_b: pb,
+                        bias: b.bias.as_deref(),
+                        c: &mut out_b,
+                        ldc: b.outputs,
+                    },
+                    PackedBJob {
+                        packed_b: pc,
+                        bias: c.bias.as_deref(),
+                        c: &mut out_c,
+                        ldc: c.outputs,
+                    },
+                    PackedBJob {
+                        packed_b: pd,
+                        bias: d.bias.as_deref(),
+                        c: &mut out_d,
+                        ldc: d.outputs,
+                    },
+                ],
+            );
+            return (out_a, out_b, out_c, out_d);
         }
         if can_fuse_host(&[a, b, c, d], rows) {
             let mut out_a = vec![0.0_f32; rows * a.outputs];
@@ -776,21 +891,22 @@ impl Linear {
         let out = &mut out[..rows * self.outputs];
         match self.weight.weight() {
             Weight::F32(values) => {
-                if let Some(bias) = &self.bias {
-                    for row in out.chunks_exact_mut(self.outputs) {
-                        row.copy_from_slice(bias);
-                    }
-                }
-                let multiply = if serial { gemm_serial } else { gemm };
+                let packed = self
+                    .packed_b
+                    .get_or_pack(values, self.inputs, self.outputs, true);
+                let multiply = if serial {
+                    gemm_packed_b_serial
+                } else {
+                    gemm_packed_b
+                };
                 multiply(
                     rows,
-                    self.outputs,
-                    self.inputs,
                     Matrix::rows(x, self.inputs),
-                    Matrix::transposed(values, self.inputs),
+                    packed,
+                    self.bias.as_deref(),
                     out,
                     self.outputs,
-                    self.bias.is_some(),
+                    false,
                 );
             }
             weight => {

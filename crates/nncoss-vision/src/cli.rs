@@ -50,7 +50,7 @@ const USAGE: &str = "\
 质检选项:
   --model <路径>                视觉模型包（.nncoss）或目录（默认查找 model/ 下 vision 包）
   --device <cpu|gpu>            运行设备（默认 cpu）；--gpu 为快捷方式
-  --approximate                 GPU 允许近似浮点舍入（硬件不支持逐位精确时使用）
+  --approximate                 允许近似浮点舍入与 FMA 融合（CPU/GPU 进一步提速，不强制 0-ULP）
   --gpu-preference <d|i>        GPU 偏好：discrete（独立显卡，默认）或 integrated（集成显卡）
   --score <阈值>                覆盖检测置信度阈值（如 0.45）
   --size <W>x<H>                --camera / --video 抓取分辨率（默认 640x480）
@@ -1335,8 +1335,8 @@ fn run_inspect(args: InspectArgs) -> Result<(), String> {
         None => crate::find_model(Path::new("model"))
             .ok_or("未指定 --model，且 model/ 下未找到视觉模型包（kind=vision）")?,
     };
-    let device = Device::open_with(&args.device)?;
     let self_trainer = if args.self_train {
+        let device = Device::open_with(&args.device)?;
         let st_cfg = OnlineSelfTrainConfig {
             save_dir: args.self_train_dir.clone(),
             trigger_samples: args.self_train_every,
@@ -1355,7 +1355,7 @@ fn run_inspect(args: InspectArgs) -> Result<(), String> {
     };
     let static_model = if self_trainer.is_none() {
         Some(Arc::new(
-            VisionModel::from_path(&model_path)?.on_device(device),
+            VisionModel::from_path(&model_path)?.on_device_options(&args.device)?,
         ))
     } else {
         None

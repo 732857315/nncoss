@@ -1389,4 +1389,194 @@ mod tests {
             assert_close(&out, &expected, 1e-5);
         }
     }
+
+    #[test]
+    fn conv_approximate_propagates_across_worker_threads_without_drift() {
+        // 构造严格区分 FMA 与先乘后加的输入：
+        // a = 1 + 2^-13, b = 1 - 2^-13 => 精确积 a*b = 1 - 2^-26。
+        // Exact (先乘后加)：round_f32(a*b) = 1.0 => -1.0 + 1.0 = 0.0 (0x0000_0000)。
+        // FMA   (融合乘加)：fma(a, b, -1.0) = -2^-26 (0xb280_0000)。
+        let eps = f32::from_bits(0x3900_0000); // 2^-13
+        let a = 1.0_f32 + eps;
+        let b = 1.0_f32 - eps;
+        let expected_exact = 0.0_f32;
+        let expected_fma = -(eps * eps); // -2^-26
+        assert_eq!((a * b) + (-1.0_f32), expected_exact);
+        assert_eq!(a.mul_add(b, -1.0_f32), expected_fma);
+        assert_ne!(expected_exact.to_bits(), expected_fma.to_bits());
+
+        let has_avx2_fma = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                false
+            }
+        };
+
+        // 1) Conv2d（非 1x1，覆盖并行切块 + 非 MR/NR 整数倍尾部，确保大量分片由工作线程认领）
+        let (inputs, outputs, h, w) = (16usize, 21usize, 47usize, 47usize);
+        let mut w2 = vec![0.0_f32; outputs * inputs * 3 * 3];
+        for o in 0..outputs {
+            // center tap (i=1, j=1)
+            w2[((o * inputs) * 3 + 1) * 3 + 1] = 1.0;
+            w2[((o * inputs + 1) * 3 + 1) * 3 + 1] = b;
+        }
+        let mut x2 = vec![0.0_f32; h * w * inputs];
+        for pos in 0..(h * w) {
+            x2[pos * inputs] = -1.0;
+            x2[pos * inputs + 1] = a;
+        }
+        let conv2 = Conv2d::new(&w2, None, inputs, outputs, (3, 3))
+            .unwrap()
+            .padding((1, 1));
+
+        // 2) Conv1d（非 1x1，覆盖 parallel_chunks_mut 切块）
+        let frames = 513usize;
+        let mut w1 = vec![0.0_f32; outputs * inputs * 3];
+        for o in 0..outputs {
+            w1[(o * inputs) * 3 + 1] = 1.0;
+            w1[(o * inputs + 1) * 3 + 1] = b;
+        }
+        let mut x1 = vec![0.0_f32; frames * inputs];
+        for t in 0..frames {
+            x1[t * inputs] = -1.0;
+            x1[t * inputs + 1] = a;
+        }
+        let conv1 = Conv1d::new(&w1, None, inputs, outputs, 3, 1)
+            .unwrap()
+            .padding(Padding::symmetric(1));
+
+        // Exact 模式：多线程与强制串行逐位一致，且每个分片输出均严格为 expected_exact。
+        nncoss_core::pool::set_force_serial(true);
+        let (c2_exact_ser, _, _) = conv2.forward(&x2, h, w);
+        let c1_exact_ser = conv1.forward(&x1);
+        nncoss_core::pool::set_force_serial(false);
+
+        let (c2_exact_par, _, _) = conv2.forward(&x2, h, w);
+        let c1_exact_par = conv1.forward(&x1);
+        assert!(c2_exact_ser.iter().all(|v| v.to_bits() == expected_exact.to_bits()));
+        assert!(c1_exact_ser.iter().all(|v| v.to_bits() == expected_exact.to_bits()));
+        assert_eq!(
+            c2_exact_par.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            c2_exact_ser.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "Conv2d Exact 多线程与串行应逐位一致"
+        );
+        assert_eq!(
+            c1_exact_par.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            c1_exact_ser.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "Conv1d Exact 多线程与串行应逐位一致"
+        );
+
+        // Approximate 模式：串行参考 + 连续多次多线程执行，严禁任何分片回落 Exact 或因调度漂移。
+        let (c2_approx_ser, c1_approx_ser) = crate::gemm::with_cpu_approximate(true, || {
+            nncoss_core::pool::set_force_serial(true);
+            let (o2, _, _) = conv2.forward(&x2, h, w);
+            let o1 = conv1.forward(&x1);
+            nncoss_core::pool::set_force_serial(false);
+            (o2, o1)
+        });
+        let expected_approx = if has_avx2_fma {
+            expected_fma
+        } else {
+            expected_exact
+        };
+        assert!(
+            c2_approx_ser
+                .iter()
+                .all(|v| v.to_bits() == expected_approx.to_bits()),
+            "Conv2d 串行近似参考应全员命中预期舍入 ({expected_approx:e})"
+        );
+        assert!(
+            c1_approx_ser
+                .iter()
+                .all(|v| v.to_bits() == expected_approx.to_bits()),
+            "Conv1d 串行近似参考应全员命中预期舍入 ({expected_approx:e})"
+        );
+
+        for round in 0..8 {
+            let (c2_approx_par, c1_approx_par) = crate::gemm::with_cpu_approximate(true, || {
+                let (o2, _, _) = conv2.forward(&x2, h, w);
+                let o1 = conv1.forward(&x1);
+                (o2, o1)
+            });
+            let c2_mismatches = c2_approx_par
+                .iter()
+                .zip(&c2_approx_ser)
+                .filter(|(p, s)| p.to_bits() != s.to_bits())
+                .count();
+            assert_eq!(
+                c2_mismatches, 0,
+                "Conv2d Approximate 第 {round} 轮有 {c2_mismatches}/{} 个元素与串行 FMA 不一致（工作线程回落 Exact 或调度漂移）",
+                c2_approx_par.len()
+            );
+            let c1_mismatches = c1_approx_par
+                .iter()
+                .zip(&c1_approx_ser)
+                .filter(|(p, s)| p.to_bits() != s.to_bits())
+                .count();
+            assert_eq!(
+                c1_mismatches, 0,
+                "Conv1d Approximate 第 {round} 轮有 {c1_mismatches}/{} 个元素与串行 FMA 不一致（工作线程回落 Exact 或调度漂移）",
+                c1_approx_par.len()
+            );
+        }
+
+        // 退出 with_cpu_approximate 后，主线程与工作线程均须干净恢复 Exact（0-ULP）。
+        let (c2_after, _, _) = conv2.forward(&x2, h, w);
+        let c1_after = conv1.forward(&x1);
+        assert!(c2_after.iter().all(|v| v.to_bits() == expected_exact.to_bits()));
+        assert!(c1_after.iter().all(|v| v.to_bits() == expected_exact.to_bits()));
+
+        // 3) 补充覆盖 Conv2d 1x1、ConvTranspose1d、Linear::forward_pair 及并行闭包内 gemm_serial（同 MoE 路径）
+        let mut w1x1 = vec![0.0_f32; outputs * inputs];
+        for o in 0..outputs {
+            w1x1[o * inputs] = 1.0;
+            w1x1[o * inputs + 1] = b;
+        }
+        let conv1x1 = Conv2d::new(&w1x1, None, inputs, outputs, (1, 1)).unwrap();
+        let (c1x1_ex, _, _) = conv1x1.forward(&x2, h, w);
+        assert!(c1x1_ex.iter().all(|v| v.to_bits() == expected_exact.to_bits()));
+        let (c1x1_ap, _, _) =
+            crate::gemm::with_cpu_approximate(true, || conv1x1.forward(&x2, h, w));
+        assert!(c1x1_ap.iter().all(|v| v.to_bits() == expected_approx.to_bits()));
+
+        let lin_a = crate::layers::Linear::new(w1x1.clone(), None, outputs, inputs).unwrap();
+        let lin_b = crate::layers::Linear::new(w1x1.clone(), None, outputs, inputs).unwrap();
+        let (pa_ex, pb_ex) = crate::layers::Linear::forward_pair(&lin_a, &lin_b, &x2);
+        assert!(pa_ex.iter().all(|v| v.to_bits() == expected_exact.to_bits()));
+        assert!(pb_ex.iter().all(|v| v.to_bits() == expected_exact.to_bits()));
+        let (pa_ap, pb_ap) = crate::gemm::with_cpu_approximate(true, || {
+            crate::layers::Linear::forward_pair(&lin_a, &lin_b, &x2)
+        });
+        assert!(pa_ap.iter().all(|v| v.to_bits() == expected_approx.to_bits()));
+        assert!(pb_ap.iter().all(|v| v.to_bits() == expected_approx.to_bits()));
+
+        // 模拟 MoE：外层 parallel_for 工作线程内部调用 gemm_serial
+        let expert_rows = 32usize;
+        let expert_out = crate::gemm::with_cpu_approximate(true, || {
+            nncoss_core::pool::parallel_map(16, 1024, &|_| {
+                let mut out = vec![0.0_f32; expert_rows * outputs];
+                crate::gemm::gemm_serial(
+                    expert_rows,
+                    outputs,
+                    inputs,
+                    crate::gemm::Matrix::rows(&x2[..expert_rows * inputs], inputs),
+                    crate::gemm::Matrix::transposed(&w1x1, inputs),
+                    &mut out,
+                    outputs,
+                    false,
+                );
+                out
+            })
+        });
+        for (slot, out) in expert_out.iter().enumerate() {
+            assert!(
+                out.iter().all(|v| v.to_bits() == expected_approx.to_bits()),
+                "并行 gemm_serial 第 {slot} 槽未继承近似 FMA 标志"
+            );
+        }
+    }
 }

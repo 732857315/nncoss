@@ -255,6 +255,7 @@ impl fmt::Debug for QuantWeight {
 /// 队列中的一条命令。
 enum Op {
     Dispatch {
+        entry: &'static str,
         pipeline: Arc<Pipeline>,
         buffers: Vec<Arc<Block>>,
         /// 写入绑定位掩码（第 i 位为 1 表示该绑定被内核写入，用于精确插入屏障）。
@@ -268,6 +269,15 @@ enum Op {
         target_offset: usize,
         bytes: usize,
     },
+}
+
+fn gpu_profile_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NNCOSS_GPU_PROFILE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
 }
 
 #[derive(Default)]
@@ -508,6 +518,7 @@ impl Context {
         assert_eq!(bound.len(), kernel.bindings, "{} 的绑定数", kernel.entry);
         assert!(bound.len() <= 8, "{} 的绑定数超过上限 8", kernel.entry);
         self.push(Op::Dispatch {
+            entry: kernel.entry,
             pipeline,
             buffers: bound,
             outputs,
@@ -527,6 +538,7 @@ impl Context {
         assert_eq!(bound.len(), kernel.bindings, "{} 的绑定数", kernel.entry);
         assert!(bound.len() <= 8, "{} 的绑定数超过上限 8", kernel.entry);
         self.push(Op::Dispatch {
+            entry: kernel.entry,
             pipeline,
             buffers: bound,
             outputs,
@@ -550,6 +562,141 @@ impl Context {
             .iter()
             .filter(|op| matches!(op, Op::Dispatch { .. }))
             .count();
+        if gpu_profile_enabled() {
+            let mut barriers = 0usize;
+            let mut h2d_bytes = 0usize;
+            let mut d2h_bytes = 0usize;
+            let mut d2d_bytes = 0usize;
+            let mut copies = 0usize;
+            let (record_ms, submit_wait_ms, ts) = self.gpu.run_transient_profiled(
+                &mut flushing,
+                dispatches,
+                ops.len() + 1,
+                |r, write_ts| {
+                    let mut dirty: HashSet<ash::vk::Buffer> = HashSet::new();
+                    write_ts(0);
+                    for (idx, op) in ops.iter().enumerate() {
+                        match op {
+                            Op::Dispatch {
+                                pipeline,
+                                buffers,
+                                outputs,
+                                groups,
+                                ..
+                            } => {
+                                let mut refs = [buffers[0].buffer(); 8];
+                                for (slot, block) in refs.iter_mut().zip(buffers.iter()) {
+                                    *slot = block.buffer();
+                                }
+                                let bound = &refs[..buffers.len()];
+                                let hazard = bound
+                                    .iter()
+                                    .take(buffers.len().saturating_sub(1))
+                                    .any(|buffer| dirty.contains(&buffer.raw()));
+                                if hazard {
+                                    r.compute_barrier();
+                                    barriers += 1;
+                                    dirty.clear();
+                                }
+                                r.dispatch_unordered(pipeline, bound, *groups)?;
+                                for (index, buffer) in bound.iter().enumerate() {
+                                    if (outputs & (1u8 << index)) != 0 {
+                                        dirty.insert(buffer.raw());
+                                    }
+                                }
+                            }
+                            Op::Copy {
+                                source,
+                                source_offset,
+                                target,
+                                target_offset,
+                                bytes,
+                            } => {
+                                copies += 1;
+                                match (source.place, target.place) {
+                                    (Place::Upload, Place::Device) => h2d_bytes += *bytes,
+                                    (Place::Device, Place::Readback) => d2h_bytes += *bytes,
+                                    _ => d2d_bytes += *bytes,
+                                }
+                                r.copy_region(
+                                    source.buffer(),
+                                    *source_offset,
+                                    target.buffer(),
+                                    *target_offset,
+                                    *bytes,
+                                );
+                                dirty.clear();
+                            }
+                        }
+                        write_ts((idx + 1) as u32);
+                    }
+                    Ok(())
+                },
+            )?;
+            let mut by_kernel: HashMap<&'static str, (usize, f64, u64)> = HashMap::new();
+            let (mut copy_h2d_ms, mut copy_d2h_ms, mut copy_d2d_ms) = (0.0f64, 0.0f64, 0.0f64);
+            let gpu_total_ms = ts.last().copied().unwrap_or(0.0);
+            if ts.len() == ops.len() + 1 {
+                for (i, op) in ops.iter().enumerate() {
+                    let dt = (ts[i + 1] - ts[i]).max(0.0);
+                    match op {
+                        Op::Dispatch { entry, groups, .. } => {
+                            let wg = u64::from(groups[0]) * u64::from(groups[1]) * u64::from(groups[2]);
+                            let e = by_kernel.entry(*entry).or_insert((0, 0.0, 0));
+                            e.0 += 1;
+                            e.1 += dt;
+                            e.2 += wg;
+                        }
+                        Op::Copy { source, target, .. } => match (source.place, target.place) {
+                            (Place::Upload, Place::Device) => copy_h2d_ms += dt,
+                            (Place::Device, Place::Readback) => copy_d2h_ms += dt,
+                            _ => copy_d2d_ms += dt,
+                        },
+                    }
+                }
+            }
+            let mut sorted: Vec<(&'static str, usize, f64, u64)> = by_kernel
+                .into_iter()
+                .map(|(k, (c, ms, wg))| (k, c, ms, wg))
+                .collect();
+            sorted.sort_by(|a, b| b.2.total_cmp(&a.2));
+            eprintln!(
+                "[gpu-profile] dev={} prec={:?} exact_no_contract={} rounding_fix={} | ops={} disp={} bar={} copy={} (H2D={:.2}MB/{:.2}ms D2H={:.2}MB/{:.2}ms D2D={:.2}MB/{:.2}ms) | rec={:.2}ms wait={:.2}ms gpu_ts={:.2}ms",
+                self.gpu.name(),
+                self.gpu.precision(),
+                self.gpu.exact(),
+                self.gpu.corrects_rounding(),
+                ops.len(),
+                dispatches,
+                barriers,
+                copies,
+                h2d_bytes as f64 / (1024.0 * 1024.0),
+                copy_h2d_ms,
+                d2h_bytes as f64 / (1024.0 * 1024.0),
+                copy_d2h_ms,
+                d2d_bytes as f64 / (1024.0 * 1024.0),
+                copy_d2d_ms,
+                record_ms,
+                submit_wait_ms,
+                gpu_total_ms
+            );
+            for (name, cnt, ms, wg) in sorted.into_iter().take(12) {
+                eprintln!(
+                    "  [gpu-op] {:<24} calls={:<4} gpu={:7.3}ms ({:5.1}%) avg={:6.1}us wg={}",
+                    name,
+                    cnt,
+                    ms,
+                    if gpu_total_ms > 0.0 {
+                        ms * 100.0 / gpu_total_ms
+                    } else {
+                        0.0
+                    },
+                    ms * 1000.0 / cnt.max(1) as f64,
+                    wg
+                );
+            }
+            return Ok(());
+        }
         self.gpu.run_transient(&mut flushing, dispatches, |r| {
             // 按缓冲区数据依赖插入 COMPUTE→COMPUTE 屏障：互不冲突的调度（如 Q/K/V、gate/up、多路 RoI）
             // 无需串行等待，提升 GPU 并行度。
@@ -561,6 +708,7 @@ impl Context {
                         buffers,
                         outputs,
                         groups,
+                        ..
                     } => {
                         let mut refs = [buffers[0].buffer(); 8];
                         for (slot, block) in refs.iter_mut().zip(buffers.iter()) {

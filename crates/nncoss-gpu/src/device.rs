@@ -53,6 +53,8 @@ pub(crate) struct Device {
     device: ash::Device,
     queue: vk::Queue,
     family: u32,
+    timestamp_period: f32,
+    timestamp_valid_bits: u32,
     pipeline_cache: vk::PipelineCache,
     transfer: Mutex<Transfer>,
     pipelines: Mutex<HashMap<PipelineKey, Arc<Pipeline>>>,
@@ -623,13 +625,15 @@ impl Gpu {
             let name = CStr::from_ptr(properties.device_name.as_ptr())
                 .to_string_lossy()
                 .into_owned();
-            let Some(family) = instance
-                .get_physical_device_queue_family_properties(physical)
+            let queue_families = instance.get_physical_device_queue_family_properties(physical);
+            let Some(family) = queue_families
                 .iter()
                 .position(|family| family.queue_flags.contains(vk::QueueFlags::COMPUTE))
             else {
                 return Err(Error(format!("{name} 没有计算队列")));
             };
+            let timestamp_valid_bits = queue_families[family].timestamp_valid_bits;
+            let timestamp_period = properties.limits.timestamp_period;
             let family = family as u32;
             let device_extensions = instance
                 .enumerate_device_extension_properties(physical)
@@ -731,6 +735,8 @@ impl Gpu {
                     device,
                     queue,
                     family,
+                    timestamp_period,
+                    timestamp_valid_bits,
                     pipeline_cache,
                     transfer: Mutex::new(Transfer {
                         pool: transfer_pool,
@@ -1239,7 +1245,32 @@ impl Gpu {
         capacity: usize,
         record: impl FnOnce(&mut Recorder<'_>) -> Result<()>,
     ) -> Result<()> {
+        let _ = self.run_transient_inner(slot, capacity, 0, |r, _| record(r))?;
+        Ok(())
+    }
+
+    /// 带 Vulkan 硬件时间戳与主机耗时分解的临时批执行（仅 `NNCOSS_GPU_PROFILE=1` 触发）。
+    pub(crate) fn run_transient_profiled(
+        &self,
+        slot: &mut Option<TransientBatch>,
+        capacity: usize,
+        timestamp_slots: usize,
+        record: impl FnOnce(&mut Recorder<'_>, &mut dyn FnMut(u32)) -> Result<()>,
+    ) -> Result<(f64, f64, Vec<f64>)> {
+        self.run_transient_inner(slot, capacity, timestamp_slots, record)
+    }
+
+    fn run_transient_inner(
+        &self,
+        slot: &mut Option<TransientBatch>,
+        capacity: usize,
+        timestamp_slots: usize,
+        record: impl FnOnce(&mut Recorder<'_>, &mut dyn FnMut(u32)) -> Result<()>,
+    ) -> Result<(f64, f64, Vec<f64>)> {
         let wanted = capacity.max(64).next_power_of_two();
+        let use_timestamps = timestamp_slots > 0
+            && self.device.timestamp_valid_bits > 0
+            && self.device.timestamp_period > 0.0;
         unsafe {
             let device = &self.device.device;
             if slot.is_none() {
@@ -1300,36 +1331,71 @@ impl Gpu {
                 });
             }
             let batch = slot.as_mut().expect("TransientBatch 已初始化");
+            let query_pool = if use_timestamps {
+                Some(
+                    device
+                        .create_query_pool(
+                            &vk::QueryPoolCreateInfo::default()
+                                .query_type(vk::QueryType::TIMESTAMP)
+                                .query_count(timestamp_slots as u32),
+                            None,
+                        )
+                        .map_err(|e| error("创建时间戳查询池", e))?,
+                )
+            } else {
+                None
+            };
+            let t_rec = Instant::now();
             if capacity > batch.capacity {
                 let sizes = [vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count(wanted as u32 * MAX_BINDINGS)];
-                let new_pool = device
-                    .create_descriptor_pool(
-                        &vk::DescriptorPoolCreateInfo::default()
-                            .max_sets(wanted as u32)
-                            .pool_sizes(&sizes),
-                        None,
-                    )
-                    .map_err(|e| error("扩容描述符池", e))?;
+                let new_pool = match device.create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(wanted as u32)
+                        .pool_sizes(&sizes),
+                    None,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if let Some(qp) = query_pool {
+                            device.destroy_query_pool(qp, None);
+                        }
+                        return Err(error("扩容描述符池", e));
+                    }
+                };
                 device.destroy_descriptor_pool(batch.descriptors, None);
                 batch.descriptors = new_pool;
                 batch.capacity = wanted;
-            } else {
-                device
-                    .reset_descriptor_pool(batch.descriptors, vk::DescriptorPoolResetFlags::empty())
-                    .map_err(|e| error("重置描述符池", e))?;
+            } else if let Err(e) =
+                device.reset_descriptor_pool(batch.descriptors, vk::DescriptorPoolResetFlags::empty())
+            {
+                if let Some(qp) = query_pool {
+                    device.destroy_query_pool(qp, None);
+                }
+                return Err(error("重置描述符池", e));
             }
-            device
-                .reset_command_buffer(batch.command, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| error("重置命令缓冲", e))?;
-            device
-                .begin_command_buffer(
-                    batch.command,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(|e| error("开始复用录制", e))?;
+            if let Err(e) =
+                device.reset_command_buffer(batch.command, vk::CommandBufferResetFlags::empty())
+            {
+                if let Some(qp) = query_pool {
+                    device.destroy_query_pool(qp, None);
+                }
+                return Err(error("重置命令缓冲", e));
+            }
+            if let Err(e) = device.begin_command_buffer(
+                batch.command,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            ) {
+                if let Some(qp) = query_pool {
+                    device.destroy_query_pool(qp, None);
+                }
+                return Err(error("开始复用录制", e));
+            }
+            if let Some(qp) = query_pool {
+                device.cmd_reset_query_pool(batch.command, qp, 0, timestamp_slots as u32);
+            }
             let mut recorder = Recorder {
                 device,
                 command: batch.command,
@@ -1338,27 +1404,77 @@ impl Gpu {
                 barriers: true,
                 last_pipeline: vk::Pipeline::null(),
             };
-            if let Err(err) = record(&mut recorder) {
+            let cmd = batch.command;
+            let mut write_ts = |idx: u32| {
+                if let Some(qp) = query_pool {
+                    device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, idx);
+                }
+            };
+            if let Err(err) = record(&mut recorder, &mut write_ts) {
+                if let Some(qp) = query_pool {
+                    device.destroy_query_pool(qp, None);
+                }
                 *slot = None;
                 return Err(err);
             }
             release(device, batch.command);
             if let Err(e) = device.end_command_buffer(batch.command) {
+                if let Some(qp) = query_pool {
+                    device.destroy_query_pool(qp, None);
+                }
                 *slot = None;
                 return Err(error("结束复用录制", e));
             }
-            device
-                .reset_fences(&[batch.fence])
-                .map_err(|e| error("重置复用栅栏", e))?;
+            let record_ms = t_rec.elapsed().as_secs_f64() * 1e3;
+            let t_sub = Instant::now();
+            if let Err(e) = device.reset_fences(&[batch.fence]) {
+                if let Some(qp) = query_pool {
+                    device.destroy_query_pool(qp, None);
+                }
+                return Err(error("重置复用栅栏", e));
+            }
             if let Err(e) = self.device.submit(batch.command, batch.fence) {
+                if let Some(qp) = query_pool {
+                    device.destroy_query_pool(qp, None);
+                }
                 *slot = None;
                 return Err(error("提交复用命令", e));
             }
             if let Err(e) = device.wait_for_fences(&[batch.fence], true, u64::MAX) {
+                if let Some(qp) = query_pool {
+                    device.destroy_query_pool(qp, None);
+                }
                 *slot = None;
                 return Err(error("等待复用栅栏", e));
             }
-            Ok(())
+            let submit_wait_ms = t_sub.elapsed().as_secs_f64() * 1e3;
+            let timestamps_ms = if let Some(qp) = query_pool {
+                let mut raw = vec![0u64; timestamp_slots];
+                let mask = if self.device.timestamp_valid_bits >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << self.device.timestamp_valid_bits) - 1
+                };
+                let res = device.get_query_pool_results(
+                    qp,
+                    0,
+                    &mut raw,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                );
+                device.destroy_query_pool(qp, None);
+                if res.is_ok() {
+                    let period_ms = f64::from(self.device.timestamp_period) * 1e-6;
+                    let base = raw[0] & mask;
+                    raw.into_iter()
+                        .map(|t| ((t & mask).wrapping_sub(base) & mask) as f64 * period_ms)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            Ok((record_ms, submit_wait_ms, timestamps_ms))
         }
     }
 

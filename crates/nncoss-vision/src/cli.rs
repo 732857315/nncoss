@@ -24,7 +24,7 @@ use nncoss_nn::{Device, DeviceKind, DeviceOptions, GpuPrecision, GpuPreference};
 use crate::config::{CropArch, DetectorArch};
 use crate::geometry::ScaleCalibration;
 use crate::image::RgbImage;
-use crate::model::VisionModel;
+use crate::model::{VisionModel, verify_f32_slice_bit_exact, verify_observations_bit_exact};
 use crate::self_train::{OnlineSelfTrainConfig, ProductionSelfTrainer};
 use crate::tracker::{
     FrameInspection, InspectionArchive, InspectionTracker, MatchSource, QualityVerdict,
@@ -107,9 +107,13 @@ const TRAIN_USAGE: &str = "\
 
 const VERIFY_USAGE: &str = "\
 用法: nncoss vision verify [--model <路径>] [--gpu] [--save-vis <目录>]
+      nncoss vision verify --model <路径> --gpu --parity-dir <目录> [--expect-min <目标数>] [--score <阈值>]
+      nncoss vision verify --model <路径> --gpu --parity-image <图>... [--expect-min <目标数>] [--score <阈值>]
 
-纯 Rust 执行板栗质检全链路验收：6 帧连续锁定、好果翻面变坏永久锁存、翻回好面不回退、
-跨独立图片 Re-ID 复检继承坏果锁存、三维空间体积与理论重量估算，以及可选 Vulkan GPU 0-ULP 对拍。";
+纯 Rust 执行板栗质检全链路验收：
+1. 默认模式：在合成 6 帧序列上验证 CPU 追踪/锁存/Re-ID/物理测量，并标清模型、设备与首帧/稳态耗时；
+   传 --gpu 时同时对拍金字塔与完整 detect() 原始 IEEE-754 位级一致性并单列 GPU 耗时；
+2. --parity-dir / --parity-image 模式：在真实多图上逐图核对 CPU Exact 与 GPU Exact 完整观测的原始 f32 位级一致。";
 
 #[derive(Debug)]
 enum InputMode {
@@ -500,6 +504,10 @@ fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
     let mut model_path = None;
     let mut check_gpu = false;
     let mut save_vis: Option<PathBuf> = None;
+    let mut parity_images: Vec<PathBuf> = Vec::new();
+    let mut parity_dir: Option<PathBuf> = None;
+    let mut expect_min: usize = 1;
+    let mut score_override: Option<f32> = None;
     let mut iter = arguments.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -514,6 +522,27 @@ fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
             "--save-vis" => {
                 save_vis = Some(PathBuf::from(iter.next().ok_or("--save-vis 缺少目录")?));
             }
+            "--parity-dir" => {
+                parity_dir = Some(PathBuf::from(iter.next().ok_or("--parity-dir 缺少目录")?));
+            }
+            "--parity-image" => {
+                parity_images.push(PathBuf::from(iter.next().ok_or("--parity-image 缺少路径")?));
+            }
+            "--expect-min" => {
+                expect_min = iter
+                    .next()
+                    .ok_or("--expect-min 缺少数量")?
+                    .parse::<usize>()
+                    .map_err(|_| "--expect-min 需为非负整数")?;
+            }
+            "--score" => {
+                score_override = Some(
+                    iter.next()
+                        .ok_or("--score 缺少阈值")?
+                        .parse::<f32>()
+                        .map_err(|_| "--score 需为浮点阈值")?,
+                );
+            }
             other => return Err(format!("vision verify 未知选项：{other}")),
         }
     }
@@ -522,6 +551,89 @@ fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
         None => crate::find_model(Path::new("model"))
             .ok_or("未指定 --model，且 model/ 下未找到视觉模型包（kind=vision）")?,
     };
+    let model_name = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown");
+
+    if let Some(dir) = parity_dir {
+        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+            .map_err(|e| format!("读取对拍目录 {} 失败：{e}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp" | "ppm"))
+            })
+            .collect();
+        entries.sort();
+        parity_images.extend(entries);
+    }
+
+    if !parity_images.is_empty() {
+        let cpu_model = VisionModel::from_path(&model_path)?;
+        let gpu = Device::gpu()?;
+        let gpu_name = gpu.name().to_string();
+        let gpu_model = VisionModel::from_path(&model_path)?.on_device(gpu);
+        let mut total_objs = 0usize;
+        let mut non_empty_imgs = 0usize;
+        let mut total_fields = 0usize;
+        let mut total_ftz = 0usize;
+        let mut cpu_ms = Vec::with_capacity(parity_images.len());
+        let mut gpu_ms = Vec::with_capacity(parity_images.len());
+        for (idx, path) in parity_images.iter().enumerate() {
+            let bytes = fs::read(path)
+                .map_err(|e| format!("读取第 {} 张图 {} 失败：{e}", idx + 1, path.display()))?;
+            let img = RgbImage::decode(&bytes)
+                .map_err(|e| format!("解码第 {} 张图 {} 失败：{e}", idx + 1, path.display()))?;
+            let c = cpu_model.detect(&img, score_override)?;
+            let g = gpu_model.detect(&img, score_override)?;
+            let (fields, ftz) = verify_observations_bit_exact(0, &c.observations, &g.observations)
+                .map_err(|e| format!("图像 {} 对拍失败：{e}", path.display()))?;
+            if !c.observations.is_empty() {
+                non_empty_imgs += 1;
+            }
+            total_objs += c.observations.len();
+            total_fields += fields;
+            total_ftz += ftz;
+            cpu_ms.push(c.inference_ms);
+            gpu_ms.push(g.inference_ms);
+        }
+        if total_objs < expect_min {
+            return Err(format!(
+                "多图对拍总目标数不足：实际 {total_objs} 个，预期至少 {expect_min} 个"
+            ));
+        }
+        let summarize = |xs: &[f64]| -> (f64, f64, f64) {
+            let first = xs[0];
+            let mut rest = if xs.len() > 1 { xs[1..].to_vec() } else { xs.to_vec() };
+            rest.sort_by(|a, b| a.total_cmp(b));
+            let p50 = rest[rest.len() / 2];
+            let p95 = rest[((rest.len() - 1) * 95) / 100];
+            (first, p50, p95)
+        };
+        let (c_first, c_p50, c_p95) = summarize(&cpu_ms);
+        let (g_first, g_p50, g_p95) = summarize(&gpu_ms);
+        println!(
+            "[parity] 模型={model_name} | 图像={} 张（非空 {} 张）| 目标={} 颗 | 原始 f32 位核对={} 字段 | FTZ 次正规={} | CPU(Exact, {}T) 首帧={:.2}ms P50={:.2}ms P95={:.2}ms | GPU({}, Exact) 首帧={:.2}ms P50={:.2}ms P95={:.2}ms",
+            parity_images.len(),
+            non_empty_imgs,
+            total_objs,
+            total_fields,
+            total_ftz,
+            nncoss_core::pool::threads(),
+            c_first,
+            c_p50,
+            c_p95,
+            gpu_name,
+            g_first,
+            g_p50,
+            g_p95,
+        );
+        println!("ALL MULTI-IMAGE RAW-BIT PARITY CHECKS PASSED!");
+        return Ok(());
+    }
+
     let cpu_model = VisionModel::from_path(&model_path)?;
     let cfg = cpu_model.config().clone();
     let (seq, recheck_img) = build_verify_frames();
@@ -646,10 +758,19 @@ fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
         ));
     }
 
+    let first_ms = frames[0].inference_ms;
+    let steady_avg_ms = if frames.len() > 1 {
+        frames[1..].iter().map(|f| f.inference_ms).sum::<f64>() / (frames.len() - 1) as f64
+    } else {
+        first_ms
+    };
     println!(
-        "[verify] 6 帧平均 {:.2} ms ({:.1} FPS) | 大果 #{} F3=好 -> F5=由好变坏锁存(缺陷={:?}) -> F6=仍锁存 | 小果 #{} 全程好果",
+        "[verify] 模型={model_name} | 合成 6 帧 CPU（Exact, {}T）首帧 {:.2} ms，后 5 帧均值 {:.2} ms ({:.1} FPS)，全 6 帧均值 {:.2} ms | 大果 #{} F3=好 -> F5=由好变坏锁存(缺陷={:?}) -> F6=仍锁存 | 小果 #{} 全程好果",
+        nncoss_core::pool::threads(),
+        first_ms,
+        steady_avg_ms,
+        1000.0 / steady_avg_ms.max(0.01),
         avg_ms,
-        1000.0 / avg_ms.max(0.01),
         a_f3.id,
         detected_defects,
         b_f3.id
@@ -671,17 +792,35 @@ fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
 
     if check_gpu {
         let gpu = Device::gpu()?;
+        let gpu_name = gpu.name().to_string();
         let gpu_model = VisionModel::from_path(&model_path)?.on_device(gpu);
         let lb = seq[0].letterbox(cpu_model.config().input_size);
         let c_out = cpu_model.forward_pyramid(&lb.tensor)?;
         let g_out = gpu_model.forward_pyramid(&lb.tensor)?;
-        if c_out.p3.into_vec()? != g_out.p3.into_vec()?
-            || c_out.pred_p3 != g_out.pred_p3
-            || c_out.pred_p4 != g_out.pred_p4
-        {
-            return Err("Vulkan GPU 与 CPU 金字塔输出存在逐位差异".into());
-        }
-        println!("[verify] Vulkan GPU === CPU（0-ULP 逐位完全一致）");
+        let c_p3 = c_out.p3.into_vec()?;
+        let g_p3 = g_out.p3.into_vec()?;
+        let mut ftz = 0usize;
+        ftz += verify_f32_slice_bit_exact("pyramid.p3", &c_p3, &g_p3, true)?;
+        ftz += verify_f32_slice_bit_exact("pyramid.pred_p3", &c_out.pred_p3, &g_out.pred_p3, true)?;
+        ftz += verify_f32_slice_bit_exact("pyramid.pred_p4", &c_out.pred_p4, &g_out.pred_p4, true)?;
+
+        let c_det = cpu_model.detect(&seq[0], None)?;
+        let g_det_cold = gpu_model.detect(&seq[0], None)?;
+        let g_det_warm = gpu_model.detect(&seq[0], None)?;
+        let (obs_fields, obs_ftz) =
+            verify_observations_bit_exact(2, &c_det.observations, &g_det_cold.observations)?;
+        let (_, warm_ftz) =
+            verify_observations_bit_exact(2, &c_det.observations, &g_det_warm.observations)?;
+        ftz += obs_ftz + warm_ftz;
+        println!(
+            "[verify] Vulkan GPU（{gpu_name}, Exact）vs CPU（Exact）逐位一致：金字塔 {} 浮点 + 端到端 {} 目标/{} 原始浮点字段（FTZ 次正规={}）| GPU 合成单帧冷态 {:.2} ms / 热态 {:.2} ms",
+            c_p3.len() + c_out.pred_p3.len() + c_out.pred_p4.len(),
+            c_det.observations.len(),
+            obs_fields,
+            ftz,
+            g_det_cold.inference_ms,
+            g_det_warm.inference_ms
+        );
     }
 
     println!("ALL PURE-RUST VISION CHECKS PASSED!");

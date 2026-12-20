@@ -20,6 +20,28 @@ pub fn parallel_for(tasks: usize, body: &(dyn Fn(usize) + Sync)) {
 thread_local! {
     /// 测试用：让当前线程上的 `parallel_units` 按顺序执行，以验证并行与串行逐位一致。
     static FORCE_SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 可选 CPU 近似快速模式（`--approximate` 且仅在 CPU 上显式启用时生效）：允许 AVX2+FMA 乘加融合。
+    /// 默认 `false`，保证 CPU ↔ GPU ↔ WASM 严格 0-ULP 逐位一致；由 [`Pool::run`] 自动向工作线程传播。
+    static CPU_APPROXIMATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 在当前线程及其派发的线程池工作线程作用域内设置 CPU 近似快速模式（退出或 panic 时自动恢复）。
+pub fn with_cpu_approximate<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CPU_APPROXIMATE.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = CPU_APPROXIMATE.with(|flag| flag.replace(enabled));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// 查询当前线程是否处于 CPU 近似快速模式。
+#[inline]
+pub fn cpu_approximate() -> bool {
+    CPU_APPROXIMATE.with(std::cell::Cell::get)
 }
 
 /// 临时强制当前线程的 `parallel_units` 串行运行（供对拍测试使用）。
@@ -166,6 +188,7 @@ mod native {
         sleepers: CacheAlignedUsize,
         cursors: [Cursor; MAX_THREADS],
         segments: AtomicUsize,
+        cpu_approximate: AtomicBool,
         body: UnsafeCell<Option<*const Body<'static>>>,
         panicked: AtomicBool,
         sleep_lock: Mutex<()>,
@@ -277,6 +300,7 @@ mod native {
                 sleepers: CacheAlignedUsize(AtomicUsize::new(0)),
                 cursors: std::array::from_fn(|_| Cursor(AtomicU64::new(0))),
                 segments: AtomicUsize::new(1),
+                cpu_approximate: AtomicBool::new(false),
                 body: UnsafeCell::new(None),
                 panicked: AtomicBool::new(false),
                 sleep_lock: Mutex::new(()),
@@ -325,6 +349,9 @@ mod native {
                 cursor.set(start, end);
             }
             shared.panicked.store(false, Ordering::Relaxed);
+            shared
+                .cpu_approximate
+                .store(super::cpu_approximate(), Ordering::Relaxed);
             shared.state.fetch_add(1, Ordering::SeqCst);
             if shared.sleepers.load(Ordering::SeqCst) > 0 {
                 let _sleep = shared
@@ -407,13 +434,16 @@ mod native {
             if state != seen && state & 1 == 1 {
                 seen = state;
                 let segments = shared.segments.load(Ordering::Relaxed);
+                let approx = shared.cpu_approximate.load(Ordering::Relaxed);
                 if let Some(body) = unsafe { *shared.body.get() } {
                     let body = unsafe { &*body };
-                    while let Some(task) = shared.claim(index % segments, segments) {
-                        if catch_unwind(AssertUnwindSafe(|| body(task))).is_err() {
-                            shared.panicked.store(true, Ordering::Relaxed);
+                    super::with_cpu_approximate(approx, || {
+                        while let Some(task) = shared.claim(index % segments, segments) {
+                            if catch_unwind(AssertUnwindSafe(|| body(task))).is_err() {
+                                shared.panicked.store(true, Ordering::Relaxed);
+                            }
                         }
-                    }
+                    });
                 }
             }
             shared.active.fetch_sub(1, Ordering::Release);
@@ -471,5 +501,69 @@ mod tests {
         for (i, &v) in values.iter().enumerate() {
             assert_eq!(v, i / 16 + 1);
         }
+    }
+
+    #[test]
+    fn cpu_approximate_propagates_to_workers_and_isolates_concurrent_callers() {
+        assert!(!cpu_approximate());
+
+        // 1) 开启近似模式时，主线程、工作线程及嵌套 parallel_for 均应读到 true。
+        let observed = (0..64)
+            .map(|_| AtomicUsize::new(usize::MAX))
+            .collect::<Vec<_>>();
+        with_cpu_approximate(true, || {
+            parallel_for(64, &|task| {
+                let outer = usize::from(cpu_approximate());
+                let inner = AtomicUsize::new(0);
+                parallel_for(2, &|_| {
+                    inner.fetch_add(usize::from(cpu_approximate()), Ordering::Relaxed);
+                });
+                observed[task].store(
+                    outer * 10 + inner.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+            });
+        });
+        assert!(!cpu_approximate());
+        assert!(observed.iter().all(|v| v.load(Ordering::Relaxed) == 12));
+
+        // 2) 退出后再次派发任务，全部工作线程均恢复 false。
+        let after = (0..64)
+            .map(|_| AtomicUsize::new(usize::MAX))
+            .collect::<Vec<_>>();
+        parallel_for(64, &|task| {
+            after[task].store(usize::from(cpu_approximate()), Ordering::Relaxed);
+        });
+        assert!(after.iter().all(|v| v.load(Ordering::Relaxed) == 0));
+
+        // 3) 并发线程分别使用 Exact(false) 与 Approximate(true) 时互不串扰。
+        let exact_wrong = AtomicUsize::new(0);
+        let approx_wrong = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..40 {
+                    with_cpu_approximate(false, || {
+                        parallel_for(32, &|_| {
+                            if cpu_approximate() {
+                                exact_wrong.fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
+                    });
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..40 {
+                    with_cpu_approximate(true, || {
+                        parallel_for(32, &|_| {
+                            if !cpu_approximate() {
+                                approx_wrong.fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        assert_eq!(exact_wrong.load(Ordering::Relaxed), 0);
+        assert_eq!(approx_wrong.load(Ordering::Relaxed), 0);
     }
 }

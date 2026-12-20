@@ -163,19 +163,16 @@ impl CropClassifier {
         let c = self.out_channels;
         let dual_vecs: Vec<Vec<f32>> = if !device.is_gpu() && crops_rgb.len() >= 2 {
             // CPU 多果并发：每线程独立完成单果 4 阶段残差卷积与双池化，消除跨层屏障并最大化 L1/L2 复用（0-ULP 逐位一致）。
-            let approx = nncoss_nn::gemm::cpu_approximate();
             let results: Vec<Result<Vec<f32>, String>> =
                 parallel_map(crops_rgb.len(), crop_size * crop_size * 64, &|idx| {
-                    with_cpu_approximate(approx, || {
-                        let x = Array::Host(crops_rgb[idx].clone());
-                        let (x1, h1, w1) = self.stages[0].run(&x, crop_size, crop_size)?;
-                        let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
-                        let (x3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
-                        let (feat, fh, fw) = self.stages[3].run(&x3, h3, w3)?;
-                        let avg = GlobalAvgPool2d::run(&feat, fh, fw, c)?;
-                        let (max, _, _) = MaxPool2d::new((fh, fw)).run(&feat, fh, fw, c)?;
-                        concat_channels(&[(&avg, c), (&max, c)], 1)?.into_vec()
-                    })
+                    let x = Array::Host(crops_rgb[idx].clone());
+                    let (x1, h1, w1) = self.stages[0].run(&x, crop_size, crop_size)?;
+                    let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
+                    let (x3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
+                    let (feat, fh, fw) = self.stages[3].run(&x3, h3, w3)?;
+                    let avg = GlobalAvgPool2d::run(&feat, fh, fw, c)?;
+                    let (max, _, _) = MaxPool2d::new((fh, fw)).run(&feat, fh, fw, c)?;
+                    concat_channels(&[(&avg, c), (&max, c)], 1)?.into_vec()
                 });
             results.into_iter().collect::<Result<Vec<_>, _>>()?
         } else {
@@ -776,17 +773,14 @@ impl VisionModel {
                     let per_roi = rs * rs * fpn_c;
 
                     let gap_vecs: Vec<Vec<f32>> = if !self.device.is_gpu() && kept.len() >= 2 {
-                        let approx = nncoss_nn::gemm::cpu_approximate();
                         let results: Vec<Result<Vec<f32>, String>> =
                             parallel_map(kept.len(), rs * rs * fpn_c * 32, &|i| {
-                                with_cpu_approximate(approx, || {
-                                    let slice = Array::Host(
-                                        pooled_host[i * per_roi..(i + 1) * per_roi].to_vec(),
-                                    );
-                                    let (conv_out, ch, cw) = cnn.roi_conv.run(&slice, rs, rs)?;
-                                    let conv_out = Activation::Silu.run(conv_out)?;
-                                    GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?.into_vec()
-                                })
+                                let slice = Array::Host(
+                                    pooled_host[i * per_roi..(i + 1) * per_roi].to_vec(),
+                                );
+                                let (conv_out, ch, cw) = cnn.roi_conv.run(&slice, rs, rs)?;
+                                let conv_out = Activation::Silu.run(conv_out)?;
+                                GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?.into_vec()
                             });
                         results.into_iter().collect::<Result<Vec<_>, _>>()?
                     } else {
@@ -1109,4 +1103,223 @@ fn nms(candidates: &mut [Candidate], iou_thr: f32, max_det: usize) -> Vec<Candid
         }
     }
     kept
+}
+
+/// 原始 IEEE-754 位级逐项核对两个 `f32` 切片（拒绝非有限值、空张量与长度不一致）。
+/// 返回允许的次正规数 FTZ 归零计数（硬件未触发 FTZ 时恒为 0）。
+pub fn verify_f32_slice_bit_exact(
+    label: &str,
+    a: &[f32],
+    b: &[f32],
+    require_non_empty: bool,
+) -> Result<usize, String> {
+    if require_non_empty && a.is_empty() {
+        return Err(format!("{label}：结果为空（预期非空）"));
+    }
+    if a.len() != b.len() {
+        return Err(format!("{label}：长度不匹配（左 {} vs 右 {}）", a.len(), b.len()));
+    }
+    let mut ftz = 0usize;
+    for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(format!(
+                "{label}[{i}] 含非有限浮点值（左 {x:?} [0x{:08x}] vs 右 {y:?} [0x{:08x}]）",
+                x.to_bits(),
+                y.to_bits()
+            ));
+        }
+        if x.to_bits() != y.to_bits() {
+            if (x.is_subnormal() && y == 0.0) || (y.is_subnormal() && x == 0.0) {
+                ftz += 1;
+            } else {
+                return Err(format!(
+                    "{label}[{i}] 原始浮点位不一致：左 {x:e} (0x{:08x}) vs 右 {y:e} (0x{:08x})",
+                    x.to_bits(),
+                    y.to_bits()
+                ));
+            }
+        }
+    }
+    Ok(ftz)
+}
+
+fn verify_f32_scalar_bit_exact(label: &str, x: f32, y: f32) -> Result<usize, String> {
+    verify_f32_slice_bit_exact(label, &[x], &[y], true)
+}
+
+/// 对两份 `DetectionObservation` 列表执行严格非空、全字段、原始 `f32::to_bits()` 逐位一致性核对。
+/// 返回 `(核对的原始 f32 字段总数, 次正规数 FTZ 计数)`。
+pub fn verify_observations_bit_exact(
+    min_expected: usize,
+    cpu: &[DetectionObservation],
+    gpu: &[DetectionObservation],
+) -> Result<(usize, usize), String> {
+    if cpu.len() != gpu.len() {
+        return Err(format!(
+            "目标数不一致：CPU {} 个 vs GPU {} 个（拒绝截断比较）",
+            cpu.len(),
+            gpu.len()
+        ));
+    }
+    if cpu.len() < min_expected {
+        return Err(format!(
+            "目标数不足：实际 {} 个，预期至少 {} 个",
+            cpu.len(),
+            min_expected
+        ));
+    }
+    let mut fields = 0usize;
+    let mut ftz = 0usize;
+    for (i, (c, g)) in cpu.iter().zip(gpu.iter()).enumerate() {
+        let scalars: [(&str, f32, f32); 14] = [
+            ("bbox.x1", c.bbox.x1, g.bbox.x1),
+            ("bbox.y1", c.bbox.y1, g.bbox.y1),
+            ("bbox.x2", c.bbox.x2, g.bbox.x2),
+            ("bbox.y2", c.bbox.y2, g.bbox.y2),
+            ("det_score", c.det_score, g.det_score),
+            ("ellipse.cx", c.ellipse.cx, g.ellipse.cx),
+            ("ellipse.cy", c.ellipse.cy, g.ellipse.cy),
+            ("ellipse.major_px", c.ellipse.major_px, g.ellipse.major_px),
+            ("ellipse.minor_px", c.ellipse.minor_px, g.ellipse.minor_px),
+            ("ellipse.angle_rad", c.ellipse.angle_rad, g.ellipse.angle_rad),
+            ("ellipse.area_px2", c.ellipse.area_px2, g.ellipse.area_px2),
+            ("ellipse.solidity", c.ellipse.solidity, g.ellipse.solidity),
+            ("bad_prob", c.bad_prob, g.bad_prob),
+            ("patch_anomaly", c.patch_anomaly, g.patch_anomaly),
+        ];
+        for (name, x, y) in scalars {
+            ftz += verify_f32_scalar_bit_exact(&format!("obj[{i}].{name}"), x, y)?;
+            fields += 1;
+        }
+        if c.good_type_probs.len() != g.good_type_probs.len() {
+            return Err(format!(
+                "obj[{i}].good_type_probs 项数不一致：{} vs {}",
+                c.good_type_probs.len(),
+                g.good_type_probs.len()
+            ));
+        }
+        for (k, ((cl, cv), (gl, gv))) in c
+            .good_type_probs
+            .iter()
+            .zip(&g.good_type_probs)
+            .enumerate()
+        {
+            if cl != gl {
+                return Err(format!(
+                    "obj[{i}].good_type_probs[{k}] 标签不一致：{cl} vs {gl}"
+                ));
+            }
+            ftz += verify_f32_scalar_bit_exact(&format!("obj[{i}].good[{cl}]"), *cv, *gv)?;
+            fields += 1;
+        }
+        if c.bad_type_probs.len() != g.bad_type_probs.len() {
+            return Err(format!(
+                "obj[{i}].bad_type_probs 项数不一致：{} vs {}",
+                c.bad_type_probs.len(),
+                g.bad_type_probs.len()
+            ));
+        }
+        for (k, ((cl, cv), (gl, gv))) in c.bad_type_probs.iter().zip(&g.bad_type_probs).enumerate() {
+            if cl != gl {
+                return Err(format!(
+                    "obj[{i}].bad_type_probs[{k}] 标签不一致：{cl} vs {gl}"
+                ));
+            }
+            ftz += verify_f32_scalar_bit_exact(&format!("obj[{i}].bad[{cl}]"), *cv, *gv)?;
+            fields += 1;
+        }
+        ftz += verify_f32_slice_bit_exact(
+            &format!("obj[{i}].embedding"),
+            &c.embedding,
+            &g.embedding,
+            false,
+        )?;
+        fields += c.embedding.len();
+        ftz += verify_f32_slice_bit_exact(
+            &format!("obj[{i}].jepa_latent"),
+            &c.jepa_latent,
+            &g.jepa_latent,
+            false,
+        )?;
+        fields += c.jepa_latent.len();
+    }
+    Ok((fields, ftz))
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use crate::geometry::ContourEllipse;
+
+    fn sample_obs() -> DetectionObservation {
+        DetectionObservation {
+            bbox: BBox {
+                x1: 10.25,
+                y1: 20.5,
+                x2: 64.75,
+                y2: 80.0,
+            },
+            det_score: 0.9125,
+            ellipse: ContourEllipse {
+                cx: 37.5,
+                cy: 50.25,
+                major_px: 54.0,
+                minor_px: 48.0,
+                angle_rad: 0.25,
+                area_px2: 2035.0,
+                solidity: 0.94,
+            },
+            bad_prob: 0.125,
+            good_type_probs: vec![("普通圆果".into(), 0.75), ("优质大果".into(), 0.25)],
+            bad_type_probs: vec![("虫眼".into(), 0.05), ("霉变".into(), 0.02)],
+            embedding: vec![0.5, -0.5, 0.5, 0.5],
+            patch_anomaly: 0.375,
+            jepa_latent: vec![0.125, -0.25],
+        }
+    }
+
+    #[test]
+    fn parity_checker_rejects_empty_missing_extra_nonfinite_and_1ulp() {
+        let obs = sample_obs();
+        let (fields, ftz) = verify_observations_bit_exact(1, &[obs.clone()], &[obs.clone()])
+            .expect("完全一致的非空观测应通过");
+        assert_eq!(fields, 24);
+        assert_eq!(ftz, 0);
+
+        // 1) 空结果在预期非空时必须失败
+        assert!(verify_observations_bit_exact(1, &[], &[]).is_err());
+        assert!(verify_f32_slice_bit_exact("empty", &[], &[], true).is_err());
+
+        // 2) 缺项 / 多项必须失败（禁止 zip 截短）
+        assert!(verify_observations_bit_exact(1, &[obs.clone(), obs.clone()], &[obs.clone()]).is_err());
+        assert!(verify_observations_bit_exact(1, &[obs.clone()], &[obs.clone(), obs.clone()]).is_err());
+
+        // 3) 非有限值（NaN / +Inf / -Inf）即使双边相同也必须失败
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut o_bad = obs.clone();
+            o_bad.bad_prob = bad_val;
+            assert!(verify_observations_bit_exact(1, &[o_bad.clone()], &[o_bad]).is_err());
+            let mut o_emb = obs.clone();
+            o_emb.embedding[2] = bad_val;
+            assert!(verify_observations_bit_exact(1, &[o_emb.clone()], &[o_emb]).is_err());
+        }
+
+        // 4) 1-ULP 原始浮点位差异必须失败（包含 bad_prob、bbox、embedding、jepa_latent）
+        let mut o_ulp = obs.clone();
+        o_ulp.bad_prob = f32::from_bits(o_ulp.bad_prob.to_bits() + 1);
+        assert!(verify_observations_bit_exact(1, &[obs.clone()], &[o_ulp]).is_err());
+
+        let mut o_emb_ulp = obs.clone();
+        o_emb_ulp.embedding[0] = f32::from_bits(o_emb_ulp.embedding[0].to_bits() + 1);
+        assert!(verify_observations_bit_exact(1, &[obs.clone()], &[o_emb_ulp]).is_err());
+
+        let mut o_jepa_ulp = obs.clone();
+        o_jepa_ulp.jepa_latent[1] = f32::from_bits(o_jepa_ulp.jepa_latent[1].to_bits() + 1);
+        assert!(verify_observations_bit_exact(1, &[obs.clone()], &[o_jepa_ulp]).is_err());
+
+        // 5) 细类标签顺序/名称不一致必须失败
+        let mut o_lbl = obs.clone();
+        o_lbl.bad_type_probs[0].0 = "裂口".into();
+        assert!(verify_observations_bit_exact(1, &[obs], &[o_lbl]).is_err());
+    }
 }

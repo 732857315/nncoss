@@ -123,6 +123,8 @@ kernels! {
     NN_LAYER_NORM = "nn_layer_norm", 64, 5;
     NN_RMS_NORM = "nn_rms_norm", 64, 5;
     NN_GROUPED_RMS_NORM = "nn_grouped_rms_norm", 64, 5;
+    NN_LAYER_NORM_FAST = "nn_layer_norm_fast", 64, 5;
+    NN_RMS_NORM_FAST = "nn_rms_norm_fast", 64, 5;
     NN_RELU = "nn_relu", 256, 5;
     NN_GELU = "nn_gelu", 256, 5;
     NN_GELU_TANH = "nn_gelu_tanh", 256, 5;
@@ -140,6 +142,7 @@ kernels! {
     NN_CLAMP = "nn_clamp", 256, 5;
     NN_ROPE = "nn_rope", 256, 4;
     NN_ATTENTION = "nn_attention", 64, 6;
+    NN_ATTENTION_FAST = "nn_attention_fast", 64, 6;
     NN_CONV1D_SINGLE = "nn_conv1d_single", 256, 5;
     NN_DEPTHWISE1D = "nn_depthwise1d", 256, 5;
     NN_OVERLAP_ADD = "nn_overlap_add", 256, 4;

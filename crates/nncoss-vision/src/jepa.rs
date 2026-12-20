@@ -13,7 +13,7 @@
 //!    - 通过 Temporal Gated-MIL 聚合跨帧多视角隐状态，输出抗运动模糊的时序好坏概率；
 //!    - 当检测器为 `RfDetr` 时，将活跃预测轨迹投影为 **Track Query** 直接注入 Deformable DETR 解码器。
 
-use nncoss_nn::layers::{Activation, LayerNorm, Linear};
+use nncoss_nn::layers::{Activation, LayerNorm, Linear, VitFeatures};
 use nncoss_nn::math::{exp, tanh};
 use nncoss_nn::{Device, Scope};
 
@@ -281,6 +281,7 @@ impl PatchJepaPredictor {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn score_patches(
         &self,
         device: &Device,
@@ -301,6 +302,69 @@ impl PatchJepaPredictor {
         Ok(summarize_patch_residuals(
             &pred, patches, n_p, self.c_dim, cfg,
         ))
+    }
+
+    /// 整批执行多颗板栗的 8 邻域 Patch-JEPA 异常残差预测：将全部 `N` 颗果的补丁上下文打包为单次 GPU 分发与单次读回，
+    /// 与逐果调用严格 0-ULP 逐位一致。
+    pub(crate) fn score_patches_batch(
+        &self,
+        device: &Device,
+        feats: &[VitFeatures],
+        cfg: &JepaConfig,
+    ) -> Result<Vec<PatchAnomalyReport>, String> {
+        if feats.is_empty() {
+            return Ok(Vec::new());
+        }
+        let in_dim = self.c_dim + 2;
+        let total_patches: usize = feats
+            .iter()
+            .map(|f| {
+                let n = f.grid.0 * f.grid.1;
+                if n > 0 && f.patches.len() == n * self.c_dim {
+                    n
+                } else {
+                    0
+                }
+            })
+            .sum();
+        if total_patches == 0 {
+            return Ok(vec![PatchAnomalyReport::default(); feats.len()]);
+        }
+        let mut packed_ctx = Vec::with_capacity(total_patches * in_dim);
+        let mut counts = Vec::with_capacity(feats.len());
+        for feat in feats {
+            let n_p = feat.grid.0 * feat.grid.1;
+            if n_p == 0 || feat.patches.len() != n_p * self.c_dim {
+                counts.push(0);
+                continue;
+            }
+            let ctx = build_patch_neighbor_context(&feat.patches, feat.grid.0, feat.grid.1, self.c_dim);
+            packed_ctx.extend_from_slice(&ctx);
+            counts.push(n_p);
+        }
+        let ctx_arr = device.array(packed_ctx)?;
+        let normed = self.norm.run(ctx_arr)?;
+        let hidden = Activation::Gelu.run(self.fc1.run(&normed)?)?;
+        let all_pred = self.fc2.run(&hidden)?.into_vec()?;
+
+        let mut reports = Vec::with_capacity(feats.len());
+        let mut offset = 0usize;
+        for (feat, n_p) in feats.iter().zip(counts) {
+            if n_p == 0 {
+                reports.push(PatchAnomalyReport::default());
+                continue;
+            }
+            let len = n_p * self.c_dim;
+            reports.push(summarize_patch_residuals(
+                &all_pred[offset..offset + len],
+                &feat.patches,
+                n_p,
+                self.c_dim,
+                cfg,
+            ));
+            offset += len;
+        }
+        Ok(reports)
     }
 }
 
@@ -377,30 +441,54 @@ impl TemporalJepaWorldModel {
     }
 
     /// 将当前帧检测目标编码为 L2 归一化的 JEPA 轨迹隐状态 `s_t ∈ R^D`。
+    ///
+    /// 该头仅为极轻量 18K 参数单行投影，直接在主机 CPU 执行（耗时 < 5 µs，与 Vulkan 精确模式逐位一致），
+    /// 避免为 1 行小矩阵触发昂贵的 GPU 命令提交与 PCIe 同步往返。
     pub(crate) fn encode_observation(
         &self,
-        device: &Device,
+        _device: &Device,
         embedding: &[f32],
         norm_box: [f32; 4],
         anomaly_z: f32,
     ) -> Result<Vec<f32>, String> {
         let inp = build_jepa_obs_input(embedding, self.obs_emb_dim, norm_box, anomaly_z);
-        let arr = device.array(inp)?;
+        let arr = Device::Cpu.array(inp)?;
         let normed = self.enc_norm.run(arr)?;
         let raw = self.enc_proj.run(&normed)?.into_vec()?;
         Ok(l2_normalize(&raw))
     }
 
+    /// 批量将当前帧全部检测目标编码为 L2 归一化 JEPA 轨迹隐状态（整批一次前向，零 GPU 同步往返）。
+    pub(crate) fn encode_observations_batch(
+        &self,
+        _device: &Device,
+        items: &[(&[f32], [f32; 4], f32)],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let in_dim = self.obs_emb_dim + OBS_META_DIM;
+        let mut packed = Vec::with_capacity(items.len() * in_dim);
+        for &(emb, nb, anom) in items {
+            packed.extend_from_slice(&build_jepa_obs_input(emb, self.obs_emb_dim, nb, anom));
+        }
+        let arr = Device::Cpu.array(packed)?;
+        let normed = self.enc_norm.run(arr)?;
+        let raw = self.enc_proj.run(&normed)?.into_vec()?;
+        let d = self.latent_dim;
+        Ok(raw.chunks_exact(d).map(l2_normalize).collect())
+    }
+
     /// 给定当前隐状态 `s_t`、归一化框与运动动作 `[vx, vy, vw, vh, dt]`，预测下一帧隐状态与框 `(ŝ_{t+1}, b̂_{t+1})`。
     pub(crate) fn predict_next(
         &self,
-        device: &Device,
+        _device: &Device,
         latent: &[f32],
         norm_box: [f32; 4],
         motion: [f32; 5],
     ) -> Result<(Vec<f32>, [f32; 4]), String> {
         let inp = build_jepa_pred_input(latent, self.latent_dim, norm_box, motion);
-        let arr = device.array(inp)?;
+        let arr = Device::Cpu.array(inp)?;
         let normed = self.pred_norm.run(arr)?;
         let hidden = Activation::Gelu.run(self.pred_fc1.run(&normed)?)?;
         let delta_s = self.pred_fc2.run(&hidden)?.into_vec()?;
@@ -425,7 +513,7 @@ impl TemporalJepaWorldModel {
     /// 输出更稳健的跨帧综合坏果概率（抑制单帧运动模糊误杀、放大翻面虫眼信号）。
     pub(crate) fn aggregate_track_quality(
         &self,
-        device: &Device,
+        _device: &Device,
         history: &[Vec<f32>],
         peak_anomaly_z: f32,
         mean_anomaly_z: f32,
@@ -446,7 +534,7 @@ impl TemporalJepaWorldModel {
                 flat.extend_from_slice(&padded);
             }
         }
-        let h_arr = device.array(flat.clone())?;
+        let h_arr = Device::Cpu.array(flat.clone())?;
         let v_out = self.mil_v.run(&h_arr)?.into_vec()?;
         let u_out = self.mil_u.run(&h_arr)?.into_vec()?;
         let gated: Vec<f32> = v_out
@@ -454,7 +542,7 @@ impl TemporalJepaWorldModel {
             .zip(&u_out)
             .map(|(&vv, &uu)| tanh(vv) * sigmoid(uu))
             .collect();
-        let g_arr = device.array(gated)?;
+        let g_arr = Device::Cpu.array(gated)?;
         let raw_a = self.mil_w.run(&g_arr)?.into_vec()?;
         let a_max = raw_a.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let mut attn = Vec::with_capacity(m);
@@ -483,7 +571,7 @@ impl TemporalJepaWorldModel {
         fused.extend_from_slice(&mil_s);
         fused.push((peak_anomaly_z / 4.0).clamp(-1.5, 2.5));
         fused.push((mean_anomaly_z / 4.0).clamp(-1.5, 2.5));
-        let f_arr = device.array(fused)?;
+        let f_arr = Device::Cpu.array(fused)?;
         let logit = self.mil_quality.run(&f_arr)?.into_vec()?[0];
         Ok(Some(sigmoid(logit)))
     }
@@ -491,7 +579,7 @@ impl TemporalJepaWorldModel {
     /// 将活跃轨迹的 JEPA 预测态 `(ŝ_{t+1}, b̂_{t+1})` 投影为 RF-DETR 解码器 Track Query。
     pub(crate) fn project_track_query(
         &self,
-        device: &Device,
+        _device: &Device,
         track_id: u64,
         pred_latent: &[f32],
         pred_lb_box: [f32; 4],
@@ -503,7 +591,7 @@ impl TemporalJepaWorldModel {
         let n = pred_latent.len().min(self.latent_dim);
         inp[..n].copy_from_slice(&pred_latent[..n]);
         inp[self.latent_dim..self.latent_dim + 4].copy_from_slice(&pred_lb_box);
-        let arr = device.array(inp)?;
+        let arr = Device::Cpu.array(inp)?;
         let feat = proj.run(&arr)?.into_vec()?;
         Ok(Some(TrackQueryPrior {
             track_id,

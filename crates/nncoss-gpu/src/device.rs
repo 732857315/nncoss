@@ -181,6 +181,8 @@ pub struct Gpu {
     /// 设备的除法或开方不是正确舍入：创建管线前换成用整数修正的实现。值是加在设备近似值上的
     /// 偏移，除测试外都是 0。
     rounding: Option<i32>,
+    /// 浮点精度模式（精确 0-ULP 或近似快速归约）。
+    precision: Precision,
     /// 作了上面的改写之后，各种运算与 CPU 逐位相同。
     bit_exact: bool,
     /// 设备支持打包的 4×8 位整数点积（创建设备时已打开）。
@@ -328,6 +330,28 @@ impl Drop for Pipeline {
 impl Pipeline {
     pub fn bindings(&self) -> usize {
         self.bindings
+    }
+}
+
+/// 复用的临时计算批次资源：避免 `Context::flush` 每次提交都反复创建销毁命令池、描述符池与栅栏。
+pub(crate) struct TransientBatch {
+    device: Arc<Device>,
+    pool: vk::CommandPool,
+    command: vk::CommandBuffer,
+    descriptors: vk::DescriptorPool,
+    capacity: usize,
+    fence: vk::Fence,
+}
+
+impl Drop for TransientBatch {
+    fn drop(&mut self) {
+        unsafe {
+            let device = &self.device.device;
+            let _ = device.wait_for_fences(&[self.fence], true, u64::MAX);
+            device.destroy_fence(self.fence, None);
+            device.destroy_descriptor_pool(self.descriptors, None);
+            device.destroy_command_pool(self.pool, None);
+        }
     }
 }
 
@@ -719,6 +743,7 @@ impl Gpu {
                 name,
                 exact: false,
                 rounding: None,
+                precision,
                 bit_exact: false,
                 dot_supported,
                 dot: dot_accelerated,
@@ -784,6 +809,11 @@ impl Gpu {
             rounded,
             arithmetic,
         })
+    }
+
+    /// 打开设备时请求的浮点精度模式（`Precision::Exact` 或 `Precision::Approximate`）。
+    pub fn precision(&self) -> Precision {
+        self.precision
     }
 
     /// 结果是否与 CPU 逐位相同：除法、开方正确舍入，乘加与 exp 也相同（必要时作了改写）。
@@ -1199,6 +1229,136 @@ impl Gpu {
                 .end_command_buffer(recording.command)
                 .map_err(|e| error("结束录制", e))?;
             Ok(recording)
+        }
+    }
+
+    /// 复用持久命令池、描述符池与栅栏录制并同步执行一批动态命令（专供 `nn::Context::flush` 消除每帧创建销毁开销）。
+    pub(crate) fn run_transient(
+        &self,
+        slot: &mut Option<TransientBatch>,
+        capacity: usize,
+        record: impl FnOnce(&mut Recorder<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let wanted = capacity.max(64).next_power_of_two();
+        unsafe {
+            let device = &self.device.device;
+            if slot.is_none() {
+                let pool = device
+                    .create_command_pool(
+                        &vk::CommandPoolCreateInfo::default()
+                            .queue_family_index(self.device.family)
+                            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                        None,
+                    )
+                    .map_err(|e| error("创建复用命令池", e))?;
+                let sizes = [vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(wanted as u32 * MAX_BINDINGS)];
+                let descriptors = match device.create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(wanted as u32)
+                        .pool_sizes(&sizes),
+                    None,
+                ) {
+                    Ok(descriptors) => descriptors,
+                    Err(e) => {
+                        device.destroy_command_pool(pool, None);
+                        return Err(error("创建复用描述符池", e));
+                    }
+                };
+                let fence = match device.create_fence(
+                    &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                    None,
+                ) {
+                    Ok(fence) => fence,
+                    Err(e) => {
+                        device.destroy_descriptor_pool(descriptors, None);
+                        device.destroy_command_pool(pool, None);
+                        return Err(error("创建复用栅栏", e));
+                    }
+                };
+                let command = match device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .command_buffer_count(1),
+                ) {
+                    Ok(cmds) => cmds[0],
+                    Err(e) => {
+                        device.destroy_fence(fence, None);
+                        device.destroy_descriptor_pool(descriptors, None);
+                        device.destroy_command_pool(pool, None);
+                        return Err(error("分配复用命令缓冲", e));
+                    }
+                };
+                *slot = Some(TransientBatch {
+                    device: self.device.clone(),
+                    pool,
+                    command,
+                    descriptors,
+                    capacity: wanted,
+                    fence,
+                });
+            }
+            let batch = slot.as_mut().expect("TransientBatch 已初始化");
+            if capacity > batch.capacity {
+                let sizes = [vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(wanted as u32 * MAX_BINDINGS)];
+                let new_pool = device
+                    .create_descriptor_pool(
+                        &vk::DescriptorPoolCreateInfo::default()
+                            .max_sets(wanted as u32)
+                            .pool_sizes(&sizes),
+                        None,
+                    )
+                    .map_err(|e| error("扩容描述符池", e))?;
+                device.destroy_descriptor_pool(batch.descriptors, None);
+                batch.descriptors = new_pool;
+                batch.capacity = wanted;
+            } else {
+                device
+                    .reset_descriptor_pool(batch.descriptors, vk::DescriptorPoolResetFlags::empty())
+                    .map_err(|e| error("重置描述符池", e))?;
+            }
+            device
+                .reset_command_buffer(batch.command, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| error("重置命令缓冲", e))?;
+            device
+                .begin_command_buffer(
+                    batch.command,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| error("开始复用录制", e))?;
+            let mut recorder = Recorder {
+                device,
+                command: batch.command,
+                descriptors: batch.descriptors,
+                dispatches: 0,
+                barriers: true,
+                last_pipeline: vk::Pipeline::null(),
+            };
+            if let Err(err) = record(&mut recorder) {
+                *slot = None;
+                return Err(err);
+            }
+            release(device, batch.command);
+            if let Err(e) = device.end_command_buffer(batch.command) {
+                *slot = None;
+                return Err(error("结束复用录制", e));
+            }
+            device
+                .reset_fences(&[batch.fence])
+                .map_err(|e| error("重置复用栅栏", e))?;
+            if let Err(e) = self.device.submit(batch.command, batch.fence) {
+                *slot = None;
+                return Err(error("提交复用命令", e));
+            }
+            if let Err(e) = device.wait_for_fences(&[batch.fence], true, u64::MAX) {
+                *slot = None;
+                return Err(error("等待复用栅栏", e));
+            }
+            Ok(())
         }
     }
 

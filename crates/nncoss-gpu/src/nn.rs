@@ -13,13 +13,14 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::{
     BF16_MATVEC, Buffer, Error, GEMM_Q4, GEMM_Q4_DOT, GEMM32, GEMM32_DOT, GEMM64, GEMM64_DOT, Gpu,
     Kernel, MATVEC_LOADED, MATVEC_LOADED_DOT, MATVEC_LOADED32, MATVEC_LOADED32_DOT,
-    MATVEC_Q4_LOADED, MATVEC_Q4_LOADED_DOT, NN_ADD, NN_ADD_SCALED, NN_ATTENTION, NN_AVG_POOL2D,
-    NN_CLAMP, NN_CONV1D_SINGLE, NN_DELTANET_STEP, NN_DEPTHWISE1D, NN_DEPTHWISE2D, NN_GATED_GELU,
-    NN_GATED_GELU_TANH, NN_GATED_IDENTITY, NN_GATED_RELU, NN_GATED_SIGMOID, NN_GATED_SILU, NN_GELU,
-    NN_GELU_TANH, NN_GEMM, NN_GEMM_CONV1D, NN_GEMM_CONV2D, NN_GLOBAL_AVG_POOL2D, NN_GROUP_NORM,
-    NN_GROUPED_RMS_NORM, NN_LAYER_NORM, NN_MATVEC_Q4K, NN_MATVEC_Q5K, NN_MATVEC_Q6K, NN_MAX_POOL2D,
-    NN_OVERLAP_ADD, NN_RELU, NN_RMS_NORM, NN_ROI_ALIGN2D, NN_ROPE, NN_SCATTER_CHANNELS, NN_SIGMOID,
-    NN_SILU, NN_SLICE_CHANNELS, NN_SNAKE, NN_UPSAMPLE2D, Pipeline, QUANTIZE_ROWS_Q4,
+    MATVEC_Q4_LOADED, MATVEC_Q4_LOADED_DOT, NN_ADD, NN_ADD_SCALED, NN_ATTENTION, NN_ATTENTION_FAST,
+    NN_AVG_POOL2D, NN_CLAMP, NN_CONV1D_SINGLE, NN_DELTANET_STEP, NN_DEPTHWISE1D, NN_DEPTHWISE2D,
+    NN_GATED_GELU, NN_GATED_GELU_TANH, NN_GATED_IDENTITY, NN_GATED_RELU, NN_GATED_SIGMOID,
+    NN_GATED_SILU, NN_GELU, NN_GELU_TANH, NN_GEMM, NN_GEMM_CONV1D, NN_GEMM_CONV2D,
+    NN_GLOBAL_AVG_POOL2D, NN_GROUP_NORM, NN_GROUPED_RMS_NORM, NN_LAYER_NORM, NN_LAYER_NORM_FAST,
+    NN_MATVEC_Q4K, NN_MATVEC_Q5K, NN_MATVEC_Q6K, NN_MAX_POOL2D, NN_OVERLAP_ADD, NN_RELU,
+    NN_RMS_NORM, NN_RMS_NORM_FAST, NN_ROI_ALIGN2D, NN_ROPE, NN_SCATTER_CHANNELS, NN_SIGMOID,
+    NN_SILU, NN_SLICE_CHANNELS, NN_SNAKE, NN_UPSAMPLE2D, Pipeline, Precision, QUANTIZE_ROWS_Q4,
     QUANTIZE_ROWS_Q8, QUANTIZE_ROWS_Q8K, Recording, Result, SWIGLU_ROWS, bytes_of,
 };
 
@@ -285,9 +286,8 @@ pub struct Context {
     pipelines: Mutex<HashMap<&'static str, Arc<Pipeline>>>,
     pool: Arc<Pool>,
     queue: Mutex<Queue>,
-    /// 提交时持有：一次提交完成之前不开始下一次（相邻两次提交之间没有屏障，后一次可能读到
-    /// 前一次还没写完的结果）。
-    flushing: Mutex<()>,
+    /// 提交时持有：一次提交完成之前不开始下一次，并复用持久命令池/描述符池/栅栏。
+    flushing: Mutex<Option<crate::device::TransientBatch>>,
     /// 不用的绑定。
     dummy: Mutex<Option<Arc<Block>>>,
     me: Weak<Context>,
@@ -351,7 +351,7 @@ impl Context {
             pipelines: Mutex::new(HashMap::new()),
             pool: Arc::new(Pool::default()),
             queue: Mutex::new(Queue::default()),
-            flushing: Mutex::new(()),
+            flushing: Mutex::new(None),
             dummy: Mutex::new(None),
             me: me.clone(),
         })
@@ -533,9 +533,9 @@ impl Context {
         })
     }
 
-    /// 提交队列中的命令并等待完成。
+    /// 提交队列中的命令并等待完成（复用持久命令池、描述符池与栅栏，零逐次 Vulkan 对象创建销毁开销）。
     pub fn flush(&self) -> Result<()> {
-        let _flushing = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
+        let mut flushing = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
         let ops = {
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             queue.dispatches = 0;
@@ -549,8 +549,8 @@ impl Context {
             .iter()
             .filter(|op| matches!(op, Op::Dispatch { .. }))
             .count();
-        let recording = self.gpu.record(dispatches, |r| {
-            // 按缓冲区数据依赖插入 COMPUTE→COMPUTE 屏障：互不冲突的调度（如 Q/K/V、gate/up）
+        self.gpu.run_transient(&mut flushing, dispatches, |r| {
+            // 按缓冲区数据依赖插入 COMPUTE→COMPUTE 屏障：互不冲突的调度（如 Q/K/V、gate/up、多路 RoI）
             // 无需串行等待，提升 GPU 并行度。
             let mut dirty: HashSet<ash::vk::Buffer> = HashSet::new();
             for op in &ops {
@@ -601,7 +601,6 @@ impl Context {
             }
             Ok(())
         })?;
-        self.gpu.run(&recording)?;
         Ok(())
     }
 
@@ -1073,6 +1072,47 @@ impl Context {
         Ok(data)
     }
 
+    /// 批量读回多个同上下文显存数组：合并为单次 `flush()` 同步等待，彻底消除多输出头的串行管线停顿。
+    pub fn download_many(&self, arrays: &[&DeviceArray]) -> Result<Vec<Vec<f32>>> {
+        if arrays.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stagings: Vec<Option<(Arc<Block>, usize)>> = Vec::with_capacity(arrays.len());
+        let mut any = false;
+        for array in arrays {
+            if array.len == 0 {
+                stagings.push(None);
+                continue;
+            }
+            let bytes = array.len * 4;
+            let staging = self.block(bytes, Place::Readback)?;
+            self.push(Op::Copy {
+                source: array.block.clone(),
+                source_offset: 0,
+                target: staging.clone(),
+                target_offset: 0,
+                bytes,
+            })?;
+            stagings.push(Some((staging, array.len)));
+            any = true;
+        }
+        if any {
+            self.flush()?;
+        }
+        let mut out = Vec::with_capacity(arrays.len());
+        for entry in stagings {
+            match entry {
+                Some((staging, len)) => {
+                    let mut data = vec![0.0_f32; len];
+                    staging.buffer().read_f32(0, &mut data);
+                    out.push(data);
+                }
+                None => out.push(Vec::new()),
+            }
+        }
+        Ok(out)
+    }
+
     /// 第 offset 个起的 len 个（复制）。
     pub fn slice(&self, array: &DeviceArray, offset: usize, len: usize) -> Result<DeviceArray> {
         assert!(offset + len <= array.len, "slice 越界");
@@ -1240,8 +1280,14 @@ impl Context {
         }
         let (groups, groups_x) = Self::grid(rows, 1);
         let flags = u32::from(weight.is_some()) | (u32::from(bias.is_some()) << 1);
+        let kernel = match (rms, self.gpu.precision()) {
+            (true, Precision::Approximate) => NN_RMS_NORM_FAST,
+            (true, Precision::Exact) => NN_RMS_NORM,
+            (false, Precision::Approximate) => NN_LAYER_NORM_FAST,
+            (false, Precision::Exact) => NN_LAYER_NORM,
+        };
         self.dispatch(
-            if rms { NN_RMS_NORM } else { NN_LAYER_NORM },
+            kernel,
             &[
                 Some(&x.block),
                 weight.map(|w| &w.block),
@@ -1475,8 +1521,13 @@ impl Context {
             bounds.push(u32_of(*end, "位置")?);
         }
         let bounds = self.upload_u32(&bounds)?;
+        let kernel = if self.gpu.precision() == Precision::Approximate {
+            NN_ATTENTION_FAST
+        } else {
+            NN_ATTENTION
+        };
         self.dispatch(
-            NN_ATTENTION,
+            kernel,
             &[
                 Some(&q.block),
                 Some(&k.block),

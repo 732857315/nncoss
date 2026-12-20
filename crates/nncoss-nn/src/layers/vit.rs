@@ -14,7 +14,7 @@ use super::attention::Mask;
 use super::block::{Block, BlockConfig, BlockNames};
 use super::conv::Conv2d;
 use super::norm::{LayerNorm, NormKind};
-use crate::device::Device;
+use crate::device::{Array, Device};
 use crate::weights::Scope;
 
 /// 标准 ImageNet 通道均值与方差（DINOv2 / RF-DETR 预处理标准）。
@@ -271,13 +271,17 @@ impl VitBackbone {
         &self.config
     }
 
-    /// 构造单张图像的初始 token 序列 `[CLS, reg_0..R-1, patch_0..N-1]`（含二维插值位置编码）。
-    fn embed_tokens(
+    /// 批量构造多张同尺寸图像的初始 token 序列 `[B, 1 + R + gh*gw, C]`（复用单次二维位置编码插值与单次打包 `patch_proj`）。
+    ///
+    /// 因为 `patch_proj` 的卷积核与步长均为 `patch_size` 且零填充，将 `B` 张 `[H][W][3]` 沿高度纵向拼接为
+    /// `[B*H][W][3]` 只需一次 GPU 卷积与一次读回，数学上与逐图卷积严格 0-ULP 逐位一致。
+    fn embed_tokens_batch(
         &self,
         device: &Device,
-        img_hwc: &[f32],
+        images_hwc: &[&[f32]],
         height: usize,
         width: usize,
+        pos: &[f32],
     ) -> Result<(Vec<f32>, usize, usize), String> {
         let ps = self.config.patch_size;
         if height == 0 || width == 0 || !height.is_multiple_of(ps) || !width.is_multiple_of(ps) {
@@ -285,50 +289,60 @@ impl VitBackbone {
                 "ViT 输入尺寸 {height}×{width} 必须大于 0 且能被 patch_size={ps} 整除"
             ));
         }
-        if img_hwc.len() != height * width * 3 {
-            return Err(format!(
-                "ViT 输入长度 {} != {}×{}×3",
-                img_hwc.len(),
-                height,
-                width
-            ));
+        let img_len = height * width * 3;
+        for &img_hwc in images_hwc {
+            if img_hwc.len() != img_len {
+                return Err(format!(
+                    "ViT 输入长度 {} != {height}×{width}×3",
+                    img_hwc.len()
+                ));
+            }
         }
+        let b = images_hwc.len();
         let hidden = self.config.hidden_size;
-        let x_arr = device.array(img_hwc.to_vec())?;
-        let (patch_arr, gh, gw) = self.patch_proj.run(&x_arr, height, width)?;
+        let stacked = if b == 1 {
+            images_hwc[0].to_vec()
+        } else {
+            let mut buf = Vec::with_capacity(b * img_len);
+            for &img_hwc in images_hwc {
+                buf.extend_from_slice(img_hwc);
+            }
+            buf
+        };
+        let x_arr = device.array(stacked)?;
+        let (patch_arr, total_gh, gw) = self.patch_proj.run(&x_arr, b * height, width)?;
         let patches = patch_arr.into_vec()?;
+        let gh = total_gh / b;
         let n_patches = gh * gw;
-
-        let pos = interpolate_pos_embed_2d(
-            &self.pos_embed,
-            self.orig_grid.0,
-            self.orig_grid.1,
-            gh,
-            gw,
-            hidden,
-        );
 
         let n_reg = self.config.num_register_tokens;
         let seq_len = 1 + n_reg + n_patches;
-        let mut tokens = Vec::with_capacity(seq_len * hidden);
-
-        // 1) CLS + cls_pos
+        let mut cls_plus_pos = Vec::with_capacity(hidden);
         for (&cls_v, &pos_v) in self.cls_token.iter().zip(&pos[..hidden]) {
-            tokens.push(cls_v + pos_v);
+            cls_plus_pos.push(cls_v + pos_v);
         }
-        // 2) Register tokens（不叠加位置编码，与 HF Dinov2WithRegistersEmbeddings 逐位一致）
-        if n_reg > 0 {
-            tokens.extend_from_slice(&self.register_tokens);
-        }
-        // 3) Patch tokens + 插值后二维位置编码
-        for i in 0..n_patches {
-            let p_off = i * hidden;
-            let pos_off = (1 + i) * hidden;
-            for c in 0..hidden {
-                tokens.push(patches[p_off + c] + pos[pos_off + c]);
+
+        let mut packed = Vec::with_capacity(b * seq_len * hidden);
+        for bi in 0..b {
+            // 1) CLS + cls_pos
+            packed.extend_from_slice(&cls_plus_pos);
+            // 2) Register tokens（不叠加位置编码，与 HF Dinov2WithRegistersEmbeddings 逐位一致）
+            if n_reg > 0 {
+                packed.extend_from_slice(&self.register_tokens);
+            }
+            // 3) Patch tokens + 插值后二维位置编码
+            let img_patch_base = bi * n_patches * hidden;
+            for i in 0..n_patches {
+                let p_off = img_patch_base + i * hidden;
+                let pos_off = (1 + i) * hidden;
+                let p_row = &patches[p_off..p_off + hidden];
+                let pos_row = &pos[pos_off..pos_off + hidden];
+                for c in 0..hidden {
+                    packed.push(p_row[c] + pos_row[c]);
+                }
             }
         }
-        Ok((tokens, gh, gw))
+        Ok((packed, gh, gw))
     }
 
     /// 对单张 ImageNet 归一化后的 `[H][W][3]` 图像执行前向，返回 CLS、补丁与多阶段特征。
@@ -343,7 +357,7 @@ impl VitBackbone {
         Ok(out.remove(0))
     }
 
-    /// 对一批同尺寸 ImageNet 归一化图像执行前向。
+    /// 对一批同尺寸 ImageNet 归一化图像执行前向，返回 CLS、末层补丁以及全部 `out_indices` 多阶段特征。
     ///
     /// 当无窗口切分时，通过 `Mask::Blocks(vec![T; B])` 将多图打包进单次 Vulkan GPU 分发，
     /// 在严格保持单图 0-ULP 逐位一致的前提下大幅提升密集多果 Stage-2 吞吐。
@@ -354,19 +368,63 @@ impl VitBackbone {
         height: usize,
         width: usize,
     ) -> Result<Vec<VitFeatures>, String> {
+        self.forward_batch_impl(device, images_hwc, height, width, true)
+    }
+
+    /// 同 [`forward_batch`](Self::forward_batch)，但仅计算并读回最终层 `cls` 与 `patches`（跳过中间
+    /// `out_indices` 阶段归一化与 GPU→CPU 读回），专供 Stage-2 分类与 Patch-JEPA 消除无用管线停顿。
+    pub fn forward_batch_final_only(
+        &self,
+        device: &Device,
+        images_hwc: &[&[f32]],
+        height: usize,
+        width: usize,
+    ) -> Result<Vec<VitFeatures>, String> {
+        self.forward_batch_impl(device, images_hwc, height, width, false)
+    }
+
+    fn forward_batch_impl(
+        &self,
+        device: &Device,
+        images_hwc: &[&[f32]],
+        height: usize,
+        width: usize,
+        capture_stages: bool,
+    ) -> Result<Vec<VitFeatures>, String> {
         if images_hwc.is_empty() {
             return Ok(Vec::new());
         }
+        let ps = self.config.patch_size;
+        if height == 0 || width == 0 || !height.is_multiple_of(ps) || !width.is_multiple_of(ps) {
+            return Err(format!(
+                "ViT 输入尺寸 {height}×{width} 必须大于 0 且能被 patch_size={ps} 整除"
+            ));
+        }
         let hidden = self.config.hidden_size;
         let prefix = 1 + self.config.num_register_tokens;
-        let out_indices = self.config.resolved_out_indices();
-        let gh = height / self.config.patch_size;
-        let gw = width / self.config.patch_size;
+        let out_indices = if capture_stages {
+            self.config.resolved_out_indices()
+        } else {
+            Vec::new()
+        };
+        let n_layers = self.blocks.len();
+        let gh = height / ps;
+        let gw = width / ps;
         let n_patches = gh * gw;
         let seq_len = prefix + n_patches;
 
-        // 限制单次批大小以控制显存峰值，并保证每图序列独立隔离。
-        let max_batch = (4096 / seq_len.max(1)).clamp(1, 16);
+        // 二维位置编码插值对同尺寸整批仅计算一次。
+        let pos = interpolate_pos_embed_2d(
+            &self.pos_embed,
+            self.orig_grid.0,
+            self.orig_grid.1,
+            gh,
+            gw,
+            hidden,
+        );
+
+        // 限制单次批大小以控制显存峰值，同时让 20~32 颗密集多果在单次前向中完成（32 × 105 = 3360 ≤ 4096）。
+        let max_batch = (4096 / seq_len.max(1)).clamp(1, 32);
         let use_windows = self.config.num_windows > 1
             && !self.config.window_block_indexes.is_empty()
             && gh.is_multiple_of(self.config.num_windows)
@@ -376,12 +434,8 @@ impl VitBackbone {
 
         for chunk in images_hwc.chunks(max_batch) {
             let b = chunk.len();
-            let mut packed = Vec::with_capacity(b * seq_len * hidden);
-            for &img in chunk {
-                let (toks, ig, iw) = self.embed_tokens(device, img, height, width)?;
-                debug_assert_eq!((ig, iw), (gh, gw));
-                packed.extend_from_slice(&toks);
-            }
+            let (packed, ig, iw) = self.embed_tokens_batch(device, chunk, height, width, &pos)?;
+            debug_assert_eq!((ig, iw), (gh, gw));
 
             let mut state = device.array(packed)?;
             let batch_mask = if b == 1 {
@@ -390,8 +444,8 @@ impl VitBackbone {
                 Mask::Blocks(vec![seq_len; b])
             };
 
-            let mut stage_captures: Vec<Vec<Vec<f32>>> =
-                vec![Vec::with_capacity(out_indices.len()); b];
+            let mut stage_arrays: Vec<Array> = Vec::with_capacity(out_indices.len());
+            let capture_last_in_final = out_indices.contains(&n_layers);
 
             for (layer_idx, block) in self.blocks.iter().enumerate() {
                 let is_window_layer =
@@ -425,16 +479,36 @@ impl VitBackbone {
                 }
 
                 let stage_num = layer_idx + 1;
-                if out_indices.contains(&stage_num) {
-                    let normed = self.final_norm.run(state.clone())?.into_vec()?;
-                    for (bi, cap) in stage_captures.iter_mut().enumerate().take(b) {
-                        let base = (bi * seq_len + prefix) * hidden;
-                        cap.push(normed[base..base + n_patches * hidden].to_vec());
-                    }
+                if stage_num < n_layers && out_indices.contains(&stage_num) {
+                    // 仅在显存中排队做 final_norm，延迟到末层随 final_arr 合并成单次 GPU 读回。
+                    stage_arrays.push(self.final_norm.run(state.clone())?);
                 }
             }
 
-            let final_host = self.final_norm.run(state)?.into_vec()?;
+            let final_arr = self.final_norm.run(state)?;
+            let mut to_read: Vec<&Array> = Vec::with_capacity(stage_arrays.len() + 1);
+            for arr in &stage_arrays {
+                to_read.push(arr);
+            }
+            to_read.push(&final_arr);
+            let mut fetched = Array::to_vecs(&to_read)?;
+            let final_host = fetched.pop().expect("final_arr 必在末尾");
+
+            let mut stage_captures: Vec<Vec<Vec<f32>>> =
+                vec![Vec::with_capacity(out_indices.len()); b];
+            for normed in &fetched {
+                for (bi, cap) in stage_captures.iter_mut().enumerate().take(b) {
+                    let base = (bi * seq_len + prefix) * hidden;
+                    cap.push(normed[base..base + n_patches * hidden].to_vec());
+                }
+            }
+            if capture_last_in_final {
+                for (bi, cap) in stage_captures.iter_mut().enumerate().take(b) {
+                    let base = (bi * seq_len + prefix) * hidden;
+                    cap.push(final_host[base..base + n_patches * hidden].to_vec());
+                }
+            }
+
             for (bi, stages) in stage_captures.into_iter().enumerate() {
                 let base = bi * seq_len * hidden;
                 let cls = final_host[base..base + hidden].to_vec();

@@ -775,3 +775,50 @@ fn vision_kquant_group_norm_and_causal_conv_match_cpu() {
         }
     }
 }
+
+#[test]
+fn approximate_fast_kernels_match_cpu() {
+    let Ok(device) = Device::gpu_with(
+        crate::device::GpuPreference::Discrete,
+        crate::device::GpuPrecision::Approximate,
+    ) else {
+        return;
+    };
+    let (rows, width) = (17usize, 384usize);
+    let x = test_values(rows * width, 91);
+    let w = test_values(width, 92);
+    let b = test_values(width, 93);
+    let ln = LayerNorm::new(Some(w.clone()), Some(b), width, 1e-6).unwrap();
+    let ln_gpu = ln.run(device.array(x.clone()).unwrap()).unwrap();
+    check("近似 LayerNorm", &ln.forward(&x), &ln_gpu, false);
+
+    let rn = RmsNorm::new(w, 1e-6).unwrap();
+    let rn_gpu = rn.run(device.array(x.clone()).unwrap()).unwrap();
+    check("近似 RMSNorm", &rn.forward(&x), &rn_gpu, false);
+
+    let (heads, kv_heads, head_dim, seq) = (6usize, 6usize, 64usize, 105usize);
+    let dim = heads * head_dim;
+    let fixture = Fixture::new(
+        "approx_attn",
+        &[
+            ("q_proj.weight", vec![dim, dim]),
+            ("k_proj.weight", vec![dim, dim]),
+            ("v_proj.weight", vec![dim, dim]),
+            ("o_proj.weight", vec![dim, dim]),
+        ],
+    );
+    let attn = Attention::load(
+        &fixture.weights.scope(""),
+        &AttentionNames::llama(),
+        heads,
+        kv_heads,
+        1e-6,
+    )
+    .unwrap();
+    let ax = test_values(seq * dim, 94);
+    let on_cpu = attn.forward(&ax, &Mask::Full, None);
+    let on_gpu = attn
+        .run(&device.array(ax).unwrap(), &Mask::Full, None)
+        .unwrap();
+    check("近似 Attention", &on_cpu, &on_gpu, false);
+}

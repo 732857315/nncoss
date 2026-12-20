@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 const TRIPLE: &str = "spirv-unknown-vulkan1.3-compute";
 
-/// 全部 109 个 GPU 内核名与每组线程数，与 `nncoss-gpu` 调度严格一致。
+/// 全部 113 个 GPU 内核名与每组线程数，与 `nncoss-gpu` 调度严格一致。
 const KERNELS: &[(&str, u32)] = &[
     ("vector_add", 64),
     ("q8_matvec_f32", 64),
@@ -95,6 +95,8 @@ const KERNELS: &[(&str, u32)] = &[
     ("nn_layer_norm", 64),
     ("nn_rms_norm", 64),
     ("nn_grouped_rms_norm", 64),
+    ("nn_layer_norm_fast", 64),
+    ("nn_rms_norm_fast", 64),
     ("nn_relu", 256),
     ("nn_gelu", 256),
     ("nn_gelu_tanh", 256),
@@ -112,6 +114,7 @@ const KERNELS: &[(&str, u32)] = &[
     ("nn_clamp", 256),
     ("nn_rope", 256),
     ("nn_attention", 64),
+    ("nn_attention_fast", 64),
     ("nn_conv1d_single", 256),
     ("nn_depthwise1d", 256),
     ("nn_overlap_add", 256),

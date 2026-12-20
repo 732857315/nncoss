@@ -511,16 +511,15 @@ impl VisionStudio {
         let mut last_frame = None;
         let mut total_reid = 0usize;
         let mut total_ms = 0.0f64;
-        for (idx, &(raw_name, bytes)) in files.iter().enumerate() {
+        for &(raw_name, bytes) in files {
             let img = RgbImage::decode(bytes)?;
             let name = if raw_name.is_empty() {
                 "上传图像"
             } else {
                 raw_name
             };
-            let is_last = idx + 1 == total;
             let frame =
-                self.process_image_mode(name, &img, archive_before, !archive_before, is_last)?;
+                self.process_image_mode(name, &img, archive_before, !archive_before, false)?;
             total_reid += frame.summary.reidentified_count;
             total_ms += frame.inference_ms;
             last_frame = Some((name.to_string(), frame));
@@ -930,16 +929,23 @@ impl VisionStudio {
     }
 
     pub fn latest_png(&self) -> Option<Vec<u8>> {
-        let st = lock(&self.state);
+        let mut st = lock(&self.state);
         if !st.last_png.is_empty() {
-            Some(st.last_png.clone())
-        } else if !st.last_jpeg.is_empty() {
-            RgbImage::decode(&st.last_jpeg)
-                .ok()
-                .and_then(|img| img.encode_png().ok())
-        } else {
-            None
+            return Some(st.last_png.clone());
         }
+        // 懒编码无损 PNG 并缓存：上传推理响应不再阻塞在全分辨率纯 Rust PNG 压缩上。
+        if let (Some(img), Some(frame)) = (&st.last_image, &st.last_frame)
+            && let Ok(png) = img.render_overlay(frame).encode_png()
+        {
+            st.last_png = png.clone();
+            return Some(png);
+        }
+        if !st.last_jpeg.is_empty() {
+            return RgbImage::decode(&st.last_jpeg)
+                .ok()
+                .and_then(|img| img.encode_png().ok());
+        }
+        None
     }
 
     pub fn status_json(&self) -> String {

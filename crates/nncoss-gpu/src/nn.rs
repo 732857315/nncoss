@@ -14,15 +14,15 @@ use crate::{
     BF16_MATVEC, Buffer, Error, GEMM_Q4, GEMM_Q4_DOT, GEMM32, GEMM32_DOT, GEMM64, GEMM64_DOT, Gpu,
     Kernel, MATVEC_LOADED, MATVEC_LOADED_DOT, MATVEC_LOADED32, MATVEC_LOADED32_DOT,
     MATVEC_Q4_LOADED, MATVEC_Q4_LOADED_DOT, NN_ADD, NN_ADD_SCALED, NN_ATTENTION, NN_ATTENTION_FAST,
-    NN_ATTENTION_TILED, NN_ATTENTION_TILED_FAST, NN_AVG_POOL2D, NN_CLAMP, NN_CONV1D_SINGLE,
-    NN_DELTANET_STEP, NN_DEPTHWISE1D, NN_DEPTHWISE2D, NN_GATED_GELU, NN_GATED_GELU_TANH,
-    NN_GATED_IDENTITY, NN_GATED_RELU, NN_GATED_SIGMOID, NN_GATED_SILU, NN_GELU, NN_GELU_TANH,
-    NN_GEMM, NN_GEMM_CONV1D, NN_GEMM_CONV2D, NN_GEMM_CONV2D_BATCH, NN_GEMM_CONV2D_BATCH_FAST,
-    NN_GEMM_CONV2D_FAST, NN_GEMM_FAST, NN_GLOBAL_AVG_POOL2D, NN_GROUP_NORM, NN_GROUPED_RMS_NORM,
-    NN_LAYER_NORM, NN_LAYER_NORM_FAST, NN_LAYER_NORM_ROWS, NN_MATVEC_Q4K, NN_MATVEC_Q5K,
-    NN_MATVEC_Q6K, NN_MAX_POOL2D, NN_OVERLAP_ADD, NN_RELU, NN_RMS_NORM, NN_RMS_NORM_FAST,
-    NN_RMS_NORM_ROWS, NN_ROI_ALIGN2D, NN_ROPE, NN_SCATTER_CHANNELS, NN_SIGMOID, NN_SILU,
-    NN_SLICE_CHANNELS, NN_SNAKE, NN_UPSAMPLE2D, Pipeline, Precision, QUANTIZE_ROWS_Q4,
+    NN_ATTENTION_TILED, NN_ATTENTION_TILED_FAST, NN_ATTENTION_TILED64, NN_ATTENTION_TILED64_FAST,
+    NN_AVG_POOL2D, NN_CLAMP, NN_CONV1D_SINGLE, NN_DELTANET_STEP, NN_DEPTHWISE1D, NN_DEPTHWISE2D,
+    NN_GATED_GELU, NN_GATED_GELU_TANH, NN_GATED_IDENTITY, NN_GATED_RELU, NN_GATED_SIGMOID,
+    NN_GATED_SILU, NN_GELU, NN_GELU_TANH, NN_GEMM, NN_GEMM_CONV1D, NN_GEMM_CONV2D,
+    NN_GEMM_CONV2D_BATCH, NN_GEMM_CONV2D_BATCH_FAST, NN_GEMM_CONV2D_FAST, NN_GEMM_FAST,
+    NN_GLOBAL_AVG_POOL2D, NN_GROUP_NORM, NN_GROUPED_RMS_NORM, NN_LAYER_NORM, NN_LAYER_NORM_FAST,
+    NN_MATVEC_Q4K, NN_MATVEC_Q5K, NN_MATVEC_Q6K, NN_MAX_POOL2D, NN_OVERLAP_ADD, NN_RELU,
+    NN_RMS_NORM, NN_RMS_NORM_FAST, NN_ROI_ALIGN2D, NN_ROPE, NN_SCATTER_CHANNELS, NN_SIGMOID,
+    NN_SILU, NN_SLICE_CHANNELS, NN_SNAKE, NN_UPSAMPLE2D, Pipeline, Precision, QUANTIZE_ROWS_Q4,
     QUANTIZE_ROWS_Q8, QUANTIZE_ROWS_Q8K, Recording, Result, SWIGLU_ROWS, bytes_of,
 };
 
@@ -1490,20 +1490,13 @@ impl Context {
         if rows == 0 {
             return Ok(output);
         }
+        let (groups, groups_x) = Self::grid(rows, 1);
         let flags = u32::from(weight.is_some()) | (u32::from(bias.is_some()) << 1);
-        let use_row_parallel = self.gpu.precision() == Precision::Exact && rows >= 64;
-        let (groups, groups_x) = if use_row_parallel {
-            Self::grid(rows, 64)
-        } else {
-            Self::grid(rows, 1)
-        };
-        let kernel = match (rms, self.gpu.precision(), use_row_parallel) {
-            (true, Precision::Approximate, _) => NN_RMS_NORM_FAST,
-            (true, Precision::Exact, true) => NN_RMS_NORM_ROWS,
-            (true, Precision::Exact, false) => NN_RMS_NORM,
-            (false, Precision::Approximate, _) => NN_LAYER_NORM_FAST,
-            (false, Precision::Exact, true) => NN_LAYER_NORM_ROWS,
-            (false, Precision::Exact, false) => NN_LAYER_NORM,
+        let kernel = match (rms, self.gpu.precision()) {
+            (true, Precision::Approximate) => NN_RMS_NORM_FAST,
+            (true, Precision::Exact) => NN_RMS_NORM,
+            (false, Precision::Approximate) => NN_LAYER_NORM_FAST,
+            (false, Precision::Exact) => NN_LAYER_NORM,
         };
         self.dispatch(
             kernel,
@@ -1734,10 +1727,17 @@ impl Context {
             return Err(Error(format!("注意力的位置数 {frames} 太多")));
         }
         // 仅当查询共享同一 [first, end) 范围（Full / Blocks）且 span<=1024, head_dim<=128 时启用
-        // 4×16 分块共享 K/V 注意力内核（4× 减少全局 K/V 读与工作组数，严格 0-ULP 逐位一致）。
+        // 分块共享 K/V 注意力内核：
+        // - head_dim<=64 && max_span<=640：128 线程高占用 4×32 零 bank 冲突专用核（nn_attention_tiled64）；
+        // - 其余 head_dim<=128 && max_span<=1024：64 线程 4×16 分块核（nn_attention_tiled）。
         const MAX_TILE_SPAN: usize = 1024;
+        const MAX_TILE64_SPAN: usize = 640;
         const MAX_TILE_HD: usize = 128;
-        if head_dim <= MAX_TILE_HD && ranges.iter().all(|(f, e)| e - f <= MAX_TILE_SPAN && e > f) {
+        if head_dim > 0
+            && head_dim <= MAX_TILE_HD
+            && ranges.iter().all(|(f, e)| e > f && e - f <= MAX_TILE_SPAN)
+        {
+            let max_span = ranges.iter().map(|(f, e)| e - f).max().unwrap_or(0);
             let mut tiles: Vec<u32> = Vec::new();
             let mut start = 0usize;
             while start < frames {
@@ -1755,10 +1755,12 @@ impl Context {
             let tile_count = tiles.len() / 4;
             if tile_count <= MAX_GROUPS && tile_count * 2 <= frames {
                 let tiles_gpu = self.upload_u32(&tiles)?;
-                let kernel = if self.gpu.precision() == Precision::Approximate {
-                    NN_ATTENTION_TILED_FAST
-                } else {
-                    NN_ATTENTION_TILED
+                let use_tiled64 = head_dim <= 64 && max_span <= MAX_TILE64_SPAN;
+                let kernel = match (use_tiled64, self.gpu.precision()) {
+                    (true, Precision::Approximate) => NN_ATTENTION_TILED64_FAST,
+                    (true, Precision::Exact) => NN_ATTENTION_TILED64,
+                    (false, Precision::Approximate) => NN_ATTENTION_TILED_FAST,
+                    (false, Precision::Exact) => NN_ATTENTION_TILED,
                 };
                 self.dispatch(
                     kernel,

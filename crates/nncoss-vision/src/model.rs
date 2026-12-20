@@ -4,6 +4,12 @@
 //! （`nn_gemm_conv2d`）与 WASM（`+simd128`）上严格逐位一致。
 
 use std::path::Path;
+use std::sync::OnceLock;
+
+fn cpu_profile_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NNCOSS_PROFILE_CPU").is_ok_and(|v| v == "1"))
+}
 
 use nncoss_core::pool::parallel_map;
 use nncoss_nn::clock::Stopwatch;
@@ -545,6 +551,8 @@ impl VisionModel {
         let Some(crop_net) = &self.crop_net else {
             return Err("未配置二阶段精分类子网".into());
         };
+        let prof = cpu_profile_enabled();
+        let t_s2 = prof.then(Stopwatch::start);
         let preds: Vec<CropPrediction> = match crop_net {
             CropBackend::Cnn(net) => {
                 let csz = self.config.crop_size;
@@ -576,7 +584,9 @@ impl VisionModel {
                 )?
             }
         };
+        let s2_ms = t_s2.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
+        let t_geom = prof.then(Stopwatch::start);
         let geom_and_shell: Vec<_> = if boxes.len() >= 2 {
             parallel_map(boxes.len(), 4096, &|idx| {
                 let b = boxes[idx];
@@ -596,6 +606,7 @@ impl VisionModel {
                 })
                 .collect()
         };
+        let geom_ms = t_geom.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
         let mut observations = Vec::with_capacity(boxes.len());
         for (((&orig_box, &score), pred), (ellipse, shell)) in
@@ -621,6 +632,7 @@ impl VisionModel {
                 jepa_latent: Vec::new(),
             });
         }
+        let t_jepa = prof.then(Stopwatch::start);
         if let Some(jepa) = &self.jepa {
             let iw = image.width as f32;
             let ih = image.height as f32;
@@ -640,6 +652,13 @@ impl VisionModel {
             for (obs, lat) in observations.iter_mut().zip(latents) {
                 obs.jepa_latent = lat;
             }
+        }
+        if prof {
+            let jepa_ms = t_jepa.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            eprintln!(
+                "[vis-profile] refine obj={} s2={s2_ms:.2}ms geom={geom_ms:.2}ms jepa={jepa_ms:.2}ms",
+                observations.len()
+            );
         }
         Ok(observations)
     }
@@ -672,9 +691,13 @@ impl VisionModel {
         track_priors: &[TrackQueryPrior],
     ) -> Result<DetectOutput, String> {
         let timer = Stopwatch::start();
+        let prof = cpu_profile_enabled();
+        let t_lb = prof.then(Stopwatch::start);
         let lb = image.letterbox(self.config.input_size);
+        let lb_ms = t_lb.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         let score_thr = score_override.unwrap_or(self.config.score_threshold);
 
+        let t_s1 = prof.then(Stopwatch::start);
         let observations = match &self.detector {
             DetectorBackend::RfDetr(det) => {
                 let dino = self.dino.as_ref().ok_or("RF-DETR 缺少共享 DINOv2 主干")?;
@@ -929,9 +952,18 @@ impl VisionModel {
             }
         };
 
+        let total_ms = timer.elapsed().as_secs_f64() * 1000.0;
+        if prof {
+            let body_ms = t_s1.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            eprintln!(
+                "[vis-profile] frame obj={} lb={lb_ms:.2}ms body={body_ms:.2}ms total={total_ms:.2}ms",
+                observations.len()
+            );
+        }
+
         Ok(DetectOutput {
             observations,
-            inference_ms: timer.elapsed().as_secs_f64() * 1000.0,
+            inference_ms: total_ms,
         })
     }
 }

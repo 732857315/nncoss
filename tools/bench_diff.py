@@ -17,10 +17,13 @@ def load_entries(path: str) -> dict[str, dict]:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if isinstance(raw, list):
         items = raw
-    elif isinstance(raw, dict) and "results" in raw:
-        items = raw["results"]
     elif isinstance(raw, dict):
-        items = [raw]
+        for k in ("results", "vision", "llm", "ops"):
+            if k in raw and isinstance(raw[k], list):
+                items = raw[k]
+                break
+        else:
+            items = [raw]
     else:
         raise ValueError(f"Unsupported benchmark JSON format in {path}")
     out: dict[str, dict] = {}

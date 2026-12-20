@@ -126,8 +126,6 @@ kernels! {
     NN_GEMM_CONV2D_BATCH_FAST = "nn_gemm_conv2d_batch_fast", 256, 5;
     NN_LAYER_NORM = "nn_layer_norm", 64, 5;
     NN_RMS_NORM = "nn_rms_norm", 64, 5;
-    NN_LAYER_NORM_ROWS = "nn_layer_norm_rows", 64, 5;
-    NN_RMS_NORM_ROWS = "nn_rms_norm_rows", 64, 5;
     NN_GROUPED_RMS_NORM = "nn_grouped_rms_norm", 64, 5;
     NN_LAYER_NORM_FAST = "nn_layer_norm_fast", 64, 5;
     NN_RMS_NORM_FAST = "nn_rms_norm_fast", 64, 5;
@@ -151,6 +149,8 @@ kernels! {
     NN_ATTENTION_FAST = "nn_attention_fast", 64, 6;
     NN_ATTENTION_TILED = "nn_attention_tiled", 64, 6;
     NN_ATTENTION_TILED_FAST = "nn_attention_tiled_fast", 64, 6;
+    NN_ATTENTION_TILED64 = "nn_attention_tiled64", 128, 6;
+    NN_ATTENTION_TILED64_FAST = "nn_attention_tiled64_fast", 128, 6;
     NN_CONV1D_SINGLE = "nn_conv1d_single", 256, 5;
     NN_DEPTHWISE1D = "nn_depthwise1d", 256, 5;
     NN_OVERLAP_ADD = "nn_overlap_add", 256, 4;

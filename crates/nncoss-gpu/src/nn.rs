@@ -14,15 +14,16 @@ use crate::{
     BF16_MATVEC, Buffer, Error, GEMM_Q4, GEMM_Q4_DOT, GEMM32, GEMM32_DOT, GEMM64, GEMM64_DOT, Gpu,
     Kernel, MATVEC_LOADED, MATVEC_LOADED_DOT, MATVEC_LOADED32, MATVEC_LOADED32_DOT,
     MATVEC_Q4_LOADED, MATVEC_Q4_LOADED_DOT, NN_ADD, NN_ADD_SCALED, NN_ATTENTION, NN_ATTENTION_FAST,
-    NN_AVG_POOL2D, NN_CLAMP, NN_CONV1D_SINGLE, NN_DELTANET_STEP, NN_DEPTHWISE1D, NN_DEPTHWISE2D,
-    NN_GATED_GELU, NN_GATED_GELU_TANH, NN_GATED_IDENTITY, NN_GATED_RELU, NN_GATED_SIGMOID,
-    NN_GATED_SILU, NN_GELU, NN_GELU_TANH, NN_GEMM, NN_GEMM_CONV1D, NN_GEMM_CONV2D,
+    NN_ATTENTION_TILED, NN_ATTENTION_TILED_FAST, NN_AVG_POOL2D, NN_CLAMP, NN_CONV1D_SINGLE,
+    NN_DELTANET_STEP, NN_DEPTHWISE1D, NN_DEPTHWISE2D, NN_GATED_GELU, NN_GATED_GELU_TANH,
+    NN_GATED_IDENTITY, NN_GATED_RELU, NN_GATED_SIGMOID, NN_GATED_SILU, NN_GELU, NN_GELU_TANH,
+    NN_GEMM, NN_GEMM_CONV1D, NN_GEMM_CONV2D, NN_GEMM_CONV2D_BATCH, NN_GEMM_CONV2D_BATCH_FAST,
     NN_GEMM_CONV2D_FAST, NN_GEMM_FAST, NN_GLOBAL_AVG_POOL2D, NN_GROUP_NORM, NN_GROUPED_RMS_NORM,
-    NN_LAYER_NORM, NN_LAYER_NORM_FAST, NN_MATVEC_Q4K, NN_MATVEC_Q5K, NN_MATVEC_Q6K, NN_MAX_POOL2D,
-    NN_OVERLAP_ADD, NN_RELU, NN_RMS_NORM, NN_RMS_NORM_FAST, NN_ROI_ALIGN2D, NN_ROPE,
-    NN_SCATTER_CHANNELS, NN_SIGMOID, NN_SILU, NN_SLICE_CHANNELS, NN_SNAKE, NN_UPSAMPLE2D, Pipeline,
-    Precision, QUANTIZE_ROWS_Q4, QUANTIZE_ROWS_Q8, QUANTIZE_ROWS_Q8K, Recording, Result,
-    SWIGLU_ROWS, bytes_of,
+    NN_LAYER_NORM, NN_LAYER_NORM_FAST, NN_LAYER_NORM_ROWS, NN_MATVEC_Q4K, NN_MATVEC_Q5K,
+    NN_MATVEC_Q6K, NN_MAX_POOL2D, NN_OVERLAP_ADD, NN_RELU, NN_RMS_NORM, NN_RMS_NORM_FAST,
+    NN_RMS_NORM_ROWS, NN_ROI_ALIGN2D, NN_ROPE, NN_SCATTER_CHANNELS, NN_SIGMOID, NN_SILU,
+    NN_SLICE_CHANNELS, NN_SNAKE, NN_UPSAMPLE2D, Pipeline, Precision, QUANTIZE_ROWS_Q4,
+    QUANTIZE_ROWS_Q8, QUANTIZE_ROWS_Q8K, Recording, Result, SWIGLU_ROWS, bytes_of,
 };
 
 /// 队列中最多的调度次数，以及两次提交之间最多新分配的显存，超过时先提交。
@@ -322,6 +323,18 @@ pub enum Input {
     Conv2d {
         height: usize,
         width: usize,
+        out_width: usize,
+        inputs: usize,
+        kw: usize,
+        stride: (usize, usize),
+        padding: (usize, usize),
+        dilation: (usize, usize),
+    },
+    /// 批量二维卷积（单次调度合并 `batch` 张同尺寸图像，严格 0-ULP）。
+    Conv2dBatch {
+        height: usize,
+        width: usize,
+        out_height: usize,
         out_width: usize,
         inputs: usize,
         kw: usize,
@@ -1393,6 +1406,47 @@ impl Context {
                     NN_GEMM_CONV2D
                 }
             }
+            Input::Conv2dBatch {
+                height,
+                width,
+                out_height,
+                out_width,
+                inputs,
+                kw,
+                stride,
+                padding,
+                dilation,
+            } => {
+                let out_spatial = out_height
+                    .checked_mul(out_width)
+                    .ok_or_else(|| Error("批量输出空间大小溢出".into()))?;
+                let img_stride = height
+                    .checked_mul(width)
+                    .and_then(|v| v.checked_mul(inputs))
+                    .ok_or_else(|| Error("批量输入图像步长溢出".into()))?;
+                for value in [
+                    height,
+                    width,
+                    out_width,
+                    inputs,
+                    kw,
+                    stride.0,
+                    stride.1,
+                    padding.0,
+                    padding.1,
+                    dilation.0,
+                    dilation.1,
+                    out_spatial,
+                    img_stride,
+                ] {
+                    params.push(u32_of(value, "批量卷积参数")?);
+                }
+                if self.gpu.precision() == Precision::Approximate {
+                    NN_GEMM_CONV2D_BATCH_FAST
+                } else {
+                    NN_GEMM_CONV2D_BATCH
+                }
+            }
         };
         // 下标都在 u32 内。
         u32_of(a.len.max((c_offset + m) * n).max(n * k), "数组长度")?;
@@ -1436,13 +1490,20 @@ impl Context {
         if rows == 0 {
             return Ok(output);
         }
-        let (groups, groups_x) = Self::grid(rows, 1);
         let flags = u32::from(weight.is_some()) | (u32::from(bias.is_some()) << 1);
-        let kernel = match (rms, self.gpu.precision()) {
-            (true, Precision::Approximate) => NN_RMS_NORM_FAST,
-            (true, Precision::Exact) => NN_RMS_NORM,
-            (false, Precision::Approximate) => NN_LAYER_NORM_FAST,
-            (false, Precision::Exact) => NN_LAYER_NORM,
+        let use_row_parallel = self.gpu.precision() == Precision::Exact && rows >= 64;
+        let (groups, groups_x) = if use_row_parallel {
+            Self::grid(rows, 64)
+        } else {
+            Self::grid(rows, 1)
+        };
+        let kernel = match (rms, self.gpu.precision(), use_row_parallel) {
+            (true, Precision::Approximate, _) => NN_RMS_NORM_FAST,
+            (true, Precision::Exact, true) => NN_RMS_NORM_ROWS,
+            (true, Precision::Exact, false) => NN_RMS_NORM,
+            (false, Precision::Approximate, _) => NN_LAYER_NORM_FAST,
+            (false, Precision::Exact, true) => NN_LAYER_NORM_ROWS,
+            (false, Precision::Exact, false) => NN_LAYER_NORM,
         };
         self.dispatch(
             kernel,
@@ -1671,6 +1732,53 @@ impl Context {
         }
         if frames > MAX_GROUPS {
             return Err(Error(format!("注意力的位置数 {frames} 太多")));
+        }
+        // 仅当查询共享同一 [first, end) 范围（Full / Blocks）且 span<=1024, head_dim<=128 时启用
+        // 4×16 分块共享 K/V 注意力内核（4× 减少全局 K/V 读与工作组数，严格 0-ULP 逐位一致）。
+        const MAX_TILE_SPAN: usize = 1024;
+        const MAX_TILE_HD: usize = 128;
+        if head_dim <= MAX_TILE_HD && ranges.iter().all(|(f, e)| e - f <= MAX_TILE_SPAN && e > f) {
+            let mut tiles: Vec<u32> = Vec::new();
+            let mut start = 0usize;
+            while start < frames {
+                let (first, end) = ranges[start];
+                let mut stop = start + 1;
+                while stop < frames && ranges[stop] == (first, end) && (stop - start) < 4 {
+                    stop += 1;
+                }
+                tiles.push(u32_of(start, "tile frame_start")?);
+                tiles.push((stop - start) as u32);
+                tiles.push(u32_of(first, "tile first")?);
+                tiles.push(u32_of(end - first, "tile span")?);
+                start = stop;
+            }
+            let tile_count = tiles.len() / 4;
+            if tile_count <= MAX_GROUPS && tile_count * 2 <= frames {
+                let tiles_gpu = self.upload_u32(&tiles)?;
+                let kernel = if self.gpu.precision() == Precision::Approximate {
+                    NN_ATTENTION_TILED_FAST
+                } else {
+                    NN_ATTENTION_TILED
+                };
+                self.dispatch(
+                    kernel,
+                    &[
+                        Some(&q.block),
+                        Some(&k.block),
+                        Some(&v.block),
+                        Some(&tiles_gpu.block),
+                        Some(&output.block),
+                    ],
+                    &[
+                        heads as u32,
+                        kv_heads as u32,
+                        head_dim as u32,
+                        scale.to_bits(),
+                    ],
+                    [heads as u32, tile_count as u32, 1],
+                )?;
+                return Ok(output);
+            }
         }
         let mut bounds = Vec::with_capacity(frames * 2);
         for (first, end) in ranges {

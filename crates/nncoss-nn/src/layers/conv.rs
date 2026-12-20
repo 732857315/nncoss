@@ -833,6 +833,92 @@ impl Conv2d {
         )
     }
 
+    /// 批量二维卷积：`x` 按 `[batch][height][width][inputs]` 连续排列，
+    /// 输出 `[batch][out_height][out_width][outputs]`；GPU 单次 `nn_gemm_conv2d_batch` 调度，
+    /// CPU 并行逐图调用 [`forward`](Self::forward)，严格 0-ULP 与逐图调用完全一致。
+    pub fn run_batch_flat(
+        &self,
+        x: &Array,
+        batch: usize,
+        height: usize,
+        width: usize,
+    ) -> Result<(Array, usize, usize), String> {
+        let (out_height, out_width) = self.output_size(height, width);
+        if batch == 0 {
+            return Ok((x.device().array(Vec::new())?, out_height, out_width));
+        }
+        if batch == 1 {
+            return self.run(x, height, width);
+        }
+        let img_in = height * width * self.inputs;
+        let img_out = out_height * out_width * self.outputs;
+        match x {
+            Array::Host(host_x) => {
+                if host_x.len() != batch * img_in {
+                    return Err("批量二维卷积的输入尺寸不符".into());
+                }
+                let outputs: Vec<Vec<f32>> =
+                    nncoss_core::pool::parallel_map(batch, img_out * self.inputs, &|b| {
+                        self.forward(&host_x[b * img_in..(b + 1) * img_in], height, width)
+                            .0
+                    });
+                let mut flat = Vec::with_capacity(batch * img_out);
+                for o in outputs {
+                    flat.extend_from_slice(&o);
+                }
+                Ok((Array::Host(flat), out_height, out_width))
+            }
+            #[cfg(nncoss_gpu)]
+            Array::Gpu(gpu_x) => {
+                if gpu_x.len() != batch * img_in {
+                    return Err("批量二维卷积的输入尺寸不符".into());
+                }
+                match &self.kind {
+                    Kind2d::Dense(weight, _) => {
+                        let context = gpu_x.context();
+                        let (kh, kw) = self.kernel;
+                        let out = context
+                            .gemm(
+                                gpu_x,
+                                nncoss_gpu::nn::Input::Conv2dBatch {
+                                    height,
+                                    width,
+                                    out_height,
+                                    out_width,
+                                    inputs: self.inputs,
+                                    kw,
+                                    stride: self.stride,
+                                    padding: self.padding,
+                                    dilation: self.dilation,
+                                },
+                                &weight.on(context)?,
+                                optional_on(self.bias.as_ref(), context)?.as_ref(),
+                                (
+                                    batch * out_height * out_width,
+                                    self.outputs,
+                                    kh * kw * self.inputs,
+                                ),
+                            )
+                            .map_err(gpu_error)?;
+                        Ok((Array::Gpu(out), out_height, out_width))
+                    }
+                    _ => {
+                        let context = gpu_x.context();
+                        let mut parts = Vec::with_capacity(batch);
+                        for b in 0..batch {
+                            let sliced = context
+                                .slice(gpu_x, b * img_in, img_in)
+                                .map_err(gpu_error)?;
+                            let (o, _, _) = self.run(&Array::Gpu(sliced), height, width)?;
+                            parts.push(o);
+                        }
+                        Ok((Array::concat(&parts)?, out_height, out_width))
+                    }
+                }
+            }
+        }
+    }
+
     /// 同 [`forward`](Self::forward)，在 `x` 所在的设备上计算。
     pub fn run(
         &self,

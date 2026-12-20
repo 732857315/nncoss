@@ -1006,3 +1006,157 @@ fn exact_optimized_paths_match_gpu_bit_for_bit() {
     let (o_gpu, _, _) = cdw.run(&device.array(xdw).unwrap(), 23, 25).unwrap();
     check("Exact Conv2d depthwise C=19(AVX2)", &o_cpu, &o_gpu, exact);
 }
+
+#[test]
+fn exact_new_batch_tiled_row_kernels_match_cpu_bit_for_bit() {
+    let Some((device, exact)) = gpu() else { return };
+
+    // 1) Conv2d::run_batch_flat (nn_gemm_conv2d_batch)：batch=1, 3, 14 对拍逐图 forward 严格 0-ULP
+    for (batch, h, w, cin, cout, k, stride, pad) in [
+        (
+            3usize,
+            14usize,
+            14usize,
+            16usize,
+            32usize,
+            (3, 3),
+            (1, 1),
+            (1, 1),
+        ),
+        (14, 16, 16, 3, 24, (3, 3), (2, 2), (1, 1)),
+        (5, 9, 11, 24, 48, (1, 1), (1, 1), (0, 0)),
+    ] {
+        let conv = Conv2d::new(
+            &test_values(cout * cin * k.0 * k.1, 140 + batch as u32),
+            Some(test_values(cout, 141 + batch as u32)),
+            cin,
+            cout,
+            k,
+        )
+        .unwrap()
+        .stride(stride)
+        .padding(pad);
+        let img_in = h * w * cin;
+        let x: Vec<f32> = test_values(batch * img_in, 142 + batch as u32)
+            .into_iter()
+            .map(|v| v * 0.25)
+            .collect();
+        let mut expected = Vec::new();
+        let (mut eh, mut ew) = (0, 0);
+        for b in 0..batch {
+            let (o, oh, ow) = conv.forward(&x[b * img_in..(b + 1) * img_in], h, w);
+            eh = oh;
+            ew = ow;
+            expected.extend_from_slice(&o);
+        }
+        let (cpu_b, ch, cw) = conv
+            .run_batch_flat(&Array::Host(x.clone()), batch, h, w)
+            .unwrap();
+        assert_eq!((eh, ew), (ch, cw));
+        check(
+            &format!("Conv2d batch CPU b={batch}"),
+            &expected,
+            &cpu_b,
+            true,
+        );
+        let (gpu_b, gh, gw) = conv
+            .run_batch_flat(&device.array(x).unwrap(), batch, h, w)
+            .unwrap();
+        assert_eq!((eh, ew), (gh, gw));
+        check(
+            &format!("Conv2d batch GPU b={batch}"),
+            &expected,
+            &gpu_b,
+            exact,
+        );
+    }
+
+    // 2) nn_layer_norm_rows & nn_rms_norm_rows（rows >= 64 行并行精确核，0-ULP）
+    for width in [384usize, 389usize] {
+        let rows = 97usize;
+        let x: Vec<f32> = test_values(rows * width, 160 + width as u32)
+            .into_iter()
+            .map(|v| v * 2.0 + 0.15)
+            .collect();
+        let ln = LayerNorm::new(
+            Some(test_values(width, 161)),
+            Some(test_values(width, 162)),
+            width,
+            1e-6,
+        )
+        .unwrap();
+        check(
+            &format!("LayerNorm rows(97x{width})"),
+            &ln.forward(&x),
+            &ln.run(device.array(x.clone()).unwrap()).unwrap(),
+            exact,
+        );
+        let ln_nobias = LayerNorm::new(None, None, width, 1e-6).unwrap();
+        check(
+            &format!("LayerNorm rows no-wb(97x{width})"),
+            &ln_nobias.forward(&x),
+            &ln_nobias.run(device.array(x.clone()).unwrap()).unwrap(),
+            exact,
+        );
+        let rms = RmsNorm::new(test_values(width, 163), 1e-6).unwrap();
+        check(
+            &format!("RmsNorm rows(97x{width})"),
+            &rms.forward(&x),
+            &rms.run(device.array(x).unwrap()).unwrap(),
+            exact,
+        );
+    }
+
+    // 3) nn_attention_tiled（head_dim=64 & 128，Full / Blocks / GQA / 非整除 Q_TILE 尾块，严格 0-ULP）
+    for (heads, kv_heads, head_dim, seq, masks) in [
+        (
+            2usize,
+            2usize,
+            64usize,
+            207usize,
+            vec![Mask::Full, Mask::Blocks(vec![69, 69, 69])],
+        ),
+        (
+            4usize,
+            2usize,
+            128usize,
+            37usize,
+            vec![Mask::Full, Mask::Blocks(vec![19, 18])],
+        ),
+    ] {
+        let dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let fixture = Fixture::new(
+            &format!("tiled_attn_{head_dim}"),
+            &[
+                ("q_proj.weight", vec![dim, dim]),
+                ("q_proj.bias", vec![dim]),
+                ("k_proj.weight", vec![kv_dim, dim]),
+                ("v_proj.weight", vec![kv_dim, dim]),
+                ("o_proj.weight", vec![dim, dim]),
+                ("o_proj.bias", vec![dim]),
+            ],
+        );
+        let attn = Attention::load(
+            &fixture.weights.scope(""),
+            &AttentionNames::llama(),
+            heads,
+            kv_heads,
+            1e-6,
+        )
+        .unwrap();
+        let ax: Vec<f32> = test_values(seq * dim, 170 + head_dim as u32)
+            .into_iter()
+            .map(|v| v * 0.12)
+            .collect();
+        let ax_gpu = device.array(ax.clone()).unwrap();
+        for mask in masks {
+            check(
+                &format!("Tiled Attention(hd={head_dim},kv={kv_heads},{mask:?})"),
+                &attn.forward(&ax, &mask, None),
+                &attn.run(&ax_gpu, &mask, None).unwrap(),
+                exact,
+            );
+        }
+    }
+}

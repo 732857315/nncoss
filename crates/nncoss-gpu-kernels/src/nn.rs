@@ -51,6 +51,7 @@ type TileB = SharedF32<1, 1040>;
 fn load_conv2d_at(
     row_in: bool,
     col_in: bool,
+    img_base: u32,
     sy_base: u32,
     sx_base: u32,
     dy: u32,
@@ -71,7 +72,7 @@ fn load_conv2d_at(
         & (source_x >= pad_x)
         & (source_x < pad_x + width);
     let index = if valid {
-        ((source_y - pad_y) * width + (source_x - pad_x)) * inputs + channel
+        img_base + ((source_y - pad_y) * width + (source_x - pad_x)) * inputs + channel
     } else {
         0
     };
@@ -169,6 +170,25 @@ macro_rules! fold_four {
     };
 }
 
+#[inline(always)]
+fn conv2d_row_coord<const MODE: u32>(
+    r: u32,
+    out_width: u32,
+    stride_y: u32,
+    stride_x: u32,
+    out_spatial: u32,
+    img_stride: u32,
+) -> (u32, u32, u32) {
+    let (ib, rem) = if MODE == 3 {
+        let b = udiv(r, out_spatial);
+        (b * img_stride, r - b * out_spatial)
+    } else {
+        (0, r)
+    };
+    let y = udiv(rem, out_width);
+    (ib, y * stride_y, (rem - y * out_width) * stride_x)
+}
+
 /// C (m × n) = A (m × k) · Bᵀ（+ 偏置），B 为 [n][k] 行主序（线性层的权重）。
 ///
 /// - `FAST == false`：每 256 个 k 分段折叠 + 先乘后加，与 CPU 严格 0-ULP 逐位一致；
@@ -245,24 +265,24 @@ fn gemm<const MODE: u32, const FAST: bool>() {
         (0, 0, 0, 0)
     };
 
-    let (sy0, sx0, sy1, sx1, sy2, sx2, sy3, sx3) = if MODE == 2 {
+    let (ib0, sy0, sx0, ib1, sy1, sx1, ib2, sy2, sx2, ib3, sy3, sx3) = if MODE == 2 || MODE == 3 {
         let (out_width, stride_y, stride_x) = (params.get(8), params.get(11), params.get(12));
-        let y0 = udiv(r0, out_width);
-        let y1 = udiv(r1, out_width);
-        let y2 = udiv(r2, out_width);
-        let y3 = udiv(r3, out_width);
-        (
-            y0 * stride_y,
-            (r0 - y0 * out_width) * stride_x,
-            y1 * stride_y,
-            (r1 - y1 * out_width) * stride_x,
-            y2 * stride_y,
-            (r2 - y2 * out_width) * stride_x,
-            y3 * stride_y,
-            (r3 - y3 * out_width) * stride_x,
-        )
+        let (out_spatial, img_stride) = if MODE == 3 {
+            (params.get(17), params.get(18))
+        } else {
+            (1, 0)
+        };
+        let (ib0, sy0, sx0) =
+            conv2d_row_coord::<MODE>(r0, out_width, stride_y, stride_x, out_spatial, img_stride);
+        let (ib1, sy1, sx1) =
+            conv2d_row_coord::<MODE>(r1, out_width, stride_y, stride_x, out_spatial, img_stride);
+        let (ib2, sy2, sx2) =
+            conv2d_row_coord::<MODE>(r2, out_width, stride_y, stride_x, out_spatial, img_stride);
+        let (ib3, sy3, sx3) =
+            conv2d_row_coord::<MODE>(r3, out_width, stride_y, stride_x, out_spatial, img_stride);
+        (ib0, sy0, sx0, ib1, sy1, sx1, ib2, sy2, sx2, ib3, sy3, sx3)
     } else {
-        (0, 0, 0, 0, 0, 0, 0, 0)
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     };
 
     let mut depth = 0u32;
@@ -319,25 +339,29 @@ fn gemm<const MODE: u32, const FAST: bool>() {
             tile_a.set(
                 tile_off,
                 load_conv2d_at(
-                    rm0, col_in, sy0, sx0, dy, dx, channel, height, width, pad_y, pad_x, inputs,
+                    rm0, col_in, ib0, sy0, sx0, dy, dx, channel, height, width, pad_y, pad_x,
+                    inputs,
                 ),
             );
             tile_a.set(
                 tile_off + 16,
                 load_conv2d_at(
-                    rm1, col_in, sy1, sx1, dy, dx, channel, height, width, pad_y, pad_x, inputs,
+                    rm1, col_in, ib1, sy1, sx1, dy, dx, channel, height, width, pad_y, pad_x,
+                    inputs,
                 ),
             );
             tile_a.set(
                 tile_off + 32,
                 load_conv2d_at(
-                    rm2, col_in, sy2, sx2, dy, dx, channel, height, width, pad_y, pad_x, inputs,
+                    rm2, col_in, ib2, sy2, sx2, dy, dx, channel, height, width, pad_y, pad_x,
+                    inputs,
                 ),
             );
             tile_a.set(
                 tile_off + 48,
                 load_conv2d_at(
-                    rm3, col_in, sy3, sx3, dy, dx, channel, height, width, pad_y, pad_x, inputs,
+                    rm3, col_in, ib3, sy3, sx3, dy, dx, channel, height, width, pad_y, pad_x,
+                    inputs,
                 ),
             );
         }
@@ -436,6 +460,18 @@ pub extern "C" fn nn_gemm_conv2d() {
 #[unsafe(no_mangle)]
 pub extern "C" fn nn_gemm_conv2d_fast() {
     gemm::<2, true>();
+}
+
+/// 批量二维卷积：单次调度合并 B 张同尺寸图像（严格 0-ULP，与逐图累加顺序完全一致）。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_gemm_conv2d_batch() {
+    gemm::<3, false>();
+}
+
+/// 批量二维卷积（`Precision::Approximate` 硬件 FMA 低寄存器快速路径）。
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_gemm_conv2d_batch_fast() {
+    gemm::<3, true>();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -643,6 +679,87 @@ pub extern "C" fn nn_layer_norm_fast() {
 #[unsafe(no_mangle)]
 pub extern "C" fn nn_rms_norm_fast() {
     norm::<1, true>();
+}
+
+/// 按行并行归一化（每组 64 线程同时处理 64 行，每线程按原顺序串行归约单行）：
+/// 零共享内存、零屏障，与 CPU 严格 0-ULP 逐位一致（`rows >= 64` 时消除 63/64 空转）。
+/// 缓冲区：0 输入，1 权重，2 偏置，3 输出，4 参数 [rows, width, eps 的位, 标志, groups_x]。
+#[inline(always)]
+fn norm_rows<const KIND: u32>() {
+    let (input, weight, bias, output, params) = (
+        F32Buffer::<0>,
+        F32Buffer::<1>,
+        F32Buffer::<2>,
+        F32Buffer::<3>,
+        U32Buffer::<4>,
+    );
+    let (rows, width, epsilon) = (params.get(0), params.get(1), from_bits(params.get(2)));
+    let flags = params.get(3);
+    let row = flat_group(params.get(4)) * 64 + local_id(0);
+    if row >= rows {
+        return;
+    }
+    let base = row * width;
+    let count = width as f32;
+    let (mean, scale) = if KIND == 0 {
+        let mut sum = negative_zero();
+        let mut i = 0u32;
+        while i < width {
+            sum += input.get(base + i);
+            i += 1;
+        }
+        let mean = sum / count;
+        let mut squares = negative_zero();
+        let mut i = 0u32;
+        while i < width {
+            let diff = input.get(base + i) - mean;
+            squares += diff * diff;
+            i += 1;
+        }
+        (mean, 1.0 / sqrt(squares / count + epsilon))
+    } else {
+        let mut squares = negative_zero();
+        let mut i = 0u32;
+        while i < width {
+            let v = input.get(base + i);
+            squares += v * v;
+            i += 1;
+        }
+        (0.0, 1.0 / sqrt(squares / count + epsilon))
+    };
+    let (has_weight, has_bias) = (flags & 1 != 0, flags & 2 != 0);
+    let mut c = 0u32;
+    while c < width {
+        let value = input.get(base + c);
+        let result = if KIND == 0 {
+            let normalized = (value - mean) * scale;
+            if has_weight {
+                let weighted = normalized * weight.get(c);
+                if has_bias {
+                    weighted + bias.get(c)
+                } else {
+                    weighted
+                }
+            } else {
+                let addend = if has_bias { bias.get(c) } else { 0.0 };
+                normalized + addend
+            }
+        } else {
+            weight.get(c) * (value * scale)
+        };
+        output.set(base + c, result);
+        c += 1;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_layer_norm_rows() {
+    norm_rows::<0>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_rms_norm_rows() {
+    norm_rows::<1>();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -940,6 +1057,260 @@ pub extern "C" fn nn_attention() {
 #[unsafe(no_mangle)]
 pub extern "C" fn nn_attention_fast() {
     attention_impl::<true>();
+}
+
+/// 分块共享 K/V 的多头注意力（仅用于同组查询共享同一 `[first, end)` 的范围，如 `Full` 与 `Blocks`）：
+/// - 每工作组 64 线程同时处理 `Q_TILE = 4` 个查询，每次合作加载 `K_TILE = 16` 条 K/V 至共享内存（总计 ~26.1 KB）；
+/// - 全部浮点累加顺序（`-0.0` 起左到右点积、`exp`、`-0.0` 起串行求和、`e / total`、`+0.0` 起 V 累加）严格 0-ULP 逐位一致；
+/// - 适用范围：`span <= 1024 && head_dim <= 128`（其余回退 `nn_attention`）。
+///
+/// 缓冲区：0 q，1 k，2 v，3 tiles（每块 4 个 u32: `[frame_start, count, first, span]`），4 output，
+/// 5 params `[heads, kv_heads, head_dim, scale_bits]`。组：`[heads, tile_count, 1]`。
+const ATTN_Q_TILE: u32 = 4;
+const ATTN_K_TILE: u32 = 16;
+type TiledQ = SharedF32<0, 512>; // 4 * 128 (2 KB)
+type TiledKV = SharedF32<1, 2048>; // 16 * 128 (8 KB, reused for K then V)
+type TiledScores = SharedF32<2, 4096>; // 4 * 1024 (16 KB)
+type TiledStats = SharedF32<3, 8>; // max[0..4], sum[4..8]
+type TiledRed = SharedF32<4, 64>; // 4 * 16 lane reduction
+
+#[inline(always)]
+fn attention_tiled_impl<const FAST: bool>() {
+    let (query, key, value, tiles, output, params) = (
+        F32Buffer::<0>,
+        F32Buffer::<1>,
+        F32Buffer::<2>,
+        U32Buffer::<3>,
+        F32Buffer::<4>,
+        U32Buffer::<5>,
+    );
+    let (q_tile, kv_tile, t_scores, t_stats, t_red) = (
+        TiledQ {},
+        TiledKV {},
+        TiledScores {},
+        TiledStats {},
+        TiledRed {},
+    );
+    let (heads, kv_heads, head_dim) = (params.get(0), params.get(1), params.get(2));
+    let scale = from_bits(params.get(3));
+    let local = local_id(0);
+    let (head, tile_idx) = (group_id(0), group_id(1));
+    let kv_head = udiv(head, udiv(heads, kv_heads));
+    let (width, kv_width) = (heads * head_dim, kv_heads * head_dim);
+    let kv_off = kv_head * head_dim;
+    let frame_start = tiles.get(tile_idx * 4);
+    let count = tiles.get(tile_idx * 4 + 1);
+    let first = tiles.get(tile_idx * 4 + 2);
+    let span = tiles.get(tile_idx * 4 + 3);
+
+    // 1) 协作加载 Q 瓦片（count × head_dim）
+    let q_total = count * head_dim;
+    let mut idx = local;
+    while idx < q_total {
+        let qi = udiv(idx, head_dim);
+        let d = idx - qi * head_dim;
+        q_tile.set(
+            idx,
+            query.get((frame_start + qi) * width + head * head_dim + d),
+        );
+        idx += 64;
+    }
+
+    let qi = local / ATTN_K_TILE; // 0..4
+    let lane = local % ATTN_K_TILE; // 0..16
+    let mut local_max = from_bits(0xff80_0000);
+
+    // 2) 分块合作加载 K 并计算 4 × 16 个 Q·K 点积
+    let mut base = 0u32;
+    while base < span {
+        let tile_len = smaller(ATTN_K_TILE, span - base);
+        let kv_total = tile_len * head_dim;
+        let mut idx = local;
+        while idx < kv_total {
+            let ki = udiv(idx, head_dim);
+            let d = idx - ki * head_dim;
+            kv_tile.set(idx, key.get((first + base + ki) * kv_width + kv_off + d));
+            idx += 64;
+        }
+        barrier();
+        let active_qk = (qi < count) & (lane < tile_len);
+        let q_off = qi * head_dim;
+        let k_off = lane * head_dim;
+        let mut dot = negative_zero();
+        let mut d = if active_qk { 0u32 } else { head_dim };
+        while d < head_dim {
+            dot += q_tile.get(q_off + d) * kv_tile.get(k_off + d);
+            d += 1;
+        }
+        if active_qk {
+            let sc = dot * scale;
+            t_scores.set(qi * span + base + lane, sc);
+            local_max = max(local_max, sc);
+        }
+        barrier();
+        base += ATTN_K_TILE;
+    }
+
+    // 3) 4 条查询并行 16-lane 树状求最大值（与串行逐位相同）
+    t_red.set(local, local_max);
+    barrier();
+    let mut step = 8u32;
+    while step > 0 {
+        if lane < step {
+            t_red.set(local, max(t_red.get(local), t_red.get(local + step)));
+        }
+        barrier();
+        step >>= 1;
+    }
+    if lane == 0 {
+        t_stats.set(qi, t_red.get(local));
+    }
+    barrier();
+
+    // 4) 并行计算 exp(score - row_max) 并写回 scores（避免 if 内套 while 触发 LLVM SPIR-V 结构化控制流缺陷）
+    let row_max = t_stats.get(qi);
+    let mut local_sum = 0.0f32;
+    let s_base_qi = qi * span;
+    let mut s = if qi < count { lane } else { span };
+    while s < span {
+        let e = exp(t_scores.get(s_base_qi + s) - row_max);
+        t_scores.set(s_base_qi + s, e);
+        local_sum += e;
+        s += ATTN_K_TILE;
+    }
+
+    // 5) 求每行权重总和（Exact: 4 线程分别从 -0 升序串行累加；Fast: 16-lane 树状归约）
+    if FAST {
+        t_red.set(local, local_sum);
+        barrier();
+        let mut step = 8u32;
+        while step > 0 {
+            if lane < step {
+                t_red.set(local, t_red.get(local) + t_red.get(local + step));
+            }
+            barrier();
+            step >>= 1;
+        }
+        if lane == 0 {
+            t_stats.set(ATTN_Q_TILE + qi, t_red.get(local));
+        }
+    } else {
+        barrier();
+        let s_base_loc = local * span;
+        let mut sum = negative_zero();
+        let mut s = if local < count { 0u32 } else { span };
+        while s < span {
+            sum += t_scores.get(s_base_loc + s);
+            s += 1;
+        }
+        if local < count {
+            t_stats.set(ATTN_Q_TILE + local, sum);
+        }
+    }
+    barrier();
+
+    // 6) 并行归一化权重
+    let total = t_stats.get(ATTN_Q_TILE + qi);
+    let inv_total = if FAST { 1.0 / total } else { 0.0 };
+    let mut s = if qi < count { lane } else { span };
+    while s < span {
+        let v = t_scores.get(s_base_qi + s);
+        let w = if FAST { v * inv_total } else { v / total };
+        t_scores.set(s_base_qi + s, w);
+        s += ATTN_K_TILE;
+    }
+    barrier();
+
+    // 7) 分块合作加载 V 并严格按 s 升序从 +0 累加输出（支持 head_dim <= 128；内层无分支规避结构化 CFG 退化）
+    let mut a0_0 = 0.0f32;
+    let mut a0_1 = 0.0f32;
+    let mut a0_2 = 0.0f32;
+    let mut a0_3 = 0.0f32;
+    let mut a1_0 = 0.0f32;
+    let mut a1_1 = 0.0f32;
+    let mut a1_2 = 0.0f32;
+    let mut a1_3 = 0.0f32;
+    let has_d0 = local < head_dim;
+    let has_d1 = local + 64 < head_dim;
+    let d0 = smaller(local, head_dim - 1);
+    let d1 = smaller(local + 64, head_dim - 1);
+    let off1 = if count > 1 { span } else { 0 };
+    let off2 = if count > 2 { 2 * span } else { 0 };
+    let off3 = if count > 3 { 3 * span } else { 0 };
+
+    let mut base = 0u32;
+    while base < span {
+        let tile_len = smaller(ATTN_K_TILE, span - base);
+        let kv_total = tile_len * head_dim;
+        let mut idx = local;
+        while idx < kv_total {
+            let ki = udiv(idx, head_dim);
+            let d = idx - ki * head_dim;
+            kv_tile.set(idx, value.get((first + base + ki) * kv_width + kv_off + d));
+            idx += 64;
+        }
+        barrier();
+        let mut ki = 0u32;
+        while ki < tile_len {
+            let s = base + ki;
+            let k_row = ki * head_dim;
+            let w0 = t_scores.get(s);
+            let w1 = t_scores.get(off1 + s);
+            let w2 = t_scores.get(off2 + s);
+            let w3 = t_scores.get(off3 + s);
+            let v0 = kv_tile.get(k_row + d0);
+            a0_0 += w0 * v0;
+            a0_1 += w1 * v0;
+            a0_2 += w2 * v0;
+            a0_3 += w3 * v0;
+            if head_dim > 64 {
+                let v1 = kv_tile.get(k_row + d1);
+                a1_0 += w0 * v1;
+                a1_1 += w1 * v1;
+                a1_2 += w2 * v1;
+                a1_3 += w3 * v1;
+            }
+            ki += 1;
+        }
+        barrier();
+        base += ATTN_K_TILE;
+    }
+
+    let out_base = frame_start * width + head * head_dim;
+    if has_d0 {
+        output.set(out_base + local, a0_0);
+        if count > 1 {
+            output.set(out_base + width + local, a0_1);
+        }
+        if count > 2 {
+            output.set(out_base + 2 * width + local, a0_2);
+        }
+        if count > 3 {
+            output.set(out_base + 3 * width + local, a0_3);
+        }
+    }
+    if has_d1 {
+        output.set(out_base + local + 64, a1_0);
+        if count > 1 {
+            output.set(out_base + width + local + 64, a1_1);
+        }
+        if count > 2 {
+            output.set(out_base + 2 * width + local + 64, a1_2);
+        }
+        if count > 3 {
+            output.set(out_base + 3 * width + local + 64, a1_3);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_attention_tiled() {
+    attention_tiled_impl::<false>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_attention_tiled_fast() {
+    attention_tiled_impl::<true>();
 }
 
 // ---------------------------------------------------------------------------------------------

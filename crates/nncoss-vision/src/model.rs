@@ -48,6 +48,22 @@ impl ResStage {
         let out = Activation::Silu.run(h2.add(&h0)?)?;
         Ok((out, oh, ow))
     }
+
+    fn run_batch(
+        &self,
+        x: &Array,
+        batch: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<(Array, usize, usize), String> {
+        let (h0, oh, ow) = self.down.run_batch_flat(x, batch, h, w)?;
+        let h0 = Activation::Silu.run(h0)?;
+        let (h1, _, _) = self.res1.run_batch_flat(&h0, batch, oh, ow)?;
+        let h1 = Activation::Silu.run(h1)?;
+        let (h2, _, _) = self.res2.run_batch_flat(&h1, batch, oh, ow)?;
+        let out = Activation::Silu.run(h2.add(&h0)?)?;
+        Ok((out, oh, ow))
+    }
 }
 
 /// 单个尺度的无锚框检测头：`conv(3×3) → SiLU → pred(1×1 → 5)`。
@@ -161,7 +177,7 @@ impl CropClassifier {
             return Ok(Vec::new());
         }
         let c = self.out_channels;
-        let dual_vecs: Vec<Vec<f32>> = if !device.is_gpu() && crops_rgb.len() >= 2 {
+        let batch_dual = if !device.is_gpu() && crops_rgb.len() >= 2 {
             // CPU 多果并发：每线程独立完成单果 4 阶段残差卷积与双池化，消除跨层屏障并最大化 L1/L2 复用（0-ULP 逐位一致）。
             let results: Vec<Result<Vec<f32>, String>> =
                 parallel_map(crops_rgb.len(), crop_size * crop_size * 64, &|idx| {
@@ -174,31 +190,35 @@ impl CropClassifier {
                     let (max, _, _) = MaxPool2d::new((fh, fw)).run(&feat, fh, fw, c)?;
                     concat_channels(&[(&avg, c), (&max, c)], 1)?.into_vec()
                 });
-            results.into_iter().collect::<Result<Vec<_>, _>>()?
+            let dual_vecs = results.into_iter().collect::<Result<Vec<_>, _>>()?;
+            let mut packed_dual = Vec::with_capacity(crops_rgb.len() * c * 2);
+            for v in dual_vecs {
+                packed_dual.extend_from_slice(&v);
+            }
+            device.array(packed_dual)?
         } else {
-            // GPU / 单图路径：一次性排队上传全部裁剪图，再连续派发卷积/池化并合并单次读回。
-            let inputs: Vec<Array> = crops_rgb
-                .iter()
-                .map(|crop_rgb| device.array(crop_rgb.clone()))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut dual_arrs = Vec::with_capacity(inputs.len());
-            for x in &inputs {
-                let (x1, h1, w1) = self.stages[0].run(x, crop_size, crop_size)?;
-                let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
-                let (x3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
-                let (feat, fh, fw) = self.stages[3].run(&x3, h3, w3)?;
-                let avg = GlobalAvgPool2d::run(&feat, fh, fw, c)?;
-                let (max, _, _) = MaxPool2d::new((fh, fw)).run(&feat, fh, fw, c)?;
+            // GPU / 单图路径：整批拼装为单个连续显存张量，12 次批量 Conv2d 调度替代 168 次串行小调用，
+            // 并直接显存拼接双池化特征，彻底消除中间回读与二次上传（0-ULP 逐位一致）。
+            let batch = crops_rgb.len();
+            let mut packed_in = Vec::with_capacity(batch * crop_size * crop_size * 3);
+            for crop_rgb in crops_rgb {
+                packed_in.extend_from_slice(crop_rgb);
+            }
+            let x = device.array(packed_in)?;
+            let (x1, h1, w1) = self.stages[0].run_batch(&x, batch, crop_size, crop_size)?;
+            let (x2, h2, w2) = self.stages[1].run_batch(&x1, batch, h1, w1)?;
+            let (x3, h3, w3) = self.stages[2].run_batch(&x2, batch, h2, w2)?;
+            let (feat, fh, fw) = self.stages[3].run_batch(&x3, batch, h3, w3)?;
+            let per_img = fh * fw * c;
+            let mut dual_arrs = Vec::with_capacity(batch);
+            for i in 0..batch {
+                let fi = feat.slice(i * per_img, per_img)?;
+                let avg = GlobalAvgPool2d::run(&fi, fh, fw, c)?;
+                let (max, _, _) = MaxPool2d::new((fh, fw)).run(&fi, fh, fw, c)?;
                 dual_arrs.push(concat_channels(&[(&avg, c), (&max, c)], 1)?);
             }
-            let dual_refs: Vec<&Array> = dual_arrs.iter().collect();
-            Array::to_vecs(&dual_refs)?
+            Array::concat(&dual_arrs)?
         };
-        let mut packed_dual = Vec::with_capacity(crops_rgb.len() * c * 2);
-        for v in dual_vecs {
-            packed_dual.extend_from_slice(&v);
-        }
-        let batch_dual = device.array(packed_dual)?;
         let hidden = Activation::Silu.run(self.fc.run(&batch_dual)?)?;
         let qual_arr = self.quality.run(&hidden)?;
         let good_arr = match &self.good_types {
@@ -769,10 +789,10 @@ impl VisionModel {
                     let rs = self.config.roi_size;
                     let fpn_c = self.config.fpn_channels;
                     let pooled = roi_align2d_array(&p3, p3_h, p3_w, fpn_c, &rois, rs, rs, 2)?;
-                    let pooled_host = pooled.to_vec()?;
                     let per_roi = rs * rs * fpn_c;
 
-                    let gap_vecs: Vec<Vec<f32>> = if !self.device.is_gpu() && kept.len() >= 2 {
+                    let batch_feat = if !self.device.is_gpu() && kept.len() >= 2 {
+                        let pooled_host = pooled.to_vec()?;
                         let results: Vec<Result<Vec<f32>, String>> =
                             parallel_map(kept.len(), rs * rs * fpn_c * 32, &|i| {
                                 let slice = Array::Host(
@@ -782,25 +802,24 @@ impl VisionModel {
                                 let conv_out = Activation::Silu.run(conv_out)?;
                                 GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?.into_vec()
                             });
-                        results.into_iter().collect::<Result<Vec<_>, _>>()?
+                        let gap_vecs = results.into_iter().collect::<Result<Vec<_>, _>>()?;
+                        let mut roi_vecs = Vec::with_capacity(kept.len() * fpn_c);
+                        for g in gap_vecs {
+                            roi_vecs.extend_from_slice(&g);
+                        }
+                        self.device.array(roi_vecs)?
                     } else {
+                        let (conv_out, ch, cw) =
+                            cnn.roi_conv.run_batch_flat(&pooled, kept.len(), rs, rs)?;
+                        let conv_out = Activation::Silu.run(conv_out)?;
+                        let per_out = ch * cw * fpn_c;
                         let mut roi_gaps = Vec::with_capacity(kept.len());
                         for i in 0..kept.len() {
-                            let slice = self
-                                .device
-                                .array(pooled_host[i * per_roi..(i + 1) * per_roi].to_vec())?;
-                            let (conv_out, ch, cw) = cnn.roi_conv.run(&slice, rs, rs)?;
-                            let conv_out = Activation::Silu.run(conv_out)?;
-                            roi_gaps.push(GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?);
+                            let slice = conv_out.slice(i * per_out, per_out)?;
+                            roi_gaps.push(GlobalAvgPool2d::run(&slice, ch, cw, fpn_c)?);
                         }
-                        let gap_refs: Vec<&Array> = roi_gaps.iter().collect();
-                        Array::to_vecs(&gap_refs)?
+                        Array::concat(&roi_gaps)?
                     };
-                    let mut roi_vecs = Vec::with_capacity(kept.len() * fpn_c);
-                    for g in gap_vecs {
-                        roi_vecs.extend_from_slice(&g);
-                    }
-                    let batch_feat = self.device.array(roi_vecs)?;
                     let hidden = Activation::Silu.run(cnn.head_fc.run(&batch_feat)?)?;
 
                     let qual_arr = cnn.quality_head.run(&hidden)?;

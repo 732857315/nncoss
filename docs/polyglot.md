@@ -52,5 +52,5 @@ cargo test -p nncoss-core verified
 ## 四、`nncoss` 原生训练与 GPU 编译器演进
 
 - **统一原生训练**：`nncoss-train`（LLM SFT / LoRA / DPO）与 `nncoss-vision`（两阶段高分视觉级联训练）均通过 `nncoss_nn::gemm::{forward, backward_input, backward_weight}` 与 `nncoss_nn::gemm::with_device` 接入统一设备抽象（`--device cpu|gpu|hybrid`），在不引入外部训练框架的前提下享受与推理同源的 0-ULP Vulkan GPU 矩阵乘加速。
-- **GPU 编译器演进（规划）**：现有 `nncoss-gpuc` + 110 个 SPIR-V 内核保持稳定；后续新增多后端（CUDA PTX / Metal MSL / 自动算子融合）时，允许在 `nncoss-gpuc` 下新增可选 C++（LLVM / MLIR）或 Slang/WGSL 算子编译路径，统一以“标量参考 + 0-ULP 对拍 + CI 校验”为准入标准。
+- **GPU 编译器演进（规划）**：现有 `nncoss-gpuc` + 115 个 SPIR-V 内核（110 个严格 0-ULP 基线 + 5 个 `--approximate` 快速核）保持稳定；后续新增多后端（CUDA PTX / Metal MSL / 自动算子融合）时，允许在 `nncoss-gpuc` 下新增可选 C++（LLVM / MLIR）或 Slang/WGSL 算子编译路径，统一以“标量参考 + 0-ULP 对拍 + CI 校验”为准入标准。
 - **相关文档**：开发约定见 [AGENTS.md](../AGENTS.md)，决策与实测演进见 [决策记录](decisions.md)，GPU 后端与精度契约见 [GPU 说明](gpu.md)，CI 门禁见 [CI/CD 验收](ci.md)。

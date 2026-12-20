@@ -1,6 +1,6 @@
 # CI/CD 验收
 
-当前仓库包含设计文档、2 个 Rattle 形式化可信微核（`verified/`）与 18 个 Rust crate：零依赖底层底座 `nncoss-core`、Vulkan GPU 编译器与运行时（`nncoss-gpu-kernels`、`nncoss-gpuc`、`nncoss-gpu`）、通用部件 `nncoss-nn` 与 `nncoss-audio`、统一因果语言模型引擎 `nncoss-llm`（稠密快路径、混合／MoE 模块化路径与纯 Rust GGUF 加载），以及基于它们的 `nncoss-chat`、`nncoss-cli`、`nncoss-train`、`nncoss-tts`、`nncoss-asr`、`nncoss-vision`、`nncoss-diffusion`、`nncoss-runtime`、`nncoss-web`、`nncoss-knowledge` 与 `nncoss-edit`。验收由 [CI 工作流](../.github/workflows/ci.yml) 中的 `docs-acceptance`、`llm-acceptance` 与 `gpu-acceptance` 三个必需检查完成。工作流在 PR 更新、`main` 推送及手动触发（`workflow_dispatch`）时运行，不按修改路径跳过检查，并通过 `concurrency` 在 PR 连续推送时自动取消过期的在途任务；Cargo 依赖与构建产物通过按 commit SHA 固定的 `Swatinem/rust-cache` 缓存加速。多平台发布由 [Release 工作流](../.github/workflows/release.yml) 承担。
+当前仓库包含设计文档、2 个 Rattle 形式化可信微核（`verified/`）与 19 个 Rust crate：零依赖底层底座 `nncoss-core`、Vulkan GPU 编译器与运行时（`nncoss-gpu-kernels`、`nncoss-gpuc`、`nncoss-gpu`）、通用部件 `nncoss-nn` 与 `nncoss-audio`、统一因果语言模型引擎 `nncoss-llm`（稠密快路径、混合／MoE 模块化路径与纯 Rust GGUF 加载）、受信任外部插件边界与运行时（`nncoss-plugin`），以及基于它们的 `nncoss-chat`、`nncoss-cli`、`nncoss-train`、`nncoss-tts`、`nncoss-asr`、`nncoss-vision`、`nncoss-diffusion`、`nncoss-runtime`、`nncoss-web`、`nncoss-knowledge` 与 `nncoss-edit`。验收由 [CI 工作流](../.github/workflows/ci.yml) 中的 `docs-acceptance`、`llm-acceptance` 与 `gpu-acceptance` 三个必需检查完成。工作流在 PR 更新、`main` 推送及手动触发（`workflow_dispatch`）时运行，不按修改路径跳过检查，并通过 `concurrency` 在 PR 连续推送时自动取消过期的在途任务；Cargo 依赖与构建产物通过按 commit SHA 固定的 `Swatinem/rust-cache` 缓存加速。多平台发布由 [Release 工作流](../.github/workflows/release.yml) 承担。
 
 ## 文档检查
 
@@ -46,7 +46,7 @@
   - 对话数据按模板只学助手的回答与验证集确定性切分；分批不超过行数上限；AdamW、确定性裁剪与学习率计划；纯 Rust Q4 KL 蒸馏降低 KL 且逐位保留 4-bit 值与组倍率；全参数与 LoRA 断点原子保存与逐位精确恢复；命令行参数检查。
 - 执行 `cargo test -p nncoss-tts`（不需要语音模型）：Markdown 转朗读文本与句子切分，`nncoss tts` 的参数解析。
 - 执行 `cargo test -p nncoss-asr`（不需要识别模型）：编码器输出长度与官方公式一致，输出中语言与文字的解析、失控重复的去除、各块语言的合并，长音频在安静处切块，argmax 取第一个最大值，`nncoss asr` 的参数解析。
-- 执行 `cargo test -p nncoss-runtime`：注册的种类与加载选项（种类、精度、设备）的解析。
+- 执行 `cargo test -p nncoss-runtime` 与 `cargo test -p nncoss-plugin`，覆盖注册的种类与加载选项（种类、精度、设备）解析、无外部插件零开销回退、`nncoss-runtime --no-default-features --features vision` 静态精简构建、插件清单版本／依赖／冲突校验、受信任 SHA-256 校验、原生动态库版本升级／回滚／卸载后旧会话继续存活，以及 WASM 沙箱 ABI 拒绝与 fuel 死循环中断。
 
   `nncoss-llm` 的测试另外覆盖以嵌入为输入的 prefill／decode 与以 token 为输入逐位相同、隐藏状态乘输出层等于 logits、关闭 logits，以及流式写出的模型与 `write_model` 逐字节相同、`encoded_length` 等于写出的长度。与 PyTorch 参考实现的对拍（`tools/check_tts.py` 与 `tools/check_asr.py`）需要本地的模型（约 2.3 GB 与 1.9 GB），只在本地执行，不构成 GitHub 验收；用真实模型生成的模型包与目录的输出是否逐字节相同，同样只在本地检查（结果见 [format.md](format.md#实测)）。
 - 执行 `cargo test -p nncoss-edit`，覆盖 f32、Q4、INT8（块长 32／64）与 bf16 嵌入模型上按神经元、门控、KV／Q 头、偏置、词嵌入、输出层和 Norm 元素的缩放、删除整层／置零子层、重复索引与浮点溢出的原子拒绝、`diff`／`merge` 及来源记录，以及改动后模型仍能被加载器正确加载。

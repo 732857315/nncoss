@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import random
 import re
 import shutil
@@ -129,6 +130,8 @@ def main():
                         help="test 为测验题，tune 为定位改动用的题，wide 为与两者都不重叠的大题组")
     parser.add_argument("--turn-tokens", type=int, default=0)
     parser.add_argument("--kv", choices=["f32", "f16", "i8"], help="KV Cache 精度，默认由引擎决定")
+    parser.add_argument("--device", choices=["cpu", "gpu", "hybrid"], help="计算设备（传给 nncoss-know --device）")
+    parser.add_argument("--gpu", action="store_true", help="使用 GPU 推理（等价于 --device gpu）")
     parser.add_argument("--sparsity", help="decode 时丢弃的输入通道比例，格式同 nncoss-know --sparsity")
     parser.add_argument("--reply-prefix", help="第一轮回复由这段文字开头，格式同 nncoss-know --reply-prefix")
     parser.add_argument("--consult-below", type=float, help="先不用工具作答，对最终选项的把握低于这个值才查资料重答，同 nncoss-know --consult-below")
@@ -172,8 +175,13 @@ def main():
         shutil.copytree(args.store, store)
     else:
         store.mkdir()
-    command = [str(ROOT / "target/release/nncoss-know"), "batch", "--store", str(store), "--model", str(args.model),
+    know_bin = ROOT / "target/release" / ("nncoss-know.exe" if os.name == "nt" else "nncoss-know")
+    command = [str(know_bin), "batch", "--store", str(store), "--model", str(args.model),
                "--input", str(batch_input), "--output", str(batch_output)]
+    if args.gpu:
+        command.append("--gpu")
+    elif args.device:
+        command += ["--device", args.device]
     if args.think:
         command.append("--think")
     if args.no_tools:

@@ -13,7 +13,7 @@
 
 脚本处理当前文档使用的 `#` 标题、行内链接及围栏代码块；外部链接可用性、引用式链接、HTML 锚点和代码草案的可执行性不在自动检查范围内。新增其他 Markdown 语法时需同步扩展校验。框架定位、术语、示例与 [开发约定](../AGENTS.md)的一致性还需在 PR 中人工或 AI 审阅。
 
-`docs-acceptance` 同时运行 [形式化可信微核校验脚本](../tools/check_verified_kernels.py)（`python3 tools/check_verified_kernels.py`），逐提交核对 `verified/` 下每个 Rattle 微核的 `MODULE.bazel` / `BUILD.bazel` / `specs/Lib.antt` / `src/lib.rt` 完整性、`#![no_std]`/`#![total]`/`#![never_panics]` 声明、零 `unsafe`、零 `extern` FFI、形式化 `requires`/`ensures` 契约，以及与 `crates/nncoss-core/src/verified.rs` 的 100% 函数名同步。
+`docs-acceptance` 同时运行 [形式化可信微核校验脚本](../tools/check_verified_kernels.py)（`python3 tools/check_verified_kernels.py`）与 `python3 -m py_compile tools/*.py`，逐提交核对 `verified/` 下每个 Rattle 微核的 `MODULE.bazel` / `BUILD.bazel` / `specs/Lib.antt` / `src/lib.rt` 完整性、`#![no_std]`/`#![total]`/`#![never_panics]` 声明、零 `unsafe`、零 `extern` FFI、形式化 `requires`/`ensures` 契约，以及与 `crates/nncoss-core/src/verified.rs` 的 100% 函数名同步。
 
 文档验收不代表框架能力已经实现。其他框架模块实现就绪后，需继续增加适用的 Rust 构建、测试、WASM 与原生目标验证、数值对拍及发布或部署检查。
 
@@ -50,7 +50,7 @@
 
   `nncoss-llm` 的测试另外覆盖以嵌入为输入的 prefill／decode 与以 token 为输入逐位相同、隐藏状态乘输出层等于 logits、关闭 logits，以及流式写出的模型与 `write_model` 逐字节相同、`encoded_length` 等于写出的长度。与 PyTorch 参考实现的对拍（`tools/check_tts.py` 与 `tools/check_asr.py`）需要本地的模型（约 2.3 GB 与 1.9 GB），只在本地执行，不构成 GitHub 验收；用真实模型生成的模型包与目录的输出是否逐字节相同，同样只在本地检查（结果见 [format.md](format.md#实测)）。
 - 执行 `cargo test -p nncoss-edit`，覆盖 f32、Q4、INT8（块长 32／64）与 bf16 嵌入模型上按神经元、门控、KV／Q 头、偏置、词嵌入、输出层和 Norm 元素的缩放、删除整层／置零子层、重复索引与浮点溢出的原子拒绝、`diff`／`merge` 及来源记录，以及改动后模型仍能被加载器正确加载。
-- 分别构建原生发布产物（`nncoss-runtime` 动态库与静态库 C ABI，同时导出 `nncoss_runtime_*` 与兼容的 `nncoss_llm_*` 符号，以及 `nncoss` CLI）与 `wasm32-unknown-unknown` 发布产物（`nncoss_runtime.wasm`），并运行纯 Rust `nncoss verify chunked --chunk-bytes 7` 核验分块加载。
+- 分别构建原生发布产物（`nncoss-runtime` 动态库与静态库 C ABI，同时导出 `nncoss_runtime_*` 与兼容的 `nncoss_llm_*` 符号，以及 `nncoss` CLI）与 `wasm32-unknown-unknown` 发布产物（`nncoss_runtime.wasm`），并运行纯 Rust `nncoss verify chunked --chunk-bytes 7` 与 `nncoss verify docs` 核验分块加载与仓库文档。
 - 使用薄 Python `wasmtime==50.0.1` 宿主 `tools/check_wasm.py` 执行三项 WASM 对拍：
   - `python3 tools/check_wasm.py abi`：读取已提交的 tiny decoder 夹具，比较原生与 WASM 的 prefill、采样、decode、reset 行为及 logits，以及各错误路径的状态码与错误消息；同一夹具再以 7 字节分块经 `nncoss_llm_model_loader_*` 加载，要求 logits 与整块加载逐位一致，并比较截断、声明长度不足、超长写入与重复结束的错误。
   - `python3 tools/check_wasm.py golden`：对原生和 WASM 运行 6 组 PyTorch／Hugging Face golden 夹具（Llama/Qwen2/Qwen3 合成模型的逐位置 logits、prefill 切分与贪心生成），不安装 PyTorch。
@@ -64,10 +64,10 @@
 `gpu-acceptance`（纯 Rust，不依赖 Python）检查 [GPU](gpu.md) 推理：
 
 - `cargo run -p nncoss-gpuc -- build --check`：入库的 SPIR-V 与内核源码、`nncoss-gpuc` 改写代码的哈希一致。CI 没有安装 LLVM 23，不重新编译内核；改动内核后需在本地运行 `cargo run -p nncoss-gpuc -- build` 重新生成。
-- `cargo fmt --all --check`，以及 `cargo clippy -p nncoss-gpu -p nncoss-gpuc -p nncoss-gpu-kernels --all-targets -- -D warnings`；内核 crate 另在 `wasm32-unknown-unknown` 目标上执行 Clippy，nncoss-llm 另带 `synthetic` 特性执行 Clippy。
+- `cargo clippy -p nncoss-gpu -p nncoss-gpuc -p nncoss-gpu-kernels --all-targets -- -D warnings`；内核 crate 另在 `wasm32-unknown-unknown` 目标上执行 Clippy，nncoss-llm 另带 `synthetic` 特性执行 Clippy，并运行 `cargo test -p nncoss-gpu-kernels`（格式检查 `cargo fmt --all --check` 已由 `llm-acceptance` 执行）。
 - `cargo test -p nncoss-gpuc`：在固定的 IR 夹具与 SPIR-V 片段上检查入口属性、缓冲区类型推断、共享内存改写、load／store 改回元素类型、NaN 判断、合并指令的移动、NoContraction 修饰与非法内核的拒绝；除法与开方的修正另用解释器执行生成的指令，设备误差在 ±6 ULP 之间时都与 CPU 的正确舍入相同。
 - 安装 Mesa 的 lavapipe 后，以 `NNCOSS_GPU_REQUIRED=1` 运行 `cargo test -p nncoss-gpu --release`：除法、开方、取整、f16 转换与 max 在设备上与 CPU 逐位相同（不计次正规数），强制修正除法与开方、并让设备的近似值偏 ±2 ULP 时也相同；设备支持整数点积时强制使用 `_dot` 内核，INT8 与 Q4 合成模型与 CPU 一致；`vector_add`、单独的 INT8 矩阵乘向量；合成模型上 GPU 的 decode 与批量 prefill 在每一步都与 nncoss-llm 的 CPU 推理一致，覆盖 INT8 的两种块长与三种嵌入、Q4 模型（hidden 与 intermediate 不是 32 的倍数）、f32 模型、共享与不共享的 LM Head、偏置、QK 归一化、两种 RoPE、不同的 GQA 分组与跨段的注意力；很短的 prompt（少于 `SMALL_PREFILL` 个 token，逐个按 decode 处理）在分界两侧都一致，空的 prefill 报错；不支持的模型被拒绝。没有 Vulkan 设备时测试失败而不是跳过。
-- “一致”在 `Gpu::bit_exact()` 为真的设备上是逐位相同，否则是最大误差不超过最大 logit 的 5%。lavapipe 会合并乘加，`Gpu::new` 检测到后给内核加上 NoContraction，之后是逐位相同的设备，CI 中逐位比较；exp 与 SiLU 不比较非有限输入（lavapipe 把 `x × 0` 当作 0）。lavapipe 在调用线程上编译着色器，测试以 `RUST_MIN_STACK=33554432` 运行；并行的测试线程偶尔让 lavapipe 崩溃（SIGSEGV），所以用 `--test-threads=1` 逐个运行。同一步还运行 `nncoss-chat` 中 GPU 上的对话与 CPU 贪心生成相同的测试、`nncoss-nn` 中名字含 `gpu` 的测试，以及 `cargo test -p nncoss-vision --release -- --nocapture --test-threads=1` 验证视觉模型在 GPU 上的前向一致性。会话的测试检查用完的 GPU 会话留给下一次复用时从空的上下文开始、设置回到默认、结果与 CPU 相同，容量按 256 取整、最多留 2 个；`gpu_tests` 用随机权重的各种层（线性层、两种归一化、各种激活与门控 MLP、Snake、三种卷积与转置卷积、注意力与 RoPE、Transformer 块、数组的相加、缩放相加、限幅、切片与拼接）在 GPU 与 CPU 上各算一遍，`Gpu::bit_exact()` 为真时逐位比较，否则相对误差不超过 1e-4；超出内核范围的注意力回到 CPU 计算，结果仍然相同。
+- “一致”在 `Gpu::bit_exact()` 为真的设备上是逐位相同，否则是最大误差不超过最大 logit 的 5%。lavapipe 会合并乘加，`Gpu::new` 检测到后给内核加上 NoContraction，之后是逐位相同的设备，CI 中逐位比较；exp 与 SiLU 不比较非有限输入（lavapipe 把 `x × 0` 当作 0）。lavapipe 在调用线程上编译着色器，测试以 `RUST_MIN_STACK=33554432` 运行；并行的测试线程偶尔让 lavapipe 崩溃（SIGSEGV），所以用 `--test-threads=1` 逐个运行。同一步还运行 `nncoss-chat` 中 GPU 上的对话与 CPU 贪心生成相同的测试、`nncoss-nn` 中名字含 `gpu` 的测试、`cargo test -p nncoss-vision --release -- --nocapture --test-threads=1` 验证视觉模型在 GPU 上的前向一致性，以及 `cargo test -p nncoss-diffusion --release -- --nocapture --test-threads=1` 验证扩散／流匹配引擎在 GPU 上的前向一致性。会话的测试检查用完的 GPU 会话留给下一次复用时从空的上下文开始、设置回到默认、结果与 CPU 相同，容量按 256 取整、最多留 2 个；`gpu_tests` 用随机权重的各种层（线性层、两种归一化、各种激活与门控 MLP、Snake、三种卷积与转置卷积、注意力与 RoPE、Transformer 块、数组的相加、缩放相加、限幅、切片与拼接）在 GPU 与 CPU 上各算一遍，`Gpu::bit_exact()` 为真时逐位比较，否则相对误差不超过 1e-4；超出内核范围的注意力回到 CPU 计算，结果仍然相同。
 
 lavapipe 在 CPU 上执行 Vulkan，只验证 SPIR-V 与主机代码；真实 GPU 上的结果与速度只在本地测量。
 

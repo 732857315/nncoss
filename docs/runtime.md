@@ -21,7 +21,7 @@ rustup target add wasm32-unknown-unknown
 cargo build --release -p nncoss-runtime --target wasm32-unknown-unknown      # WASM 模块
 ```
 
-WASM 模块约 3.5 MB，唯一的导入是 `nncoss_host.read`，不依赖 JavaScript 或 WASI。`wasm32-unknown-unknown` 没有随机数来源，分词器（tokenizers 经 ahash）只用随机数给散列表选种子，`.cargo/config.toml` 为这个目标设置了 `getrandom_backend="custom"`，由 `crates/nncoss-nn/src/wasm_random.rs` 提供确定的伪随机字节；分词结果与原生相同。WASM 中没有时钟，结果里的用时都是 0，由宿主自己计时。
+WASM 模块约 5.0 MB（随多模态 crate 纳入），唯一的导入是 `nncoss_host.read`，不依赖 JavaScript 或 WASI。`wasm32-unknown-unknown` 没有随机数来源，分词器（tokenizers 经 ahash）只用随机数给散列表选种子，`.cargo/config.toml` 为这个目标设置了 `getrandom_backend="custom"`，由 `crates/nncoss-nn/src/wasm_random.rs` 提供确定的伪随机字节；分词结果与原生相同。WASM 中没有时钟，结果里的用时都是 0，由宿主自己计时。
 
 ## 命令行
 
@@ -43,13 +43,13 @@ nncoss run --model model/chestnut-vision/chestnut-vision-v1.nncoss --input 板�
 
 | 种类 | 请求的字段 | 输入字节 | 结果 |
 |------|------------|----------|------|
-| llm | `prompt`（文本）、`tokens`（整数数组）或 `messages`（`[{"role","content"}]`，自动套用聊天模板，可配 `thinking` 开关），`max_tokens`（默认 64）、`temperature`（默认 0，贪心）、`top_k`、`top_p`、`seed`、`stop`（遇到结束符停止，默认 true） | 不用 | `text`、`tokens`、`prompt_tokens`、`finish`（eos、length 或 stopped）；流式回调逐 token 输出增量 `delta` 与 `token` |
+| llm | `prompt`（文本）、`tokens`（整数数组）或 `messages`（`[{"role","content"}]`，自动套用聊天模板，可配 `thinking` 开关），`max_tokens`（默认 64）、`max_image_tokens`（多模态视觉上限）、`temperature`（默认 0，贪心）、`top_k`、`top_p`、`seed`、`stop`（遇到结束符停止，默认 true） | 可选：多模态模型（含 `mmproj`）可传 PNG／JPEG 图像字节 | `text`、`tokens`、`prompt_tokens`、`finish`（eos、length 或 stopped）；流式回调逐 token 输出增量 `delta` 与 `token` |
 | asr | `language`（默认由模型判断）、`context`、`max_new_tokens`、`chunk_seconds` | WAV（任意采样率与声道） | `language`、`text`、`raw`、`tokens`、`audio_seconds`、`truncated` |
 | tts | `text`（必填）、`speaker`（默认 vivian）、`language`（默认 auto）、`seed`、`temperature`、`top_k`、`top_p`、`greedy`、`max_frames`、`format`（wav 或 f32）、`codes` | 不用 | 字节为 WAV（16 位 PCM）或小端 f32 采样；JSON 有 `sample_rate`、`frames`、`seconds`、`truncated`，`codes` 为 true 时附上每句的码 |
 | vision | `score_threshold`、`raw_width`/`raw_height`、`mm_per_px`（或 `ref_mm`/`ref_px`）、`reset`、`archive_tracks`、`annotate`、`import_archive`、`export_archive` | PNG／JPEG／BMP／PNM 或原始 RGB24 | JSON 含 `frame_index`、`inference_ms`、`objects`（锁定 ID、是否之前板栗 `is_previous_instance`、不可逆坏果锁存 `quality`、物理尺寸／体积／理论重量 `physical`）与 `summary`；`annotate` 为 true 时字节返回标注 PNG |
 | diffusion | `prompt`、`cond`（浮点条件向量）、`width`、`height`、`steps`、`shift`、`guidance`、`seed`、`format`（`png` 或 `raw`） | 不用 | 字节为 PNG（默认）或 RGB24；JSON 含 `family`、`width`、`height`、`steps`、`shift`、`guidance`、`seed`、`format`、`bytes`、`device`；`--stream` 逐采样步输出 `step`/`steps`/`sigma` |
 
-字段写错或多出未知的字段时报错，不会悄悄忽略。`--info`（C ABI 为 `nncoss_runtime_model_info`）返回同样内容的说明。对话模型的 `prompt` 原样续写；传入 `messages` 时由 `nncoss_nn::chat_template::ChatFormat` 按分词器自动套用聊天模板（ChatML、Llama 3、Mistral 或 Raw）。
+字段写错或多出未知的字段时报错，不会悄悄忽略。`--info`（C ABI 为 `nncoss_runtime_model_info`）返回同样内容的说明。对话模型的 `prompt` 原样续写；传入 `messages` 时由 `nncoss_nn::chat_template::ChatFormat` 按分词器自动套用聊天模板（ChatML、Llama 3、Mistral、Harmony 或 Raw）。
 
 ## C ABI
 

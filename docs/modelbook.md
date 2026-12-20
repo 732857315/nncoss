@@ -66,15 +66,16 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w7
      --output modelbook/knowledge/textbooks.jsonl
    ```
 
-   `oiwiki.jsonl` 由同一个脚本从 OI Wiki 源码生成，按 Markdown 标题切分：
+   `oiwiki.jsonl` 已随 LFS 入库；如需从头重新生成，可先下载 OI Wiki 源码（`curl -sSL https://github.com/OI-wiki/OI-wiki/archive/refs/heads/master.tar.gz | tar -xz -C modelbook/sources/OI-wiki`），再由同一个脚本按 Markdown 标题切分：
 
    ```bash
    python3 tools/extract_passages.py --oiwiki modelbook/sources/OI-wiki/OI-wiki-master --output modelbook/knowledge/oiwiki.jsonl
    ```
 
-4. 导入知识库：
+4. 构建知识库工具并导入知识库：
 
    ```bash
+   cargo build --release -p nncoss-knowledge
    target/release/nncoss-know ingest --store modelbook/knowledge/store-base --input modelbook/knowledge/textbooks.jsonl
    target/release/nncoss-know ingest --store modelbook/knowledge/store-base --input modelbook/knowledge/oiwiki.jsonl
    ```

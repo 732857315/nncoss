@@ -25,6 +25,7 @@ REQUIRED = {
     "docs/decisions.md",
     "docs/gpu.md",
     "docs/polyglot.md",
+    "docs/vision.md",
 }
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 HEADING = re.compile(r"^ {0,3}#{1,6}\s+(.+?)(?:\s+#+\s*)?$")

@@ -117,11 +117,13 @@ def run_nncoss_llm(cfg: dict, spec: dict, round_idx: int) -> dict:
         "--rounds",
         "1",
         "--warmup",
-        "1" if round_idx == 0 else "0",
+        "1",
         "--json",
     ]
     if spec.get("approximate"):
         cmd.append("--approximate")
+    if spec.get("extra_args"):
+        cmd.extend(spec["extra_args"])
     proc, vram, _ = run_with_vram(cmd, env, spec["device"] == "gpu")
     if proc.returncode != 0:
         raise RuntimeError(f"nncoss bench llm failed: {proc.stderr[-600:]}")
@@ -131,6 +133,8 @@ def run_nncoss_llm(cfg: dict, spec: dict, round_idx: int) -> dict:
         "prefill_tps": float(c["prefill_tps"]),
         "decode_tps": float(c["decode_tps"]),
         "ttft_ms": float(c["ttft_p50_ms"]),
+        "cold_ttft_ms": float(c.get("cold_ttft_ms") or 0.0),
+        "load_ms": float(c.get("load_ms") or 0.0),
         "peak_rss_mb": float(c.get("peak_rss_mb") or 0.0),
         "peak_vram_mb": vram,
         "greedy_hash": c.get("tokens_hash"),
@@ -165,6 +169,8 @@ def run_llama_cpp(cfg: dict, spec: dict, _round_idx: int) -> dict:
     ]
     if cfg.get("extra_args"):
         cmd.extend(cfg["extra_args"])
+    if spec.get("extra_args"):
+        cmd.extend(spec["extra_args"])
     proc, vram, _ = run_with_vram(cmd, env, spec["device"] == "gpu", cwd=cfg.get("cwd"))
     if proc.returncode != 0:
         raise RuntimeError(f"llama-bench failed: {proc.stderr[-600:]}")

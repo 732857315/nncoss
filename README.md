@@ -27,7 +27,7 @@ WASM 承载可移植的计算与扩展模块；LLVM 负责优化与目标代码�
 
 > **项目状态**：当前仓库包含设计文档、验收工具、零依赖底座 `nncoss-core`、统一因果语言模型引擎 `nncoss-llm`（含稠密快路径、分片 GGUF 与 Qwen4-MoE 模块化路径），以及基于它们的统一多模态浏览器工作台 `nncoss-web`（`nncoss Studio`）、文本转语音 `nncoss-tts`、语音识别 `nncoss-asr`、实时视觉质检 `nncoss-vision`、外部知识库 `nncoss-knowledge` 与权重改写工具 `nncoss-edit`；`nncoss-runtime` 让这些模型经同一个接口在命令行、原生 C ABI 与 WASM 上运行。公开模型与训练数据属于本地实验产物，未纳入 CI 模型验收。除[快速开始](#快速开始)、[WASM LLM 原型](#wasm-llm-推理原型)与[知识库与权重改写实验](#知识库与权重改写实验)明确列出的能力外，下文 API、平台与命令仍为设计目标或使用草案。长期性能目标与跨平台矩阵见[长期性能目标](docs/performance-goals.md)。
 >
-> **当前状态**：已完成 `nncoss-core → nncoss-gpu → nncoss-nn → nncoss-llm → 上层 crate` 五层无环架构（18 个 crate）：支持 f32／INT8（块 32／64）／Q4／分片 GGUF／Qwen4-MoE 统一因果语言模型、Qwen3-TTS、Qwen3-ASR、实时视觉质检与板栗追踪（`nncoss-vision`）、统一配置驱动的扩散／流匹配引擎（`nncoss-diffusion`，DiT + Flow-Matching + 2D VAE，已注册为 `nncoss-runtime` 的 `kind = "diffusion"`）、115 个纯 Rust 编译的 Vulkan SPIR-V GPU 内核（110 个严格 0-ULP 基线 + 5 个 `--approximate` 硬件 FMA 与并行树状归约快速路径；含原生 `Q4_K`/`Q5_K`/`Q6_K`、`nn_deltanet_step`、视觉/池化/GroupNorm，以及无整数点积设备 Q4 与 INT8 0-ULP 逐位一致的 f32 FMA 点积）、`nncoss-gpuc wasm` 标量数值核 WebAssembly → LLVM IR 编译器前端、通用反向自动微分（`nncoss-nn::autograd`，含 `Sgd` 与 `AdamW`）、CPU/GPU 训练与 DPO 偏好对齐（`nncoss-train`，含全参数与 LoRA DPO）、非传统训练猜测式自治自我进化引擎（`nncoss evolve` / `nncoss-edit evolve`，支持 `mutate` / `self` / `external` 提案器、文本探针、`perturb` 细粒度扰动与 Ctrl-C/`STOP` 安全续跑）、纯 Rust ONNX 解析器（`nncoss-nn::onnx`）、版本化算子扩展注册表（`nncoss-nn::extension`）、受控 AI 浏览器交互工具与零 JS 多模态网页工作台（`nncoss-web`，含实时进化账本、视觉训练与对话语音识别流式反馈）。完整 arbitrary-WASM/SIMD/GC/线程 AOT 编译器、OpenCL／原生 Metal 后端、动态外部 WASM 算子插件加载与完整图像／视频大模型权重对拍仍为规划或草案。
+> **当前状态**：已完成 `nncoss-core → nncoss-gpu → nncoss-nn → nncoss-llm → 上层 crate` 五层无环架构（18 个 crate）与 2 个 Rattle 形式化可信微核（`verified/`）：支持 f32／INT8（块 32／64）／Q4／分片 GGUF／Qwen4-MoE 统一因果语言模型、Qwen3-TTS、Qwen3-ASR、实时视觉质检与多目标追踪（[nncoss-vision](docs/vision.md)）、统一配置驱动的扩散／流匹配引擎（`nncoss-diffusion`，DiT + Flow-Matching + 2D VAE，已注册为 `nncoss-runtime` 的 `kind = "diffusion"`）、121 个纯 Rust 编译的 Vulkan SPIR-V GPU 内核（113 个严格 0-ULP 基线 + 8 个 `--approximate` 硬件 FMA 与并行树状归约快速路径；含原生 `Q4_K`/`Q5_K`/`Q6_K`、`nn_deltanet_step`、视觉批卷积/零冲突平铺注意力/池化/GroupNorm，以及无整数点积设备 Q4 与 INT8 0-ULP 逐位一致的 f32 FMA 点积）、`nncoss-gpuc wasm` 标量数值核 WebAssembly → LLVM IR 编译器前端、通用反向自动微分（`nncoss-nn::autograd`，含 `Sgd` 与 `AdamW`）、CPU/GPU 训练与 DPO 偏好对齐（`nncoss-train`，含全参数与 LoRA DPO）、非传统训练猜测式自治自我进化引擎（`nncoss evolve` / `nncoss-edit evolve`，支持 `mutate` / `self` / `external` 提案器、文本探针、`perturb` 细粒度扰动与宕机自动复原锚点环）、纯 Rust ONNX 解析器（`nncoss-nn::onnx`，当前仅解析/检查结构，尚不执行前向推理）、版本化算子扩展注册表（`nncoss-nn::extension`）、受控 AI 浏览器交互工具与零 JS 多模态网页工作台（`nncoss-web`，含 `/` 对话、`/vision` 视觉、`/audio` 语音、`/train` 训练与进化、`/models` 模型中心）。完整 arbitrary-WASM/SIMD/GC/线程 AOT 编译器、OpenCL／原生 CUDA／原生 Metal 后端、外部动态库与 WASM 插件运行时加载、真实 Z-Image／Qwen-Image／视频大模型权重对拍仍为规划或进行中。
 
 ## 快速开始
 
@@ -78,7 +78,7 @@ python3 tools/check_wasm.py run \
 target/release/nncoss-web
 ```
 
-随后打开 `http://127.0.0.1:8765/`（单端口统一工作台：`/` 智能对话、`/vision` 视觉质检、`/audio` 语音工作台、`/models` 模型中心，100% 纯 Rust + HTML5 + CSS3，零 JavaScript）。school-r1 模型、其他已发布模型及其训练数据集的下载方法见[模型说明](docs/models.md#已发布模型与数据集)；需要从头下载基座权重、导出或校准时，也在该文中给出。当前没有浏览器 JavaScript WASM 宿主，WASM 推理通过 Python `wasmtime` 辅助宿主执行。
+随后打开 `http://127.0.0.1:8765/`（单端口统一工作台：`/` 智能对话、`/vision` 视觉质检、`/audio` 语音工作台、`/train` 训练与进化、`/models` 模型中心，100% 纯 Rust + HTML5 + CSS3，零 JavaScript）。school-r1 模型、其他已发布模型及其训练数据集的下载方法见[模型说明](docs/models.md#已发布模型与数据集)；需要从头下载基座权重、导出或校准时，也在该文中给出。当前没有浏览器 JavaScript WASM 宿主，WASM 推理通过 Python `wasmtime` 辅助宿主执行。
 
 ## 项目定位
 
@@ -160,7 +160,7 @@ codegen-units = 1
 - **内存边界**：WASM 接口使用模块线性内存中的偏移与长度；原生 C ABI 使用本机指针或句柄。两者共享操作语义，各自遵守对应的内存约定。
 - **错误与调用行为**：以状态码和可读取的消息报告错误，并定义同步、异步、线程安全与回调生命周期。Rust 绑定映射为 `Result`，其他绑定按语言习惯处理。
 
-C ABI 入口可以由 Rust 实现。其他语言的 SDK、绑定与示例由人类维护；AI 负责 Rust 功能实现、Python 辅助脚本、接口文档和非程序配置。各语言的现成绑定将分批提供，接入新语言可以围绕统一接口实现。
+C ABI 入口由 Rust 实现。其他语言的 SDK、绑定与示例由人类维护；AI 按[多语言精准分工架构](docs/polyglot.md)维护各层代码、Python 验证辅助脚本、接口文档和非程序配置。各语言的现成绑定将分批提供，接入新语言可以围绕统一接口实现。
 
 ## 扩展机制
 
@@ -176,7 +176,7 @@ C ABI 入口可以由 Rust 实现。其他语言的 SDK、绑定与示例由人�
 
 WASM 扩展的 CPU 可移植性与 GPU 内核兼容性分别声明。GPU 编译需满足[编译流水线](#编译流水线)中的内核约束；依赖宿主解释器或回调的扩展在对应宿主执行。
 
-AI 编写的扩展同样只使用 Rust。人类可以选择 C/C++ 或其他语言，按上述任一路径接入。
+AI 编写的跨端推理与原生训练扩展使用 Rust，形式化可信微核（`verified/`）使用 Rattle，可选 GPU 编译器扩展允许 C++（LLVM/MLIR）与 Slang/WGSL（详见 [AGENTS.md](AGENTS.md)）。人类可以选择 C/C++ 或其他语言，按上述任一路径接入。
 
 ## 使用流程草案
 

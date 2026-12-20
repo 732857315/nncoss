@@ -212,10 +212,18 @@ def run_ncnn_llm(cfg: dict, spec: dict, _round_idx: int) -> dict:
     if proc.returncode != 0:
         raise RuntimeError(f"ncnn_llm failed: {proc.stderr[-600:]}\n{proc.stdout[-400:]}")
     txt = proc.stdout + "\n" + proc.stderr
-    m_pf = re.search(r"pp\d+\s*\|\s*([0-9.]+)\s*(?:t/s|tok/s)?|prefill[^0-9]*([0-9.]+)\s*(?:t/s|tok/s)", txt, re.I)
-    m_dc = re.search(r"tg\d+\s*\|\s*([0-9.]+)\s*(?:t/s|tok/s)?|decode[^0-9]*([0-9.]+)\s*(?:t/s|tok/s)", txt, re.I)
-    pf = float(m_pf.group(1) or m_pf.group(2)) if m_pf else 0.0
-    dc = float(m_dc.group(1) or m_dc.group(2)) if m_dc else 0.0
+    m_pf = re.search(
+        r"SUMMARY\s+pp\d+:.*?\(([0-9.]+)\s*tokens/s\)|pp\d+\s*\|\s*([0-9.]+)\s*(?:t/s|tok/s)?|prefill[^0-9]*([0-9.]+)\s*(?:t/s|tok/s)",
+        txt,
+        re.I,
+    )
+    m_dc = re.search(
+        r"SUMMARY\s+tg\d+:.*?\(([0-9.]+)\s*tokens/s\)|tg\d+\s*\|\s*([0-9.]+)\s*(?:t/s|tok/s)?|decode[^0-9]*([0-9.]+)\s*(?:t/s|tok/s)",
+        txt,
+        re.I,
+    )
+    pf = float(next(g for g in m_pf.groups() if g is not None)) if m_pf else 0.0
+    dc = float(next(g for g in m_dc.groups() if g is not None)) if m_dc else 0.0
     if pf == 0.0 and dc == 0.0:
         raise RuntimeError(f"Could not parse ncnn_llm output:\n{txt[-800:]}")
     return {
@@ -230,30 +238,122 @@ def run_ncnn_llm(cfg: dict, spec: dict, _round_idx: int) -> dict:
 
 def run_ncnn_moe(cfg: dict, spec: dict, _round_idx: int) -> dict:
     env = os.environ.copy()
-    threads = str(spec.get("threads", 1))
-    cmd = [cfg["exe"]] + [
-        s.replace("{threads}", threads)
-        .replace("{model}", spec["model_path"])
-        .replace("{prompt}", str(spec["prompt_tokens"]))
-        .replace("{gen}", str(spec.get("gen_tokens", 64)))
-        for s in cfg.get("args_template", ["run", "--model", "{model}", "--threads", "{threads}", "--metrics"])
+    threads = int(spec.get("threads", 1))
+    env["OMP_NUM_THREADS"] = str(threads)
+    p_tok = int(spec["prompt_tokens"])
+    n_tok = int(spec.get("gen_tokens", 64))
+    cmd = [cfg["exe"], spec["model_path"]]
+    if spec["device"] == "gpu":
+        cmd.extend(["--backend", "hybrid"])
+    else:
+        cmd.extend(["--backend", "cpu"])
+    if cfg.get("extra_args"):
+        cmd.extend(cfg["extra_args"])
+    if spec.get("extra_args"):
+        cmd.extend(spec["extra_args"])
+
+    # Deterministic prompt token IDs matching nncoss bench llm formula (safe in vocab)
+    prompt_ids = [((i * 37 + 17) % 32000) + 16 for i in range(p_tok)]
+    reqs = [
+        {"op": "create_session", "session_id": "warm"},
+        {
+            "op": "generate",
+            "session_id": "warm",
+            "prompt_tokens": prompt_ids,
+            "stop_tokens": [],
+            "max_new_tokens": min(16, n_tok),
+            "temperature": 0.0,
+        },
+        {"op": "create_session", "session_id": "run"},
+        {
+            "op": "generate",
+            "session_id": "run",
+            "prompt_tokens": prompt_ids,
+            "stop_tokens": [],
+            "max_new_tokens": n_tok,
+            "temperature": 0.0,
+        },
+        {"op": "shutdown"},
     ]
-    proc, vram, _ = run_with_vram(cmd, env, spec["device"] == "gpu", cwd=cfg.get("cwd"))
-    if proc.returncode != 0:
-        raise RuntimeError(f"ncnn-MoE-Runtime failed: {proc.stderr[-600:]}\n{proc.stdout[-400:]}")
-    txt = proc.stdout + "\n" + proc.stderr
-    m_pf = re.search(r"Prompt[^0-9]*([0-9.]+)\s*tok", txt, re.I)
-    m_dc = re.search(r"Generation[^0-9]*([0-9.]+)\s*tok", txt, re.I)
-    pf = float(m_pf.group(1)) if m_pf else 0.0
-    dc = float(m_dc.group(1)) if m_dc else 0.0
-    if pf == 0.0 and dc == 0.0:
-        raise RuntimeError(f"Could not parse ncnn-MoE-Runtime output:\n{txt[-800:]}")
+    vram: list[float] = []
+    stop = threading.Event()
+    t = None
+    if spec["device"] == "gpu":
+        t = threading.Thread(target=poll_vram_mb, args=(stop, vram), daemon=True)
+        t.start()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cfg.get("cwd"),
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    done_run = None
+    err_msg = None
+    try:
+        # Wait for ready
+        while True:
+            ln = proc.stdout.readline()
+            if not ln:
+                break
+            ln = ln.strip()
+            if not ln.startswith("{"):
+                continue
+            ev = json.loads(ln)
+            if ev.get("e") == "ready":
+                break
+            if ev.get("e") == "error":
+                err_msg = ev.get("message", ln)
+                break
+        if err_msg is None:
+            for req in reqs:
+                proc.stdin.write(json.dumps(req) + "\n")
+                proc.stdin.flush()
+                if req["op"] == "shutdown":
+                    break
+                want = "session_created" if req["op"] == "create_session" else "done"
+                while True:
+                    ln = proc.stdout.readline()
+                    if not ln:
+                        break
+                    ln = ln.strip()
+                    if not ln.startswith("{"):
+                        continue
+                    ev = json.loads(ln)
+                    if ev.get("e") == "error":
+                        err_msg = ev.get("message", ln)
+                        break
+                    if ev.get("e") == want:
+                        if want == "done" and ev.get("session_id") == "run":
+                            done_run = ev
+                        break
+                if err_msg is not None:
+                    break
+        proc.wait(timeout=30)
+    finally:
+        stop.set()
+        if t is not None:
+            t.join(timeout=2.0)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    stderr_txt = proc.stderr.read() if proc.stderr else ""
+    if err_msg or done_run is None:
+        raise RuntimeError(f"ncnn_moe_worker failed: err={err_msg} stderr={stderr_txt[-500:]}")
+    timing = done_run.get("timing", {})
+    pf = float(timing.get("prompt_tps") or 0.0)
+    dc = float(timing.get("gen_tps") or 0.0)
+    peak_vram = round(max(vram), 1) if vram else None
     return {
         "prefill_tps": pf,
         "decode_tps": dc,
-        "ttft_ms": (int(spec["prompt_tokens"]) / pf * 1000.0) if pf > 0 else 0.0,
+        "ttft_ms": (p_tok / pf * 1000.0) if pf > 0 else 0.0,
         "peak_rss_mb": None,
-        "peak_vram_mb": vram,
+        "peak_vram_mb": peak_vram,
         "greedy_hash": None,
     }
 

@@ -560,7 +560,10 @@ fn reduce_max_64<const SLOT: u32>(local: u32, value: f32) -> f32 {
         barrier();
         step >>= 1;
     }
-    buf.get(0)
+    let out = buf.get(0);
+    // 确保所有 warp 均读完 buf[0] 后，后续同槽归约才能覆写该共享内存。
+    barrier();
+    out
 }
 
 /// 64 线程工作组并行树状求和归约（供 `Precision::Approximate` 快速路径使用，64 线程全满载）。
@@ -577,7 +580,10 @@ fn reduce_sum_64<const SLOT: u32>(local: u32, value: f32) -> f32 {
         barrier();
         step >>= 1;
     }
-    buf.get(0)
+    let out = buf.get(0);
+    // 确保所有 warp 均读完 buf[0] 后，后续同槽归约才能覆写该共享内存。
+    barrier();
+    out
 }
 
 /// 每组 64 个线程一行：

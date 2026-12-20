@@ -169,6 +169,582 @@ fn with_sign_of(x: f32, value: f32) -> f32 {
     f32::from_bits(value.to_bits() ^ (x.to_bits() & 0x8000_0000))
 }
 
+/// 精确 GELU：`0.5 * x * (1 + erf(x / √2))`。
+#[inline(always)]
+pub fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2))
+}
+
+/// tanh 近似 GELU（`gelu_new`、`gelu_pytorch_tanh`）。
+#[inline(always)]
+pub fn gelu_tanh(x: f32) -> f32 {
+    const C: f32 = 0.797_884_6;
+    0.5 * x * (1.0 + tanh(C * (x + 0.044_715 * x * x * x)))
+}
+
+/// 8 路 AVX2 逐位精确 `exp(x)`（与标量 [`exp`] 及 GPU `exp_approx` 0-ULP 逐位一致）。
+///
+/// # Safety
+/// 调用方须保证当前 CPU 支持 AVX2。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub unsafe fn exp_avx2(value: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    use std::f32::consts::LOG2_E;
+
+    // _mm256_max_ps(value, -87) 在 value 为 NaN 时返回 -87（与 f32::max 相同），
+    // 末尾 + value * 0.0 再还原 NaN，对任意 f32 逐位等于标量 exp。
+    let clamped = _mm256_min_ps(
+        _mm256_max_ps(value, _mm256_set1_ps(-87.0)),
+        _mm256_set1_ps(88.0),
+    );
+    let exponent = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+        _mm256_mul_ps(clamped, _mm256_set1_ps(LOG2_E)),
+    );
+    let reduced = _mm256_sub_ps(
+        _mm256_sub_ps(
+            clamped,
+            _mm256_mul_ps(exponent, _mm256_set1_ps(0.693_359_4)),
+        ),
+        _mm256_mul_ps(exponent, _mm256_set1_ps(-2.121_944_4e-4)),
+    );
+    let mut series = _mm256_set1_ps(1.987_569_1e-4);
+    series = _mm256_add_ps(
+        _mm256_mul_ps(series, reduced),
+        _mm256_set1_ps(1.398_199_9e-3),
+    );
+    series = _mm256_add_ps(_mm256_mul_ps(series, reduced), _mm256_set1_ps(8.333_452e-3));
+    series = _mm256_add_ps(
+        _mm256_mul_ps(series, reduced),
+        _mm256_set1_ps(4.166_579_6e-2),
+    );
+    series = _mm256_add_ps(
+        _mm256_mul_ps(series, reduced),
+        _mm256_set1_ps(1.666_666_5e-1),
+    );
+    series = _mm256_add_ps(_mm256_mul_ps(series, reduced), _mm256_set1_ps(5.0e-1));
+    let result = _mm256_add_ps(
+        _mm256_add_ps(
+            _mm256_mul_ps(series, _mm256_mul_ps(reduced, reduced)),
+            reduced,
+        ),
+        _mm256_set1_ps(1.0),
+    );
+    let power = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(
+        _mm256_cvtps_epi32(exponent),
+        _mm256_set1_epi32(127),
+    )));
+    _mm256_add_ps(
+        _mm256_mul_ps(result, power),
+        _mm256_mul_ps(value, _mm256_setzero_ps()),
+    )
+}
+
+/// 8 路 AVX2 逐位精确 `erf(x)`（与标量 [`erf`] 0-ULP 逐位一致）。
+///
+/// # Safety
+/// 调用方须保证当前 CPU 支持 AVX2。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::excessive_precision)]
+pub unsafe fn erf_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+
+    let sign_mask = _mm256_set1_ps(-0.0);
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let one = _mm256_set1_ps(1.0);
+    let value = _mm256_and_ps(x, abs_mask);
+    let t = _mm256_div_ps(
+        one,
+        _mm256_add_ps(one, _mm256_mul_ps(_mm256_set1_ps(0.327_591_1), value)),
+    );
+    let mut poly = _mm256_add_ps(
+        _mm256_set1_ps(-1.453_152_027),
+        _mm256_mul_ps(t, _mm256_set1_ps(1.061_405_429)),
+    );
+    poly = _mm256_add_ps(_mm256_set1_ps(1.421_413_741), _mm256_mul_ps(t, poly));
+    poly = _mm256_add_ps(_mm256_set1_ps(-0.284_496_736), _mm256_mul_ps(t, poly));
+    poly = _mm256_add_ps(_mm256_set1_ps(0.254_829_592), _mm256_mul_ps(t, poly));
+    poly = _mm256_mul_ps(t, poly);
+    let neg_sq = _mm256_mul_ps(_mm256_xor_ps(value, sign_mask), value);
+    let result = _mm256_sub_ps(one, _mm256_mul_ps(poly, unsafe { exp_avx2(neg_sq) }));
+    _mm256_xor_ps(result, _mm256_and_ps(x, sign_mask))
+}
+
+/// 8 路 AVX2 逐位精确 `tanh(x)`（与标量 [`tanh`] 0-ULP 逐位一致）。
+///
+/// # Safety
+/// 调用方须保证当前 CPU 支持 AVX2。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub unsafe fn tanh_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+
+    let sign_mask = _mm256_set1_ps(-0.0);
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let one = _mm256_set1_ps(1.0);
+    let abs_x = _mm256_and_ps(x, abs_mask);
+    let e = unsafe { exp_avx2(_mm256_mul_ps(_mm256_set1_ps(-2.0), abs_x)) };
+    let result = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
+    _mm256_xor_ps(result, _mm256_and_ps(x, sign_mask))
+}
+
+/// 4 路 WASM SIMD128 逐位精确 `exp(x)`（与标量 [`exp`] 0-ULP 逐位一致）。
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub fn exp_wasm(value: std::arch::wasm32::v128) -> std::arch::wasm32::v128 {
+    use std::arch::wasm32::*;
+    use std::f32::consts::LOG2_E;
+
+    let clamped = f32x4_pmin(f32x4_splat(88.0), f32x4_pmax(f32x4_splat(-87.0), value));
+    let exponent = f32x4_nearest(f32x4_mul(clamped, f32x4_splat(LOG2_E)));
+    let reduced = f32x4_sub(
+        f32x4_sub(clamped, f32x4_mul(exponent, f32x4_splat(0.693_359_4))),
+        f32x4_mul(exponent, f32x4_splat(-2.121_944_4e-4)),
+    );
+    let mut series = f32x4_splat(1.987_569_1e-4);
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(1.398_199_9e-3));
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(8.333_452e-3));
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(4.166_579_6e-2));
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(1.666_666_5e-1));
+    series = f32x4_add(f32x4_mul(series, reduced), f32x4_splat(5.0e-1));
+    let result = f32x4_add(
+        f32x4_add(f32x4_mul(series, f32x4_mul(reduced, reduced)), reduced),
+        f32x4_splat(1.0),
+    );
+    let power = u32x4_shl(
+        i32x4_add(i32x4_trunc_sat_f32x4(exponent), i32x4_splat(127)),
+        23,
+    );
+    f32x4_add(f32x4_mul(result, power), f32x4_mul(value, f32x4_splat(0.0)))
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+#[allow(clippy::excessive_precision)]
+fn erf_wasm(x: std::arch::wasm32::v128) -> std::arch::wasm32::v128 {
+    use std::arch::wasm32::*;
+
+    let sign_mask = u32x4_splat(0x8000_0000);
+    let one = f32x4_splat(1.0);
+    let value = f32x4_abs(x);
+    let t = f32x4_div(
+        one,
+        f32x4_add(one, f32x4_mul(f32x4_splat(0.327_591_1), value)),
+    );
+    let mut poly = f32x4_add(
+        f32x4_splat(-1.453_152_027),
+        f32x4_mul(t, f32x4_splat(1.061_405_429)),
+    );
+    poly = f32x4_add(f32x4_splat(1.421_413_741), f32x4_mul(t, poly));
+    poly = f32x4_add(f32x4_splat(-0.284_496_736), f32x4_mul(t, poly));
+    poly = f32x4_add(f32x4_splat(0.254_829_592), f32x4_mul(t, poly));
+    poly = f32x4_mul(t, poly);
+    let neg_sq = f32x4_mul(f32x4_neg(value), value);
+    let result = f32x4_sub(one, f32x4_mul(poly, exp_wasm(neg_sq)));
+    v128_xor(result, v128_and(x, sign_mask))
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn tanh_wasm(x: std::arch::wasm32::v128) -> std::arch::wasm32::v128 {
+    use std::arch::wasm32::*;
+
+    let sign_mask = u32x4_splat(0x8000_0000);
+    let one = f32x4_splat(1.0);
+    let e = exp_wasm(f32x4_mul(f32x4_splat(-2.0), f32x4_abs(x)));
+    let result = f32x4_div(f32x4_sub(one, e), f32x4_add(one, e));
+    v128_xor(result, v128_and(x, sign_mask))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    use std::sync::OnceLock;
+    static DETECTED: OnceLock<bool> = OnceLock::new();
+    *DETECTED.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+/// 批量原地 ReLU（AVX2 / WASM-SIMD128 / 标量 0-ULP 逐位一致）。
+pub fn relu_in_place(values: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        unsafe { relu_slice_avx2(values) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { relu_slice_wasm(values) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for value in values {
+        *value = value.max(0.0);
+    }
+}
+
+/// 批量原地 SiLU（AVX2 / WASM-SIMD128 / 标量 0-ULP 逐位一致）。
+pub fn silu_in_place(values: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        unsafe { silu_slice_avx2(values) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { silu_slice_wasm(values) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for value in values {
+        *value = silu(*value);
+    }
+}
+
+/// 批量原地 Sigmoid（AVX2 / WASM-SIMD128 / 标量 0-ULP 逐位一致）。
+pub fn sigmoid_in_place(values: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        unsafe { sigmoid_slice_avx2(values) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { sigmoid_slice_wasm(values) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for value in values {
+        *value = sigmoid(*value);
+    }
+}
+
+/// 批量原地精确 GELU（AVX2 / WASM-SIMD128 / 标量 0-ULP 逐位一致）。
+pub fn gelu_in_place(values: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        unsafe { gelu_slice_avx2(values) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { gelu_slice_wasm(values) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for value in values {
+        *value = gelu(*value);
+    }
+}
+
+/// 批量原地 tanh 近似 GELU（AVX2 / WASM-SIMD128 / 标量 0-ULP 逐位一致）。
+pub fn gelu_tanh_in_place(values: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        unsafe { gelu_tanh_slice_avx2(values) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { gelu_tanh_slice_wasm(values) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for value in values {
+        *value = gelu_tanh(*value);
+    }
+}
+
+/// 批量原地 SwiGLU：`gate[i] = silu(gate[i]) * up[i]`（AVX2 / WASM-SIMD128 / 标量 0-ULP 逐位一致）。
+pub fn swiglu_in_place(gate: &mut [f32], up: &[f32]) {
+    let len = gate.len().min(up.len());
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        unsafe { swiglu_slice_avx2(&mut gate[..len], &up[..len]) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { swiglu_slice_wasm(&mut gate[..len], &up[..len]) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for (g, &u) in gate[..len].iter_mut().zip(&up[..len]) {
+        *g = silu(*g) * u;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn relu_slice_avx2(values: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let zero = _mm256_setzero_ps();
+    let ptr = values.as_mut_ptr();
+    let mut i = 0;
+    while i + 8 <= values.len() {
+        unsafe {
+            let v = _mm256_loadu_ps(ptr.add(i));
+            _mm256_storeu_ps(ptr.add(i), _mm256_max_ps(v, zero));
+        }
+        i += 8;
+    }
+    for v in &mut values[i..] {
+        *v = v.max(0.0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn silu_slice_avx2(values: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let one = _mm256_set1_ps(1.0);
+    let sign = _mm256_set1_ps(-0.0);
+    let ptr = values.as_mut_ptr();
+    let mut i = 0;
+    while i + 8 <= values.len() {
+        unsafe {
+            let x = _mm256_loadu_ps(ptr.add(i));
+            let neg = _mm256_xor_ps(x, sign);
+            let out = _mm256_div_ps(x, _mm256_add_ps(one, exp_avx2(neg)));
+            _mm256_storeu_ps(ptr.add(i), out);
+        }
+        i += 8;
+    }
+    for v in &mut values[i..] {
+        *v = silu(*v);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sigmoid_slice_avx2(values: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let one = _mm256_set1_ps(1.0);
+    let sign = _mm256_set1_ps(-0.0);
+    let ptr = values.as_mut_ptr();
+    let mut i = 0;
+    while i + 8 <= values.len() {
+        unsafe {
+            let x = _mm256_loadu_ps(ptr.add(i));
+            let neg = _mm256_xor_ps(x, sign);
+            let out = _mm256_div_ps(one, _mm256_add_ps(one, exp_avx2(neg)));
+            _mm256_storeu_ps(ptr.add(i), out);
+        }
+        i += 8;
+    }
+    for v in &mut values[i..] {
+        *v = sigmoid(*v);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gelu_slice_avx2(values: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let half = _mm256_set1_ps(0.5);
+    let one = _mm256_set1_ps(1.0);
+    let inv_sqrt2 = _mm256_set1_ps(std::f32::consts::FRAC_1_SQRT_2);
+    let ptr = values.as_mut_ptr();
+    let mut i = 0;
+    while i + 8 <= values.len() {
+        unsafe {
+            let x = _mm256_loadu_ps(ptr.add(i));
+            let e = erf_avx2(_mm256_mul_ps(x, inv_sqrt2));
+            let out = _mm256_mul_ps(_mm256_mul_ps(half, x), _mm256_add_ps(one, e));
+            _mm256_storeu_ps(ptr.add(i), out);
+        }
+        i += 8;
+    }
+    for v in &mut values[i..] {
+        *v = gelu(*v);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gelu_tanh_slice_avx2(values: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let half = _mm256_set1_ps(0.5);
+    let one = _mm256_set1_ps(1.0);
+    let c = _mm256_set1_ps(0.797_884_6);
+    let k = _mm256_set1_ps(0.044_715);
+    let ptr = values.as_mut_ptr();
+    let mut i = 0;
+    while i + 8 <= values.len() {
+        unsafe {
+            let x = _mm256_loadu_ps(ptr.add(i));
+            let kx3 = _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(k, x), x), x);
+            let inner = _mm256_mul_ps(c, _mm256_add_ps(x, kx3));
+            let out = _mm256_mul_ps(_mm256_mul_ps(half, x), _mm256_add_ps(one, tanh_avx2(inner)));
+            _mm256_storeu_ps(ptr.add(i), out);
+        }
+        i += 8;
+    }
+    for v in &mut values[i..] {
+        *v = gelu_tanh(*v);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn swiglu_slice_avx2(gate: &mut [f32], up: &[f32]) {
+    use std::arch::x86_64::*;
+
+    let one = _mm256_set1_ps(1.0);
+    let sign = _mm256_set1_ps(-0.0);
+    let g_ptr = gate.as_mut_ptr();
+    let u_ptr = up.as_ptr();
+    let mut i = 0;
+    while i + 8 <= gate.len() {
+        unsafe {
+            let g = _mm256_loadu_ps(g_ptr.add(i));
+            let neg = _mm256_xor_ps(g, sign);
+            let s = _mm256_div_ps(g, _mm256_add_ps(one, exp_avx2(neg)));
+            _mm256_storeu_ps(
+                g_ptr.add(i),
+                _mm256_mul_ps(s, _mm256_loadu_ps(u_ptr.add(i))),
+            );
+        }
+        i += 8;
+    }
+    for idx in i..gate.len() {
+        gate[idx] = silu(gate[idx]) * up[idx];
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn relu_slice_wasm(values: &mut [f32]) {
+    use std::arch::wasm32::*;
+    let zero = f32x4_splat(0.0);
+    let ptr = values.as_mut_ptr();
+    let mut i = 0;
+    while i + 4 <= values.len() {
+        unsafe {
+            let v = v128_load(ptr.add(i).cast());
+            v128_store(ptr.add(i).cast(), f32x4_pmax(zero, v));
+        }
+        i += 4;
+    }
+    for v in &mut values[i..] {
+        *v = v.max(0.0);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn silu_slice_wasm(values: &mut [f32]) {
+    use std::arch::wasm32::*;
+    let one = f32x4_splat(1.0);
+    let ptr = values.as_mut_ptr();
+    let mut i = 0;
+    while i + 4 <= values.len() {
+        unsafe {
+            let x = v128_load(ptr.add(i).cast());
+            let out = f32x4_div(x, f32x4_add(one, exp_wasm(f32x4_neg(x))));
+            v128_store(ptr.add(i).cast(), out);
+        }
+        i += 4;
+    }
+    for v in &mut values[i..] {
+        *v = silu(*v);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn sigmoid_slice_wasm(values: &mut [f32]) {
+    use std::arch::wasm32::*;
+    let one = f32x4_splat(1.0);
+    let ptr = values.as_mut_ptr();
+    let mut i = 0;
+    while i + 4 <= values.len() {
+        unsafe {
+            let x = v128_load(ptr.add(i).cast());
+            let out = f32x4_div(one, f32x4_add(one, exp_wasm(f32x4_neg(x))));
+            v128_store(ptr.add(i).cast(), out);
+        }
+        i += 4;
+    }
+    for v in &mut values[i..] {
+        *v = sigmoid(*v);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn gelu_slice_wasm(values: &mut [f32]) {
+    use std::arch::wasm32::*;
+    let half = f32x4_splat(0.5);
+    let one = f32x4_splat(1.0);
+    let inv_sqrt2 = f32x4_splat(std::f32::consts::FRAC_1_SQRT_2);
+    let ptr = values.as_mut_ptr();
+    let mut i = 0;
+    while i + 4 <= values.len() {
+        unsafe {
+            let x = v128_load(ptr.add(i).cast());
+            let e = erf_wasm(f32x4_mul(x, inv_sqrt2));
+            let out = f32x4_mul(f32x4_mul(half, x), f32x4_add(one, e));
+            v128_store(ptr.add(i).cast(), out);
+        }
+        i += 4;
+    }
+    for v in &mut values[i..] {
+        *v = gelu(*v);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn gelu_tanh_slice_wasm(values: &mut [f32]) {
+    use std::arch::wasm32::*;
+    let half = f32x4_splat(0.5);
+    let one = f32x4_splat(1.0);
+    let c = f32x4_splat(0.797_884_6);
+    let k = f32x4_splat(0.044_715);
+    let ptr = values.as_mut_ptr();
+    let mut i = 0;
+    while i + 4 <= values.len() {
+        unsafe {
+            let x = v128_load(ptr.add(i).cast());
+            let kx3 = f32x4_mul(f32x4_mul(f32x4_mul(k, x), x), x);
+            let inner = f32x4_mul(c, f32x4_add(x, kx3));
+            let out = f32x4_mul(f32x4_mul(half, x), f32x4_add(one, tanh_wasm(inner)));
+            v128_store(ptr.add(i).cast(), out);
+        }
+        i += 4;
+    }
+    for v in &mut values[i..] {
+        *v = gelu_tanh(*v);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn swiglu_slice_wasm(gate: &mut [f32], up: &[f32]) {
+    use std::arch::wasm32::*;
+    let one = f32x4_splat(1.0);
+    let g_ptr = gate.as_mut_ptr();
+    let u_ptr = up.as_ptr();
+    let mut i = 0;
+    while i + 4 <= gate.len() {
+        unsafe {
+            let g = v128_load(g_ptr.add(i).cast());
+            let s = f32x4_div(g, f32x4_add(one, exp_wasm(f32x4_neg(g))));
+            v128_store(
+                g_ptr.add(i).cast(),
+                f32x4_mul(s, v128_load(u_ptr.add(i).cast())),
+            );
+        }
+        i += 4;
+    }
+    for idx in i..gate.len() {
+        gate[idx] = silu(gate[idx]) * up[idx];
+    }
+}
+
 /// IEEE 754 binary16 位模式转 f32（与硬件 F16C 逐位一致）。
 pub fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits & 0x8000) << 16;
@@ -340,6 +916,72 @@ mod tests {
         assert_eq!(tanh(-0.0).to_bits(), (-0.0f32).to_bits());
         assert!((erf(0.0)).abs() < 1e-7);
         assert!((erf(1.0) - 0.842_700_8).abs() < 5e-7);
+    }
+
+    #[test]
+    fn simd_activations_match_scalar_bit_for_bit() {
+        let mut inputs: Vec<f32> = (-200..=200).map(|step| step as f32 * 0.13).collect();
+        inputs.extend_from_slice(&[
+            -100.0,
+            -87.0,
+            -1e-20,
+            -0.0,
+            0.0,
+            1e-20,
+            88.0,
+            100.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ]);
+        let up: Vec<f32> = (0..inputs.len()).map(|i| (i as f32 * 0.37).sin()).collect();
+
+        let assert_bits = |name: &str, got: &[f32], want: &[f32]| {
+            for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+                if w.is_nan() {
+                    assert!(g.is_nan(), "{name}[{i}] expected NaN, got {g}");
+                } else {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "{name}[{i}] x={}: got {g} ({:#010x}) != want {w} ({:#010x})",
+                        inputs[i],
+                        g.to_bits(),
+                        w.to_bits()
+                    );
+                }
+            }
+        };
+
+        let mut v = inputs.clone();
+        relu_in_place(&mut v);
+        let want: Vec<f32> = inputs.iter().map(|&x| x.max(0.0)).collect();
+        assert_bits("relu", &v, &want);
+
+        let mut v = inputs.clone();
+        silu_in_place(&mut v);
+        let want: Vec<f32> = inputs.iter().map(|&x| silu(x)).collect();
+        assert_bits("silu", &v, &want);
+
+        let mut v = inputs.clone();
+        sigmoid_in_place(&mut v);
+        let want: Vec<f32> = inputs.iter().map(|&x| sigmoid(x)).collect();
+        assert_bits("sigmoid", &v, &want);
+
+        let mut v = inputs.clone();
+        gelu_in_place(&mut v);
+        let want: Vec<f32> = inputs.iter().map(|&x| gelu(x)).collect();
+        assert_bits("gelu", &v, &want);
+
+        let mut v = inputs.clone();
+        gelu_tanh_in_place(&mut v);
+        let want: Vec<f32> = inputs.iter().map(|&x| gelu_tanh(x)).collect();
+        assert_bits("gelu_tanh", &v, &want);
+
+        let mut v = inputs.clone();
+        swiglu_in_place(&mut v, &up);
+        let want: Vec<f32> = inputs.iter().zip(&up).map(|(&g, &u)| silu(g) * u).collect();
+        assert_bits("swiglu", &v, &want);
     }
 
     #[test]

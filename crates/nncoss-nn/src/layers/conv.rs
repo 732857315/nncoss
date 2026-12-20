@@ -15,7 +15,7 @@ use super::{MAX_TILE_ROWS, tile_rows};
 use crate::device::{Array, GpuCache, Param};
 #[cfg(nncoss_gpu)]
 use crate::device::{DeviceArray, gpu_error, optional_on};
-use crate::gemm::{Matrix, gemm, gemm_serial};
+use crate::gemm::{Matrix, PackedBCache, gemm_packed_b, gemm_packed_b_serial};
 use crate::tensor::permute;
 use crate::weights::Scope;
 
@@ -50,7 +50,7 @@ fn read_bias(scope: &Scope, name: &str, outputs: usize) -> Result<Option<Vec<f32
 #[derive(Debug, Clone)]
 enum Kind {
     /// 权重 [outputs][kernel][inputs]：im2col 一行依次是 kernel 个时间步的输入。
-    Dense(Param),
+    Dense(Param, PackedBCache),
     /// 每个通道单独卷积（groups = inputs = outputs），权重 [kernel][channels]。
     Depthwise(Param),
     /// 其他分组：每组一个普通卷积。
@@ -98,7 +98,10 @@ impl Conv1d {
             return Err("卷积偏置的长度与输出通道数不符".into());
         }
         let kind = if groups == 1 {
-            Kind::Dense(permute(weight, &[outputs, inputs, kernel], &[0, 2, 1]).into())
+            Kind::Dense(
+                permute(weight, &[outputs, inputs, kernel], &[0, 2, 1]).into(),
+                PackedBCache::default(),
+            )
         } else if per_group == 1 && outputs == inputs {
             Kind::Depthwise(permute(weight, &[outputs, kernel], &[1, 0]).into())
         } else {
@@ -218,7 +221,7 @@ impl Conv1d {
         let count = self.output_frames(frames);
         let mut out = vec![0.0; count * outputs];
         match &self.kind {
-            Kind::Dense(weight) if outputs == 1 => {
+            Kind::Dense(weight, _) if outputs == 1 => {
                 // 输出只有一个通道时矩阵乘不划算，直接逐点计算。
                 let start = self.bias.as_ref().map_or(0.0, |bias| bias[0]);
                 parallel_chunks_mut(&mut out, 1, kernel * inputs, &|time, slot| {
@@ -234,7 +237,9 @@ impl Conv1d {
                     slot[0] = sum;
                 });
             }
-            Kind::Dense(weight) => self.dense(weight, x, frames, left, &mut out),
+            Kind::Dense(weight, packed_b) => {
+                self.dense(weight, packed_b, x, frames, left, &mut out)
+            }
             Kind::Depthwise(weight) => {
                 parallel_chunks_mut(&mut out, outputs, kernel * outputs, &|time, row| {
                     match &self.bias {
@@ -247,9 +252,7 @@ impl Conv1d {
                         };
                         let weights = &weight[tap * outputs..(tap + 1) * outputs];
                         let input = &x[source * outputs..(source + 1) * outputs];
-                        for ((value, weight), input) in row.iter_mut().zip(weights).zip(input) {
-                            *value += weight * input;
-                        }
+                        depthwise_fma_add(row, weights, input);
                     }
                 });
             }
@@ -294,7 +297,7 @@ impl Conv1d {
         let bias = optional_on(self.bias.as_ref(), context)?;
         let geometry = (self.stride, self.dilation, left);
         match &self.kind {
-            Kind::Dense(weight) if outputs == 1 => context.conv1d_single(
+            Kind::Dense(weight, _) if outputs == 1 => context.conv1d_single(
                 x,
                 &weight.on(context)?,
                 bias.as_ref(),
@@ -302,7 +305,7 @@ impl Conv1d {
                 geometry,
                 count,
             ),
-            Kind::Dense(weight) => context.gemm(
+            Kind::Dense(weight, _) => context.gemm(
                 x,
                 nncoss_gpu::nn::Input::Conv1d {
                     offset: 0,
@@ -340,38 +343,48 @@ impl Conv1d {
         .map_err(gpu_error)
     }
 
-    fn dense(&self, weight: &[f32], x: &[f32], frames: usize, left: usize, out: &mut [f32]) {
+    fn dense(
+        &self,
+        weight: &[f32],
+        packed_b: &PackedBCache,
+        x: &[f32],
+        frames: usize,
+        left: usize,
+        out: &mut [f32],
+    ) {
         let (inputs, outputs, kernel) = (self.inputs, self.outputs, self.kernel);
         let width = kernel * inputs;
+        let packed = packed_b.get_or_pack(weight, width, outputs, true);
         let direct = kernel == 1 && self.stride == 1 && left == 0;
-        let rows = tile_rows(width);
-        let accumulate = self.bias.is_some();
+        if direct {
+            let count = out.len() / outputs;
+            gemm_packed_b(
+                count,
+                Matrix::rows(x, inputs),
+                packed,
+                self.bias.as_deref(),
+                out,
+                outputs,
+                false,
+            );
+            return;
+        }
+        let total_rows = out.len() / outputs;
+        let target_rows = total_rows.div_ceil(nncoss_core::pool::threads() * 4);
+        let rows =
+            (tile_rows(width).min(target_rows.max(12)).div_ceil(6) * 6).min(total_rows.max(1));
         parallel_chunks_mut(out, rows * outputs, rows * outputs * width, &|tile, out| {
             let first = tile * rows;
             let count = out.len() / outputs;
-            if let Some(bias) = &self.bias {
-                for row in out.chunks_exact_mut(outputs) {
-                    row.copy_from_slice(bias);
-                }
-            }
-            if direct {
-                gemm_serial(
-                    count,
-                    outputs,
-                    inputs,
-                    Matrix::rows(&x[first * inputs..], inputs),
-                    Matrix::transposed(weight, inputs),
-                    out,
-                    outputs,
-                    accumulate,
-                );
-                return;
-            }
             IM2COL.with(|cell| {
                 let mut columns = cell.borrow_mut();
-                columns.clear();
-                columns.resize(count * width, 0.0);
-                for (row, target) in columns.chunks_exact_mut(width).enumerate() {
+                let need = count * width;
+                if columns.len() < need {
+                    columns.resize(need, 0.0);
+                }
+                let cols = &mut columns[..need];
+                cols.fill(0.0);
+                for (row, target) in cols.chunks_exact_mut(width).enumerate() {
                     for tap in 0..kernel {
                         if let Some(source) = self.source(first + row, tap, left, frames) {
                             target[tap * inputs..(tap + 1) * inputs]
@@ -379,15 +392,14 @@ impl Conv1d {
                         }
                     }
                 }
-                gemm_serial(
+                gemm_packed_b_serial(
                     count,
-                    outputs,
-                    width,
-                    Matrix::rows(&columns, width),
-                    Matrix::transposed(weight, width),
+                    Matrix::rows(cols, width),
+                    packed,
+                    self.bias.as_deref(),
                     out,
                     outputs,
-                    accumulate,
+                    false,
                 );
             });
         });
@@ -400,6 +412,7 @@ impl Conv1d {
 pub struct ConvTranspose1d {
     /// [inputs][kernel][outputs]（PyTorch 的 [inputs][outputs][kernel] 重排）。
     weight: Vec<f32>,
+    packed_b: PackedBCache,
     /// GPU 上的权重：[kernel][outputs][inputs]（矩阵乘的 B 按 [列][k] 存放）。
     #[cfg_attr(not(nncoss_gpu), allow(dead_code))]
     gpu_weight: GpuCache,
@@ -427,6 +440,7 @@ impl ConvTranspose1d {
         }
         Ok(Self {
             weight: permute(weight, &[inputs, outputs, kernel], &[0, 2, 1]),
+            packed_b: PackedBCache::default(),
             gpu_weight: GpuCache::default(),
             bias: bias.map(Param::from),
             inputs,
@@ -540,6 +554,9 @@ impl ConvTranspose1d {
         let width = kernel * outputs;
         let mut out = vec![0.0; (end_time - first_time) * stride * outputs];
         let mut products = Vec::new();
+        let packed = self
+            .packed_b
+            .get_or_pack(&self.weight, inputs, width, false);
         for first in (first_time..end_time).step_by(rows) {
             let count = rows.min(end_time - first);
             let start = first.saturating_sub(reach).min(frames);
@@ -547,12 +564,11 @@ impl ConvTranspose1d {
             let span = stop.saturating_sub(start);
             products.clear();
             products.resize(span * width, 0.0);
-            gemm(
+            gemm_packed_b(
                 span,
-                width,
-                inputs,
                 Matrix::rows(&x[start * inputs..], inputs),
-                Matrix::rows(&self.weight, width),
+                packed,
+                None,
                 &mut products,
                 width,
                 false,
@@ -597,7 +613,7 @@ impl ConvTranspose1d {
 #[derive(Debug, Clone)]
 enum Kind2d {
     /// 权重 [outputs][kh][kw][inputs]：im2col 一行依次是 kh×kw 个邻域点的输入。
-    Dense(Param),
+    Dense(Param, PackedBCache),
     /// 每个通道单独卷积（groups = inputs = outputs），权重 [kh][kw][channels]。
     Depthwise(Param),
     /// 其他分组：每组一个普通二维卷积。
@@ -662,6 +678,7 @@ impl Conv2d {
                     &[0, 2, 3, 1],
                 )
                 .into(),
+                PackedBCache::default(),
             )
         } else if per_group == 1 && outputs == inputs {
             Kind2d::Depthwise(permute(weight, &[outputs, kernel.0, kernel.1], &[1, 2, 0]).into())
@@ -756,9 +773,10 @@ impl Conv2d {
         let (kh, kw) = self.kernel;
         let swap = |(a, b): (usize, usize)| (b, a);
         match &mut self.kind {
-            Kind2d::Dense(weight) => {
+            Kind2d::Dense(weight, packed_b) => {
                 *weight =
                     permute(weight, &[self.outputs, kh, kw, self.inputs], &[0, 2, 1, 3]).into();
+                *packed_b = PackedBCache::default();
             }
             Kind2d::Depthwise(weight) => {
                 *weight = permute(weight, &[kh, kw, self.outputs], &[1, 0, 2]).into();
@@ -834,7 +852,7 @@ impl Conv2d {
                 }
                 let (out_height, out_width) = self.output_size(height, width);
                 match &self.kind {
-                    Kind2d::Dense(weight) => {
+                    Kind2d::Dense(weight, _) => {
                         let context = gpu_x.context();
                         let (kh, kw) = self.kernel;
                         let out = context
@@ -917,12 +935,47 @@ impl Conv2d {
             return (out, out_height, out_width);
         }
         match &self.kind {
-            Kind2d::Dense(weight) => {
+            Kind2d::Dense(weight, packed_b) => {
                 let columns_width = kh * kw * inputs;
+                let packed = packed_b.get_or_pack(weight, columns_width, outputs, true);
                 let direct_1x1 =
                     kh == 1 && kw == 1 && self.stride == (1, 1) && self.padding == (0, 0);
-                let rows = tile_rows(columns_width);
-                let accumulate = self.bias.is_some();
+                if direct_1x1 {
+                    gemm_packed_b(
+                        out_height * out_width,
+                        Matrix::rows(x, inputs),
+                        packed,
+                        self.bias.as_deref(),
+                        &mut out,
+                        outputs,
+                        false,
+                    );
+                    return (out, out_height, out_width);
+                }
+                let total_rows = out_height * out_width;
+                // 按异构核心工作窃取粒度切分（对齐 MR=6 行，避免中小特征图仅切出少数块导致多核空转）。
+                let target_rows = total_rows.div_ceil(nncoss_core::pool::threads() * 4);
+                let rows = (tile_rows(columns_width)
+                    .min(target_rows.max(12))
+                    .div_ceil(6)
+                    * 6)
+                .min(total_rows.max(1));
+                let y_in_start = self.padding.0.div_ceil(self.stride.0);
+                let span_h = (kh - 1) * self.dilation.0;
+                let y_in_end = if height + self.padding.0 > span_h {
+                    ((height + self.padding.0 - span_h - 1) / self.stride.0 + 1).min(out_height)
+                } else {
+                    0
+                };
+                let x_in_start = self.padding.1.div_ceil(self.stride.1);
+                let span_w = (kw - 1) * self.dilation.1;
+                let x_in_end = if width + self.padding.1 > span_w {
+                    ((width + self.padding.1 - span_w - 1) / self.stride.1 + 1).min(out_width)
+                } else {
+                    0
+                };
+                let contig_x = self.dilation.1 == 1;
+                let row_copy_len = kw * inputs;
                 parallel_chunks_mut(
                     &mut out,
                     rows * outputs,
@@ -930,62 +983,83 @@ impl Conv2d {
                     &|tile, out| {
                         let first = tile * rows;
                         let count = out.len() / outputs;
-                        if let Some(bias) = &self.bias {
-                            for row in out.chunks_exact_mut(outputs) {
-                                row.copy_from_slice(bias);
-                            }
-                        }
-                        if direct_1x1 {
-                            gemm_serial(
-                                count,
-                                outputs,
-                                inputs,
-                                Matrix::rows(&x[first * inputs..], inputs),
-                                Matrix::transposed(weight, inputs),
-                                out,
-                                outputs,
-                                accumulate,
-                            );
-                            return;
-                        }
                         IM2COL.with(|cell| {
                             let mut columns = cell.borrow_mut();
-                            columns.clear();
-                            columns.resize(count * columns_width, 0.0);
-                            for (row, target) in columns.chunks_exact_mut(columns_width).enumerate()
-                            {
-                                let (y, x_out) =
-                                    ((first + row) / out_width, (first + row) % out_width);
-                                for i in 0..kh {
-                                    let Some(source_y) = (y * self.stride.0 + i * self.dilation.0)
-                                        .checked_sub(self.padding.0)
-                                        .filter(|value| *value < height)
-                                    else {
-                                        continue;
-                                    };
-                                    for j in 0..kw {
-                                        let Some(source_x) = (x_out * self.stride.1
-                                            + j * self.dilation.1)
-                                            .checked_sub(self.padding.1)
-                                            .filter(|value| *value < width)
+                            let need = count * columns_width;
+                            if columns.len() < need {
+                                columns.resize(need, 0.0);
+                            }
+                            let cols = &mut columns[..need];
+                            let mut y = first / out_width;
+                            let mut x_out = first % out_width;
+                            for target in cols.chunks_exact_mut(columns_width) {
+                                let interior = y >= y_in_start
+                                    && y < y_in_end
+                                    && x_out >= x_in_start
+                                    && x_out < x_in_end;
+                                if interior {
+                                    let base_y = y * self.stride.0 - self.padding.0;
+                                    let base_x = x_out * self.stride.1 - self.padding.1;
+                                    if contig_x {
+                                        for i in 0..kh {
+                                            let sy = base_y + i * self.dilation.0;
+                                            let src = (sy * width + base_x) * inputs;
+                                            let dst = i * row_copy_len;
+                                            target[dst..dst + row_copy_len]
+                                                .copy_from_slice(&x[src..src + row_copy_len]);
+                                        }
+                                    } else {
+                                        for i in 0..kh {
+                                            let sy = base_y + i * self.dilation.0;
+                                            let row_src = sy * width;
+                                            for j in 0..kw {
+                                                let sx = base_x + j * self.dilation.1;
+                                                let src = (row_src + sx) * inputs;
+                                                let dst = (i * kw + j) * inputs;
+                                                target[dst..dst + inputs]
+                                                    .copy_from_slice(&x[src..src + inputs]);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    target.fill(0.0);
+                                    for i in 0..kh {
+                                        let Some(source_y) = (y * self.stride.0
+                                            + i * self.dilation.0)
+                                            .checked_sub(self.padding.0)
+                                            .filter(|value| *value < height)
                                         else {
                                             continue;
                                         };
-                                        let source = (source_y * width + source_x) * inputs;
-                                        target[(i * kw + j) * inputs..(i * kw + j + 1) * inputs]
-                                            .copy_from_slice(&x[source..source + inputs]);
+                                        for j in 0..kw {
+                                            let Some(source_x) = (x_out * self.stride.1
+                                                + j * self.dilation.1)
+                                                .checked_sub(self.padding.1)
+                                                .filter(|value| *value < width)
+                                            else {
+                                                continue;
+                                            };
+                                            let source = (source_y * width + source_x) * inputs;
+                                            let dst = (i * kw + j) * inputs;
+                                            target[dst..dst + inputs]
+                                                .copy_from_slice(&x[source..source + inputs]);
+                                        }
                                     }
                                 }
+                                x_out += 1;
+                                if x_out == out_width {
+                                    x_out = 0;
+                                    y += 1;
+                                }
                             }
-                            gemm_serial(
+                            gemm_packed_b_serial(
                                 count,
-                                outputs,
-                                columns_width,
-                                Matrix::rows(&columns, columns_width),
-                                Matrix::transposed(weight, columns_width),
+                                Matrix::rows(cols, columns_width),
+                                packed,
+                                self.bias.as_deref(),
                                 out,
                                 outputs,
-                                accumulate,
+                                false,
                             );
                         });
                     },
@@ -1015,9 +1089,7 @@ impl Conv2d {
                             let w = &weight[(i * kw + j) * outputs..(i * kw + j + 1) * outputs];
                             let src = &x[(source_y * width + source_x) * outputs
                                 ..(source_y * width + source_x + 1) * outputs];
-                            for ((dst, &wv), &sv) in row.iter_mut().zip(w).zip(src) {
-                                *dst += wv * sv;
-                            }
+                            depthwise_fma_add(row, w, src);
                         }
                     }
                 });
@@ -1042,6 +1114,46 @@ impl Conv2d {
             }
         }
         (out, out_height, out_width)
+    }
+}
+
+/// 逐通道乘加 `dst[c] += w[c] * src[c]`（严格先乘后加，AVX2 与标量 0-ULP 逐位一致）。
+#[inline]
+fn depthwise_fma_add(dst: &mut [f32], weight: &[f32], src: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::sync::OnceLock;
+        static AVX2: OnceLock<bool> = OnceLock::new();
+        if *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2")) {
+            unsafe { depthwise_add_avx2(dst, weight, src) };
+            return;
+        }
+    }
+    for ((d, &w), &s) in dst.iter_mut().zip(weight).zip(src) {
+        *d += w * s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn depthwise_add_avx2(dst: &mut [f32], weight: &[f32], src: &[f32]) {
+    use std::arch::x86_64::*;
+
+    let len = dst.len().min(weight.len()).min(src.len());
+    let (dp, wp, sp) = (dst.as_mut_ptr(), weight.as_ptr(), src.as_ptr());
+    let mut i = 0;
+    while i + 8 <= len {
+        unsafe {
+            let d = _mm256_loadu_ps(dp.add(i));
+            let w = _mm256_loadu_ps(wp.add(i));
+            let s = _mm256_loadu_ps(sp.add(i));
+            _mm256_storeu_ps(dp.add(i), _mm256_add_ps(d, _mm256_mul_ps(w, s)));
+        }
+        i += 8;
+    }
+    while i < len {
+        dst[i] += weight[i] * src[i];
+        i += 1;
     }
 }
 

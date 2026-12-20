@@ -21,7 +21,7 @@ use crate::weights::Scope;
 pub const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 pub const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 
-/// 将 `[0, 1]` 范围的 `[H][W][3]` RGB 图像做 ImageNet 标准化。
+/// 将 `[0, 1]` 范围的 `[H][W][3]` RGB 图像做 ImageNet 标准化（大图像并行 + 0-ULP 逐位一致）。
 pub fn normalize_imagenet_hwc(rgb_01: &[f32]) -> Vec<f32> {
     let mut out = vec![0.0f32; rgb_01.len()];
     let inv_std = [
@@ -29,11 +29,18 @@ pub fn normalize_imagenet_hwc(rgb_01: &[f32]) -> Vec<f32> {
         1.0 / IMAGENET_STD[1],
         1.0 / IMAGENET_STD[2],
     ];
-    for (dst, src) in out.chunks_exact_mut(3).zip(rgb_01.chunks_exact(3)) {
-        dst[0] = (src[0] - IMAGENET_MEAN[0]) * inv_std[0];
-        dst[1] = (src[1] - IMAGENET_MEAN[1]) * inv_std[1];
-        dst[2] = (src[2] - IMAGENET_MEAN[2]) * inv_std[2];
-    }
+    let mean = IMAGENET_MEAN;
+    // 每块 3072 元素（1024 像素，3 的整数倍）：小裁剪图自动串行，整帧图自动多核并行。
+    const BLOCK: usize = 3072;
+    nncoss_core::pool::parallel_chunks_mut(&mut out, BLOCK, BLOCK * 2, &|idx, dst| {
+        let start = idx * BLOCK;
+        let src = &rgb_01[start..start + dst.len()];
+        for (d, s) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+            d[0] = (s[0] - mean[0]) * inv_std[0];
+            d[1] = (s[1] - mean[1]) * inv_std[1];
+            d[2] = (s[2] - mean[2]) * inv_std[2];
+        }
+    });
     out
 }
 

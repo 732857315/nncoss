@@ -5,13 +5,15 @@
 
 use std::path::Path;
 
+use nncoss_core::pool::parallel_map;
 use nncoss_nn::clock::Stopwatch;
+use nncoss_nn::gemm::with_cpu_approximate;
 use nncoss_nn::layers::{
     Activation, Conv2d, GlobalAvgPool2d, Linear, MaxPool2d, RoiBox, Upsample2d, VitBackbone,
     concat_channels, normalize_imagenet_hwc, roi_align2d_array,
 };
 use nncoss_nn::math::exp;
-use nncoss_nn::{Array, Device, Packed, Scope, Source};
+use nncoss_nn::{Array, Device, DeviceKind, DeviceOptions, GpuPrecision, Packed, Scope, Source};
 
 use crate::KIND;
 use crate::config::{CropArch, DetectorArch, VisionConfig};
@@ -159,23 +161,42 @@ impl CropClassifier {
             return Ok(Vec::new());
         }
         let c = self.out_channels;
-        // 先一次性排队上传全部裁剪图，再连续派发全部卷积/池化，彻底消除交错的 TRANSFER↔COMPUTE 管线屏障。
-        let inputs: Vec<Array> = crops_rgb
-            .iter()
-            .map(|crop_rgb| device.array(crop_rgb.clone()))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut dual_arrs = Vec::with_capacity(inputs.len());
-        for x in &inputs {
-            let (x1, h1, w1) = self.stages[0].run(x, crop_size, crop_size)?;
-            let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
-            let (x3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
-            let (feat, fh, fw) = self.stages[3].run(&x3, h3, w3)?;
-            let avg = GlobalAvgPool2d::run(&feat, fh, fw, c)?;
-            let (max, _, _) = MaxPool2d::new((fh, fw)).run(&feat, fh, fw, c)?;
-            dual_arrs.push(concat_channels(&[(&avg, c), (&max, c)], 1)?);
-        }
-        let dual_refs: Vec<&Array> = dual_arrs.iter().collect();
-        let dual_vecs = Array::to_vecs(&dual_refs)?;
+        let dual_vecs: Vec<Vec<f32>> = if !device.is_gpu() && crops_rgb.len() >= 2 {
+            // CPU 多果并发：每线程独立完成单果 4 阶段残差卷积与双池化，消除跨层屏障并最大化 L1/L2 复用（0-ULP 逐位一致）。
+            let approx = nncoss_nn::gemm::cpu_approximate();
+            let results: Vec<Result<Vec<f32>, String>> =
+                parallel_map(crops_rgb.len(), crop_size * crop_size * 64, &|idx| {
+                    with_cpu_approximate(approx, || {
+                        let x = Array::Host(crops_rgb[idx].clone());
+                        let (x1, h1, w1) = self.stages[0].run(&x, crop_size, crop_size)?;
+                        let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
+                        let (x3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
+                        let (feat, fh, fw) = self.stages[3].run(&x3, h3, w3)?;
+                        let avg = GlobalAvgPool2d::run(&feat, fh, fw, c)?;
+                        let (max, _, _) = MaxPool2d::new((fh, fw)).run(&feat, fh, fw, c)?;
+                        concat_channels(&[(&avg, c), (&max, c)], 1)?.into_vec()
+                    })
+                });
+            results.into_iter().collect::<Result<Vec<_>, _>>()?
+        } else {
+            // GPU / 单图路径：一次性排队上传全部裁剪图，再连续派发卷积/池化并合并单次读回。
+            let inputs: Vec<Array> = crops_rgb
+                .iter()
+                .map(|crop_rgb| device.array(crop_rgb.clone()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut dual_arrs = Vec::with_capacity(inputs.len());
+            for x in &inputs {
+                let (x1, h1, w1) = self.stages[0].run(x, crop_size, crop_size)?;
+                let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
+                let (x3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
+                let (feat, fh, fw) = self.stages[3].run(&x3, h3, w3)?;
+                let avg = GlobalAvgPool2d::run(&feat, fh, fw, c)?;
+                let (max, _, _) = MaxPool2d::new((fh, fw)).run(&feat, fh, fw, c)?;
+                dual_arrs.push(concat_channels(&[(&avg, c), (&max, c)], 1)?);
+            }
+            let dual_refs: Vec<&Array> = dual_arrs.iter().collect();
+            Array::to_vecs(&dual_refs)?
+        };
         let mut packed_dual = Vec::with_capacity(crops_rgb.len() * c * 2);
         for v in dual_vecs {
             packed_dual.extend_from_slice(&v);
@@ -279,6 +300,7 @@ enum CropBackend {
 pub struct VisionModel {
     config: VisionConfig,
     device: Device,
+    cpu_approximate: bool,
     dino: Option<VitBackbone>,
     detector: DetectorBackend,
     crop_net: Option<CropBackend>,
@@ -413,6 +435,7 @@ impl VisionModel {
         Ok(Self {
             config,
             device: Device::Cpu,
+            cpu_approximate: false,
             dino,
             detector,
             crop_net,
@@ -422,7 +445,20 @@ impl VisionModel {
 
     pub fn on_device(mut self, device: Device) -> Self {
         self.device = device;
+        self.cpu_approximate = false;
         self
+    }
+
+    /// 按完整 [`DeviceOptions`] 切换运行设备（CPU 下 `--approximate` 开启 AVX2+FMA 加速，默认 0-ULP 精确）。
+    pub fn on_device_options(mut self, options: &DeviceOptions) -> Result<Self, String> {
+        self.device = Device::open_with(options)?;
+        self.cpu_approximate =
+            options.kind == DeviceKind::Cpu && options.precision == GpuPrecision::Approximate;
+        Ok(self)
+    }
+
+    pub fn cpu_approximate(&self) -> bool {
+        self.cpu_approximate
     }
 
     pub fn device(&self) -> &Device {
@@ -495,13 +531,20 @@ impl VisionModel {
         let preds: Vec<CropPrediction> = match crop_net {
             CropBackend::Cnn(net) => {
                 let csz = self.config.crop_size;
-                let crops_rgb: Vec<Vec<f32>> = boxes
-                    .iter()
-                    .map(|&orig_box| {
-                        let crop_img = crop_box_with_margin(image, orig_box, 0.02);
+                let crops_rgb: Vec<Vec<f32>> = if boxes.len() >= 2 {
+                    parallel_map(boxes.len(), csz * csz * 8, &|idx| {
+                        let crop_img = crop_box_with_margin(image, boxes[idx], 0.02);
                         letterbox_crop_for_classifier(&crop_img, csz)
                     })
-                    .collect();
+                } else {
+                    boxes
+                        .iter()
+                        .map(|&orig_box| {
+                            let crop_img = crop_box_with_margin(image, orig_box, 0.02);
+                            letterbox_crop_for_classifier(&crop_img, csz)
+                        })
+                        .collect()
+                };
                 net.run_batch(&self.device, &crops_rgb, csz, &self.config)?
             }
             CropBackend::Dinov2(net) => {
@@ -517,10 +560,30 @@ impl VisionModel {
             }
         };
 
+        let geom_and_shell: Vec<_> = if boxes.len() >= 2 {
+            parallel_map(boxes.len(), 4096, &|idx| {
+                let b = boxes[idx];
+                (
+                    image.extract_foreground_ellipse(b),
+                    image.shell_descriptor(b),
+                )
+            })
+        } else {
+            boxes
+                .iter()
+                .map(|&b| {
+                    (
+                        image.extract_foreground_ellipse(b),
+                        image.shell_descriptor(b),
+                    )
+                })
+                .collect()
+        };
+
         let mut observations = Vec::with_capacity(boxes.len());
-        for ((&orig_box, &score), pred) in boxes.iter().zip(scores).zip(preds) {
-            let ellipse = image.extract_foreground_ellipse(orig_box);
-            let shell = image.shell_descriptor(orig_box);
+        for (((&orig_box, &score), pred), (ellipse, shell)) in
+            boxes.iter().zip(scores).zip(preds).zip(geom_and_shell)
+        {
             let mut combined = Vec::with_capacity(pred.embedding.len() + shell.len());
             for v in pred.embedding {
                 combined.push(v * 0.72);
@@ -575,6 +638,17 @@ impl VisionModel {
 
     /// 带时序 OT-JEPA 活跃轨迹先验（Track Queries）的整帧推理（连续视频流中由 `InspectionTracker::active_track_priors` 提供）。
     pub fn detect_with_tracks(
+        &self,
+        image: &RgbImage,
+        score_override: Option<f32>,
+        track_priors: &[TrackQueryPrior],
+    ) -> Result<DetectOutput, String> {
+        with_cpu_approximate(self.cpu_approximate, || {
+            self.detect_with_tracks_inner(image, score_override, track_priors)
+        })
+    }
+
+    fn detect_with_tracks_inner(
         &self,
         image: &RgbImage,
         score_override: Option<f32>,
@@ -701,17 +775,33 @@ impl VisionModel {
                     let pooled_host = pooled.to_vec()?;
                     let per_roi = rs * rs * fpn_c;
 
-                    let mut roi_gaps = Vec::with_capacity(kept.len());
-                    for i in 0..kept.len() {
-                        let slice = self
-                            .device
-                            .array(pooled_host[i * per_roi..(i + 1) * per_roi].to_vec())?;
-                        let (conv_out, ch, cw) = cnn.roi_conv.run(&slice, rs, rs)?;
-                        let conv_out = Activation::Silu.run(conv_out)?;
-                        roi_gaps.push(GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?);
-                    }
-                    let gap_refs: Vec<&Array> = roi_gaps.iter().collect();
-                    let gap_vecs = Array::to_vecs(&gap_refs)?;
+                    let gap_vecs: Vec<Vec<f32>> = if !self.device.is_gpu() && kept.len() >= 2 {
+                        let approx = nncoss_nn::gemm::cpu_approximate();
+                        let results: Vec<Result<Vec<f32>, String>> =
+                            parallel_map(kept.len(), rs * rs * fpn_c * 32, &|i| {
+                                with_cpu_approximate(approx, || {
+                                    let slice = Array::Host(
+                                        pooled_host[i * per_roi..(i + 1) * per_roi].to_vec(),
+                                    );
+                                    let (conv_out, ch, cw) = cnn.roi_conv.run(&slice, rs, rs)?;
+                                    let conv_out = Activation::Silu.run(conv_out)?;
+                                    GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?.into_vec()
+                                })
+                            });
+                        results.into_iter().collect::<Result<Vec<_>, _>>()?
+                    } else {
+                        let mut roi_gaps = Vec::with_capacity(kept.len());
+                        for i in 0..kept.len() {
+                            let slice = self
+                                .device
+                                .array(pooled_host[i * per_roi..(i + 1) * per_roi].to_vec())?;
+                            let (conv_out, ch, cw) = cnn.roi_conv.run(&slice, rs, rs)?;
+                            let conv_out = Activation::Silu.run(conv_out)?;
+                            roi_gaps.push(GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?);
+                        }
+                        let gap_refs: Vec<&Array> = roi_gaps.iter().collect();
+                        Array::to_vecs(&gap_refs)?
+                    };
                     let mut roi_vecs = Vec::with_capacity(kept.len() * fpn_c);
                     for g in gap_vecs {
                         roi_vecs.extend_from_slice(&g);

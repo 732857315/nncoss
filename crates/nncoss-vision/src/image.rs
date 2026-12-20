@@ -185,39 +185,51 @@ impl RgbImage {
         let scale_y = self.height as f32 / new_h as f32;
         let max_x = (self.width - 1) as f32;
         let max_y = (self.height - 1) as f32;
+        let inv_255 = 1.0 / 255.0;
 
-        for dy in 0..new_h {
-            let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_y);
-            let y0 = sy.floor() as usize;
-            let y1 = (y0 + 1).min(self.height - 1);
-            let fy = sy - y0 as f32;
-            let oy = pad_y + dy;
-            for dx in 0..new_w {
+        // 预计算水平采样表：免去每行每像素重复 floor/clamp 计算（与逐像素公式 0-ULP 逐位一致）。
+        let x_tab: Vec<(usize, usize, f32, f32)> = (0..new_w)
+            .map(|dx| {
                 let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_x);
                 let x0 = sx.floor() as usize;
                 let x1 = (x0 + 1).min(self.width - 1);
                 let fx = sx - x0 as f32;
+                (x0 * 3, x1 * 3, 1.0 - fx, fx)
+            })
+            .collect();
 
-                let p00 = self.pixel(x0, y0);
-                let p01 = self.pixel(x1, y0);
-                let p10 = self.pixel(x0, y1);
-                let p11 = self.pixel(x1, y1);
-
-                let w00 = (1.0 - fy) * (1.0 - fx);
-                let w01 = (1.0 - fy) * fx;
-                let w10 = fy * (1.0 - fx);
-                let w11 = fy * fx;
-
-                let off = (oy * input_size + (pad_x + dx)) * 3;
-                for c in 0..3 {
-                    let v = w00 * p00[c] as f32
-                        + w01 * p01[c] as f32
-                        + w10 * p10[c] as f32
-                        + w11 * p11[c] as f32;
-                    tensor[off + c] = v * (1.0 / 255.0);
+        let src_row_stride = self.width * 3;
+        let dst_row_stride = input_size * 3;
+        let dst_slice = &mut tensor[pad_y * dst_row_stride..(pad_y + new_h) * dst_row_stride];
+        nncoss_core::pool::parallel_chunks_mut(
+            dst_slice,
+            dst_row_stride,
+            new_w * 12,
+            &|dy, dst_row| {
+                let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_y);
+                let y0 = sy.floor() as usize;
+                let y1 = (y0 + 1).min(self.height - 1);
+                let fy = sy - y0 as f32;
+                let fy_inv = 1.0 - fy;
+                let row0 = &self.data[y0 * src_row_stride..(y0 + 1) * src_row_stride];
+                let row1 = &self.data[y1 * src_row_stride..(y1 + 1) * src_row_stride];
+                let mut dst_off = pad_x * 3;
+                for &(x0, x1, fx_inv, fx) in &x_tab {
+                    let w00 = fy_inv * fx_inv;
+                    let w01 = fy_inv * fx;
+                    let w10 = fy * fx_inv;
+                    let w11 = fy * fx;
+                    for c in 0..3 {
+                        let v = w00 * row0[x0 + c] as f32
+                            + w01 * row0[x1 + c] as f32
+                            + w10 * row1[x0 + c] as f32
+                            + w11 * row1[x1 + c] as f32;
+                        dst_row[dst_off + c] = v * inv_255;
+                    }
+                    dst_off += 3;
                 }
-            }
-        }
+            },
+        );
 
         Letterbox {
             tensor,

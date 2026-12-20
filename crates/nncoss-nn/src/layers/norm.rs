@@ -56,6 +56,11 @@ impl LayerNorm {
 
     pub fn forward_in_place(&self, x: &mut [f32]) {
         let width = self.width;
+        let weight = self.weight.as_deref();
+        let bias = self.bias.as_deref();
+        let eps = self.eps;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = has_avx2();
         parallel_chunks_mut(x, width, width * 2, &|_, row| {
             let mean = row.iter().sum::<f32>() / width as f32;
             let variance = row
@@ -63,8 +68,13 @@ impl LayerNorm {
                 .map(|value| (value - mean) * (value - mean))
                 .sum::<f32>()
                 / width as f32;
-            let scale = 1.0 / (variance + self.eps).sqrt();
-            match (&self.weight, &self.bias) {
+            let scale = 1.0 / (variance + eps).sqrt();
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                unsafe { layer_norm_affine_avx2(row, mean, scale, weight, bias) };
+                return;
+            }
+            match (weight, bias) {
                 (Some(weight), Some(bias)) => {
                     for ((value, weight), bias) in
                         row.iter_mut().zip(weight.iter()).zip(bias.iter())
@@ -77,9 +87,14 @@ impl LayerNorm {
                         *value = (*value - mean) * scale * weight;
                     }
                 }
-                (None, bias) => {
-                    for (index, value) in row.iter_mut().enumerate() {
-                        *value = (*value - mean) * scale + bias.as_ref().map_or(0.0, |b| b[index]);
+                (None, Some(bias)) => {
+                    for (value, bias) in row.iter_mut().zip(bias.iter()) {
+                        *value = (*value - mean) * scale + bias;
+                    }
+                }
+                (None, None) => {
+                    for value in row.iter_mut() {
+                        *value = (*value - mean) * scale;
                     }
                 }
             }
@@ -178,6 +193,11 @@ impl RmsNorm {
         let width = self.weight.len();
         let mean = row.iter().map(|value| value * value).sum::<f32>() / width as f32;
         let scale = 1.0 / (mean + self.eps).sqrt();
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            unsafe { rms_norm_scale_avx2(row, &self.weight, scale) };
+            return;
+        }
         for (value, weight) in row.iter_mut().zip(self.weight.iter()) {
             *value = weight * (*value * scale);
         }
@@ -621,6 +641,120 @@ impl Norm {
             Self::Layer(norm) => norm.run(x),
             Self::Rms(norm) => norm.run(x),
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    use std::sync::OnceLock;
+    static DETECTED: OnceLock<bool> = OnceLock::new();
+    *DETECTED.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn layer_norm_affine_avx2(
+    row: &mut [f32],
+    mean: f32,
+    scale: f32,
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+) {
+    use std::arch::x86_64::*;
+
+    let len = row.len();
+    let ptr = row.as_mut_ptr();
+    let m = _mm256_set1_ps(mean);
+    let s = _mm256_set1_ps(scale);
+    let mut i = 0;
+    match (weight, bias) {
+        (Some(w), Some(b)) => {
+            let (wp, bp) = (w.as_ptr(), b.as_ptr());
+            while i + 8 <= len {
+                unsafe {
+                    let v = _mm256_loadu_ps(ptr.add(i));
+                    let norm = _mm256_mul_ps(_mm256_sub_ps(v, m), s);
+                    let out = _mm256_add_ps(
+                        _mm256_mul_ps(norm, _mm256_loadu_ps(wp.add(i))),
+                        _mm256_loadu_ps(bp.add(i)),
+                    );
+                    _mm256_storeu_ps(ptr.add(i), out);
+                }
+                i += 8;
+            }
+            while i < len {
+                row[i] = (row[i] - mean) * scale * w[i] + b[i];
+                i += 1;
+            }
+        }
+        (Some(w), None) => {
+            let wp = w.as_ptr();
+            while i + 8 <= len {
+                unsafe {
+                    let v = _mm256_loadu_ps(ptr.add(i));
+                    let norm = _mm256_mul_ps(_mm256_sub_ps(v, m), s);
+                    let out = _mm256_mul_ps(norm, _mm256_loadu_ps(wp.add(i)));
+                    _mm256_storeu_ps(ptr.add(i), out);
+                }
+                i += 8;
+            }
+            while i < len {
+                row[i] = (row[i] - mean) * scale * w[i];
+                i += 1;
+            }
+        }
+        (None, Some(b)) => {
+            let bp = b.as_ptr();
+            while i + 8 <= len {
+                unsafe {
+                    let v = _mm256_loadu_ps(ptr.add(i));
+                    let norm = _mm256_mul_ps(_mm256_sub_ps(v, m), s);
+                    _mm256_storeu_ps(ptr.add(i), _mm256_add_ps(norm, _mm256_loadu_ps(bp.add(i))));
+                }
+                i += 8;
+            }
+            while i < len {
+                row[i] = (row[i] - mean) * scale + b[i];
+                i += 1;
+            }
+        }
+        (None, None) => {
+            while i + 8 <= len {
+                unsafe {
+                    let v = _mm256_loadu_ps(ptr.add(i));
+                    _mm256_storeu_ps(ptr.add(i), _mm256_mul_ps(_mm256_sub_ps(v, m), s));
+                }
+                i += 8;
+            }
+            while i < len {
+                row[i] = (row[i] - mean) * scale;
+                i += 1;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rms_norm_scale_avx2(row: &mut [f32], weight: &[f32], scale: f32) {
+    use std::arch::x86_64::*;
+
+    let len = row.len().min(weight.len());
+    let (ptr, wp) = (row.as_mut_ptr(), weight.as_ptr());
+    let s = _mm256_set1_ps(scale);
+    let mut i = 0;
+    while i + 8 <= len {
+        unsafe {
+            let v = _mm256_loadu_ps(ptr.add(i));
+            let w = _mm256_loadu_ps(wp.add(i));
+            _mm256_storeu_ps(ptr.add(i), _mm256_mul_ps(w, _mm256_mul_ps(v, s)));
+        }
+        i += 8;
+    }
+    while i < len {
+        row[i] = weight[i] * (row[i] * scale);
+        i += 1;
     }
 }
 

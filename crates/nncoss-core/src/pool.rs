@@ -92,7 +92,7 @@ pub fn parallel_map<T: Send>(
         .collect()
 }
 
-/// 在线程池首次初始化之前设置线程数上限（1..=16；WASM 无效）。
+/// 在线程池首次初始化之前设置线程数上限（1..=64；WASM 无效）。
 /// 若线程池已初始化，返回当前实际线程数并报错提示需在首次并行前调用。
 pub fn set_threads(count: usize) -> Result<usize, String> {
     if count == 0 {
@@ -142,20 +142,32 @@ mod native {
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    const MAX_THREADS: usize = 16;
-    const DEFAULT_THREADS: usize = 8;
+    const MAX_THREADS: usize = 64;
+    const DEFAULT_THREADS: usize = 16;
     const SPIN_BEFORE_SLEEP: Duration = Duration::from_micros(1500);
 
     type Body<'a> = dyn Fn(usize) + Sync + 'a;
 
+    /// 独立占据整条 64 字节缓存行的原子计数器，避免 `state`/`active`/`sleepers` 之间的伪共享。
+    #[repr(align(64))]
+    struct CacheAlignedUsize(AtomicUsize);
+
+    impl std::ops::Deref for CacheAlignedUsize {
+        type Target = AtomicUsize;
+        #[inline(always)]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
     struct Shared {
-        state: AtomicUsize,
-        active: AtomicUsize,
+        state: CacheAlignedUsize,
+        active: CacheAlignedUsize,
+        sleepers: CacheAlignedUsize,
         cursors: [Cursor; MAX_THREADS],
         segments: AtomicUsize,
         body: UnsafeCell<Option<*const Body<'static>>>,
         panicked: AtomicBool,
-        sleepers: AtomicUsize,
         sleep_lock: Mutex<()>,
         wake: Condvar,
     }
@@ -260,13 +272,13 @@ mod native {
     impl Pool {
         fn new(threads: usize) -> Self {
             let shared = Arc::new(Shared {
-                state: AtomicUsize::new(0),
-                active: AtomicUsize::new(0),
+                state: CacheAlignedUsize(AtomicUsize::new(0)),
+                active: CacheAlignedUsize(AtomicUsize::new(0)),
+                sleepers: CacheAlignedUsize(AtomicUsize::new(0)),
                 cursors: std::array::from_fn(|_| Cursor(AtomicU64::new(0))),
                 segments: AtomicUsize::new(1),
                 body: UnsafeCell::new(None),
                 panicked: AtomicBool::new(false),
-                sleepers: AtomicUsize::new(0),
                 sleep_lock: Mutex::new(()),
                 wake: Condvar::new(),
             });
@@ -340,8 +352,10 @@ mod native {
     impl Drop for Close<'_> {
         fn drop(&mut self) {
             self.0.state.fetch_add(1, Ordering::SeqCst);
-            while self.0.active.load(Ordering::SeqCst) != 0 {
-                std::hint::spin_loop();
+            if self.0.active.load(Ordering::SeqCst) != 0 {
+                while self.0.active.load(Ordering::Acquire) != 0 {
+                    std::hint::spin_loop();
+                }
             }
         }
     }
@@ -402,7 +416,7 @@ mod native {
                     }
                 }
             }
-            shared.active.fetch_sub(1, Ordering::SeqCst);
+            shared.active.fetch_sub(1, Ordering::Release);
         }
     }
 }

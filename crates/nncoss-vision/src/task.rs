@@ -6,10 +6,10 @@ use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
+use nncoss_nn::Source;
 use nncoss_nn::task::{
     Options as LoadOptions, Output, Request, StreamChunk, Task, describe_fields,
 };
-use nncoss_nn::{Device, Source};
 
 use crate::KIND;
 use crate::geometry::ScaleCalibration;
@@ -52,8 +52,7 @@ pub fn load_task(source: &Source, options: &LoadOptions) -> Result<Box<dyn Task>
     if dev_opts.kind == nncoss_nn::DeviceKind::Hybrid {
         dev_opts.kind = nncoss_nn::DeviceKind::Gpu;
     }
-    let device = Device::open_with(&dev_opts)?;
-    let model = VisionModel::from_source(source)?.on_device(device);
+    let model = VisionModel::from_source(source)?.on_device_options(&dev_opts)?;
     let cfg = model.config().clone();
     let tracker = InspectionTracker::new(cfg.latch, cfg.physical, ScaleCalibration::PixelsOnly);
     Ok(Box::new(VisionTask {

@@ -338,7 +338,8 @@ impl PatchJepaPredictor {
                 counts.push(0);
                 continue;
             }
-            let ctx = build_patch_neighbor_context(&feat.patches, feat.grid.0, feat.grid.1, self.c_dim);
+            let ctx =
+                build_patch_neighbor_context(&feat.patches, feat.grid.0, feat.grid.1, self.c_dim);
             packed_ctx.extend_from_slice(&ctx);
             counts.push(n_p);
         }

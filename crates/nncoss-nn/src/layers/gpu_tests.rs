@@ -796,6 +796,44 @@ fn approximate_fast_kernels_match_cpu() {
     let rn_gpu = rn.run(device.array(x.clone()).unwrap()).unwrap();
     check("近似 RMSNorm", &rn.forward(&x), &rn_gpu, false);
 
+    // 覆盖 NN_GEMM_FAST（64x64 硬件 FMA 低寄存器路径，含非对齐 m/n/k 与有/无偏置）。
+    for (m, n, k, with_bias) in [
+        (137usize, 192usize, 128usize, true),
+        (129, 131, 131, false),
+        (105, 384, 384, false),
+    ] {
+        let weight = test_values(n * k, 95 + m as u32);
+        let bias = with_bias.then(|| test_values(n, 96 + n as u32));
+        let linear = Linear::new(weight, bias, n, k).unwrap();
+        let lx: Vec<f32> = test_values(m * k, 97 + k as u32)
+            .into_iter()
+            .map(|v| v * 0.25)
+            .collect();
+        let g = linear.run(&device.array(lx.clone()).unwrap()).unwrap();
+        check(
+            &format!("近似 Linear({m}x{k}->{n},bias={with_bias})"),
+            &linear.forward(&lx),
+            &g,
+            false,
+        );
+    }
+
+    // 覆盖 NN_GEMM_CONV2D_FAST（二维卷积硬件 FMA 快速路径）。
+    let cw = test_values(48 * 24 * 9, 98);
+    let cb = Some(test_values(48, 99));
+    let conv2 = Conv2d::new(&cw, cb, 24, 48, (3, 3))
+        .unwrap()
+        .stride((2, 2))
+        .padding((1, 1));
+    let cx: Vec<f32> = test_values(32 * 32 * 24, 100)
+        .into_iter()
+        .map(|v| v * 0.25)
+        .collect();
+    let (ccpu, ch, cw_out) = conv2.forward(&cx, 32, 32);
+    let (cgpu, gh, gw_out) = conv2.run(&device.array(cx).unwrap(), 32, 32).unwrap();
+    assert_eq!((ch, cw_out), (gh, gw_out));
+    check("近似 Conv2d", &ccpu, &cgpu, false);
+
     let (heads, kv_heads, head_dim, seq) = (6usize, 6usize, 64usize, 105usize);
     let dim = heads * head_dim;
     let fixture = Fixture::new(
@@ -815,25 +853,14 @@ fn approximate_fast_kernels_match_cpu() {
         1e-6,
     )
     .unwrap();
-    let ax = test_values(seq * dim, 94);
+    // 按 1/sqrt(dim) 尺度缩放输入，与真实 LayerNorm 输出幅值一致，避免未归一化随机权重放大到 160+。
+    let ax: Vec<f32> = test_values(seq * dim, 94)
+        .into_iter()
+        .map(|v| v * 0.125)
+        .collect();
     let on_cpu = attn.forward(&ax, &Mask::Full, None);
     let on_gpu = attn
         .run(&device.array(ax).unwrap(), &Mask::Full, None)
         .unwrap();
     check("近似 Attention", &on_cpu, &on_gpu, false);
-
-    // 覆盖 NN_GEMM_FAST_128（128x128 tile，含非对齐 m/n/k 边界与有/无偏置）。
-    for (m, n, k, with_bias) in [(137usize, 192usize, 128usize, true), (129, 131, 131, false)] {
-        let weight = test_values(n * k, 95 + m as u32);
-        let bias = with_bias.then(|| test_values(n, 96 + n as u32));
-        let linear = Linear::new(weight, bias, n, k).unwrap();
-        let lx = test_values(m * k, 97 + k as u32);
-        let g = linear.run(&device.array(lx.clone()).unwrap()).unwrap();
-        check(
-            &format!("近似 Linear({m}x{k}->{n},bias={with_bias})"),
-            &linear.forward(&lx),
-            &g,
-            false,
-        );
-    }
 }

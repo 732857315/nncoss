@@ -3578,7 +3578,9 @@ pub fn train_vision(opts: &TrainOptions) -> Result<TrainReport, String> {
             cfg.score_threshold = 0.50;
         }
         if cfg.input_size != opts.input_size {
-            if opts.input_size_explicit && opts.input_size >= 128 && opts.input_size.is_multiple_of(16)
+            if opts.input_size_explicit
+                && opts.input_size >= 128
+                && opts.input_size.is_multiple_of(16)
             {
                 eprintln!(
                     "[nncoss vision train] 全卷积 CNN-FPN 续训升分辨率：{}×{} → {}×{}",

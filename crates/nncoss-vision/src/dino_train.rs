@@ -1301,7 +1301,12 @@ impl TDinoTail {
     }
 
     /// 由分类头回传的 `(d_cls, d_patches)` 反向传播穿过 `final_norm` 与全部解冻 DINOv2 块。
-    fn backward(&mut self, d_cls: &[Vec<f32>], d_patches: &[Vec<f32>], c: &DinoTailCache) -> Vec<f32> {
+    fn backward(
+        &mut self,
+        d_cls: &[Vec<f32>],
+        d_patches: &[Vec<f32>],
+        c: &DinoTailCache,
+    ) -> Vec<f32> {
         let d = self.hidden;
         let total = c.batch * c.seq_len;
         let n_patches = c.seq_len.saturating_sub(self.prefix);
@@ -3309,13 +3314,13 @@ fn augment_crop_rgb(img: &RgbImage, view_idx: usize, rng: &mut Rng) -> RgbImage 
             } else {
                 0.0
             };
-            for c in 0..3 {
-                let mut v = work.data[off + c] as f32 * (1.0 / 255.0);
-                v = ((v - 0.5) * contrast + 0.5) * gain[c];
+            for (px, &g) in work.data[off..off + 3].iter_mut().zip(&gain) {
+                let mut v = *px as f32 * (1.0 / 255.0);
+                v = ((v - 0.5) * contrast + 0.5) * g;
                 if glare > 0.0 {
                     v = v * (1.0 - glare) + glare;
                 }
-                work.data[off + c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                *px = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         }
     }
@@ -3377,9 +3382,7 @@ fn copy_dino_weights_excluding(
         }
         let rel = name.strip_prefix(&strip).unwrap_or(&name);
         // 跳过仅掩码预训练用的 mask_token，以及本次解冻微调已更新的顶层块与 layernorm
-        if rel == "embeddings.mask_token"
-            || skip_rel_prefixes.iter().any(|p| rel.starts_with(p))
-        {
+        if rel == "embeddings.mask_token" || skip_rel_prefixes.iter().any(|p| rel.starts_with(p)) {
             continue;
         }
         let t = weights.load(&name)?;
@@ -4653,10 +4656,8 @@ mod tests {
 
     #[test]
     fn tdino_tail_unfreeze_gradcheck_and_export_parity() {
-        let root = std::env::temp_dir().join(format!(
-            "nncoss_tdino_tail_test_{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("nncoss_tdino_tail_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let dino_dir = root.join("dino");
         let vit_cfg = VitConfig {
@@ -4686,7 +4687,11 @@ mod tests {
         let mut cnet = TrainDinoCrop::new(cfg.clone(), vit_cfg.hidden_size, 8, &mut rng);
         let seq_len = 1 + vit_cfg.num_register_tokens + 4; // 16x16 / 8 -> 2x2 patches
         let toks: Vec<Vec<f32>> = (0..2)
-            .map(|_| (0..seq_len * vit_cfg.hidden_size).map(|_| rng.normal() * 0.4).collect())
+            .map(|_| {
+                (0..seq_len * vit_cfg.hidden_size)
+                    .map(|_| rng.normal() * 0.4)
+                    .collect()
+            })
             .collect();
         let yb = [0.0f32, 1.0];
         let yg = [0usize, 0];
@@ -4747,7 +4752,13 @@ mod tests {
             .unwrap()
             .remove(0);
         let mid_toks = vit
-            .forward_batch_up_to(&Device::Cpu, &[img_norm.as_slice()], 16, 16, tail.stop_layer())
+            .forward_batch_up_to(
+                &Device::Cpu,
+                &[img_norm.as_slice()],
+                16,
+                16,
+                tail.stop_layer(),
+            )
             .unwrap();
         let (t_cls, t_patches, _) = tail.forward_with(&mid_toks, true);
         for (a, b) in full_vf.cls.iter().zip(&t_cls[0]) {

@@ -61,6 +61,27 @@ impl LayerNorm {
         let eps = self.eps;
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = has_avx2();
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && width >= 8 && x.len() >= 8 * width {
+            // 每组 8 行用 AVX2 8×8 寄存器转置求均值与方差，保持每行严格 0..width 左到右顺序累加（0-ULP）。
+            parallel_chunks_mut(x, width * 8, width * 16, &|_, block| {
+                if block.len() == width * 8 {
+                    unsafe { layer_norm_8rows_avx2(block, width, eps, weight, bias) };
+                } else {
+                    for row in block.chunks_exact_mut(width) {
+                        let mean = row.iter().sum::<f32>() / width as f32;
+                        let variance = row
+                            .iter()
+                            .map(|value| (value - mean) * (value - mean))
+                            .sum::<f32>()
+                            / width as f32;
+                        let scale = 1.0 / (variance + eps).sqrt();
+                        unsafe { layer_norm_affine_avx2(row, mean, scale, weight, bias) };
+                    }
+                }
+            });
+            return;
+        }
         parallel_chunks_mut(x, width, width * 2, &|_, row| {
             let mean = row.iter().sum::<f32>() / width as f32;
             let variance = row
@@ -650,6 +671,141 @@ fn has_avx2() -> bool {
     use std::sync::OnceLock;
     static DETECTED: OnceLock<bool> = OnceLock::new();
     *DETECTED.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+/// 8 行同时求精确左到右均值与方差（AVX2 8×8 寄存器转置），随后 8 路向量仿射变换（0-ULP 逐位一致）。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn layer_norm_8rows_avx2(
+    block: &mut [f32],
+    width: usize,
+    eps: f32,
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+) {
+    use std::arch::x86_64::*;
+
+    let base = block.as_ptr();
+    let ptrs: [*const f32; 8] = std::array::from_fn(|r| unsafe { base.add(r * width) });
+
+    macro_rules! transpose8x8 {
+        ($c:expr) => {{
+            let r0 = _mm256_loadu_ps(ptrs[0].add($c));
+            let r1 = _mm256_loadu_ps(ptrs[1].add($c));
+            let r2 = _mm256_loadu_ps(ptrs[2].add($c));
+            let r3 = _mm256_loadu_ps(ptrs[3].add($c));
+            let r4 = _mm256_loadu_ps(ptrs[4].add($c));
+            let r5 = _mm256_loadu_ps(ptrs[5].add($c));
+            let r6 = _mm256_loadu_ps(ptrs[6].add($c));
+            let r7 = _mm256_loadu_ps(ptrs[7].add($c));
+
+            let t0 = _mm256_unpacklo_ps(r0, r1);
+            let t1 = _mm256_unpackhi_ps(r0, r1);
+            let t2 = _mm256_unpacklo_ps(r2, r3);
+            let t3 = _mm256_unpackhi_ps(r2, r3);
+            let t4 = _mm256_unpacklo_ps(r4, r5);
+            let t5 = _mm256_unpackhi_ps(r4, r5);
+            let t6 = _mm256_unpacklo_ps(r6, r7);
+            let t7 = _mm256_unpackhi_ps(r6, r7);
+
+            let u0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+            let u1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+            let u2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+            let u3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+            let u4 = _mm256_shuffle_ps::<0x44>(t4, t6);
+            let u5 = _mm256_shuffle_ps::<0xEE>(t4, t6);
+            let u6 = _mm256_shuffle_ps::<0x44>(t5, t7);
+            let u7 = _mm256_shuffle_ps::<0xEE>(t5, t7);
+
+            [
+                _mm256_permute2f128_ps::<0x20>(u0, u4),
+                _mm256_permute2f128_ps::<0x20>(u1, u5),
+                _mm256_permute2f128_ps::<0x20>(u2, u6),
+                _mm256_permute2f128_ps::<0x20>(u3, u7),
+                _mm256_permute2f128_ps::<0x31>(u0, u4),
+                _mm256_permute2f128_ps::<0x31>(u1, u5),
+                _mm256_permute2f128_ps::<0x31>(u2, u6),
+                _mm256_permute2f128_ps::<0x31>(u3, u7),
+            ]
+        }};
+    }
+
+    let mut sum_vec = _mm256_setzero_ps();
+    let mut c = 0usize;
+    while c + 8 <= width {
+        unsafe {
+            let cols = transpose8x8!(c);
+            for col in cols {
+                sum_vec = _mm256_add_ps(sum_vec, col);
+            }
+        }
+        c += 8;
+    }
+    while c < width {
+        unsafe {
+            let col = _mm256_setr_ps(
+                *ptrs[0].add(c),
+                *ptrs[1].add(c),
+                *ptrs[2].add(c),
+                *ptrs[3].add(c),
+                *ptrs[4].add(c),
+                *ptrs[5].add(c),
+                *ptrs[6].add(c),
+                *ptrs[7].add(c),
+            );
+            sum_vec = _mm256_add_ps(sum_vec, col);
+        }
+        c += 1;
+    }
+    let width_vec = _mm256_set1_ps(width as f32);
+    let mean_vec = _mm256_div_ps(sum_vec, width_vec);
+
+    let mut var_vec = _mm256_setzero_ps();
+    c = 0;
+    while c + 8 <= width {
+        unsafe {
+            let cols = transpose8x8!(c);
+            for col in cols {
+                let d = _mm256_sub_ps(col, mean_vec);
+                var_vec = _mm256_add_ps(var_vec, _mm256_mul_ps(d, d));
+            }
+        }
+        c += 8;
+    }
+    while c < width {
+        unsafe {
+            let col = _mm256_setr_ps(
+                *ptrs[0].add(c),
+                *ptrs[1].add(c),
+                *ptrs[2].add(c),
+                *ptrs[3].add(c),
+                *ptrs[4].add(c),
+                *ptrs[5].add(c),
+                *ptrs[6].add(c),
+                *ptrs[7].add(c),
+            );
+            let d = _mm256_sub_ps(col, mean_vec);
+            var_vec = _mm256_add_ps(var_vec, _mm256_mul_ps(d, d));
+        }
+        c += 1;
+    }
+    let scale_vec = _mm256_div_ps(
+        _mm256_set1_ps(1.0),
+        _mm256_sqrt_ps(_mm256_add_ps(
+            _mm256_div_ps(var_vec, width_vec),
+            _mm256_set1_ps(eps),
+        )),
+    );
+
+    let mut means = [0.0f32; 8];
+    let mut scales = [0.0f32; 8];
+    unsafe {
+        _mm256_storeu_ps(means.as_mut_ptr(), mean_vec);
+        _mm256_storeu_ps(scales.as_mut_ptr(), scale_vec);
+    }
+    for (r, row) in block.chunks_exact_mut(width).enumerate() {
+        unsafe { layer_norm_affine_avx2(row, means[r], scales[r], weight, bias) };
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

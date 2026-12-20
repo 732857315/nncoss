@@ -287,7 +287,47 @@ pub fn gemm_packed_b_serial(
     gemm_packed_b_with(m, a, b, bias, c, ldc, accumulate, false);
 }
 
-/// 融合多个共享同一输入 `A` 的预打包矩阵乘：每个行条带只打包一次 `A` 并单次线程池分发。
+/// 单次共享打包 `A` 的上限（f32 个数，1M floats = 4 MiB，确保完整驻留 L3 缓存）。
+const SHARED_PACKED_A_LIMIT: usize = 1 << 20;
+
+thread_local! {
+    /// 调用线程持有的共享 `PackedA` 缓冲（按每个 `KC=256` 切片并行一次性打包 `A`，跨全部列块与多路融合作业零重复打包）。
+    static SHARED_PACKED_A: std::cell::RefCell<Vec<f32>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+/// 将 `A[0..m, depth..depth+kc]` 按 `MR` 行面板并行一次性打包进 `dst`（长度须 >= `m.div_ceil(MR) * MR * kc`）。
+fn pack_a_parallel_slice(dst: &mut [f32], a: Matrix<'_>, m: usize, depth: usize, kc: usize) {
+    let total_panels = m.div_ceil(MR);
+    if total_panels == 0 || kc == 0 {
+        return;
+    }
+    let thread_count = threads();
+    if thread_count > 1 && total_panels >= 4 && m.saturating_mul(kc) >= 16_384 {
+        let tasks = total_panels.min(thread_count * 4);
+        let panels_per_task = total_panels.div_ceil(tasks);
+        let actual_tasks = total_panels.div_ceil(panels_per_task);
+        let ptr = SharedPtr(dst.as_mut_ptr());
+        parallel_for(actual_tasks, &|task| {
+            let p_start = task * panels_per_task;
+            let p_end = (p_start + panels_per_task).min(total_panels);
+            for panel in p_start..p_end {
+                let first = panel * MR;
+                let valid = MR.min(m - first);
+                let chunk = unsafe {
+                    std::slice::from_raw_parts_mut(ptr.get().add(panel * MR * kc), MR * kc)
+                };
+                pack_one_panel(chunk, a, first, valid, depth, kc, MR, false);
+            }
+        });
+    } else {
+        pack(dst, a, 0, m, depth, kc, MR, false);
+    }
+}
+
+/// 融合多个共享同一输入 `A` 的预打包矩阵乘：每个 `KC=256` 切片并行打包一次 `A`，跨全部作业与列块共享，
+/// 同时保持 `MC = 96`（16× L1 复用 `B`）并按列块优先排列以最大化 L2 局部性。
 pub fn gemm_packed_b_many(m: usize, k: usize, a: Matrix<'_>, jobs: &mut [PackedBJob<'_>]) {
     if m == 0 || jobs.is_empty() {
         return;
@@ -318,62 +358,88 @@ pub fn gemm_packed_b_many(m: usize, k: usize, a: Matrix<'_>, jobs: &mut [PackedB
     let thread_count = threads();
     let approx = cpu_approximate();
     let total_work = m.saturating_mul(total_n).saturating_mul(k);
-    // 当行数足够切出足够多行条带以喂饱异构 P+E 核心时，按行条带融合共享 packed_a；
-    // 否则（如极少行的大 N 矩阵）退回逐任务 2D 并行切分，确保充分并发。
-    if thread_count > 1 && total_work >= SERIAL_WORK && m < MR * thread_count {
-        for job in jobs.iter_mut() {
-            gemm_packed_b(m, a, job.packed_b, job.bias, job.c, job.ldc, false);
-        }
-        return;
-    }
-    let mut mc = MC.min(round_up(m, MR));
     let parallel = total_work >= SERIAL_WORK && thread_count > 1;
-    if parallel {
-        let wanted = thread_count * 4;
-        while m.div_ceil(mc) < wanted && mc > MR {
-            mc = round_up(mc / 2, MR);
+    let total_row_panels = m.div_ceil(MR);
+    let need_a = total_row_panels * MR * KC.min(k);
+
+    if parallel && need_a <= SHARED_PACKED_A_LIMIT {
+        struct JobDesc<'a> {
+            packed_b: &'a PackedB,
+            bias: Option<&'a [f32]>,
+            c: SharedPtr<f32>,
+            ldc: usize,
         }
-    }
-    let row_tiles = m.div_ceil(mc);
-    struct JobDesc<'a> {
-        packed_b: &'a PackedB,
-        bias: Option<&'a [f32]>,
-        c: SharedPtr<f32>,
-        ldc: usize,
-    }
-    let descs: Vec<JobDesc<'_>> = jobs
-        .iter_mut()
-        .map(|j| JobDesc {
-            packed_b: j.packed_b,
-            bias: j.bias,
-            c: SharedPtr(j.c.as_mut_ptr()),
-            ldc: j.ldc,
-        })
-        .collect();
-    let run = |tile_idx: usize| {
-        let row = tile_idx * mc;
-        let rows = mc.min(m - row);
-        let row_panels = rows.div_ceil(MR);
-        PACKED.with(|packed| {
-            let (packed_a, _) = &mut *packed.borrow_mut();
-            let need_a = row_panels * MR * KC;
+        #[derive(Clone, Copy)]
+        struct ManyTile {
+            job_idx: usize,
+            row: usize,
+            rows: usize,
+            col: usize,
+            cols: usize,
+        }
+        let descs: Vec<JobDesc<'_>> = jobs
+            .iter_mut()
+            .map(|j| JobDesc {
+                packed_b: j.packed_b,
+                bias: j.bias,
+                c: SharedPtr(j.c.as_mut_ptr()),
+                ldc: j.ldc,
+            })
+            .collect();
+        // 优先保留大 MC（16× L1 复用 B），先沿各作业的 N 切分以喂饱异构 P+E 核心。
+        let wanted = thread_count * 4;
+        let mut mc = MC.min(round_up(m, MR));
+        let max_n = descs.iter().map(|d| d.packed_b.n).max().unwrap_or(0);
+        let mut nc = NC.min(round_up(max_n, NR));
+        let tile_count = |mc: usize, nc: usize| -> usize {
+            let rt = m.div_ceil(mc);
+            descs.iter().map(|d| rt * d.packed_b.n.div_ceil(nc)).sum()
+        };
+        while tile_count(mc, nc) < wanted && (nc > NR * 2 || mc > MR * 4) {
+            if nc > NR * 2 {
+                nc = round_up(nc / 2, NR);
+            } else {
+                mc = round_up(mc / 2, MR);
+            }
+        }
+        // 列块在外、行块在内：同一线程连续取任务时 B 面板持续留在 L2。
+        let mut tiles = Vec::with_capacity(tile_count(mc, nc));
+        for (job_idx, desc) in descs.iter().enumerate() {
+            let n = desc.packed_b.n;
+            for col in (0..n).step_by(nc) {
+                let cols = nc.min(n - col);
+                for row in (0..m).step_by(mc) {
+                    tiles.push(ManyTile {
+                        job_idx,
+                        row,
+                        rows: mc.min(m - row),
+                        col,
+                        cols,
+                    });
+                }
+            }
+        }
+        SHARED_PACKED_A.with(|cell| {
+            let mut packed_a = cell.borrow_mut();
             if packed_a.len() < need_a {
                 packed_a.resize(need_a, 0.0);
             }
             let mut depth = 0;
             while depth < k {
                 let kc = KC.min(k - depth);
-                pack(packed_a, a, row, rows, depth, kc, MR, false);
-                for desc in &descs {
-                    let n = desc.packed_b.n;
-                    if n == 0 {
-                        continue;
-                    }
-                    let col_panels = n.div_ceil(NR);
+                pack_a_parallel_slice(&mut packed_a[..total_row_panels * MR * kc], a, m, depth, kc);
+                let packed_a_ref: &[f32] = &packed_a[..total_row_panels * MR * kc];
+                parallel_for(tiles.len(), &|tile_idx| {
+                    let tile = tiles[tile_idx];
+                    let desc = &descs[tile.job_idx];
+                    let first_pr = tile.row / MR;
+                    let row_panels = tile.rows.div_ceil(MR);
+                    let first_pc = tile.col / NR;
+                    let col_panels = tile.cols.div_ceil(NR);
                     for pc in 0..col_panels {
-                        let col = pc * NR;
-                        let cols = NR.min(n - col);
-                        let panel_b = desc.packed_b.panel(depth, kc, pc);
+                        let col = tile.col + pc * NR;
+                        let cols = NR.min(tile.cols - pc * NR);
+                        let panel_b = desc.packed_b.panel(depth, kc, first_pc + pc);
                         let mode = if depth > 0 {
                             StoreMode::Accumulate
                         } else if let Some(bias) = desc.bias {
@@ -382,10 +448,11 @@ pub fn gemm_packed_b_many(m: usize, k: usize, a: Matrix<'_>, jobs: &mut [PackedB
                             StoreMode::Overwrite
                         };
                         for pr in 0..row_panels {
-                            let r_cnt = MR.min(rows - pr * MR);
-                            let panel_a = &packed_a[pr * MR * kc..(pr + 1) * MR * kc];
+                            let r_cnt = MR.min(tile.rows - pr * MR);
+                            let panel_a = &packed_a_ref
+                                [(first_pr + pr) * MR * kc..(first_pr + pr + 1) * MR * kc];
                             let c_ptr =
-                                unsafe { desc.c.get().add((row + pr * MR) * desc.ldc + col) };
+                                unsafe { desc.c.get().add((tile.row + pr * MR) * desc.ldc + col) };
                             unsafe {
                                 kernel_store(
                                     kc, panel_a, panel_b, c_ptr, desc.ldc, r_cnt, cols, mode,
@@ -394,17 +461,25 @@ pub fn gemm_packed_b_many(m: usize, k: usize, a: Matrix<'_>, jobs: &mut [PackedB
                             }
                         }
                     }
-                }
+                });
                 depth += kc;
             }
         });
-    };
-    if parallel {
-        parallel_for(row_tiles, &run);
-    } else {
-        for idx in 0..row_tiles {
-            run(idx);
-        }
+        return;
+    }
+
+    // 超大行数或串行回退：按行块逐条带融合共享局部 packed_a。
+    for job in jobs.iter_mut() {
+        gemm_packed_b_with(
+            m,
+            a,
+            job.packed_b,
+            job.bias,
+            job.c,
+            job.ldc,
+            false,
+            parallel,
+        );
     }
 }
 
@@ -455,9 +530,92 @@ fn gemm_packed_b_with(
     let parallel =
         parallel && m.saturating_mul(n).saturating_mul(k) >= SERIAL_WORK && thread_count > 1;
     let approx = cpu_approximate();
+    let total_row_panels = m.div_ceil(MR);
+    let need_a = total_row_panels * MR * KC.min(k);
+
+    // 并行且需要沿 N 切多列块时，按 KC 切片一次性并行打包 A（驻留 L3），消除 N 倍重复打包 A，
+    // 同时维持 MC = 96 使 16 KB panel_b 在 L1 中复用 16 次。
+    if parallel && need_a <= SHARED_PACKED_A_LIMIT && n > NR * 2 {
+        let wanted = thread_count * 4;
+        let mut mc = MC.min(round_up(m, MR));
+        let mut nc = NC.min(round_up(n, NR));
+        while m.div_ceil(mc) * n.div_ceil(nc) < wanted && (nc > NR * 2 || mc > MR * 4) {
+            if nc > NR * 2 {
+                nc = round_up(nc / 2, NR);
+            } else {
+                mc = round_up(mc / 2, MR);
+            }
+        }
+        if n.div_ceil(nc) >= 2 {
+            // 列块在外、行块在内：连续任务共享热 B 面板。
+            let tiles: Vec<Tile> = (0..n)
+                .step_by(nc)
+                .flat_map(|column| {
+                    (0..m).step_by(mc).map(move |row| Tile {
+                        row,
+                        rows: mc.min(m - row),
+                        column,
+                        columns: nc.min(n - column),
+                    })
+                })
+                .collect();
+            let output = SharedPtr(c.as_mut_ptr());
+            SHARED_PACKED_A.with(|cell| {
+                let mut packed_a = cell.borrow_mut();
+                if packed_a.len() < need_a {
+                    packed_a.resize(need_a, 0.0);
+                }
+                let mut depth = 0;
+                while depth < k {
+                    let kc = KC.min(k - depth);
+                    pack_a_parallel_slice(
+                        &mut packed_a[..total_row_panels * MR * kc],
+                        a,
+                        m,
+                        depth,
+                        kc,
+                    );
+                    let packed_a_ref: &[f32] = &packed_a[..total_row_panels * MR * kc];
+                    parallel_for(tiles.len(), &|index| {
+                        let tile = tiles[index];
+                        let first_pr = tile.row / MR;
+                        let row_panels = tile.rows.div_ceil(MR);
+                        let first_pc = tile.column / NR;
+                        let col_panels = tile.columns.div_ceil(NR);
+                        for pc in 0..col_panels {
+                            let col = tile.column + pc * NR;
+                            let cols = NR.min(tile.columns - pc * NR);
+                            let panel_b = b.panel(depth, kc, first_pc + pc);
+                            let mode = if depth > 0 || accumulate {
+                                StoreMode::Accumulate
+                            } else if let Some(bias) = bias {
+                                StoreMode::Bias(&bias[col..col + cols])
+                            } else {
+                                StoreMode::Overwrite
+                            };
+                            for pr in 0..row_panels {
+                                let r_cnt = MR.min(tile.rows - pr * MR);
+                                let panel_a = &packed_a_ref
+                                    [(first_pr + pr) * MR * kc..(first_pr + pr + 1) * MR * kc];
+                                let c_ptr =
+                                    unsafe { output.get().add((tile.row + pr * MR) * ldc + col) };
+                                unsafe {
+                                    kernel_store(
+                                        kc, panel_a, panel_b, c_ptr, ldc, r_cnt, cols, mode, approx,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                    depth += kc;
+                }
+            });
+            return;
+        }
+    }
+
     let (mut mc, mut nc) = (MC.min(round_up(m, MR)), NC.min(round_up(n, NR)));
     if parallel {
-        // 预打包 B 无重复打包代价：切出 threads × 4 块以均衡异构 P/E 核心负载。
         let wanted = thread_count * 4;
         while m.div_ceil(mc) * n.div_ceil(nc) < wanted && (mc > MR * 2 || nc > NR * 2) {
             if mc > MR * 2 && (mc >= nc / 2 || nc <= NR * 2) {
@@ -467,10 +625,10 @@ fn gemm_packed_b_with(
             }
         }
     }
-    let tiles: Vec<Tile> = (0..m)
-        .step_by(mc)
-        .flat_map(|row| {
-            (0..n).step_by(nc).map(move |column| Tile {
+    let tiles: Vec<Tile> = (0..n)
+        .step_by(nc)
+        .flat_map(|column| {
+            (0..m).step_by(mc).map(move |row| Tile {
                 row,
                 rows: mc.min(m - row),
                 column,

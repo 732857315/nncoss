@@ -3,7 +3,7 @@
   "platforms": {
     "windows-x86_64": {
       "long_term_baseline": null,
-      "previous": "bench/results/windows-x86_64/20261221-812ebed",
+      "previous": "bench/results/windows-x86_64/20261221-3508e44",
       "notes": "Phase 1 in progress on i7-13700H / RTX 4060 Laptop"
     },
     "macos-x86_64": {

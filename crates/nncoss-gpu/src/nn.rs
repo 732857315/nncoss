@@ -17,7 +17,7 @@ use crate::{
     NN_AVG_POOL2D, NN_CLAMP, NN_CONV1D_SINGLE, NN_DELTANET_STEP, NN_DEPTHWISE1D, NN_DEPTHWISE2D,
     NN_GATED_GELU, NN_GATED_GELU_TANH, NN_GATED_IDENTITY, NN_GATED_RELU, NN_GATED_SIGMOID,
     NN_GATED_SILU, NN_GELU, NN_GELU_TANH, NN_GEMM, NN_GEMM_CONV1D, NN_GEMM_CONV2D,
-    NN_GLOBAL_AVG_POOL2D, NN_GROUP_NORM, NN_GROUPED_RMS_NORM, NN_LAYER_NORM, NN_LAYER_NORM_FAST,
+    NN_GEMM_FAST_128, NN_GLOBAL_AVG_POOL2D, NN_GROUP_NORM, NN_GROUPED_RMS_NORM, NN_LAYER_NORM, NN_LAYER_NORM_FAST,
     NN_MATVEC_Q4K, NN_MATVEC_Q5K, NN_MATVEC_Q6K, NN_MAX_POOL2D, NN_OVERLAP_ADD, NN_RELU,
     NN_RMS_NORM, NN_RMS_NORM_FAST, NN_ROI_ALIGN2D, NN_ROPE, NN_SCATTER_CHANNELS, NN_SIGMOID,
     NN_SILU, NN_SLICE_CHANNELS, NN_SNAKE, NN_UPSAMPLE2D, Pipeline, Precision, QUANTIZE_ROWS_Q4,
@@ -1198,10 +1198,14 @@ impl Context {
             u32_of(c_offset, "输出的起点")?,
             u32::from(bias.is_some()),
         ];
-        let kernel = match input {
+        let (kernel, tile) = match input {
             Input::Rows { offset } => {
                 params[3] = u32_of(offset, "输入的起点")?;
-                NN_GEMM
+                if self.gpu.precision() == Precision::Approximate && m > 64 && n > 64 {
+                    (NN_GEMM_FAST_128, 128usize)
+                } else {
+                    (NN_GEMM, 64usize)
+                }
             }
             Input::Conv1d {
                 offset,
@@ -1215,7 +1219,7 @@ impl Context {
                 for value in [frames, inputs, stride, dilation, left] {
                     params.push(u32_of(value, "卷积参数")?);
                 }
-                NN_GEMM_CONV1D
+                (NN_GEMM_CONV1D, 64usize)
             }
             Input::Conv2d {
                 height,
@@ -1233,14 +1237,14 @@ impl Context {
                 ] {
                     params.push(u32_of(value, "卷积参数")?);
                 }
-                NN_GEMM_CONV2D
+                (NN_GEMM_CONV2D, 64usize)
             }
         };
         // 下标都在 u32 内。
         u32_of(a.len.max((c_offset + m) * n).max(n * k), "数组长度")?;
         let groups = [
-            u32_of(n.div_ceil(64), "组数")?,
-            u32_of(m.div_ceil(64), "组数")?,
+            u32_of(n.div_ceil(tile), "组数")?,
+            u32_of(m.div_ceil(tile), "组数")?,
             1,
         ];
         if groups[1] as usize > MAX_GROUPS {

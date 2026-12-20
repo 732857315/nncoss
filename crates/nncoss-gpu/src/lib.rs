@@ -118,6 +118,7 @@ kernels! {
     GEMM_Q4_ADD_DOT = "gemm_q4_add_dot", 64, 7;
     GEMM_Q4_SWIGLU_DOT = "gemm_q4_swiglu_dot", 64, 7;
     NN_GEMM = "nn_gemm", 256, 5;
+    NN_GEMM_FAST_128 = "nn_gemm_fast_128", 256, 5;
     NN_GEMM_CONV1D = "nn_gemm_conv1d", 256, 5;
     NN_GEMM_CONV2D = "nn_gemm_conv2d", 256, 5;
     NN_LAYER_NORM = "nn_layer_norm", 64, 5;

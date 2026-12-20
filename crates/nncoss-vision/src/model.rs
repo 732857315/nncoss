@@ -159,10 +159,14 @@ impl CropClassifier {
             return Ok(Vec::new());
         }
         let c = self.out_channels;
-        let mut dual_arrs = Vec::with_capacity(crops_rgb.len());
-        for crop_rgb in crops_rgb {
-            let x = device.array(crop_rgb.clone())?;
-            let (x1, h1, w1) = self.stages[0].run(&x, crop_size, crop_size)?;
+        // 先一次性排队上传全部裁剪图，再连续派发全部卷积/池化，彻底消除交错的 TRANSFER↔COMPUTE 管线屏障。
+        let inputs: Vec<Array> = crops_rgb
+            .iter()
+            .map(|crop_rgb| device.array(crop_rgb.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut dual_arrs = Vec::with_capacity(inputs.len());
+        for x in &inputs {
+            let (x1, h1, w1) = self.stages[0].run(x, crop_size, crop_size)?;
             let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
             let (x3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
             let (feat, fh, fw) = self.stages[3].run(&x3, h3, w3)?;

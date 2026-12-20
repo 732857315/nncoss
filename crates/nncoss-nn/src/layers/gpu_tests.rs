@@ -821,4 +821,19 @@ fn approximate_fast_kernels_match_cpu() {
         .run(&device.array(ax).unwrap(), &Mask::Full, None)
         .unwrap();
     check("近似 Attention", &on_cpu, &on_gpu, false);
+
+    // 覆盖 NN_GEMM_FAST_128（128x128 tile，含非对齐 m/n/k 边界与有/无偏置）。
+    for (m, n, k, with_bias) in [(137usize, 192usize, 128usize, true), (129, 131, 131, false)] {
+        let weight = test_values(n * k, 95 + m as u32);
+        let bias = with_bias.then(|| test_values(n, 96 + n as u32));
+        let linear = Linear::new(weight, bias, n, k).unwrap();
+        let lx = test_values(m * k, 97 + k as u32);
+        let g = linear.run(&device.array(lx.clone()).unwrap()).unwrap();
+        check(
+            &format!("近似 Linear({m}x{k}->{n},bias={with_bias})"),
+            &linear.forward(&lx),
+            &g,
+            false,
+        );
+    }
 }

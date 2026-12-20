@@ -6,7 +6,7 @@
     "crates/nncoss-gpu-kernels/src/lib.rs": "bbe2c637bfc9db8b731a5838a1c84471f5743166c07f8c4cebac849435b0db70",
     "crates/nncoss-gpu-kernels/src/llm.rs": "71e02facda2dc6cf202dd80f59e0f9c0594a41b2e1433bcb5cf2c438e2e7708c",
     "crates/nncoss-gpu-kernels/src/math.rs": "bc1dfa9cf1e6441689452261193bc1274e6bed3854dbe03834eef2abcc89b077",
-    "crates/nncoss-gpu-kernels/src/nn.rs": "5f5cd1f1260a00e94e3240c03734788a2d394a7e9f2dde88cc543d05d8879bfb",
+    "crates/nncoss-gpu-kernels/src/nn.rs": "7e65cc5abf551103554e3340808ff85ec270c03d56c0fe4f4db455c98266358a",
     "crates/nncoss-gpu-kernels/src/prefill.rs": "217de81fd32baac072e48e1fcc5889ac098c45d08350b2241289115d1aaec207",
     "crates/nncoss-gpu-kernels/src/probe.rs": "95f930025988279bdf0f7f8070148a5d259de72a99bb8ae54e74576e13892efb",
     "crates/nncoss-gpu-kernels/src/q4.rs": "d68a287e4681d3bc892dbdcd1400fb8e63e7d50f4eee0b26ea32d74a11fb702d",
@@ -90,6 +90,7 @@
     "crates/nncoss-gpu/kernels/nn_gemm.spv": "1796265794a02423ef7cc28eb22291ac10344f400aa10ee78da2709db75f1567",
     "crates/nncoss-gpu/kernels/nn_gemm_conv1d.spv": "72bc67eaeadf95dbad65d87c29923bf26d363bfd9f37c3cf222bc47f61801313",
     "crates/nncoss-gpu/kernels/nn_gemm_conv2d.spv": "4860e91f8e29f836e3f039ada87b82516e2861a1da529e880874cded69d45aca",
+    "crates/nncoss-gpu/kernels/nn_gemm_fast_128.spv": "e68fb8889b121a3b3cbd0f008bd6761225341a4917dd30d39c86a0c757ca519c",
     "crates/nncoss-gpu/kernels/nn_global_avg_pool2d.spv": "9b2a405847141db1dbd55211e115fe158a06f4335a295b2e84ce204369431484",
     "crates/nncoss-gpu/kernels/nn_group_norm.spv": "1153f7a97809715096004813b7c7b655e5172717ed03f1cf2df6cb9f4d6fdbae",
     "crates/nncoss-gpu/kernels/nn_grouped_rms_norm.spv": "54617d3ef695ee827bf92539f69d3bafc8a40236ea94b7cb3398ec298dfdfba1",
@@ -408,6 +409,10 @@
     ],
     [
       "nn_gemm",
+      256
+    ],
+    [
+      "nn_gemm_fast_128",
       256
     ],
     [

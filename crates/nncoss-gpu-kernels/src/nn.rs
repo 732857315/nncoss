@@ -10,8 +10,8 @@
 //! 二维的调度：组数超过 65535 时按 [groups_x, ⌈总数 / groups_x⌉] 调度，参数里给出 groups_x。
 
 use crate::gpu::{
-    F32Buffer, SharedF32, U32Buffer, barrier, from_bits, group_id, local_id, sqrt, to_i32, trunc,
-    udiv, urem,
+    F32Buffer, SharedF32, U32Buffer, barrier, fma, from_bits, group_id, local_id, sqrt, to_i32,
+    trunc, udiv, urem,
 };
 use crate::math::{clamp, exp, gelu, gelu_tanh, max, sigmoid, silu, sin_squared};
 
@@ -385,6 +385,158 @@ pub extern "C" fn nn_gemm_conv1d() {
 #[unsafe(no_mangle)]
 pub extern "C" fn nn_gemm_conv2d() {
     gemm::<2>();
+}
+
+/// 高吞吐 128×128 瓦片近似线性矩阵乘（`Precision::Approximate` 专用，每组 256 线程、每线程 8×8 子块）：
+/// - 共享内存步长 129 消除 32-bank 冲突，跨步 16 布局使 warp 内 16 线程对 A 广播、对 B/C 单元步长合并访存；
+/// - 直接硬件 `fma` 累加，省去 16 个 `SEGMENT=256` 分段折叠寄存器与分支，算术强度翻倍、显存带宽减半。
+/// 缓冲区与 `nn_gemm` 相同：0 A，1 B，2 偏置，3 C，4 参数 [m, n, k, a_offset, c_offset, 有偏置]。
+/// 组：[⌈n / 128⌉, ⌈m / 128⌉]。
+const FAST_DEPTH: u32 = 8;
+const FAST_STRIDE: u32 = 129;
+type FastTileA = SharedF32<0, 1032>;
+type FastTileB = SharedF32<1, 1032>;
+
+macro_rules! fma_row_eight {
+    ($v0:ident, $v1:ident, $v2:ident, $v3:ident, $v4:ident, $v5:ident, $v6:ident, $v7:ident,
+     $x:expr, $w0:ident, $w1:ident, $w2:ident, $w3:ident, $w4:ident, $w5:ident, $w6:ident, $w7:ident) => {
+        let x = $x;
+        $v0 = fma(x, $w0, $v0);
+        $v1 = fma(x, $w1, $v1);
+        $v2 = fma(x, $w2, $v2);
+        $v3 = fma(x, $w3, $v3);
+        $v4 = fma(x, $w4, $v4);
+        $v5 = fma(x, $w5, $v5);
+        $v6 = fma(x, $w6, $v6);
+        $v7 = fma(x, $w7, $v7);
+    };
+}
+
+macro_rules! store_row_eight {
+    ($r:expr, $c:expr, $v0:ident, $v1:ident, $v2:ident, $v3:ident, $v4:ident, $v5:ident, $v6:ident, $v7:ident) => {
+        let rr = $r;
+        let cc = $c;
+        store_c(rr, cc, $v0);
+        store_c(rr, cc + 16, $v1);
+        store_c(rr, cc + 32, $v2);
+        store_c(rr, cc + 48, $v3);
+        store_c(rr, cc + 64, $v4);
+        store_c(rr, cc + 80, $v5);
+        store_c(rr, cc + 96, $v6);
+        store_c(rr, cc + 112, $v7);
+    };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nn_gemm_fast_128() {
+    let params = U32Buffer::<4>;
+    let (tile_a, tile_b) = (FastTileA {}, FastTileB {});
+    let (m, n, k, a_offset) = (params.get(0), params.get(1), params.get(2), params.get(3));
+    let local = local_id(0);
+    let (first_row, first_column) = (group_id(1) * 128, group_id(0) * 128);
+    let (ty, tx) = (local / 16, local % 16);
+
+    let (b0, b1, b2, b3, b4, b5, b6, b7) = (
+        bias_of(first_column + tx),
+        bias_of(first_column + tx + 16),
+        bias_of(first_column + tx + 32),
+        bias_of(first_column + tx + 48),
+        bias_of(first_column + tx + 64),
+        bias_of(first_column + tx + 80),
+        bias_of(first_column + tx + 96),
+        bias_of(first_column + tx + 112),
+    );
+    let (mut v00, mut v01, mut v02, mut v03, mut v04, mut v05, mut v06, mut v07) =
+        (b0, b1, b2, b3, b4, b5, b6, b7);
+    let (mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, mut v16, mut v17) =
+        (b0, b1, b2, b3, b4, b5, b6, b7);
+    let (mut v20, mut v21, mut v22, mut v23, mut v24, mut v25, mut v26, mut v27) =
+        (b0, b1, b2, b3, b4, b5, b6, b7);
+    let (mut v30, mut v31, mut v32, mut v33, mut v34, mut v35, mut v36, mut v37) =
+        (b0, b1, b2, b3, b4, b5, b6, b7);
+    let (mut v40, mut v41, mut v42, mut v43, mut v44, mut v45, mut v46, mut v47) =
+        (b0, b1, b2, b3, b4, b5, b6, b7);
+    let (mut v50, mut v51, mut v52, mut v53, mut v54, mut v55, mut v56, mut v57) =
+        (b0, b1, b2, b3, b4, b5, b6, b7);
+    let (mut v60, mut v61, mut v62, mut v63, mut v64, mut v65, mut v66, mut v67) =
+        (b0, b1, b2, b3, b4, b5, b6, b7);
+    let (mut v70, mut v71, mut v72, mut v73, mut v74, mut v75, mut v76, mut v77) =
+        (b0, b1, b2, b3, b4, b5, b6, b7);
+
+    // 256 线程加载 128 × 8 块：每线程负责 4 行，p = local % 8 恒定
+    let (l0, p_load) = (local / 8, local % 8);
+    let tile_off = p_load * FAST_STRIDE + l0;
+    let (r0, r1, r2, r3) = (
+        first_row + l0,
+        first_row + l0 + 32,
+        first_row + l0 + 64,
+        first_row + l0 + 96,
+    );
+    let (rm0, rm1, rm2, rm3) = (r0 < m, r1 < m, r2 < m, r3 < m);
+    let (a_base0, a_base1, a_base2, a_base3) = (
+        (a_offset + r0) * k,
+        (a_offset + r1) * k,
+        (a_offset + r2) * k,
+        (a_offset + r3) * k,
+    );
+    let (c0, c1, c2, c3) = (
+        first_column + l0,
+        first_column + l0 + 32,
+        first_column + l0 + 64,
+        first_column + l0 + 96,
+    );
+    let (bm0, bm1, bm2, bm3) = (c0 < n, c1 < n, c2 < n, c3 < n);
+    let (b_base0, b_base1, b_base2, b_base3) = (c0 * k, c1 * k, c2 * k, c3 * k);
+
+    let mut depth = 0u32;
+    while depth < k {
+        let col = depth + p_load;
+        let col_in = col < k;
+        tile_a.set(tile_off, load_linear_at::<0>(rm0, col_in, a_base0, col));
+        tile_a.set(tile_off + 32, load_linear_at::<0>(rm1, col_in, a_base1, col));
+        tile_a.set(tile_off + 64, load_linear_at::<0>(rm2, col_in, a_base2, col));
+        tile_a.set(tile_off + 96, load_linear_at::<0>(rm3, col_in, a_base3, col));
+        tile_b.set(tile_off, load_linear_at::<1>(bm0, col_in, b_base0, col));
+        tile_b.set(tile_off + 32, load_linear_at::<1>(bm1, col_in, b_base1, col));
+        tile_b.set(tile_off + 64, load_linear_at::<1>(bm2, col_in, b_base2, col));
+        tile_b.set(tile_off + 96, load_linear_at::<1>(bm3, col_in, b_base3, col));
+        barrier();
+        let count = smaller(FAST_DEPTH, k - depth);
+        let mut p = 0u32;
+        while p < count {
+            let at = p * FAST_STRIDE;
+            let (w0, w1, w2, w3, w4, w5, w6, w7) = (
+                tile_b.get(at + tx),
+                tile_b.get(at + tx + 16),
+                tile_b.get(at + tx + 32),
+                tile_b.get(at + tx + 48),
+                tile_b.get(at + tx + 64),
+                tile_b.get(at + tx + 80),
+                tile_b.get(at + tx + 96),
+                tile_b.get(at + tx + 112),
+            );
+            fma_row_eight!(v00, v01, v02, v03, v04, v05, v06, v07, tile_a.get(at + ty), w0, w1, w2, w3, w4, w5, w6, w7);
+            fma_row_eight!(v10, v11, v12, v13, v14, v15, v16, v17, tile_a.get(at + ty + 16), w0, w1, w2, w3, w4, w5, w6, w7);
+            fma_row_eight!(v20, v21, v22, v23, v24, v25, v26, v27, tile_a.get(at + ty + 32), w0, w1, w2, w3, w4, w5, w6, w7);
+            fma_row_eight!(v30, v31, v32, v33, v34, v35, v36, v37, tile_a.get(at + ty + 48), w0, w1, w2, w3, w4, w5, w6, w7);
+            fma_row_eight!(v40, v41, v42, v43, v44, v45, v46, v47, tile_a.get(at + ty + 64), w0, w1, w2, w3, w4, w5, w6, w7);
+            fma_row_eight!(v50, v51, v52, v53, v54, v55, v56, v57, tile_a.get(at + ty + 80), w0, w1, w2, w3, w4, w5, w6, w7);
+            fma_row_eight!(v60, v61, v62, v63, v64, v65, v66, v67, tile_a.get(at + ty + 96), w0, w1, w2, w3, w4, w5, w6, w7);
+            fma_row_eight!(v70, v71, v72, v73, v74, v75, v76, v77, tile_a.get(at + ty + 112), w0, w1, w2, w3, w4, w5, w6, w7);
+            p += 1;
+        }
+        barrier();
+        depth += FAST_DEPTH;
+    }
+    let (rb, cb) = (first_row + ty, first_column + tx);
+    store_row_eight!(rb, cb, v00, v01, v02, v03, v04, v05, v06, v07);
+    store_row_eight!(rb + 16, cb, v10, v11, v12, v13, v14, v15, v16, v17);
+    store_row_eight!(rb + 32, cb, v20, v21, v22, v23, v24, v25, v26, v27);
+    store_row_eight!(rb + 48, cb, v30, v31, v32, v33, v34, v35, v36, v37);
+    store_row_eight!(rb + 64, cb, v40, v41, v42, v43, v44, v45, v46, v47);
+    store_row_eight!(rb + 80, cb, v50, v51, v52, v53, v54, v55, v56, v57);
+    store_row_eight!(rb + 96, cb, v60, v61, v62, v63, v64, v65, v66, v67);
+    store_row_eight!(rb + 112, cb, v70, v71, v72, v73, v74, v75, v76, v77);
 }
 
 // ---------------------------------------------------------------------------------------------

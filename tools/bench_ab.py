@@ -291,7 +291,7 @@ def main() -> int:
     ap.add_argument("--rounds", type=int, default=10, help="Initial alternating rounds (default 10)")
     ap.add_argument("--step", type=int, default=10, help="Rounds added when noisy (default 10)")
     ap.add_argument("--max-rounds", type=int, default=60, help="Max rounds before marking noisy/inconclusive")
-    ap.add_argument("--ci-rel", type=float, default=1.0, help="Max 95% CI half-width percent for primary metrics (default 1.0%)")
+    ap.add_argument("--ci-rel", type=float, default=1.0, help="Max 95%% CI half-width percent for primary metrics (default 1.0%%)")
     args = ap.parse_args()
 
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))

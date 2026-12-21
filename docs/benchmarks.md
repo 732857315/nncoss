@@ -2,6 +2,20 @@
 
 在同一台机器上、用同一份权重，比较 nncoss 与 llama.cpp、ncnn_llm、ncnn-MoE-Runtime 的 prefill 与 decode 速度。结果只代表这台机器和这几个模型，不构成性能承诺。方法与历次结果的来龙去脉见[决策记录](decisions.md)，模型来源与校验值见[模型说明](models.md)。每次运行的结果与各框架基准程序的原始输出发布在 Hugging Face 数据集 [w732857315/nncoss](https://huggingface.co/datasets/w732857315/nncoss)。编译器、链接器与代码位置的影响见[编译器与工具链](#编译器与工具链)一节。
 
+## 复核本地生成基准
+
+下面的命令用于核对 `nncoss-llm` 的普通和推测生成。将 `$MODEL` 指向同一份对话模型包，固定设备、线程数、提示和采样配置。
+
+```sh
+NNCOSS_THREADS=2 cargo run --locked --release -p nncoss-llm --example bench -- \
+  --model "$MODEL" --prompt 256 --decode 64 --generate --greedy --kv f16 --iterations 10
+```
+
+- 两种模式各预热一次，随后每轮交换先后顺序。每次创建独立会话，沿用相同的 KV 精度、稀疏度和采样种子。贪心输出逐轮与首次普通生成比对，预热也参与校验。
+- `generation_sample` 记录每次正式测量的模式、轮次、实际生成量、秒数、草拟数和接受数。计时从处理提示的最后一个 token 开始，历史提示已提前填充。按模式对每轮的 `tokens / seconds` 取中位数，偶数轮取中间两项的均值。汇总行的生成量、草拟数和接受数来自该模式最后一轮。遇到立即终止的样本时不能据此评估吞吐。
+- 省略 `--generate` 时，`inference_sample` 给出同轮的预填充和解码时长，单位为毫秒。两种计时均不覆盖完整请求的首 token 延迟。
+- 加上 `--hybrid` 时，`hybrid_attached=true` 表示会话挂接了混合运行状态。具体算子仍可能回退到 CPU，确认 GPU 加速需另查实际提交和执行记录。
+
 ## 环境
 
 - **CPU**：Intel Core i7-9750H，6 核 12 线程，支持 AVX2、FMA、F16C，不支持 AVX-512 与 VNNI。

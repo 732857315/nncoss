@@ -34,29 +34,7 @@ const SERIAL_WORK: usize = 1 << 18;
 /// 预打包 B 时，计算量达到该阈值且跨多个行块复用时先一次性并行打包 B。
 const PREPACK_B_WORK: usize = 1 << 15;
 
-thread_local! {
-    /// 可选 CPU 近似快速模式（`--approximate` 且仅在 CPU 上显式启用时生效）：允许 AVX2+FMA 乘加融合。
-    /// 默认 `false`，保证 CPU ↔ GPU ↔ WASM 严格 0-ULP 逐位一致。
-    static CPU_APPROXIMATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// 在当前线程作用域内设置 CPU 近似快速模式（启用 AVX2+FMA；退出或 panic 时自动恢复）。
-pub fn with_cpu_approximate<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
-    struct Guard(bool);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            CPU_APPROXIMATE.with(|flag| flag.set(self.0));
-        }
-    }
-    let prev = CPU_APPROXIMATE.with(|flag| flag.replace(enabled));
-    let _guard = Guard(prev);
-    f()
-}
-
-#[inline]
-pub fn cpu_approximate() -> bool {
-    CPU_APPROXIMATE.with(std::cell::Cell::get)
-}
+pub use nncoss_core::pool::{cpu_approximate, with_cpu_approximate};
 
 /// 预打包的右矩阵 B（k × n）：按 k 方向 `KC = 256` 分段、每段内按 `NR` 列面板连续排列。
 ///

@@ -20,6 +20,28 @@ pub fn parallel_for(tasks: usize, body: &(dyn Fn(usize) + Sync)) {
 thread_local! {
     /// 测试用：让当前线程上的 `parallel_units` 按顺序执行，以验证并行与串行逐位一致。
     static FORCE_SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 可选 CPU 近似快速模式（`--approximate` 且仅在 CPU 上显式启用时生效）：允许 AVX2+FMA 乘加融合。
+    /// 默认关闭。仅当前调用派发的工作线程继承该标志。
+    static CPU_APPROXIMATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 在当前线程及其派发的线程池工作线程作用域内设置 CPU 近似快速模式（退出或 panic 时自动恢复）。
+pub fn with_cpu_approximate<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CPU_APPROXIMATE.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = CPU_APPROXIMATE.with(|flag| flag.replace(enabled));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// 查询当前线程是否处于 CPU 近似快速模式。
+#[inline]
+pub fn cpu_approximate() -> bool {
+    CPU_APPROXIMATE.with(std::cell::Cell::get)
 }
 
 /// 临时强制当前线程的 `parallel_units` 串行运行（供对拍测试使用）。
@@ -166,6 +188,7 @@ mod native {
         sleepers: CacheAlignedUsize,
         cursors: [Cursor; MAX_THREADS],
         segments: AtomicUsize,
+        cpu_approximate: AtomicBool,
         body: UnsafeCell<Option<*const Body<'static>>>,
         panicked: AtomicBool,
         sleep_lock: Mutex<()>,
@@ -277,6 +300,7 @@ mod native {
                 sleepers: CacheAlignedUsize(AtomicUsize::new(0)),
                 cursors: std::array::from_fn(|_| Cursor(AtomicU64::new(0))),
                 segments: AtomicUsize::new(1),
+                cpu_approximate: AtomicBool::new(false),
                 body: UnsafeCell::new(None),
                 panicked: AtomicBool::new(false),
                 sleep_lock: Mutex::new(()),
@@ -325,6 +349,10 @@ mod native {
                 cursor.set(start, end);
             }
             shared.panicked.store(false, Ordering::Relaxed);
+            // 同 segments 一样，在递增 state 发布任务之前写入，工作线程在读取本轮 state 后取值。
+            shared
+                .cpu_approximate
+                .store(super::cpu_approximate(), Ordering::Relaxed);
             shared.state.fetch_add(1, Ordering::SeqCst);
             if shared.sleepers.load(Ordering::SeqCst) > 0 {
                 let _sleep = shared
@@ -407,13 +435,16 @@ mod native {
             if state != seen && state & 1 == 1 {
                 seen = state;
                 let segments = shared.segments.load(Ordering::Relaxed);
+                let approx = shared.cpu_approximate.load(Ordering::Relaxed);
                 if let Some(body) = unsafe { *shared.body.get() } {
                     let body = unsafe { &*body };
-                    while let Some(task) = shared.claim(index % segments, segments) {
-                        if catch_unwind(AssertUnwindSafe(|| body(task))).is_err() {
-                            shared.panicked.store(true, Ordering::Relaxed);
+                    super::with_cpu_approximate(approx, || {
+                        while let Some(task) = shared.claim(index % segments, segments) {
+                            if catch_unwind(AssertUnwindSafe(|| body(task))).is_err() {
+                                shared.panicked.store(true, Ordering::Relaxed);
+                            }
                         }
-                    }
+                    });
                 }
             }
             shared.active.fetch_sub(1, Ordering::Release);
@@ -471,5 +502,33 @@ mod tests {
         for (i, &v) in values.iter().enumerate() {
             assert_eq!(v, i / 16 + 1);
         }
+    }
+
+    #[test]
+    fn precision_scopes_are_local_and_restore_after_unwinding() {
+        assert!(!cpu_approximate());
+        with_cpu_approximate(true, || {
+            assert!(!with_cpu_approximate(false, cpu_approximate));
+            let failed = std::panic::catch_unwind(|| {
+                with_cpu_approximate(false, || panic!("test unwinding"));
+            });
+            assert!(failed.is_err());
+            assert!(cpu_approximate());
+        });
+        assert!(!cpu_approximate());
+
+        std::thread::scope(|scope| {
+            for enabled in [false, true] {
+                scope.spawn(move || {
+                    with_cpu_approximate(enabled, || {
+                        parallel_for(64, &|_| {
+                            assert_eq!(cpu_approximate(), enabled);
+                            parallel_for(2, &|_| assert_eq!(cpu_approximate(), enabled));
+                        });
+                    });
+                    assert!(!cpu_approximate());
+                });
+            }
+        });
     }
 }

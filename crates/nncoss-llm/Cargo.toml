@@ -22,3 +22,8 @@ nncoss-gpu = { path = "../nncoss-gpu" }
 [features]
 # 测试用的合成模型（nncoss_llm::synthetic），供其他 crate 与 CPU 推理对拍。
 synthetic = []
+
+# Run the benchmark's correctness checks in cargo test and workspace CI.
+[[example]]
+name = "bench"
+test = true

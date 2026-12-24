@@ -14,15 +14,16 @@ use crate::{
     BF16_MATVEC, Buffer, Error, GEMM_Q4, GEMM_Q4_DOT, GEMM32, GEMM32_DOT, GEMM64, GEMM64_DOT, Gpu,
     Kernel, MATVEC_LOADED, MATVEC_LOADED_DOT, MATVEC_LOADED32, MATVEC_LOADED32_DOT,
     MATVEC_Q4_LOADED, MATVEC_Q4_LOADED_DOT, NN_ADD, NN_ADD_SCALED, NN_ATTENTION, NN_ATTENTION_FAST,
+    NN_ATTENTION_TILED, NN_ATTENTION_TILED_FAST, NN_ATTENTION_TILED64, NN_ATTENTION_TILED64_FAST,
     NN_AVG_POOL2D, NN_CLAMP, NN_CONV1D_SINGLE, NN_DELTANET_STEP, NN_DEPTHWISE1D, NN_DEPTHWISE2D,
     NN_GATED_GELU, NN_GATED_GELU_TANH, NN_GATED_IDENTITY, NN_GATED_RELU, NN_GATED_SIGMOID,
     NN_GATED_SILU, NN_GELU, NN_GELU_TANH, NN_GEMM, NN_GEMM_CONV1D, NN_GEMM_CONV2D,
-    NN_GEMM_CONV2D_FAST, NN_GEMM_FAST, NN_GLOBAL_AVG_POOL2D, NN_GROUP_NORM, NN_GROUPED_RMS_NORM,
-    NN_LAYER_NORM, NN_LAYER_NORM_FAST, NN_MATVEC_Q4K, NN_MATVEC_Q5K, NN_MATVEC_Q6K, NN_MAX_POOL2D,
-    NN_OVERLAP_ADD, NN_RELU, NN_RMS_NORM, NN_RMS_NORM_FAST, NN_ROI_ALIGN2D, NN_ROPE,
-    NN_SCATTER_CHANNELS, NN_SIGMOID, NN_SILU, NN_SLICE_CHANNELS, NN_SNAKE, NN_UPSAMPLE2D, Pipeline,
-    Precision, QUANTIZE_ROWS_Q4, QUANTIZE_ROWS_Q8, QUANTIZE_ROWS_Q8K, Recording, Result,
-    SWIGLU_ROWS, bytes_of,
+    NN_GEMM_CONV2D_BATCH, NN_GEMM_CONV2D_BATCH_FAST, NN_GEMM_CONV2D_FAST, NN_GEMM_FAST,
+    NN_GLOBAL_AVG_POOL2D, NN_GROUP_NORM, NN_GROUPED_RMS_NORM, NN_LAYER_NORM, NN_LAYER_NORM_FAST,
+    NN_MATVEC_Q4K, NN_MATVEC_Q5K, NN_MATVEC_Q6K, NN_MAX_POOL2D, NN_OVERLAP_ADD, NN_RELU,
+    NN_RMS_NORM, NN_RMS_NORM_FAST, NN_ROI_ALIGN2D, NN_ROPE, NN_SCATTER_CHANNELS, NN_SIGMOID,
+    NN_SILU, NN_SLICE_CHANNELS, NN_SNAKE, NN_UPSAMPLE2D, Pipeline, Precision, QUANTIZE_ROWS_Q4,
+    QUANTIZE_ROWS_Q8, QUANTIZE_ROWS_Q8K, Recording, Result, SWIGLU_ROWS, bytes_of,
 };
 
 /// 队列中最多的调度次数，以及两次提交之间最多新分配的显存，超过时先提交。
@@ -255,6 +256,7 @@ impl fmt::Debug for QuantWeight {
 /// 队列中的一条命令。
 enum Op {
     Dispatch {
+        entry: &'static str,
         pipeline: Arc<Pipeline>,
         buffers: Vec<Arc<Block>>,
         /// 写入绑定位掩码（第 i 位为 1 表示该绑定被内核写入，用于精确插入屏障）。
@@ -268,6 +270,15 @@ enum Op {
         target_offset: usize,
         bytes: usize,
     },
+}
+
+fn gpu_profile_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NNCOSS_GPU_PROFILE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
 }
 
 #[derive(Default)]
@@ -312,6 +323,18 @@ pub enum Input {
     Conv2d {
         height: usize,
         width: usize,
+        out_width: usize,
+        inputs: usize,
+        kw: usize,
+        stride: (usize, usize),
+        padding: (usize, usize),
+        dilation: (usize, usize),
+    },
+    /// 批量二维卷积（单次调度合并 `batch` 张同尺寸图像，严格 0-ULP）。
+    Conv2dBatch {
+        height: usize,
+        width: usize,
+        out_height: usize,
         out_width: usize,
         inputs: usize,
         kw: usize,
@@ -508,6 +531,7 @@ impl Context {
         assert_eq!(bound.len(), kernel.bindings, "{} 的绑定数", kernel.entry);
         assert!(bound.len() <= 8, "{} 的绑定数超过上限 8", kernel.entry);
         self.push(Op::Dispatch {
+            entry: kernel.entry,
             pipeline,
             buffers: bound,
             outputs,
@@ -527,6 +551,7 @@ impl Context {
         assert_eq!(bound.len(), kernel.bindings, "{} 的绑定数", kernel.entry);
         assert!(bound.len() <= 8, "{} 的绑定数超过上限 8", kernel.entry);
         self.push(Op::Dispatch {
+            entry: kernel.entry,
             pipeline,
             buffers: bound,
             outputs,
@@ -550,6 +575,142 @@ impl Context {
             .iter()
             .filter(|op| matches!(op, Op::Dispatch { .. }))
             .count();
+        if gpu_profile_enabled() {
+            let mut barriers = 0usize;
+            let mut h2d_bytes = 0usize;
+            let mut d2h_bytes = 0usize;
+            let mut d2d_bytes = 0usize;
+            let mut copies = 0usize;
+            let (record_ms, submit_wait_ms, ts) = self.gpu.run_transient_profiled(
+                &mut flushing,
+                dispatches,
+                ops.len() + 1,
+                |r, write_ts| {
+                    let mut dirty: HashSet<ash::vk::Buffer> = HashSet::new();
+                    write_ts(0);
+                    for (idx, op) in ops.iter().enumerate() {
+                        match op {
+                            Op::Dispatch {
+                                pipeline,
+                                buffers,
+                                outputs,
+                                groups,
+                                ..
+                            } => {
+                                let mut refs = [buffers[0].buffer(); 8];
+                                for (slot, block) in refs.iter_mut().zip(buffers.iter()) {
+                                    *slot = block.buffer();
+                                }
+                                let bound = &refs[..buffers.len()];
+                                let hazard = bound
+                                    .iter()
+                                    .take(buffers.len().saturating_sub(1))
+                                    .any(|buffer| dirty.contains(&buffer.raw()));
+                                if hazard {
+                                    r.compute_barrier();
+                                    barriers += 1;
+                                    dirty.clear();
+                                }
+                                r.dispatch_unordered(pipeline, bound, *groups)?;
+                                for (index, buffer) in bound.iter().enumerate() {
+                                    if (outputs & (1u8 << index)) != 0 {
+                                        dirty.insert(buffer.raw());
+                                    }
+                                }
+                            }
+                            Op::Copy {
+                                source,
+                                source_offset,
+                                target,
+                                target_offset,
+                                bytes,
+                            } => {
+                                copies += 1;
+                                match (source.place, target.place) {
+                                    (Place::Upload, Place::Device) => h2d_bytes += *bytes,
+                                    (Place::Device, Place::Readback) => d2h_bytes += *bytes,
+                                    _ => d2d_bytes += *bytes,
+                                }
+                                r.copy_region(
+                                    source.buffer(),
+                                    *source_offset,
+                                    target.buffer(),
+                                    *target_offset,
+                                    *bytes,
+                                );
+                                dirty.clear();
+                            }
+                        }
+                        write_ts((idx + 1) as u32);
+                    }
+                    Ok(())
+                },
+            )?;
+            let mut by_kernel: HashMap<&'static str, (usize, f64, u64)> = HashMap::new();
+            let (mut copy_h2d_ms, mut copy_d2h_ms, mut copy_d2d_ms) = (0.0f64, 0.0f64, 0.0f64);
+            let gpu_total_ms = ts.last().copied().unwrap_or(0.0);
+            if ts.len() == ops.len() + 1 {
+                for (i, op) in ops.iter().enumerate() {
+                    let dt = (ts[i + 1] - ts[i]).max(0.0);
+                    match op {
+                        Op::Dispatch { entry, groups, .. } => {
+                            let wg =
+                                u64::from(groups[0]) * u64::from(groups[1]) * u64::from(groups[2]);
+                            let e = by_kernel.entry(*entry).or_insert((0, 0.0, 0));
+                            e.0 += 1;
+                            e.1 += dt;
+                            e.2 += wg;
+                        }
+                        Op::Copy { source, target, .. } => match (source.place, target.place) {
+                            (Place::Upload, Place::Device) => copy_h2d_ms += dt,
+                            (Place::Device, Place::Readback) => copy_d2h_ms += dt,
+                            _ => copy_d2d_ms += dt,
+                        },
+                    }
+                }
+            }
+            let mut sorted: Vec<(&'static str, usize, f64, u64)> = by_kernel
+                .into_iter()
+                .map(|(k, (c, ms, wg))| (k, c, ms, wg))
+                .collect();
+            sorted.sort_by(|a, b| b.2.total_cmp(&a.2));
+            eprintln!(
+                "[gpu-profile] dev={} prec={:?} exact_no_contract={} rounding_fix={} | ops={} disp={} bar={} copy={} (H2D={:.2}MB/{:.2}ms D2H={:.2}MB/{:.2}ms D2D={:.2}MB/{:.2}ms) | rec={:.2}ms wait={:.2}ms gpu_ts={:.2}ms",
+                self.gpu.name(),
+                self.gpu.precision(),
+                self.gpu.exact(),
+                self.gpu.corrects_rounding(),
+                ops.len(),
+                dispatches,
+                barriers,
+                copies,
+                h2d_bytes as f64 / (1024.0 * 1024.0),
+                copy_h2d_ms,
+                d2h_bytes as f64 / (1024.0 * 1024.0),
+                copy_d2h_ms,
+                d2d_bytes as f64 / (1024.0 * 1024.0),
+                copy_d2d_ms,
+                record_ms,
+                submit_wait_ms,
+                gpu_total_ms
+            );
+            for (name, cnt, ms, wg) in sorted.into_iter().take(12) {
+                eprintln!(
+                    "  [gpu-op] {:<24} calls={:<4} gpu={:7.3}ms ({:5.1}%) avg={:6.1}us wg={}",
+                    name,
+                    cnt,
+                    ms,
+                    if gpu_total_ms > 0.0 {
+                        ms * 100.0 / gpu_total_ms
+                    } else {
+                        0.0
+                    },
+                    ms * 1000.0 / cnt.max(1) as f64,
+                    wg
+                );
+            }
+            return Ok(());
+        }
         self.gpu.run_transient(&mut flushing, dispatches, |r| {
             // 按缓冲区数据依赖插入 COMPUTE→COMPUTE 屏障：互不冲突的调度（如 Q/K/V、gate/up、多路 RoI）
             // 无需串行等待，提升 GPU 并行度。
@@ -561,6 +722,7 @@ impl Context {
                         buffers,
                         outputs,
                         groups,
+                        ..
                     } => {
                         let mut refs = [buffers[0].buffer(); 8];
                         for (slot, block) in refs.iter_mut().zip(buffers.iter()) {
@@ -1244,6 +1406,47 @@ impl Context {
                     NN_GEMM_CONV2D
                 }
             }
+            Input::Conv2dBatch {
+                height,
+                width,
+                out_height,
+                out_width,
+                inputs,
+                kw,
+                stride,
+                padding,
+                dilation,
+            } => {
+                let out_spatial = out_height
+                    .checked_mul(out_width)
+                    .ok_or_else(|| Error("批量输出空间大小溢出".into()))?;
+                let img_stride = height
+                    .checked_mul(width)
+                    .and_then(|v| v.checked_mul(inputs))
+                    .ok_or_else(|| Error("批量输入图像步长溢出".into()))?;
+                for value in [
+                    height,
+                    width,
+                    out_width,
+                    inputs,
+                    kw,
+                    stride.0,
+                    stride.1,
+                    padding.0,
+                    padding.1,
+                    dilation.0,
+                    dilation.1,
+                    out_spatial,
+                    img_stride,
+                ] {
+                    params.push(u32_of(value, "批量卷积参数")?);
+                }
+                if self.gpu.precision() == Precision::Approximate {
+                    NN_GEMM_CONV2D_BATCH_FAST
+                } else {
+                    NN_GEMM_CONV2D_BATCH
+                }
+            }
         };
         // 下标都在 u32 内。
         u32_of(a.len.max((c_offset + m) * n).max(n * k), "数组长度")?;
@@ -1522,6 +1725,62 @@ impl Context {
         }
         if frames > MAX_GROUPS {
             return Err(Error(format!("注意力的位置数 {frames} 太多")));
+        }
+        // 仅当查询共享同一 [first, end) 范围（Full / Blocks）且 span<=1024, head_dim<=128 时启用
+        // 分块共享 K/V 注意力内核：
+        // - head_dim<=64 && max_span<=640：128 线程高占用 4×32 零 bank 冲突专用核（nn_attention_tiled64）；
+        // - 其余 head_dim<=128 && max_span<=1024：64 线程 4×16 分块核（nn_attention_tiled）。
+        const MAX_TILE_SPAN: usize = 1024;
+        const MAX_TILE64_SPAN: usize = 640;
+        const MAX_TILE_HD: usize = 128;
+        if head_dim > 0
+            && head_dim <= MAX_TILE_HD
+            && ranges.iter().all(|(f, e)| e > f && e - f <= MAX_TILE_SPAN)
+        {
+            let max_span = ranges.iter().map(|(f, e)| e - f).max().unwrap_or(0);
+            let mut tiles: Vec<u32> = Vec::new();
+            let mut start = 0usize;
+            while start < frames {
+                let (first, end) = ranges[start];
+                let mut stop = start + 1;
+                while stop < frames && ranges[stop] == (first, end) && (stop - start) < 4 {
+                    stop += 1;
+                }
+                tiles.push(u32_of(start, "tile frame_start")?);
+                tiles.push((stop - start) as u32);
+                tiles.push(u32_of(first, "tile first")?);
+                tiles.push(u32_of(end - first, "tile span")?);
+                start = stop;
+            }
+            let tile_count = tiles.len() / 4;
+            if tile_count <= MAX_GROUPS && tile_count * 2 <= frames {
+                let tiles_gpu = self.upload_u32(&tiles)?;
+                let use_tiled64 = head_dim <= 64 && max_span <= MAX_TILE64_SPAN;
+                let kernel = match (use_tiled64, self.gpu.precision()) {
+                    (true, Precision::Approximate) => NN_ATTENTION_TILED64_FAST,
+                    (true, Precision::Exact) => NN_ATTENTION_TILED64,
+                    (false, Precision::Approximate) => NN_ATTENTION_TILED_FAST,
+                    (false, Precision::Exact) => NN_ATTENTION_TILED,
+                };
+                self.dispatch(
+                    kernel,
+                    &[
+                        Some(&q.block),
+                        Some(&k.block),
+                        Some(&v.block),
+                        Some(&tiles_gpu.block),
+                        Some(&output.block),
+                    ],
+                    &[
+                        heads as u32,
+                        kv_heads as u32,
+                        head_dim as u32,
+                        scale.to_bits(),
+                    ],
+                    [heads as u32, tile_count as u32, 1],
+                )?;
+                return Ok(output);
+            }
         }
         let mut bounds = Vec::with_capacity(frames * 2);
         for (first, end) in ranges {

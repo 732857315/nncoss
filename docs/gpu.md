@@ -78,7 +78,7 @@ NNCOSS_LLVM_BIN=/path/to/llvm-23/bin NNCOSS_SPIRV_TOOLS_BIN=/path/to/spirv-tools
 cargo run -p nncoss-gpuc -- build --check    # 只核对哈希，不需要 LLVM（CI 用）
 ```
 
-LLVM 23 与 SPIRV-Tools 的取得方式不限，需要 `llc --version` 列出 `spirv` 目标。当前入库的 115 个 SPIR-V 内核（110 个严格 0-ULP 基线 + 5 个 `--approximate` 硬件 FMA 与并行树状归约快速内核：`nn_gemm_fast`、`nn_gemm_conv2d_fast`、`nn_layer_norm_fast`、`nn_rms_norm_fast`、`nn_attention_fast`）由 conda-forge 的 LLVM 23.1.6 与 spirv-tools 2026.4 生成（未安装 conda 时可用单文件 `micromamba` 直接安装到 `tmp/llvm23`：`micromamba create -y -p tmp/llvm23 -c conda-forge --override-channels llvm=23.1.6 llvm-tools=23.1.6 spirv-tools=2026.4`）。给内核名作参数时只编译这些内核（调试用），不更新清单。
+LLVM 23 与 SPIRV-Tools 的取得方式不限，需要 `llc --version` 列出 `spirv` 目标。当前入库的 121 个 SPIR-V 内核（113 个严格 0-ULP 基线 + 8 个 `--approximate` 硬件 FMA 与并行树状归约快速内核：`nn_gemm_fast`、`nn_gemm_conv2d_fast`、`nn_gemm_conv2d_batch_fast`、`nn_layer_norm_fast`、`nn_rms_norm_fast`、`nn_attention_fast`、`nn_attention_tiled_fast`、`nn_attention_tiled64_fast`）由 conda-forge 的 LLVM 23.1.6 与 spirv-tools 2026.4 生成（未安装 conda 时可用单文件 `micromamba` 直接安装到 `tmp/llvm23`：`micromamba create -y -p tmp/llvm23 -c conda-forge --override-channels llvm=23.1.6 llvm-tools=23.1.6 spirv-tools=2026.4`）。给内核名作参数时只编译这些内核（调试用），不更新清单。
 
 ### LLVM 23 SPIR-V 后端的问题与绕开方法
 
@@ -370,6 +370,41 @@ Windows 实测（12-19，[#29](https://github.com/732857315/nncoss/issues/29)，
 
 - 两块显卡均报告 `与 CPU 逐位相同：true（NoContraction：true，修正除法与开方：true，整数点积：true）`，4 个 `greedy_checksum` 跨设备完全一致；RTX 4060 上 `--release` 单元测试（`NNCOSS_GPU_REQUIRED=1 -- --test-threads=1`：`nncoss-gpu` 8+14、`nncoss-nn` 10、`nncoss-diffusion` 4、`nncoss-vision` 11）全部通过。
 - 在具备硬件整数点积指令的设备上，Q4 在 decode 阶段明显快于 Q8_0（RTX 4060 快 31.3%，Iris Xe 快 86.2%），但在 prefill 阶段仍慢于 Q8_0（`Qwen3-0.6B Q4` 的 `--profile` 运行测得 RTX 4060 为 `2244.9 / 317.8`，2.94 ms；Iris Xe 为 `604.2 / 76.1`，12.94 ms）。
+
+## RTX 4060 Exact 剖析（2026-12-21，`0e51e7a`）
+
+通过 `NNCOSS_GPU_PROFILE=1`（Vulkan 硬件时间戳）在 Windows `i7-13700H` + `NVIDIA GeForce RTX 4060 Laptop GPU`（驱动 `610.78`）实测三款视觉模型（实拍 14 颗板栗图 `微信图片_20261011121218.jpg`）：
+
+- **冷启动误判澄清**：此前记录的 `v10-dinocrop-jepa` RTX 4060 Exact `240.2 ms` 为**首帧冷启动**（含 `82.77 MB` H2D 权重上传与 SPIR-V 管线编译）；热态实测仅 **`51.10 ms`（19.6 FPS）**，显著快于 CPU Exact（`140.5–156.6 ms`）。
+- **逐帧与热点分解**（`exact_no_contract=true`, `rounding_fix=true`；括号内为占所在 flush 的 GPU 硬件时间比例）：
+
+| 模型 | 模式 | 首帧冷态 | 热态端到端 | `Σwait` / CPU 侧 | 主要 GPU 算子热点（热态单帧 `gpu_ts`） |
+|---|---|---:|---:|---:|---|
+| `v10-dinocrop-jepa`（14 颗） | Exact | `147.98 ms` | `51.10 ms` | `32.43 / 18.67 ms` | `nn_gemm` `14.68 ms`（57.1% ViT）+ `nn_gemm_conv2d` `3.48 ms`、`nn_attention` `8.80 ms`（34.2% ViT，~0.16 TFLOP/s）、`nn_layer_norm` `1.37 ms`（5.3%） |
+| `v10-dinocrop-jepa`（14 颗） | Approx | `128.25 ms` | `39.69 ms` | `28.27 / 11.42 ms` | `nn_gemm_fast` `13.86 ms`（仅比 Exact 快 5.9%）、`nn_attention_fast` `7.98 ms`、`nn_layer_norm_fast` `0.50 ms`（快 2.75×） |
+| `v10-cnn448`（14 颗） | Exact | `95.48 ms` | `22.29 ms` | `15.13 / 7.16 ms` | 二阶段 `nn_gemm_conv2d` `9.83 ms`（91.2%，**168 次串行小调用 / 420 屏障**）+ 检测 `3.26 ms` |
+| `v10-cnn448`（14 颗） | Approx | `90.14 ms` | `18.99 ms` | `14.28 / 4.71 ms` | 二阶段 `nn_gemm_conv2d_fast` `9.34 ms` + 检测 `3.17 ms` |
+| `v9-rfdetr-jepa`（18 颗） | Exact | `265.40 ms` | `141.43 ms` | `~105 / ~36 ms` | `nn_attention` **共 `~54.8 ms`（主干 `34.97 ms` 73.9% + 二阶段 `19.83 ms` 39.7%）**、`nn_gemm` `36.51 ms`、`nn_layer_norm` `3.46 ms` |
+
+- **根因结论**：Exact 的 `NoContraction` 与除法/开方修正对 `nn_gemm` 仅造成 **~5.9%** 差额；真正制约 RTX 4060 的是：① `nn_attention` 声明 `MAX_SPAN=4096` 共享内存（19 KB/wg）、无 K/V 分块共享、串行读全局 `key`；② `nn_gemm_conv2d` 在 CNN 精分类中按单果串行派发 168 次小调度；③ `nn_gemm` 采用 `64×64` 瓦片/`DEPTH=16`（约 2.5 TFLOP/s，远低于 4060 峰值）；④ `nn_layer_norm` 63/64 线程空转；⑤ GPU 路径 CPU 侧仍占 `~18.7 ms`。
+
+### RTX 4060 Exact 0-ULP 优化前后对比（2026-12-21，`812ebed` → `3508e44`）
+
+基于上述时间戳，本轮落地了 3 项严格 0-ULP GPU 优化（并按实测回退了跨步未合并读导致 2.28× 退步的 `nn_layer_norm_rows` 试验核）：
+1. **批量二维卷积** `nn_gemm_conv2d_batch` + 显存直拼（`Array::concat` 消除中间 D2H/H2D 回读）：将 CNN 二阶段 168 次串行调度合为 12 次批量调度，二阶段 GPU 硬件耗时由 `9.83 ms` 降至 **`1.91 ms`（5.14×）**；
+2. **高占用零 bank 冲突分块注意力** `nn_attention_tiled64`（128 线程 4 warp、`Q_TILE=4, K_TILE=32, KV_STRIDE=65`，总共享内存 19.67 KB < 24 KB，每 SM 常驻 2 组 = 8 warp，彻底消除 16-way 共享内存 bank 冲突）与通用 `nn_attention_tiled`（`KV_STRIDE=129`）：`v10-dinocrop-jepa` 注意力由 `8.80 ms` 降至 **`2.57 ms`（3.42×）**，`v9-rfdetr-jepa` 主干注意力由 `35.28 ms` 降至 **`9.61 ms`（3.67×）**、二阶段由 `19.83 ms` 降至 **`6.29 ms`（3.15×）**；
+3. **满 warp `DEPTH=32` 线性矩阵乘** `nn_gemm` / `nn_gemm_fast`：每 warp 32 线程连续加载精确 128B 缓存行，屏障减半且仍按 `SEGMENT=256` 严格分段折叠（0-ULP），`linear_f32 105×384×384` 提速 **1.31×**。
+
+| 模型（14 颗 / 29 颗实拍图，Exact） | 优化前 RTX 4060 P50 | 优化后 RTX 4060 P50（FPS） | 端到端提速 | 93 张全量原始 `f32` 位核对 |
+|---|---:|---:|---:|---|
+| `v10-cnn448`（14 颗） | `19.71 ms`（50.7 FPS） | **`9.57 ms`（104.5 FPS）** | **2.06×**（-51.5%） | 153,360 字段 / 0 位差 / 0 FTZ |
+| `v10-cnn448`（29 颗） | `31.14 ms`（32.1 FPS） | **`14.28 ms`（70.0 FPS）** | **2.18×**（-54.1%） | 同上 |
+| `real-v7`（14 颗 / 29 颗） | `16.47 / 28.59 ms` | **`8.63 / 13.25 ms`（115.8 / 75.5 FPS）** | **1.91× / 2.16×** | — |
+| `v10-dinocrop-jepa`（14 颗） | `40.38 ms`（24.8 FPS） | **`32.55 ms`（30.7 FPS）** | **1.24×**（-19.4%） | 316,944 字段 / 0 位差 / 0 FTZ |
+| `v10-dinocrop-jepa`（29 颗） | `69.44 ms`（14.4 FPS） | **`59.21 ms`（16.9 FPS）** | **1.17×**（-14.7%） | 同上 |
+| `v10b-dinocrop-jepa`（14 颗 / 29 颗） | `33.47 / 65.12 ms` | **`29.03 / 55.37 ms`（34.5 / 18.1 FPS）** | **1.15× / 1.18×** | — |
+| `v9-rfdetr-jepa`（14 颗，18 目标） | `141.43 ms`（7.1 FPS） | **`90.81 ms`（11.0 FPS）** | **1.56×**（-35.8%） | 452,848 字段 / 0 位差 / 0 FTZ |
+| `v9-rfdetr-jepa`（29 颗，61 目标） | `280.31 ms`（3.6 FPS） | **`216.21 ms`（4.6 FPS）** | **1.30×**（-22.9%） | 同上 |
 
 ## 为什么不更快
 

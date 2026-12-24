@@ -1,5 +1,7 @@
 # 与其他推理框架的速度对比
 
+长期性能目标、跨平台矩阵与第二阶段自我迭代数据规范见[长期性能目标](performance-goals.md)与 [bench/README.md](../bench/README.md)。
+
 在同一台机器上、用同一份权重，比较 nncoss 与 llama.cpp、ncnn_llm、ncnn-MoE-Runtime 的 prefill 与 decode 速度。结果只代表这台机器和这几个模型，不构成性能承诺。方法与历次结果的来龙去脉见[决策记录](decisions.md)，模型来源与校验值见[模型说明](models.md)。每次运行的结果与各框架基准程序的原始输出发布在 Hugging Face 数据集 [w732857315/nncoss](https://huggingface.co/datasets/w732857315/nncoss)。编译器、链接器与代码位置的影响见[编译器与工具链](#编译器与工具链)一节。
 
 ## 复核本地生成基准
@@ -384,3 +386,188 @@ nncoss 基准程序的最终链接，用 rustc 给出的同一条链接命令交
   - 剩下的差距在内核的效率：每个 token 的 decode 只用到显存带宽的 10–21 GB/s（共 81 GB/s）；各种层的 f32 矩阵乘约 100 GFLOPS。
   - 这台机器的内存带宽约 38 GB/s，555X 约是它的 2 倍，所以即使内核读满带宽，decode 也最多快约 2 倍。
   - 分析与修正前后的对比见 [GPU](gpu.md#555x-上为什么比-cpu-慢)；有整数点积指令的显卡（RTX 4060）上同样的内核比 CPU 快得多（见 [GPU](gpu.md#已验证的范围)）。
+
+## Windows 实机基线、视觉分解与轻量 LLM 100 tok/s 核验（2026-12-21）
+
+原始 JSON 归档于 [bench/results/windows-x86_64/20261221-812ebed](../bench/results/windows-x86_64/20261221-812ebed/)（`env.json`、`vision.json`、`llm.json`、`ops.json`）。
+
+### 硬件与同条件构建
+
+- **设备**：13th Gen Intel Core i7-13700H（14 核 20 线程：6P+8E，AVX2+FMA+F16C），15.71 GB 内存；NVIDIA GeForce RTX 4060 Laptop GPU（8188 MiB，驱动 `610.78`，Vulkan 1.3）。
+- **系统与编译**：Windows 11 (`10.0.26300`)，`rustc 1.97.1` + VS 2022 BuildTools (`vcvarsall x64`)；对比双方（基线 `7945754` 与新版本 `812ebed`）使用**完全相同的构建参数**（`CARGO_PROFILE_RELEASE_LTO=thin`、`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`）。
+- **测量协议**：
+  - 视觉：由 [tools/bench_vision.py](../tools/bench_vision.py) 统一采集，单列冷启动首帧，丢弃 `warmup=3` 帧，取 `iters=12` 稳态帧报告 P50 / P95 / FPS / 峰值显存；严格区分 **默认线程变化（8T→10T）**、**同线程优化（10T→10T、14T→14T）**、**峰值选优（Exact 最佳线程）** 与 **`--approximate` FMA 近似模式**。
+  - LLM：由 `nncoss bench llm` 统一采集，`prompt_tokens=24,256,1024`，`gen=64`，`warmup=1`，`rounds=3`，记录 TTFT / prefill / decode P50 与贪心输出 64 位 FNV-1a 哈希。
+
+### 视觉推理同条件前后对比（P50 ms，冷态首帧单列）
+
+| 模型 / 图像（目标数） | 基线默认 8T Exact | 新版默认 10T Exact | 默认变化倍率 | 同线程 10T（旧→新） | 同线程 14T（旧→新） | 峰值 Exact（旧→新） | 新版 CPU Approx（10T / 峰值） | RTX 4060 Exact（冷 / 热 P50 / P95 / FPS） | RTX 4060 Approx 热 P50（FPS） |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v10-cnn448` / 14 颗 | 101.41 | 29.97 | 3.38× | 109.09→30.49（**3.58×**） | 108.20→27.39（**3.95×**） | 101.41→27.39（**3.70×**） | 24.21 / 22.96（1.26×） | 117.0 / **19.71** / 20.76（50.7 FPS） | 17.21（58.1 FPS） |
+| `v10-cnn448` / 29 颗 | 173.47 | 37.95 | 4.57× | 182.80→37.92（**4.82×**） | 174.98→33.78（**5.18×**） | 173.47→33.78（**5.13×**） | 29.97 / 27.55（1.27×） | 124.1 / **31.14** / 35.17（32.1 FPS） | 29.90（33.5 FPS） |
+| `v10-dinocrop-jepa` / 14 颗 | 267.23 | 155.72 | 1.72× | 256.80→164.76（**1.56×**） | 244.28→145.64（**1.68×**） | 239.42→145.64（**1.64×**） | 130.34 / 121.98（1.26×） | 191.0 / **40.38** / 42.47（24.8 FPS） | 38.35（26.1 FPS） |
+| `v10-dinocrop-jepa` / 29 颗 | 596.43 | 367.19 | 1.62× | 549.73→353.10（**1.56×**） | 443.27→321.65（**1.38×**） | 439.25→289.89（**1.52×**） | 255.94 / 230.70（1.38×） | 164.3 / **69.44** / 79.14（14.4 FPS） | 66.72（15.0 FPS） |
+| `v10b-dinocrop-jepa` / 12 颗 | 238.11 | 130.16 | 1.83× | 220.86→129.31（**1.71×**） | 214.76→139.12（**1.54×**） | 213.05→129.31（**1.65×**） | 111.16 / 111.16（1.16×） | 146.6 / **33.47** / 35.63（29.9 FPS） | 33.00（30.3 FPS） |
+| `v10b-dinocrop-jepa` / 27 颗 | 576.46 | 299.89 | 1.92× | 489.18→312.64（**1.56×**） | 420.19→289.89（**1.45×**） | 420.19→274.05（**1.53×**） | 236.30 / 220.52（1.32×） | 184.8 / **65.12** / 79.07（15.4 FPS） | 62.34（16.0 FPS） |
+| `real-v7` / 12 颗 | 88.97 | 26.58 | 3.35× | 97.02→25.80（**3.76×**） | 105.58→25.93（**4.07×**） | 88.97→25.80（**3.45×**） | 22.12 / 21.36（1.17×） | 82.2 / **16.47** / 17.40（60.7 FPS） | 14.99（66.7 FPS） |
+| `real-v7` / 27 颗 | 167.31 | 33.95 | 4.93× | 163.92→32.99（**4.97×**） | 174.21→32.26（**5.40×**） | 163.92→31.20（**5.25×**） | 27.76 / 26.38（1.19×） | 118.7 / **28.59** / 30.03（35.0 FPS） | 27.05（37.0 FPS） |
+
+说明：RTX 4060 Exact 冷态首帧包含 80+ MB 权重上传与 Vulkan SPIR-V 管线编译（82–191 ms）；热态稳态下 RTX 4060 Exact 已全面领先 CPU Exact（`v10-dinocrop-jepa` 达 **4.08×–5.08×**，`v10-cnn448` 达 **1.22×–1.55×**），且与 CPU 严格 0-ULP 逐位一致。
+
+### 93 张真实板栗照片全量原始浮点位对拍（CPU Exact ↔ RTX 4060 Exact）
+
+使用 `nncoss vision verify --model <模型> --gpu --parity-dir tmp\chestnut_v4_clean\yolo_val\images --expect-min 900`（逐张非空断言、拒绝长度截断与非有限值、直接比较原始 `f32::to_bits()`）：
+
+| 模型 | 验证图像（非空） | 总检测板栗数 | 原始 `f32` 位核对字段数 | 位不一致数 | FTZ 次正规数 | CPU(10T) P50 | RTX 4060 P50 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `chestnut-vision-v10-dinocrop-jepa.nncoss` | 93（87） | 1278 | 316,944 | **0** | **0** | 66.46 ms | **30.44 ms** |
+| `chestnut-vision-v10-cnn448.nncoss` | 93（87） | 1278 | 153,360 | **0** | **0** | 29.82 ms | **9.88 ms** |
+| `chestnut-vision-v9-rfdetr-jepa.nncoss` | 93（93） | 1826 | 452,848 | **0** | **0** | 253.20 ms | **112.38 ms** |
+
+### Windows 轻量 LLM 100 tokens/s 目标核验（Exact 精确模式，batch=1，gen=64）
+
+| 模型（量化） | 设备 / 线程 | 上下文 24（TTFT / prefill / decode） | 上下文 256（TTFT / prefill / decode） | 上下文 1024（TTFT / prefill / decode） | 峰值 RSS | CPU↔GPU 贪心哈希一致 |
+|---|---|---:|---:|---:|---:|---|
+| `MNN-Pocket-0.3B` (Q4) | CPU 1T | 142.2 ms / 168.8 / 75.4 tok/s | 1603.9 ms / 159.6 / 70.3 tok/s | 7245.3 ms / 141.3 / 61.3 tok/s | 184.8 MB | 3/3 一致 |
+| `MNN-Pocket-0.3B` (Q4) | CPU 6T | 32.0 ms / 750.5 / **254.7 tok/s** | 327.6 ms / 781.4 / **247.0 tok/s** | 2806.2 ms / 364.9 / **153.5 tok/s** | 184.4 MB | 3/3 一致 |
+| `MNN-Pocket-0.3B` (Q4) | CPU 14T | 26.8 ms / 896.7 / **266.3 tok/s** | 292.1 ms / 876.5 / **223.9 tok/s** | 1877.9 ms / 545.3 / **197.2 tok/s** | 185.8 MB | 3/3 一致 |
+| `MNN-Pocket-0.3B` (Q4) | RTX 4060 | 6.3 ms / 3831.3 / **481.9 tok/s** | 38.8 ms / 6596.1 / **388.8 tok/s** | 193.8 ms / 5284.4 / **390.4 tok/s** | 387.5 MB | **3/3 逐位一致** |
+| `Qwen3-0.6B` (Q4) | CPU 1T | 241.8 ms / 99.3 / 35.6 tok/s | 2756.4 ms / 92.9 / 33.4 tok/s | 12186.7 ms / 84.0 / 26.1 tok/s | 441.8 MB | 3/3 一致 |
+| `Qwen3-0.6B` (Q4) | CPU 6T | 57.7 ms / 416.0 / **130.1 tok/s** | 898.9 ms / 284.8 / 92.3 tok/s | 4311.5 ms / 237.5 / 72.0 tok/s | 442.1 MB | 3/3 一致 |
+| `Qwen3-0.6B` (Q4) | CPU 14T | 48.3 ms / 496.5 / **145.8 tok/s** | 559.1 ms / 457.8 / **117.5 tok/s** | 2566.5 ms / 399.0 / 93.9 tok/s | 443.0 MB | 3/3 一致 |
+| `Qwen3-0.6B` (Q4) | RTX 4060 | 10.6 ms / 2274.9 / **320.7 tok/s** | 67.2 ms / 3808.9 / **296.4 tok/s** | 349.9 ms / 2926.9 / **259.6 tok/s** | 631.3 MB | **3/3 逐位一致** |
+| `Qwen3-1.7B` (Q4) | CPU 1T | 819.8 ms / 29.3 / 11.4 tok/s | 8386.0 ms / 30.5 / 11.0 tok/s | 34891.1 ms / 29.3 / 10.0 tok/s | 1010.9 MB | 3/3 一致 |
+| `Qwen3-1.7B` (Q4) | CPU 6T | 247.3 ms / 97.0 / 32.5 tok/s | 2777.0 ms / 92.2 / 31.7 tok/s | 11315.0 ms / 90.5 / 28.3 tok/s | 1013.7 MB | 3/3 一致 |
+| `Qwen3-1.7B` (Q4) | CPU 14T | 150.7 ms / 159.2 / 50.6 tok/s | 1546.9 ms / 165.5 / 48.5 tok/s | 7606.3 ms / 134.6 / 43.7 tok/s | 1012.0 MB | 3/3 一致 |
+| `Qwen3-1.7B` (Q4) | RTX 4060 | 24.8 ms / 968.7 / **182.8 tok/s** | 182.9 ms / 1399.7 / **165.4 tok/s** | 811.9 ms / 1261.3 / **153.3 tok/s** | 1529.8 MB | **3/3 逐位一致** |
+| `Qwen3-0.6B` (Q8_0) | CPU 1T | 151.1 ms / 158.9 / 35.0 tok/s | 1744.7 ms / 146.7 / 34.5 tok/s | 8403.8 ms / 121.8 / 27.0 tok/s | 778.4 MB | 3/3 一致 |
+| `Qwen3-0.6B` (Q8_0) | CPU 6T | 41.7 ms / 576.2 / 71.6 tok/s | 587.8 ms / 435.5 / 61.0 tok/s | 2872.5 ms / 356.5 / 53.9 tok/s | 779.3 MB | 3/3 一致 |
+| `Qwen3-0.6B` (Q8_0) | CPU 14T | 36.0 ms / 666.0 / 82.6 tok/s | 362.5 ms / 706.1 / 75.3 tok/s | 1843.3 ms / 555.5 / 65.0 tok/s | 778.9 MB | 3/3 一致 |
+| `Qwen3-0.6B` (Q8_0) | RTX 4060 | 10.0 ms / 2405.4 / **227.4 tok/s** | 40.6 ms / 6309.7 / **237.1 tok/s** | 243.4 ms / 4206.6 / **205.4 tok/s** | 1501.6 MB | **3/3 逐位一致** |
+
+结论：在 Windows i7-13700H 上，**轻量 LLM 100 tokens/s 目标在纯 CPU 多核与 RTX 4060 Vulkan GPU 上均已实测达成**（`MNN-Pocket-0.3B Q4` CPU 6T/14T 全上下文 153–266 tok/s、GPU 389–482 tok/s；`Qwen3-0.6B Q4` CPU 14T 在 p=24/256 达 145.8 / 117.5 tok/s、GPU 全上下文 260–321 tok/s；`Qwen3-0.6B Q8_0` GPU 205–237 tok/s；`Qwen3-1.7B Q4` GPU 全上下文 153–183 tok/s），且 CPU 1T/6T/14T 与 RTX 4060 Vulkan 在全部 12 组 `(模型 × 上下文)` 上的 64-token 贪心输出哈希 **100% 逐位一致**。单核 CPU、`Qwen3-0.6B Q8_0` CPU 多核与 `Qwen3-1.7B` CPU 多核尚未达 100 tok/s（诚实列明）。RTX 4060 0-ULP GPU 优化进展归档于 [bench/results/windows-x86_64/20261221-3508e44](../bench/results/windows-x86_64/20261221-3508e44/)，详见 [GPU](gpu.md#rtx-4060-exact-0-ulp-优化前后对比2026-12-21812ebed--3508e44)。
+
+## Windows 四框架同机横评（i7-13700H + RTX 4060，2026-12-21）
+
+> **归档口径与版本说明**：首批 25 组原始数据保留于 [bench/results/windows-x86_64/20261221-3508e44-compare](../bench/results/windows-x86_64/20261221-3508e44-compare/)（对应插件化前提交 `3508e44`，由补丁前 `bench_compare.py` schema v1 采集：每组交替 3 轮、`warmup=1`）。按原表汇总，**25 组中仅 9 组双吞吐均高于最快可比对手，RTX 4060 Vulkan 全部 6 组均落后于 `llama.cpp` Vulkan**（其中 `Qwen3-0.6B Q8_0 p=1024` 仅 **0.224× / 0.810×**）。原 schema v1 存在三处口径偏差，现已在 `crates/nncoss-cli/src/bench.rs` 与 `tools/bench_compare.py`（schema v2）中修正并保留原数据备查：① 旧 `nncoss bench llm --gen 64` 实际解码 63 步而 `llama-bench`/`benchllm` 测 64 步，新口径统一对齐为 `decode_tokens = gen - 1` 且强制核验步数与深度；② 旧 `prefill` 计时包含首 token 选出，新口径将 `prefill` 截到 `session.prefill` 返回、TTFT 截到首 token 选出；③ 旧表把未实测的 `llama.cpp`/`ncnn_llm` TTFT 按 `p / prefill_tps` 推算，新口径未测一律留空（`未实测`）。以下原表先按 `3508e44` 原始归档诚实记录，后续优化与修正口径复测单列于新归档。
+
+### 参评框架与实机版本元数据（`3508e44` 归档）
+
+| 框架 | 实际仓库 | 实测分支/标签/提交 | 构建参数与后端 |
+|---|---|---|---|
+| `nncoss` | [732857315/nncoss](https://github.com/732857315/nncoss) | `3508e44`（插件化前基线） | `cargo build --release`（`LTO=thin`, `CGU=16`, AVX2, Vulkan 0-ULP Exact / Approx 单列） |
+| `llama.cpp` | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | `b13550` (`60623daf32`) | 官方 Win x64 Release（CPU AVX2 + `-dev Vulkan1` RTX 4060；默认与 `-fa 1` 均测） |
+| `ncnn-MoE-Runtime` | [crafcat7/ncnn-MoE-Runtime](https://github.com/crafcat7/ncnn-MoE-Runtime) | `main` (`00991959a2`) | MSVC 19.44 Ninja Release（CPU + Vulkan CooperativeMatrix `--device 2` RTX 4060） |
+| `ncnn_llm` | [futz12/ncnn_llm](https://github.com/futz12/ncnn_llm) | `main` (`0538ae8b9e`) | MSVC 19.44 Ninja Release（`-DNCNN_VULKAN=OFF`，CPU AVX2+OpenMP） |
+| `ncnn` | [Tencent/ncnn](https://github.com/Tencent/ncnn) | `master` (`ca64aee9`) | MSVC 19.44 Ninja Release（CPU AVX2+OpenMP，`ncnn_opbench_v4` 与默认 `benchncnn`） |
+
+### LLM 25 组同权重可比任务倍率汇总（`3508e44` 原归档，Exact P50 tokens/s；仅 9/25 组双吞吐较高，Vulkan 6/6 均落后）
+
+| 模型（同权重） | 设备 / 线程 | 上下文 | `nncoss` Prefill | 最快对手 Prefill | Prefill 倍率 | `nncoss` Decode | 最快对手 Decode | Decode 倍率 | 判定 |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|
+| `MNN-Pocket-0.3B Q8_0` | CPU 1T | p=24 g=64 | 286.1 | 155.9 (`llama.cpp`) | **1.835×** | 71.7 | 17.7 (`ncnn-MoE`) | **4.041×** | 双吞吐较高 |
+| `MNN-Pocket-0.3B Q8_0` | CPU 1T | p=256 g=64 | 133.9 | 3323.2 (`llama.cpp`) | **0.040×** | 13.6 | 11.7 (`llama.cpp`) | **1.167×** | Prefill 落后 |
+| `MNN-Pocket-0.3B Q8_0` | CPU 6T | p=24 g=64 | 1178.2 | 414.1 (`llama.cpp`) | **2.845×** | 167.9 | 153.7 (`llama.cpp`) | **1.092×** | 双吞吐较高 |
+| `MNN-Pocket-0.3B Q8_0` | CPU 6T | p=256 g=64 | 1108.7 | 3760.6 (`llama.cpp`) | **0.295×** | 151.0 | 131.8 (`llama.cpp`) | **1.146×** | Prefill 落后 |
+| `MNN-Pocket-0.3B Q8_0` | CPU 14T | p=24 g=64 | 1308.2 | 424.0 (`llama.cpp`) | **3.085×** | 158.0 | 126.8 (`llama.cpp`) | **1.246×** | 双吞吐较高 |
+| `MNN-Pocket-0.3B Q8_0` | CPU 14T | p=256 g=64 | 1336.1 | 3606.3 (`llama.cpp`) | **0.371×** | 150.4 | 122.2 (`llama.cpp`) | **1.231×** | Prefill 落后 |
+| `MNN-Pocket-0.3B Q8_0` | CPU 14T | p=1024 g=64 | 186.6 | 6201.1 (`llama.cpp`) | **0.030×** | 8.3 | 108.1 (`llama.cpp`) | **0.077×** | 落后（长上下文瓶颈） |
+| `MNN-Pocket-0.3B Q8_0` | RTX 4060 | p=24 g=64 | 3335.7 | 6838.4 (`llama.cpp fa1`) | **0.488×** | 418.5 | 468.5 (`llama.cpp`) | **0.893×** | 落后（高于 `ncnn-MoE` 1.25×） |
+| `MNN-Pocket-0.3B Q8_0` | RTX 4060 | p=256 g=64 | 11627.0 | 23996.8 (`llama.cpp`) | **0.485×** | 377.5 | 466.8 (`llama.cpp fa1`) | **0.809×** | 落后（高于 `ncnn-MoE` 1.11×） |
+| `MNN-Pocket-0.3B Q8_0` | RTX 4060 | p=1024 g=64 | 7885.9 | 29922.6 (`llama.cpp`) | **0.264×** | 360.8 | 445.8 (`llama.cpp`) | **0.809×** | 落后（高于 `ncnn-MoE` 1.24×） |
+| `Qwen3-0.6B Q8_0` | CPU 1T | p=24 g=64 | 153.9 | 88.7 (`llama.cpp`) | **1.735×** | 8.6 | 6.3 (`llama.cpp`) | **1.375×** | 双吞吐较高 |
+| `Qwen3-0.6B Q8_0` | CPU 1T | p=256 g=64 | 20.4 | 1813.3 (`llama.cpp`) | **0.011×** | 7.0 | 6.2 (`llama.cpp`) | **1.128×** | Prefill 落后 |
+| `Qwen3-0.6B Q8_0` | CPU 6T | p=24 g=64 | 633.9 | 261.2 (`llama.cpp`) | **2.427×** | 81.6 | 70.0 (`llama.cpp`) | **1.166×** | 双吞吐较高 |
+| `Qwen3-0.6B Q8_0` | CPU 6T | p=256 g=64 | 692.4 | 2460.6 (`llama.cpp`) | **0.281×** | 42.7 | 62.9 (`llama.cpp`) | **0.679×** | 落后 |
+| `Qwen3-0.6B Q8_0` | CPU 14T | p=24 g=64 | 705.1 | 237.2 (`ncnn-MoE`) | **2.973×** | 87.4 | 66.0 (`llama.cpp`) | **1.324×** | 双吞吐较高 |
+| `Qwen3-0.6B Q8_0` | CPU 14T | p=256 g=64 | 808.4 | 2266.2 (`llama.cpp`) | **0.357×** | 54.3 | 61.0 (`llama.cpp`) | **0.890×** | 落后 |
+| `Qwen3-0.6B Q8_0` | CPU 14T | p=1024 g=64 | 476.6 | 3537.8 (`llama.cpp`) | **0.135×** | 62.4 | 49.0 (`llama.cpp`) | **1.273×** | Prefill 落后 / Decode 较高 |
+| `Qwen3-0.6B Q8_0` | RTX 4060 | p=24 g=64 | 2278.4 | 4858.3 (`llama.cpp fa1`) | **0.469×** | 217.6 | 292.6 (`llama.cpp fa1`) | **0.744×** | 落后（高于 `ncnn-MoE` 1.03×） |
+| `Qwen3-0.6B Q8_0` | RTX 4060 | p=256 g=64 | 6269.3 | 17689.6 (`llama.cpp fa1`) | **0.354×** | 214.7 | 284.8 (`llama.cpp`) | **0.754×** | 落后（高于 `ncnn-MoE` 1.02×） |
+| `Qwen3-0.6B Q8_0` | RTX 4060 | p=1024 g=64 | 4187.8 | 18711.8 (`llama.cpp`) | **0.224×** | 210.2 | 259.6 (`llama.cpp`) | **0.810×** | 落后（高于 `ncnn-MoE` 1.11×） |
+| `Qwen3-0.6B ncnn-INT8` | CPU 1T | p=256 g=64 | 131.0 | 188.1 (`ncnn_llm`) | **0.696×** | 21.0 | 15.1 (`ncnn_llm`) | **1.391×** | Prefill 落后 / Decode 较高 |
+| `Qwen3-0.6B ncnn-INT8` | CPU 6T | p=256 g=64 | 635.4 | 534.8 (`ncnn_llm`) | **1.188×** | 53.6 | 29.7 (`ncnn_llm`) | **1.805×** | 双吞吐较高 |
+| `Qwen3-0.6B ncnn-INT8` | CPU 14T | p=24 g=64 | 704.3 | 419.9 (`ncnn_llm`) | **1.677×** | 71.4 | 15.6 (`ncnn_llm`) | **4.577×** | 双吞吐较高 |
+| `Qwen3-0.6B ncnn-INT8` | CPU 14T | p=256 g=64 | 796.2 | 679.8 (`ncnn_llm`) | **1.171×** | 65.3 | 15.3 (`ncnn_llm`) | **4.268×** | 双吞吐较高 |
+| `Qwen3-0.6B ncnn-INT8` | CPU 14T | p=1024 g=64 | 513.4 | 552.8 (`ncnn_llm`) | **0.929×** | 49.7 | 14.6 (`ncnn_llm`) | **3.404×** | Prefill 略慢 / Decode 较高 |
+
+- **贪心输出质量核验（`quality_check.json`）**：在 `Qwen3-0.6B Q8_0` 上，`nncoss` CPU Exact 与 RTX 4060 GPU Exact 生成的 24 个 token ID 逐一相同（`" Paris. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of China is Beijing. The"`）；`llama.cpp` 默认带聊天模板输出 `<think>...France's capital`，语义一致。
+- **近似模式单列**：RTX 4060 `--approximate` 将 `MNN-Pocket-0.3B Q8_0` decode 推升至 `437.9 tok/s`（p=24）/ `385.7 tok/s`（p=1024），`Qwen3-0.6B Q8_0` 推升至 `222.3 / 216.8 tok/s`，完整原始数据见 `compare.md`。
+
+### 算子微基准对照：`nncoss bench ops` vs `ncnn`（i7-13700H 10T AVX2，P50 ms）
+
+| 算子 | 形状 | `ncnn` (AVX2+OMP) | `nncoss` CPU 10T Exact（倍率） | `nncoss` CPU 10T Approx（倍率） | `nncoss` RTX 4060 Exact |
+|---|---|---:|---:|---:|---:|
+| `linear_f32` | `1x1024x1024` | 0.028 | 0.032（0.88×） | **0.026（1.09×）** | 0.143 |
+| `linear_f32` | `1x1024x4096` | 0.089 | **0.066（1.35×）** | **0.062（1.45×）** | 0.252 |
+| `linear_f32` | `105x384x384` | 0.078 | 0.206（0.38×） | 0.190（0.41×） | 0.153 |
+| `linear_f32` | `256x1024x1024` | 1.849 | **1.539（1.20×）** | **1.250（1.48×）** | **0.685** |
+| `linear_f32` | `512x1024x1024` | 2.110 | 2.997（0.70×） | 2.227（0.95×） | **1.062** |
+| `conv2d` | `3x3_s2_224x224_32to64` | 3.164 | **2.107（1.50×）** | **1.689（1.87×）** | **1.141** |
+| `conv2d` | `3x3_s1_56x56_64to64` | 0.330 | 1.008（0.33×） | 0.896（0.37×） | **0.307** |
+| `conv2d` | `1x1_s1_56x56_128to128` | 0.569 | 0.683（0.83×） | 0.767（0.74×） | 0.583 |
+| `conv2d` | `dw3x3_56x56_64to64` | 0.068 | 0.501（0.14×） | 0.564（0.12×） | 0.186 |
+| `layer_norm` | `105x384` | 0.044 | **0.017（2.63×）** | **0.017（2.61×）** | 0.077 |
+| `layer_norm` | `256x1024` | 0.321 | 0.560（0.57×） | 0.626（0.51×） | 0.457 |
+| `layer_norm` | `1024x1024` | 1.016 | 1.798（0.56×） | 1.694（0.60×） | 1.387 |
+
+- **`ncnn` 默认 `benchncnn` 独立参考**（`benchncnn.json`，`i7-13700H` `10T / 14T`，`loop=8`，不混入同模型主表）：`squeezenet` 2.55 / 3.35 ms、`mobilenet_v2` 3.10 / 3.87 ms、`resnet18` 6.21 / 7.23 ms、`resnet50` 21.57 / 19.28 ms、`yolov4-tiny` 20.22 / 19.63 ms、`nanodet_m` 7.81 / 8.46 ms、`vision_transformer` 82.91 / 71.19 ms。
+
+### Windows Schema v2 修正口径复测与 RTX 4060 0-ULP 长上下文 GPU 优化对照（2026-12-21）
+
+完整原始数据归档于 [bench/results/windows-x86_64/20261221-v2-gpu-opt](../bench/results/windows-x86_64/20261221-v2-gpu-opt/)（`compare_v2.json`、`compare_v2.md`，基于 `c1cd302` 吸收 `nn-bench.patch` / `nn-compare.patch` / `nn-ab.patch` 并在本地工作区叠加 0-ULP 长上下文 GPU 优化 v3）。
+
+#### 1. 0-ULP 长上下文 Vulkan GPU 优化改动与 RTX 4060 分阶段实测（`llm.exe --profile --compare`）
+
+- **核心优化（全部保持 0-ULP CPU↔GPU 逐位一致，RTX 4060 14/14 合成测试 + `Qwen3-0.6B Q8_0 p=256/1024 + 64 步 decode` 零位差、最大相对误差 `0.00e0`）**：
+  1. `Gpu::zeroed_many` / `Gpu::upload_many`：将 `Prefill::new()` + `Prefill::record()` 中约 128 次串行 WDDM `vkQueueSubmit + vkWaitForFences` 合并为 2 次批量提交（`Scratch::new()` 同步批量化）；
+  2. `attention_prefill`（f16 KV 打包 `QT=4 × KT=32` 共享内存 + 步长 129/65 消 bank 冲突 + 因果空段跳过，SMEM 仅 14.8 KB）与 `attention_prefill_f32`（`QT=8 × KT=16`）；
+  3. `gemm64_dot32` / `gemm64_add_dot32` / `gemm32_dot32` / `gemm32_add_dot32`（128 线程 **4×4 寄存器分块** `64 行 × 32 token`，仅 2.2 KB SMEM、4× 更少 SMEM 读取、128 位 `U32x4Buffer` 激活读取）。
+- **`Qwen3-0.6B Q8_0 p=1024` RTX 4060 Batch 1（256 token）分阶段耗时（优化前 → v3 优化后）**：
+  - `RMSNorm + Q/K/V`：`7.017 → 6.026 ms`（**-14.1%**）
+  - `注意力`：`9.424 → 6.040 ms`（**-35.9%**；Q4 `9.477 → 5.979 ms`，**-36.9%**）
+  - `合并 + o_proj`：`5.234 → 4.871 ms`（**-6.9%**）
+  - `RMSNorm + gate/up + SwiGLU`：`9.896 → 8.357 ms`（**-15.6%**）
+  - `down_proj`：`8.662 → 8.189 ms`（**-5.5%**）
+  - Batch 1 合计：`41.925 → 35.185 ms`（**-16.1%**）；`llm.exe` 冷会话端到端 `p=256` `3027.8 → 5686.7 tok/s`（**+87.8%**），`p=1024` `3555.4 → 4917.1 tok/s`（**+38.3%**），decode `211.2 → 213.4 tok/s`。
+
+#### 2. RTX 4060 Vulkan 6 组任务优化前后与 `llama.cpp` 对照（Schema v2 对齐 `decode=63`，未测 TTFT 留空）
+
+> 注：修正后 `nncoss bench llm` 每轮独立创建新会话（故 `p=24` 包含单次批量建图约 5–6 ms，较旧版复用会话显得偏低，但更反映真实单次首提示延迟）；`ncnn-MoE-Runtime` (`00991959a2`) 的 `done.timing` 未输出 `prompt_tokens`/`decode_tokens` 字段，按 schema v2 严格核验规则被标记失败、不凭空造倍率。下表列 `nncoss`（Exact / Approx）与严格对齐 `-d 0,p -n 63` 的 `llama.cpp b13550 -dev Vulkan1` 实测值。
+
+| 模型（RTX 4060 Vulkan） | 上下文（`decode=63`） | `3508e44` Prefill / Decode | v3 优化后 `nncoss` Exact（Prefill / Decode / TTFT / VRAM） | v3 Approx（Prefill / Decode） | `llama.cpp` Vulkan（Prefill / Decode / TTFT） | v3 相对 `llama.cpp`（Prefill / Decode） |
+|---|---|---:|---:|---:|---:|---:|
+| `MNN-Pocket-0.3B Q8_0` | `p=24` | 3335.7 / 418.5 | 2162.2 / 412.9 / 11.2 ms / 1069 MB | 2248.6 / 415.9 | 6244.1 / 465.1 / 未实测 | 0.346× / 0.888× |
+| `MNN-Pocket-0.3B Q8_0` | `p=256` | 11627.0 / 377.5 | 11407.3 / **383.8** / 22.8 ms / 1073 MB | 11881.5 / 388.7 | 22708.3 / 461.1 / 未实测 | 0.502× / 0.832× |
+| `MNN-Pocket-0.3B Q8_0` | `p=1024` | 7885.9 / 360.8 | **8850.6**（+12.2%） / **380.5**（+5.5%） / 115.8 ms / 1087 MB | 9400.5 / 385.4 | 28727.3 / 448.9 / 未实测 | 0.308× / 0.848× |
+| `Qwen3-0.6B Q8_0` | `p=24` | 2278.4 / 217.6 | 1478.5 / **227.9** / 16.3 ms / 1616 MB | 1615.7 / 244.3 | 4961.4 / 268.9 / 未实测 | 0.298× / 0.848× |
+| `Qwen3-0.6B Q8_0` | `p=256` | 6269.3 / 214.7 | **7236.7**（+15.4%） / **232.3**（+8.2%） / 35.6 ms / 1646 MB | 7352.6 / 211.4 | 17699.2 / 290.4 / 未实测 | 0.409× / 0.800× |
+| `Qwen3-0.6B Q8_0` | `p=1024` | 4187.8 / 210.2 | **5211.8**（**+24.5%**） / **223.3**（**+6.2%**） / 196.6 ms / 1737 MB | 5419.6 / 224.7 | 18598.6 / 259.1 / 未实测 | **0.280× / 0.862×** |
+
+#### 3. 同步 CPU 复测要点（Schema v2 对齐 `decode=63`，空闲整机）
+
+- **vs `ncnn_llm`（`Qwen3-0.6B ncnn INT8 p=256 tg63`）**：`t=6` `717.8 / 56.2` vs `378.5 / 28.8`（**1.90× / 1.95×**，双吞吐较高）；`t=14` `846.8 / 67.8` vs `648.7 / 15.3`（**1.30× / 4.43×**，双吞吐较高）；`t=1` `155.9 / 23.5` vs `258.7 / 21.6`（0.60× / 1.09×）。
+- **vs `llama.cpp` CPU（`Qwen3-0.6B Q8_0` & `MNN-Pocket-0.3B Q8_0`）**：`nncoss` Exact Decode 在全部测试线程与上下文均高于 `llama.cpp`（`Qwen3-0.6B` `t=1/6/14` 达 **1.13×–1.63×**，`MNN-0.3B t=14 p=1024` 达 `133.3 vs 97.6` = **1.37×**），`p=24` 双吞吐领先（**1.79×–3.90×** prefill）；但 CPU `p=256/1024` 长提示 prefill（`0.07×–0.34×`）仍明显落后于 `llama.cpp` 的分块 AVX2 GEMM。
+- **诚实未领先项说明**：RTX 4060 Vulkan 6 组虽在 `Qwen3-0.6B p=1024` 将相对倍率从 `0.224× / 0.810×` 提升至 **`0.280× / 0.862×`**，仍全面落后于 `llama.cpp` Vulkan（原因：`nncoss` 0-ULP 路径受限于 RTX 4060 标量 `IDP4A` ~14.5 TOPS 硬件上限与 `NoContraction` 严格顺序注意力，而 `llama.cpp` Vulkan 使用 `VK_KHR_cooperative_matrix` Tensor Core 100+ TOPS 与 FlashAttention 融合核）。
+
+### 未领先项根因剖析与下一步优化路线（诚实记录）
+
+1. **CPU 长提示 Prefill（`p=256 / 1024`）落后 `llama.cpp`（`0.03×–0.37×`）**：`nncoss-llm` 对 `Q8_0` 长 prefill 尚未使用实时输入量化 + AVX2 `i8×i8`（`_mm256_maddubs_epi16` / VNNI）分块微核，且 14T 跨大小核在长上下文时出现 E-core 拖尾与高波动。下一步引入统一分块 `Q8_0×Q8_0` AVX2 GEMM 微核与 P-core 优先调度。
+2. **RTX 4060 Vulkan Prefill（`0.22×–0.49×`）与 Decode（`0.74×–0.89×`）落后 `llama.cpp` Vulkan**：`nncoss` 当前 0-ULP SPIR-V 尚未使用 `VK_KHR_cooperative_matrix`（Tensor Core）与分块 FlashAttention，也未启用 subgroup 归约版 `Q8_0` matvec。下一步在保留 0-ULP Exact 路径的同时，为 Vulkan 增加共享内存分块 Q8/Q4 GEMM、FlashAttention 与可选 CooperativeMatrix（Approximate 模式）加速。
+3. **CPU 3×3 Depthwise Conv（`0.14×`）与 3×3 s1 Conv（`0.33×`）落后 `ncnn`**：`nncoss-nn` 需补充 AVX2 专用 3×3 深度卷积滑窗核与小步长 3×3 Winograd `F(4,3)`（Approximate 模式）及小 M 零重排 GEMM 路径。
+4. **未验证 / 缺设备项（不计为领先）**：Linux 原生机、Android ARM64、iOS ARM64、WASM 真实大模型新版对拍与视觉端到端跨框架同权重对照（缺少与板栗模型结构逐层一致的第三方 ncnn 权重），均诚实标为未测。
+
+## macOS 算子微基准归档（i7-9750H + MoltenVK 555X，2026-12-21）
+
+原始 120 条算子数据归档于 [bench/results/macos-x86_64/20261221-fb803d0](../bench/results/macos-x86_64/20261221-fb803d0/)（`env.json`、`ops.json`，提交 `fb803d0`，Intel Core i7-9750H 6C/12T + AMD Radeon Pro 555X MoltenVK）。因本机 `model/` 大模型副本已按先前清理要求移除，此处仅归档通用算子实测基线，真实 LLM 与视觉重测标为待补权重：
+
+| 算子 | 形状 | CPU 6T Exact (ms) | CPU 6T Approx (ms) | MoltenVK 555X Exact (ms) | MoltenVK 555X Approx (ms) |
+|---|---|---:|---:|---:|---:|
+| `linear_f32` | `1x1024x4096` | 0.298 | 0.279 | 3.443 | 3.804 |
+| `linear_f32` | `256x1024x1024` | 2.697 | 1.751 | 6.415 | 4.940 |
+| `linear_f32` | `512x1024x1024` | 4.961 | 3.021 | 12.196 | 8.808 |
+| `conv2d` | `3x3_s2_224x224_32to64` | 3.232 | 2.786 | 7.552 | 4.385 |
+| `conv2d` | `3x3_s1_56x56_64to64` | 1.160 | 0.913 | 4.188 | 2.049 |
+| `conv2d` | `dw3x3_56x56_64to64` | 0.223 | 0.214 | 1.473 | 0.713 |
+| `layer_norm` | `1024x1024` | 1.160 | 1.223 | 13.535 | 4.761 |
+| `rms_norm` | `1024x1024` | 1.309 | 1.375 | 7.628 | 3.564 |

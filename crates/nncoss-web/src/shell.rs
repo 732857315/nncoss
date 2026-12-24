@@ -3,7 +3,7 @@
 use crate::markdown::escape_html;
 use crate::style::STYLE;
 
-/// 统一工作台的五个一级功能区。
+/// 统一工作台的六个一级功能区。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Chat,
@@ -11,6 +11,7 @@ pub enum Section {
     Audio,
     Train,
     Models,
+    Plugins,
 }
 
 /// 界面外观主题（存于 Cookie，全站一键切换，零 JS）。
@@ -73,6 +74,7 @@ const ICON_VISION: &str = r##"<svg class="nav-icon" viewBox="0 0 24 24" fill="no
 const ICON_AUDIO: &str = r##"<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>"##;
 const ICON_TRAIN: &str = r##"<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>"##;
 const ICON_MODELS: &str = r##"<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>"##;
+const ICON_PLUGINS: &str = r##"<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>"##;
 
 fn nav_link(
     href: &str,
@@ -256,6 +258,7 @@ pub fn start(
              {}\n\
              {}\n\
              {}\n\
+             {}\n\
            </nav>\n\
            {threads_html}\n\
            <div class=\"rail-footer\">\n\
@@ -306,6 +309,14 @@ pub fn start(
             "本地模型 · 校验与切换",
             model_badge,
             active == Section::Models,
+        ),
+        nav_link(
+            "/plugins",
+            ICON_PLUGINS,
+            "插件中心",
+            "动态扩展 · 原生与 WASM",
+            None,
+            active == Section::Plugins,
         ),
     )
 }

@@ -68,6 +68,7 @@ kernels! {
     BF16_MATVEC = "bf16_matvec", 64, 4;
     QK_ROPE_CACHE = "qk_rope_cache", 128, 6;
     ATTENTION = "attention", 128, 6;
+    ATTENTION_PREFILL = "attention_prefill", 128, 6;
     NORM_ROWS = "norm_rows", 256, 6;
     SWIGLU_ROWS = "swiglu_rows", 64, 6;
     QUANTIZE_ROWS_Q8 = "quantize_rows_q8", 64, 6;
@@ -78,6 +79,7 @@ kernels! {
     GEMM32_ADD = "gemm32_add", 64, 8;
     QK_ROPE_CACHE_F32 = "qk_rope_cache_f32", 128, 6;
     ATTENTION_F32 = "attention_f32", 128, 6;
+    ATTENTION_PREFILL_F32 = "attention_prefill_f32", 128, 6;
     MERGE_ROWS = "merge_rows", 128, 4;
     DENSE_MATVEC = "dense_matvec", 256, 5;
     DENSE_MATVEC_ADD = "dense_matvec_add", 256, 5;
@@ -99,6 +101,10 @@ kernels! {
     GEMM64_ADD_DOT = "gemm64_add_dot", 64, 8;
     GEMM32_DOT = "gemm32_dot", 64, 8;
     GEMM32_ADD_DOT = "gemm32_add_dot", 64, 8;
+    GEMM64_DOT32 = "gemm64_dot32", 128, 8;
+    GEMM64_ADD_DOT32 = "gemm64_add_dot32", 128, 8;
+    GEMM32_DOT32 = "gemm32_dot32", 128, 8;
+    GEMM32_ADD_DOT32 = "gemm32_add_dot32", 128, 8;
     MATVEC_Q4_NORM = "matvec_q4_norm", 256, 8;
     MATVEC_Q4_NORM_SWIGLU = "matvec_q4_norm_swiglu", 256, 8;
     MATVEC_Q4_QUANTIZE_ADD = "matvec_q4_quantize_add", 256, 8;
@@ -122,6 +128,8 @@ kernels! {
     NN_GEMM_CONV1D = "nn_gemm_conv1d", 256, 5;
     NN_GEMM_CONV2D = "nn_gemm_conv2d", 256, 5;
     NN_GEMM_CONV2D_FAST = "nn_gemm_conv2d_fast", 256, 5;
+    NN_GEMM_CONV2D_BATCH = "nn_gemm_conv2d_batch", 256, 5;
+    NN_GEMM_CONV2D_BATCH_FAST = "nn_gemm_conv2d_batch_fast", 256, 5;
     NN_LAYER_NORM = "nn_layer_norm", 64, 5;
     NN_RMS_NORM = "nn_rms_norm", 64, 5;
     NN_GROUPED_RMS_NORM = "nn_grouped_rms_norm", 64, 5;
@@ -145,6 +153,10 @@ kernels! {
     NN_ROPE = "nn_rope", 256, 4;
     NN_ATTENTION = "nn_attention", 64, 6;
     NN_ATTENTION_FAST = "nn_attention_fast", 64, 6;
+    NN_ATTENTION_TILED = "nn_attention_tiled", 64, 6;
+    NN_ATTENTION_TILED_FAST = "nn_attention_tiled_fast", 64, 6;
+    NN_ATTENTION_TILED64 = "nn_attention_tiled64", 128, 6;
+    NN_ATTENTION_TILED64_FAST = "nn_attention_tiled64_fast", 128, 6;
     NN_CONV1D_SINGLE = "nn_conv1d_single", 256, 5;
     NN_DEPTHWISE1D = "nn_depthwise1d", 256, 5;
     NN_OVERLAP_ADD = "nn_overlap_add", 256, 4;

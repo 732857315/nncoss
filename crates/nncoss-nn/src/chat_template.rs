@@ -2,6 +2,7 @@
 //! 供 `nncoss-nn::llm`、`nncoss-train`、`nncoss-knowledge` 与 `nncoss-chat` 共用，避免各 crate
 //! 重复硬编码特殊 token。
 
+#[cfg(feature = "tokenizer")]
 use tokenizers::Tokenizer;
 
 /// Qwen3 关闭思考模式时 assistant 回合的默认前缀。
@@ -40,6 +41,7 @@ pub enum ChatFormat {
 
 impl ChatFormat {
     /// 根据分词器词表中的特殊 token 自动推断模板。
+    #[cfg(feature = "tokenizer")]
     pub fn detect(tokenizer: &Tokenizer) -> Self {
         if tokenizer.token_to_id("<|im_end|>").is_some()
             && tokenizer.token_to_id("<|im_start|>").is_some()
@@ -74,6 +76,7 @@ impl ChatFormat {
     }
 
     /// 收集该模型在分词器中实际存在的结束符 token 编号。
+    #[cfg(feature = "tokenizer")]
     pub fn eos_ids(self, tokenizer: &Tokenizer) -> Vec<u32> {
         let candidates: &[&str] = match self {
             Self::ChatMl => &["<|im_end|>", "<|endoftext|>"],

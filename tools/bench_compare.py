@@ -1,0 +1,594 @@
+"""Cross-framework alternating benchmark harness for nncoss vs llama.cpp / ncnn_llm / ncnn / ncnn-MoE-Runtime.
+
+Enforces fair, reproducible methodology per docs/performance-goals.md:
+- Alternating forward/reverse execution order across rounds (>= 3 rounds) to cancel thermal/load drift
+- Same hardware, same weights, equivalent quantization, separate Exact vs Approximate rows
+- Tracks cold/warm, TTFT/prefill/decode, multi-context (24/256/1024), multi-thread + GPU, peak RSS & VRAM
+- Records exact repo/branch/commit/compiler/flags metadata and marks any unbuilt/unmeasured/missing case explicitly
+  as `unverified` (never counts unmeasured items as wins)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import platform
+import re
+import statistics
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+if __name__ == "__main__" and hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+
+def percentile(vals: list[float], p: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    if len(s) == 1:
+        return s[0]
+    idx = (len(s) - 1) * (p / 100.0)
+    lo = int(math.floor(idx))
+    hi = int(math.ceil(idx))
+    if lo == hi:
+        return s[lo]
+    f = idx - lo
+    return s[lo] * (1.0 - f) + s[hi] * f
+
+
+def summarize(vals: list[float]) -> dict:
+    if not vals:
+        return {"p50": 0.0, "p95": 0.0, "mean": 0.0, "std": 0.0, "cv": 0.0, "samples": []}
+    mean = statistics.fmean(vals)
+    std = statistics.stdev(vals) if len(vals) > 1 else 0.0
+    cv = (std / mean) if mean > 0 else 0.0
+    return {
+        "p50": percentile(vals, 50.0),
+        "p95": round(percentile(vals, 95.0), 3),
+        "mean": round(mean, 3),
+        "std": round(std, 3),
+        "cv": round(cv, 4),
+        "samples": vals,
+    }
+
+
+def poll_vram_mb(stop: threading.Event, samples: list[float]) -> None:
+    while not stop.is_set():
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+            ).strip()
+            if out:
+                samples.append(float(out.splitlines()[0].strip()))
+        except Exception:
+            break
+        stop.wait(0.05)
+
+
+def run_with_vram(cmd: list[str], env: dict[str, str], use_gpu: bool, cwd: str | None = None) -> tuple[subprocess.CompletedProcess, float | None, float]:
+    vram: list[float] = []
+    stop = threading.Event()
+    t = None
+    if use_gpu:
+        t = threading.Thread(target=poll_vram_mb, args=(stop, vram), daemon=True)
+        t.start()
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    wall_ms = (time.perf_counter() - t0) * 1000.0
+    stop.set()
+    if t is not None:
+        t.join(timeout=2.0)
+    peak_vram = round(max(vram), 1) if vram else None
+    return proc, peak_vram, wall_ms
+
+
+def workload(spec: dict) -> tuple[int, int]:
+    """gen_tokens includes the first token from prefill. Only subsequent steps are timed."""
+    prompt = spec.get("prompt_tokens")
+    total = spec.get("gen_tokens", 64)
+    if type(prompt) is not int or prompt <= 0 or type(total) is not int or total < 2:
+        raise ValueError("need positive prompt_tokens and gen_tokens >= 2 for decode")
+    return prompt, total - 1
+
+
+def check_counts(result: dict, prompt: int, steps: int) -> None:
+    for key, count in (("prompt_tokens", prompt), ("decode_tokens", steps)):
+        if type(result.get(key)) is not int or result[key] != count:
+            raise ValueError(f"expected measured {key}={count}, got {result.get(key)!r}")
+
+
+def run_nncoss_llm(cfg: dict, spec: dict, round_idx: int) -> dict:
+    prompt, steps = workload(spec)
+    env = os.environ.copy()
+    if spec.get("threads"):
+        env["NNCOSS_THREADS"] = str(spec["threads"])
+    cmd = [
+        cfg["exe"],
+        "bench",
+        "llm",
+        "--model",
+        spec["model_path"],
+        "--device",
+        spec["device"],
+        "--prompt-tokens",
+        str(prompt),
+        "--gen",
+        str(steps + 1),
+        "--rounds",
+        "1",
+        "--warmup",
+        "1",
+        "--json",
+    ]
+    if spec.get("approximate"):
+        cmd.append("--approximate")
+    if spec.get("extra_args"):
+        cmd.extend(spec["extra_args"])
+    proc, vram, _ = run_with_vram(cmd, env, spec["device"] == "gpu")
+    if proc.returncode != 0:
+        raise RuntimeError(f"nncoss bench llm failed: {proc.stderr[-600:]}")
+    data = json.loads(proc.stdout)
+    c, = data["results"]
+    if c.get("skipped"):
+        raise ValueError(c["skipped"])
+    if (c["gen_tokens"], c["device"], c["precision"]) != (steps + 1, spec["device"], precision_for(spec)):
+        raise ValueError("nncoss returned a different workload or precision")
+    check_counts(c, prompt, steps)
+    return {
+        "prefill_tps": float(c["prefill_tps"]),
+        "decode_tps": float(c["decode_tps"]),
+        "ttft_ms": float(c["ttft_p50_ms"]),
+        "cold_ttft_ms": float(c.get("cold_ttft_ms") or 0.0),
+        "load_ms": float(c.get("load_ms") or 0.0),
+        "peak_rss_mb": float(c.get("peak_rss_mb") or 0.0),
+        "peak_vram_mb": vram,
+        "greedy_hash": c.get("tokens_hash"),
+    }
+
+
+def run_llama_cpp(cfg: dict, spec: dict, _round_idx: int) -> dict:
+    env = os.environ.copy()
+    p_tok, n_tok = workload(spec)
+    ngl = "99" if spec["device"] == "gpu" else "0"
+    threads = str(spec.get("threads", 1))
+    # Run pp<p> (depth 0) and tg<n> at depth <p> to match real prefill+decode workload
+    cmd = [
+        cfg["exe"],
+        "-m",
+        spec["model_path"],
+        "-t",
+        threads,
+        "-ngl",
+        ngl,
+        "-p",
+        str(p_tok),
+        "-n",
+        str(n_tok),
+        "-d",
+        f"0,{p_tok}",
+        "-r",
+        "1",
+        "-o",
+        "json",
+    ]
+    if cfg.get("extra_args"):
+        cmd.extend(cfg["extra_args"])
+    if spec.get("extra_args"):
+        cmd.extend(spec["extra_args"])
+    proc, vram, _ = run_with_vram(cmd, env, spec["device"] == "gpu", cwd=cfg.get("cwd"))
+    if proc.returncode != 0:
+        raise RuntimeError(f"llama-bench failed: {proc.stderr[-600:]}")
+    rows = json.loads(proc.stdout)
+
+    def rate(prompt, gen, depth):
+        matches = [r for r in rows if (r.get("n_prompt"), r.get("n_gen"), r.get("n_depth"))
+                   == (prompt, gen, depth)]
+        if len(matches) != 1:
+            raise ValueError(f"expected one llama-bench row for pp={prompt}, tg={gen}, n_depth={depth}")
+        return float(matches[0]["avg_ts"])
+
+    return {
+        "prefill_tps": rate(p_tok, 0, 0),
+        "decode_tps": rate(0, n_tok, p_tok),
+        "ttft_ms": None,
+        "peak_rss_mb": None,
+        "peak_vram_mb": vram,
+        "greedy_hash": None,
+    }
+
+
+def run_ncnn_llm(cfg: dict, spec: dict, _round_idx: int) -> dict:
+    prompt, steps = workload(spec)
+    env = os.environ.copy()
+    threads = str(spec.get("threads", 1))
+    # benchllm <model_dir_or_id> <threads> [prompt] [gen]
+    cmd = [cfg["exe"]] + [
+        s.replace("{threads}", threads)
+        .replace("{model}", spec["model_path"])
+        .replace("{prompt}", str(prompt))
+        .replace("{gen}", str(steps))
+        for s in cfg.get("args_template", ["{model}", "{threads}", "{prompt}", "{gen}"])
+    ]
+    proc, vram, _ = run_with_vram(cmd, env, spec["device"] == "gpu", cwd=cfg.get("cwd"))
+    if proc.returncode != 0:
+        raise RuntimeError(f"ncnn_llm failed: {proc.stderr[-600:]}\n{proc.stdout[-400:]}")
+    txt = proc.stdout + "\n" + proc.stderr
+
+    def rate(label):
+        pattern = (rf"SUMMARY\s+{label}:.*?\(([0-9.]+)\s*tokens/s\)"
+                   rf"|\b{label}\s*\|\s*([0-9.]+)(?=\s|\||$)")
+        matches = list(re.finditer(pattern, txt, re.I))
+        if len(matches) != 1:
+            raise ValueError(f"expected one ncnn_llm result for {label}")
+        return float(next(g for g in matches[0].groups() if g is not None))
+
+    return {
+        "prefill_tps": rate(f"pp{prompt}"),
+        "decode_tps": rate(f"tg{steps}"),
+        "ttft_ms": None,
+        "peak_rss_mb": None,
+        "peak_vram_mb": vram,
+        "greedy_hash": None,
+    }
+
+
+def run_ncnn_moe(cfg: dict, spec: dict, _round_idx: int) -> dict:
+    env = os.environ.copy()
+    threads = int(spec.get("threads", 1))
+    env["OMP_NUM_THREADS"] = str(threads)
+    p_tok, steps = workload(spec)
+    n_tok = steps + 1  # generate API, not a tg microbenchmark
+    cmd = [cfg["exe"], spec["model_path"]]
+    if spec["device"] == "gpu":
+        cmd.extend(["--backend", "hybrid"])
+    else:
+        cmd.extend(["--backend", "cpu"])
+    if cfg.get("extra_args"):
+        cmd.extend(cfg["extra_args"])
+    if spec.get("extra_args"):
+        cmd.extend(spec["extra_args"])
+
+    # Deterministic prompt token IDs matching nncoss bench llm formula (safe in vocab)
+    prompt_ids = [((i * 37 + 17) % 32000) + 16 for i in range(p_tok)]
+    reqs = [
+        {"op": "create_session", "session_id": "warm"},
+        {
+            "op": "generate",
+            "session_id": "warm",
+            "prompt_tokens": prompt_ids,
+            "stop_tokens": [],
+            "max_new_tokens": min(16, n_tok),
+            "temperature": 0.0,
+        },
+        {"op": "create_session", "session_id": "run"},
+        {
+            "op": "generate",
+            "session_id": "run",
+            "prompt_tokens": prompt_ids,
+            "stop_tokens": [],
+            "max_new_tokens": n_tok,
+            "temperature": 0.0,
+        },
+        {"op": "shutdown"},
+    ]
+    vram: list[float] = []
+    stop = threading.Event()
+    t = None
+    if spec["device"] == "gpu":
+        t = threading.Thread(target=poll_vram_mb, args=(stop, vram), daemon=True)
+        t.start()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cfg.get("cwd"),
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    done_run = None
+    err_msg = None
+    try:
+        # Wait for ready
+        while True:
+            ln = proc.stdout.readline()
+            if not ln:
+                break
+            ln = ln.strip()
+            if not ln.startswith("{"):
+                continue
+            ev = json.loads(ln)
+            if ev.get("e") == "ready":
+                break
+            if ev.get("e") == "error":
+                err_msg = ev.get("message", ln)
+                break
+        if err_msg is None:
+            for req in reqs:
+                proc.stdin.write(json.dumps(req) + "\n")
+                proc.stdin.flush()
+                if req["op"] == "shutdown":
+                    break
+                want = "session_created" if req["op"] == "create_session" else "done"
+                while True:
+                    ln = proc.stdout.readline()
+                    if not ln:
+                        break
+                    ln = ln.strip()
+                    if not ln.startswith("{"):
+                        continue
+                    ev = json.loads(ln)
+                    if ev.get("e") == "error":
+                        err_msg = ev.get("message", ln)
+                        break
+                    if ev.get("e") == want:
+                        if want == "done" and ev.get("session_id") == "run":
+                            done_run = ev
+                        break
+                if err_msg is not None:
+                    break
+        proc.wait(timeout=30)
+    finally:
+        stop.set()
+        if t is not None:
+            t.join(timeout=2.0)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    stderr_txt = proc.stderr.read() if proc.stderr else ""
+    if proc.returncode != 0 or err_msg or done_run is None:
+        raise RuntimeError(f"ncnn_moe_worker failed: err={err_msg} stderr={stderr_txt[-500:]}")
+    timing = done_run.get("timing", {})
+    check_counts(timing, p_tok, steps)
+    pf = float(timing.get("prompt_tps") or 0.0)
+    dc = float(timing.get("gen_tps") or 0.0)
+    peak_vram = round(max(vram), 1) if vram else None
+    return {
+        "prefill_tps": pf,
+        "decode_tps": dc,
+        "ttft_ms": timing.get("ttft_ms"),
+        "peak_rss_mb": None,
+        "peak_vram_mb": peak_vram,
+        "greedy_hash": None,
+    }
+
+
+RUNNERS = {
+    "nncoss": run_nncoss_llm,
+    "llama.cpp": run_llama_cpp,
+    "ncnn_llm": run_ncnn_llm,
+    "ncnn-MoE-Runtime": run_ncnn_moe,
+}
+
+
+def precision_for(spec: dict) -> str:
+    return spec.get("precision", "approximate" if spec.get("approximate") else "exact")
+
+
+def render_markdown(report: dict) -> str:
+    lines: list[str] = []
+    lines.append(f"## {report.get('title', '跨框架同机横评')}")
+    lines.append("")
+    meta = report.get("metadata", {})
+    lines.append(f"- **平台**：{meta.get('platform', platform.platform())}")
+    lines.append(f"- **轮次策略**：正序/倒序交替 {report.get('rounds', 3)} 轮，报告 P50 / P95 / CV")
+    lines.append("- 生成总数包含首 token，Decode 步数为生成总数减一。")
+    lines.append("")
+    if report.get("frameworks"):
+        lines.append("### 参评框架与构建元数据")
+        lines.append("")
+        lines.append("| 框架 | 仓库 | 分支/提交 | 构建参数 | 状态 |")
+        lines.append("|---|---|---|---|---|")
+        for name, fw in report["frameworks"].items():
+            lines.append(
+                f"| `{name}` | {fw.get('repo', '-')} | `{fw.get('commit', '-')}` | "
+                f"`{fw.get('build_flags', '-')}` | {fw.get('status', 'ok')} |"
+            )
+        lines.append("")
+
+    lines.append("### 可比任务横评结果（P50 tokens/s 与相对最快可比对手倍率）")
+    lines.append("")
+    lines.append("| 任务 / 模型 / 设备 / 上下文 | 框架 | 精度 | Prefill P50 (tok/s) | Decode P50 (tok/s) | TTFT P50 (ms) | Decode CV | 峰值显存 (MB) | 状态 |")
+    lines.append("|---|---|---|---:|---:|---:|---:|---:|---|")
+    for task in report.get("tasks", []):
+        label = task["label"]
+        for entry in task.get("entries", []):
+            if entry["status"] != "ok":
+                lines.append(f"| {label} | `{entry['framework']}` | {entry.get('precision', '-')} | - | - | - | - | - | {entry['status']}: {entry.get('reason', '')} |")
+            else:
+                pf = entry["prefill"]["p50"]
+                dc = entry["decode"]["p50"]
+                ttft = f"{entry['ttft_ms']['p50']:.1f}" if entry.get("ttft_ms") else "未实测"
+                cv = f"{entry['decode']['cv']*100:.1f}%"
+                vram = f"{entry['peak_vram_mb']:.0f}" if entry.get("peak_vram_mb") else "-"
+                lines.append(f"| {label} | `{entry['framework']}` | {entry.get('precision', 'exact')} | {pf:.1f} | {dc:.1f} | {ttft} | {cv} | {vram} | ok |")
+
+    lines.append("")
+    lines.append("### 相对最快可比对手倍率汇总")
+    lines.append("")
+    lines.append("| 任务 | nncoss Prefill | 最快对手 Prefill | Prefill 倍率 | nncoss Decode | 最快对手 Decode | Decode 倍率 | 判定 |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---|")
+    for task in report.get("tasks", []):
+        s = task.get("summary", {})
+        if s.get("status") != "compared":
+            lines.append(f"| {task['label']} | - | - | - | - | - | - | 未完整对照（{s.get('reason', 'missing')}） |")
+        else:
+            verdict = "两项吞吐均较高" if min(s["prefill_ratio"], s["decode_ratio"]) > 1.0 else "持平或有落后项"
+            lines.append(
+                f"| {task['label']} | {s['nncoss_prefill']:.1f} | {s['best_comp_prefill']:.1f} ({s['best_comp_prefill_name']}) | "
+                f"**{s['prefill_ratio']:.2f}×** | {s['nncoss_decode']:.1f} | {s['best_comp_decode']:.1f} ({s['best_comp_decode_name']}) | "
+                f"**{s['decode_ratio']:.2f}×** | {verdict} |"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", required=True, help="JSON comparison spec")
+    ap.add_argument("--out", required=True, help="Output compare.json path")
+    ap.add_argument("--md", default=None, help="Optional Markdown summary output path")
+    args = ap.parse_args()
+
+    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    rounds = int(cfg.get("rounds", 3))
+    frameworks = cfg["frameworks"]
+    report: dict = {
+        "schema_version": 2,
+        "title": cfg.get("title", "跨框架同机横评"),
+        "rounds": rounds,
+        "metadata": cfg.get("metadata", {}),
+        "frameworks": frameworks,
+        "tasks": [],
+    }
+
+    for task in cfg["tasks"]:
+        label = task["label"]
+        candidates = task["candidates"]
+        acc: dict[str, dict] = {}
+        for c in candidates:
+            fid = c["id"]
+            if fid in acc:
+                raise ValueError(f"{label}: duplicate candidate {fid}")
+            fw = frameworks[c["framework"]]
+            if fw.get("status") != "ok" or not c.get("model_path") or not Path(c["model_path"]).exists():
+                acc[fid] = {
+                    "id": fid,
+                    "framework": c["framework"],
+                    "precision": precision_for(c),
+                    "status": "unverified",
+                    "reason": fw.get("reason") or f"missing model or binary ({c.get('model_path')})",
+                }
+            else:
+                acc[fid] = {
+                    "id": fid,
+                    "framework": c["framework"],
+                    "precision": precision_for(c),
+                    "status": "ok",
+                    "pf": [],
+                    "dc": [],
+                    "ttft": [],
+                    "rss": [],
+                    "vram": [],
+                    "hashes": [],
+                }
+
+        active = [c for c in candidates if acc[c["id"]]["status"] == "ok"]
+        for r in range(rounds):
+            order = active if (r % 2 == 0) else list(reversed(active))
+            for c in order:
+                fid = c["id"]
+                if acc[fid]["status"] != "ok":
+                    continue
+                fw = frameworks[c["framework"]]
+                runner = RUNNERS[fw["runner"]]
+                try:
+                    acc[fid]["prompt_tokens"], acc[fid]["decode_tokens"] = workload(c)
+                    res = runner(fw, c, r)
+                    ttft = res.get("ttft_ms")
+                    for key in ("prefill_tps", "decode_tps", "ttft_ms"):
+                        value = res.get(key)
+                        if key == "ttft_ms" and value is None:
+                            continue
+                        if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+                            raise ValueError(f"invalid {key}: {value!r}")
+                    acc[fid]["pf"].append(res["prefill_tps"])
+                    acc[fid]["dc"].append(res["decode_tps"])
+                    if ttft is not None:
+                        acc[fid]["ttft"].append(ttft)
+                    if res.get("peak_rss_mb"):
+                        acc[fid]["rss"].append(res["peak_rss_mb"])
+                    if res.get("peak_vram_mb"):
+                        acc[fid]["vram"].append(res["peak_vram_mb"])
+                    if isinstance(res.get("greedy_hash"), str) and res["greedy_hash"].strip():
+                        acc[fid]["hashes"].append(res["greedy_hash"])
+                    ttft_text = f"{ttft:.1f}ms" if ttft is not None else "unmeasured"
+                    print(f"[r{r+1}/{rounds}] {label} | {fid:24s} pf={res['prefill_tps']:7.1f} dc={res['decode_tps']:6.1f} ttft={ttft_text}", flush=True)
+                except Exception as exc:
+                    acc[fid]["status"] = "failed"
+                    acc[fid]["reason"] = str(exc)[:300]
+                    print(f"[r{r+1}/{rounds}] {label} | {fid:24s} FAILED: {exc}", flush=True)
+
+        entries = []
+        for c in candidates:
+            a = acc[c["id"]]
+            if a["status"] == "ok" and (rounds < 3 or len(a["pf"]) != rounds or len(a["dc"]) != rounds):
+                a.update(status="unverified", reason="need at least 3 complete rounds")
+            if a["status"] == "ok" and a["framework"] == "nncoss" and a["precision"] == "exact":
+                if len(a["hashes"]) != rounds or len(set(a["hashes"])) != 1:
+                    a.update(status="unverified", reason="missing or inconsistent Exact tokens_hash across rounds")
+            if a["status"] != "ok":
+                entries.append({k: a[k] for k in ("id", "framework", "precision", "status", "reason",
+                                                   "prompt_tokens", "decode_tokens", "pf", "dc", "ttft", "hashes") if k in a})
+            else:
+                entries.append({
+                    "id": a["id"],
+                    "framework": a["framework"],
+                    "precision": a["precision"],
+                    "status": "ok",
+                    "prompt_tokens": a["prompt_tokens"],
+                    "decode_tokens": a["decode_tokens"],
+                    "prefill": summarize(a["pf"]),
+                    "decode": summarize(a["dc"]),
+                    "ttft_ms": summarize(a["ttft"]) if len(a["ttft"]) == rounds else None,
+                    **({"partial_ttft_ms": a["ttft"]} if 0 < len(a["ttft"]) < rounds else {}),
+                    "peak_rss_mb": round(max(a["rss"]), 1) if a["rss"] else None,
+                    "peak_vram_mb": round(max(a["vram"]), 1) if a["vram"] else None,
+                    "greedy_hashes": a["hashes"],
+                })
+
+        # Compute summary ratio vs fastest comparable competitor (Exact nncoss primary)
+        nn_ok = [e for e in entries if e["framework"] == "nncoss" and e["status"] == "ok" and e.get("precision") == "exact"]
+        comp_ok = [e for e in entries if e["framework"] != "nncoss"]
+        sizes = {(e.get("prompt_tokens"), e.get("decode_tokens")) for e in nn_ok + comp_ok}
+        if len(nn_ok) == 1 and comp_ok and len(sizes) == 1 and all(e["status"] == "ok" for e in comp_ok):
+            nn = nn_ok[0]
+            best_pf = max(comp_ok, key=lambda e: e["prefill"]["p50"])
+            best_dc = max(comp_ok, key=lambda e: e["decode"]["p50"])
+            summary = {
+                "status": "compared",
+                "nncoss_prefill": nn["prefill"]["p50"],
+                "best_comp_prefill": best_pf["prefill"]["p50"],
+                "best_comp_prefill_name": best_pf["id"],
+                "prefill_ratio": round(nn["prefill"]["p50"] / best_pf["prefill"]["p50"], 3),
+                "nncoss_decode": nn["decode"]["p50"],
+                "best_comp_decode": best_dc["decode"]["p50"],
+                "best_comp_decode_name": best_dc["id"],
+                "decode_ratio": round(nn["decode"]["p50"] / best_dc["decode"]["p50"], 3),
+            }
+        else:
+            summary = {
+                "status": "unverified",
+                "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts",
+            }
+        report["tasks"].append({"label": label, "entries": entries, "summary": summary})
+
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.out).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    md = render_markdown(report)
+    if args.md:
+        Path(args.md).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.md).write_text(md, encoding="utf-8")
+    print("\n" + md)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

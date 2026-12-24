@@ -531,4 +531,68 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn cpu_approximate_propagates_to_workers_and_isolates_concurrent_callers() {
+        assert!(!cpu_approximate());
+
+        // 1) 开启近似模式时，主线程、工作线程及嵌套 parallel_for 均应读到 true。
+        let observed = (0..64)
+            .map(|_| AtomicUsize::new(usize::MAX))
+            .collect::<Vec<_>>();
+        with_cpu_approximate(true, || {
+            parallel_for(64, &|task| {
+                let outer = usize::from(cpu_approximate());
+                let inner = AtomicUsize::new(0);
+                parallel_for(2, &|_| {
+                    inner.fetch_add(usize::from(cpu_approximate()), Ordering::Relaxed);
+                });
+                observed[task].store(
+                    outer * 10 + inner.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+            });
+        });
+        assert!(!cpu_approximate());
+        assert!(observed.iter().all(|v| v.load(Ordering::Relaxed) == 12));
+
+        // 2) 退出后再次派发任务，全部工作线程均恢复 false。
+        let after = (0..64)
+            .map(|_| AtomicUsize::new(usize::MAX))
+            .collect::<Vec<_>>();
+        parallel_for(64, &|task| {
+            after[task].store(usize::from(cpu_approximate()), Ordering::Relaxed);
+        });
+        assert!(after.iter().all(|v| v.load(Ordering::Relaxed) == 0));
+
+        // 3) 并发线程分别使用 Exact(false) 与 Approximate(true) 时互不串扰。
+        let exact_wrong = AtomicUsize::new(0);
+        let approx_wrong = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..40 {
+                    with_cpu_approximate(false, || {
+                        parallel_for(32, &|_| {
+                            if cpu_approximate() {
+                                exact_wrong.fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
+                    });
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..40 {
+                    with_cpu_approximate(true, || {
+                        parallel_for(32, &|_| {
+                            if !cpu_approximate() {
+                                approx_wrong.fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        assert_eq!(exact_wrong.load(Ordering::Relaxed), 0);
+        assert_eq!(approx_wrong.load(Ordering::Relaxed), 0);
+    }
 }

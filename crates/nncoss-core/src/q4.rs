@@ -1805,7 +1805,15 @@ mod tests {
 
     #[test]
     fn batched_tokens_match_single_token_bit_for_bit() {
-        for (rows, columns, tokens) in [(300, 1024, 7), (9, 70, 5), (40, 96, 4), (300, 1024, 1)] {
+        for (rows, columns, tokens) in [
+            (300, 1024, 17),
+            (300, 1024, 8),
+            (300, 1024, 7),
+            (9, 70, 9),
+            (9, 70, 5),
+            (40, 96, 4),
+            (300, 1024, 1),
+        ] {
             let (_, matrix) = matrix(rows, columns, 50 + tokens as u64);
             let weight = Weight::Q4(matrix);
             let bias = pseudo_random(rows, 3);

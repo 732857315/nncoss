@@ -48,8 +48,8 @@ jobs:
         run: cargo clippy --workspace --exclude nncoss-gpu --exclude nncoss-gpuc --exclude nncoss-gpu-kernels --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
       - name: Run Clippy on WASM crates
         run: cargo clippy -p nncoss-core -p nncoss-nn -p nncoss-audio -p nncoss-llm -p nncoss-asr -p nncoss-tts -p nncoss-vision -p nncoss-diffusion -p nncoss-runtime --target wasm32-unknown-unknown -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
-      - name: Test native workspace
-        run: cargo test --workspace --exclude nncoss-gpu --exclude nncoss-gpu-kernels && cargo test -p nncoss-llm --release
+      - name: Test native workspace and slim static runtime build
+        run: cargo test --workspace --exclude nncoss-gpu --exclude nncoss-gpu-kernels && cargo test -p nncoss-llm --release && cargo check -p nncoss-runtime --no-default-features --features vision
       - name: Build native release libraries and CLI
         run: cargo build --release -p nncoss-runtime -p nncoss-cli
       - name: Verify pure-Rust CLI chunked loader

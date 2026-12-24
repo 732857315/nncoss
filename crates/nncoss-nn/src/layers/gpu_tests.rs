@@ -864,3 +864,299 @@ fn approximate_fast_kernels_match_cpu() {
         .unwrap();
     check("近似 Attention", &on_cpu, &on_gpu, false);
 }
+
+#[test]
+fn exact_optimized_paths_match_gpu_bit_for_bit() {
+    let Some((device, exact)) = gpu() else { return };
+
+    // 1) Linear::forward_pair / forward_triple（跨过 SERIAL_WORK 并命中 SHARED_PACKED_A 并行路径）
+    let (m, k) = (96usize, 257usize);
+    let l1 = Linear::new(test_values(64 * k, 111), Some(test_values(64, 112)), 64, k).unwrap();
+    let l2 = Linear::new(test_values(80 * k, 113), Some(test_values(80, 114)), 80, k).unwrap();
+    let l3 = Linear::new(test_values(96 * k, 115), None, 96, k).unwrap();
+    let lx: Vec<f32> = test_values(m * k, 116)
+        .into_iter()
+        .map(|v| v * 0.25)
+        .collect();
+    let lx_gpu = device.array(lx.clone()).unwrap();
+    let (p1, p2) = Linear::forward_pair(&l1, &l2, &lx);
+    let (t1, t2, t3) = Linear::forward_triple(&l1, &l2, &l3, &lx);
+    let g1 = l1.run(&lx_gpu).unwrap();
+    let g2 = l2.run(&lx_gpu).unwrap();
+    let g3 = l3.run(&lx_gpu).unwrap();
+    check("SHARED_PACKED_A pair[0]", &p1, &g1, exact);
+    check("SHARED_PACKED_A pair[1]", &p2, &g2, exact);
+    check("SHARED_PACKED_A triple[0]", &t1, &g1, exact);
+    check("SHARED_PACKED_A triple[1]", &t2, &g2, exact);
+    check("SHARED_PACKED_A triple[2]", &t3, &g3, exact);
+
+    // 2) Attention head_dim=64（命中 attend_head_avx2 8-key 64 维快路径 + 非 8 倍数尾部 seq=73）
+    let (heads, kv_heads, head_dim, seq) = (2usize, 2usize, 64usize, 73usize);
+    let dim = heads * head_dim;
+    let fixture = Fixture::new(
+        "exact_attn64",
+        &[
+            ("q_proj.weight", vec![dim, dim]),
+            ("q_proj.bias", vec![dim]),
+            ("k_proj.weight", vec![dim, dim]),
+            ("v_proj.weight", vec![dim, dim]),
+            ("o_proj.weight", vec![dim, dim]),
+            ("o_proj.bias", vec![dim]),
+        ],
+    );
+    let attn64 = Attention::load(
+        &fixture.weights.scope(""),
+        &AttentionNames::llama(),
+        heads,
+        kv_heads,
+        1e-6,
+    )
+    .unwrap();
+    let ax: Vec<f32> = test_values(seq * dim, 117)
+        .into_iter()
+        .map(|v| v * 0.15)
+        .collect();
+    let ax_gpu = device.array(ax.clone()).unwrap();
+    for mask in [
+        Mask::Full,
+        Mask::Causal,
+        Mask::SlidingWindow(25),
+        Mask::Blocks(vec![37, 36]),
+    ] {
+        check(
+            &format!("Exact Attention(hd=64,{mask:?})"),
+            &attn64.forward(&ax, &mask, None),
+            &attn64.run(&ax_gpu, &mask, None).unwrap(),
+            exact,
+        );
+    }
+
+    // 3) LayerNorm 8 行转置并行路径 + 尾行（width=384 对齐与 width=389 非对齐）
+    for width in [384usize, 389usize] {
+        let rows = 25usize; // 3 * 8 + 1 尾行
+        let x: Vec<f32> = test_values(rows * width, 118 + width as u32)
+            .into_iter()
+            .map(|v| v * 2.5 + 0.3)
+            .collect();
+        let ln = LayerNorm::new(
+            Some(test_values(width, 120)),
+            Some(test_values(width, 121)),
+            width,
+            1e-6,
+        )
+        .unwrap();
+        check(
+            &format!("Exact LayerNorm(25x{width})"),
+            &ln.forward(&x),
+            &ln.run(device.array(x).unwrap()).unwrap(),
+            exact,
+        );
+    }
+
+    // 4) Conv2d 1x1 直通 + 多块 3x3 快速内部 im2col + dilation=(2,2) 非连续内部 + depthwise C=19(>=8 AVX2)
+    let c1x1 = Conv2d::new(
+        &test_values(48 * 32, 122),
+        Some(test_values(48, 123)),
+        32,
+        48,
+        (1, 1),
+    )
+    .unwrap();
+    let x1x1: Vec<f32> = test_values(19 * 23 * 32, 124)
+        .into_iter()
+        .map(|v| v * 0.25)
+        .collect();
+    let (o_cpu, _, _) = c1x1.forward(&x1x1, 19, 23);
+    let (o_gpu, _, _) = c1x1.run(&device.array(x1x1).unwrap(), 19, 23).unwrap();
+    check("Exact Conv2d 1x1 direct", &o_cpu, &o_gpu, exact);
+
+    let cdil = Conv2d::new(
+        &test_values(24 * 16 * 9, 125),
+        Some(test_values(24, 126)),
+        16,
+        24,
+        (3, 3),
+    )
+    .unwrap()
+    .padding((2, 2))
+    .dilation((2, 2));
+    let xdil: Vec<f32> = test_values(27 * 29 * 16, 127)
+        .into_iter()
+        .map(|v| v * 0.25)
+        .collect();
+    let (o_cpu, _, _) = cdil.forward(&xdil, 27, 29);
+    let (o_gpu, _, _) = cdil.run(&device.array(xdil).unwrap(), 27, 29).unwrap();
+    check("Exact Conv2d dilation=(2,2)", &o_cpu, &o_gpu, exact);
+
+    let cdw = Conv2d::new_grouped(
+        &test_values(19 * 9, 128),
+        Some(test_values(19, 129)),
+        19,
+        19,
+        (3, 3),
+        19,
+    )
+    .unwrap()
+    .padding((1, 1));
+    let xdw: Vec<f32> = test_values(23 * 25 * 19, 130)
+        .into_iter()
+        .map(|v| v * 0.25)
+        .collect();
+    let (o_cpu, _, _) = cdw.forward(&xdw, 23, 25);
+    let (o_gpu, _, _) = cdw.run(&device.array(xdw).unwrap(), 23, 25).unwrap();
+    check("Exact Conv2d depthwise C=19(AVX2)", &o_cpu, &o_gpu, exact);
+}
+
+#[test]
+fn exact_new_batch_tiled_row_kernels_match_cpu_bit_for_bit() {
+    let Some((device, exact)) = gpu() else { return };
+
+    // 1) Conv2d::run_batch_flat (nn_gemm_conv2d_batch)：batch=1, 3, 14 对拍逐图 forward 严格 0-ULP
+    for (batch, h, w, cin, cout, k, stride, pad) in [
+        (
+            3usize,
+            14usize,
+            14usize,
+            16usize,
+            32usize,
+            (3, 3),
+            (1, 1),
+            (1, 1),
+        ),
+        (14, 16, 16, 3, 24, (3, 3), (2, 2), (1, 1)),
+        (5, 9, 11, 24, 48, (1, 1), (1, 1), (0, 0)),
+    ] {
+        let conv = Conv2d::new(
+            &test_values(cout * cin * k.0 * k.1, 140 + batch as u32),
+            Some(test_values(cout, 141 + batch as u32)),
+            cin,
+            cout,
+            k,
+        )
+        .unwrap()
+        .stride(stride)
+        .padding(pad);
+        let img_in = h * w * cin;
+        let x: Vec<f32> = test_values(batch * img_in, 142 + batch as u32)
+            .into_iter()
+            .map(|v| v * 0.25)
+            .collect();
+        let mut expected = Vec::new();
+        let (mut eh, mut ew) = (0, 0);
+        for b in 0..batch {
+            let (o, oh, ow) = conv.forward(&x[b * img_in..(b + 1) * img_in], h, w);
+            eh = oh;
+            ew = ow;
+            expected.extend_from_slice(&o);
+        }
+        let (cpu_b, ch, cw) = conv
+            .run_batch_flat(&Array::Host(x.clone()), batch, h, w)
+            .unwrap();
+        assert_eq!((eh, ew), (ch, cw));
+        check(
+            &format!("Conv2d batch CPU b={batch}"),
+            &expected,
+            &cpu_b,
+            true,
+        );
+        let (gpu_b, gh, gw) = conv
+            .run_batch_flat(&device.array(x).unwrap(), batch, h, w)
+            .unwrap();
+        assert_eq!((eh, ew), (gh, gw));
+        check(
+            &format!("Conv2d batch GPU b={batch}"),
+            &expected,
+            &gpu_b,
+            exact,
+        );
+    }
+
+    // 2) nn_layer_norm_rows & nn_rms_norm_rows（rows >= 64 行并行精确核，0-ULP）
+    for width in [384usize, 389usize] {
+        let rows = 97usize;
+        let x: Vec<f32> = test_values(rows * width, 160 + width as u32)
+            .into_iter()
+            .map(|v| v * 2.0 + 0.15)
+            .collect();
+        let ln = LayerNorm::new(
+            Some(test_values(width, 161)),
+            Some(test_values(width, 162)),
+            width,
+            1e-6,
+        )
+        .unwrap();
+        check(
+            &format!("LayerNorm rows(97x{width})"),
+            &ln.forward(&x),
+            &ln.run(device.array(x.clone()).unwrap()).unwrap(),
+            exact,
+        );
+        let ln_nobias = LayerNorm::new(None, None, width, 1e-6).unwrap();
+        check(
+            &format!("LayerNorm rows no-wb(97x{width})"),
+            &ln_nobias.forward(&x),
+            &ln_nobias.run(device.array(x.clone()).unwrap()).unwrap(),
+            exact,
+        );
+        let rms = RmsNorm::new(test_values(width, 163), 1e-6).unwrap();
+        check(
+            &format!("RmsNorm rows(97x{width})"),
+            &rms.forward(&x),
+            &rms.run(device.array(x).unwrap()).unwrap(),
+            exact,
+        );
+    }
+
+    // 3) nn_attention_tiled（head_dim=64 & 128，Full / Blocks / GQA / 非整除 Q_TILE 尾块，严格 0-ULP）
+    for (heads, kv_heads, head_dim, seq, masks) in [
+        (
+            2usize,
+            2usize,
+            64usize,
+            207usize,
+            vec![Mask::Full, Mask::Blocks(vec![69, 69, 69])],
+        ),
+        (
+            4usize,
+            2usize,
+            128usize,
+            37usize,
+            vec![Mask::Full, Mask::Blocks(vec![19, 18])],
+        ),
+    ] {
+        let dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let fixture = Fixture::new(
+            &format!("tiled_attn_{head_dim}"),
+            &[
+                ("q_proj.weight", vec![dim, dim]),
+                ("q_proj.bias", vec![dim]),
+                ("k_proj.weight", vec![kv_dim, dim]),
+                ("v_proj.weight", vec![kv_dim, dim]),
+                ("o_proj.weight", vec![dim, dim]),
+                ("o_proj.bias", vec![dim]),
+            ],
+        );
+        let attn = Attention::load(
+            &fixture.weights.scope(""),
+            &AttentionNames::llama(),
+            heads,
+            kv_heads,
+            1e-6,
+        )
+        .unwrap();
+        let ax: Vec<f32> = test_values(seq * dim, 170 + head_dim as u32)
+            .into_iter()
+            .map(|v| v * 0.12)
+            .collect();
+        let ax_gpu = device.array(ax.clone()).unwrap();
+        for mask in masks {
+            check(
+                &format!("Tiled Attention(hd={head_dim},kv={kv_heads},{mask:?})"),
+                &attn.forward(&ax, &mask, None),
+                &attn.run(&ax_gpu, &mask, None).unwrap(),
+                exact,
+            );
+        }
+    }
+}

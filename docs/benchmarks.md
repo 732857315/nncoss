@@ -435,47 +435,47 @@ nncoss 基准程序的最终链接，用 rustc 给出的同一条链接命令交
 
 ## Windows 四框架同机横评（i7-13700H + RTX 4060，2026-12-21）
 
-原始 JSON 与完整表归档于 [bench/results/windows-x86_64/20261221-3508e44-compare](../bench/results/windows-x86_64/20261221-3508e44-compare/)（`compare.json`、`compare.md`、`ops_compare.json`、`benchncnn.json`、`quality_check.json`、`setup_manifest.json`）。所有 25 组 LLM 任务按正序/倒序交替执行 3 轮（`warmup=1`），零候选失败，另附贪心输出质量核验与 `ncnn` 算子/默认 `benchncnn` 独立对照。
+> **归档口径与版本说明**：首批 25 组原始数据保留于 [bench/results/windows-x86_64/20261221-3508e44-compare](../bench/results/windows-x86_64/20261221-3508e44-compare/)（对应插件化前提交 `3508e44`，由补丁前 `bench_compare.py` schema v1 采集：每组交替 3 轮、`warmup=1`）。按原表汇总，**25 组中仅 9 组双吞吐均高于最快可比对手，RTX 4060 Vulkan 全部 6 组均落后于 `llama.cpp` Vulkan**（其中 `Qwen3-0.6B Q8_0 p=1024` 仅 **0.224× / 0.810×**）。原 schema v1 存在三处口径偏差，现已在 `crates/nncoss-cli/src/bench.rs` 与 `tools/bench_compare.py`（schema v2）中修正并保留原数据备查：① 旧 `nncoss bench llm --gen 64` 实际解码 63 步而 `llama-bench`/`benchllm` 测 64 步，新口径统一对齐为 `decode_tokens = gen - 1` 且强制核验步数与深度；② 旧 `prefill` 计时包含首 token 选出，新口径将 `prefill` 截到 `session.prefill` 返回、TTFT 截到首 token 选出；③ 旧表把未实测的 `llama.cpp`/`ncnn_llm` TTFT 按 `p / prefill_tps` 推算，新口径未测一律留空（`未实测`）。以下原表先按 `3508e44` 原始归档诚实记录，后续优化与修正口径复测单列于新归档。
 
-### 参评框架与实机版本元数据
+### 参评框架与实机版本元数据（`3508e44` 归档）
 
 | 框架 | 实际仓库 | 实测分支/标签/提交 | 构建参数与后端 |
 |---|---|---|---|
-| `nncoss` | [732857315/nncoss](https://github.com/732857315/nncoss) | `3508e44` | `cargo build --release`（`LTO=thin`, `CGU=16`, AVX2, Vulkan 0-ULP Exact / Approx 单列） |
+| `nncoss` | [732857315/nncoss](https://github.com/732857315/nncoss) | `3508e44`（插件化前基线） | `cargo build --release`（`LTO=thin`, `CGU=16`, AVX2, Vulkan 0-ULP Exact / Approx 单列） |
 | `llama.cpp` | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | `b13550` (`60623daf32`) | 官方 Win x64 Release（CPU AVX2 + `-dev Vulkan1` RTX 4060；默认与 `-fa 1` 均测） |
 | `ncnn-MoE-Runtime` | [crafcat7/ncnn-MoE-Runtime](https://github.com/crafcat7/ncnn-MoE-Runtime) | `main` (`00991959a2`) | MSVC 19.44 Ninja Release（CPU + Vulkan CooperativeMatrix `--device 2` RTX 4060） |
 | `ncnn_llm` | [futz12/ncnn_llm](https://github.com/futz12/ncnn_llm) | `main` (`0538ae8b9e`) | MSVC 19.44 Ninja Release（`-DNCNN_VULKAN=OFF`，CPU AVX2+OpenMP） |
 | `ncnn` | [Tencent/ncnn](https://github.com/Tencent/ncnn) | `master` (`ca64aee9`) | MSVC 19.44 Ninja Release（CPU AVX2+OpenMP，`ncnn_opbench_v4` 与默认 `benchncnn`） |
 
-### LLM 25 组同权重可比任务倍率汇总（Exact 精确模式 P50 tokens/s，倍率 `> 1` 为领先）
+### LLM 25 组同权重可比任务倍率汇总（`3508e44` 原归档，Exact P50 tokens/s；仅 9/25 组双吞吐较高，Vulkan 6/6 均落后）
 
 | 模型（同权重） | 设备 / 线程 | 上下文 | `nncoss` Prefill | 最快对手 Prefill | Prefill 倍率 | `nncoss` Decode | 最快对手 Decode | Decode 倍率 | 判定 |
 |---|---|---|---:|---:|---:|---:|---:|---:|---|
-| `MNN-Pocket-0.3B Q8_0` | CPU 1T | p=24 g=64 | 286.1 | 155.9 (`llama.cpp`) | **1.83×** | 71.7 | 17.7 (`ncnn-MoE`) | **4.04×** | 领先 |
-| `MNN-Pocket-0.3B Q8_0` | CPU 1T | p=256 g=64 | 133.9 | 3323.2 (`llama.cpp`) | **0.04×** | 13.6 | 11.7 (`llama.cpp`) | **1.17×** | Prefill 落后 |
-| `MNN-Pocket-0.3B Q8_0` | CPU 6T | p=24 g=64 | 1178.2 | 414.1 (`llama.cpp`) | **2.85×** | 167.9 | 153.7 (`llama.cpp`) | **1.09×** | 领先 |
-| `MNN-Pocket-0.3B Q8_0` | CPU 6T | p=256 g=64 | 1108.7 | 3760.6 (`llama.cpp`) | **0.29×** | 151.0 | 131.8 (`llama.cpp`) | **1.15×** | Prefill 落后 |
-| `MNN-Pocket-0.3B Q8_0` | CPU 14T | p=24 g=64 | 1308.2 | 424.0 (`llama.cpp`) | **3.08×** | 158.0 | 126.8 (`llama.cpp`) | **1.25×** | 领先 |
-| `MNN-Pocket-0.3B Q8_0` | CPU 14T | p=256 g=64 | 1336.1 | 3606.3 (`llama.cpp`) | **0.37×** | 150.4 | 122.2 (`llama.cpp`) | **1.23×** | Prefill 落后 |
-| `MNN-Pocket-0.3B Q8_0` | CPU 14T | p=1024 g=64 | 186.6 | 6201.1 (`llama.cpp`) | **0.03×** | 8.3 | 108.1 (`llama.cpp`) | **0.08×** | 落后（长上下文瓶颈） |
-| `MNN-Pocket-0.3B Q8_0` | RTX 4060 | p=24 g=64 | 3335.7 | 6838.4 (`llama.cpp fa1`) | **0.49×** | 418.5 | 468.5 (`llama.cpp`) | **0.89×** | 落后（领先 `ncnn-MoE` 1.25×） |
-| `MNN-Pocket-0.3B Q8_0` | RTX 4060 | p=256 g=64 | 11627.0 | 23996.8 (`llama.cpp`) | **0.48×** | 377.5 | 466.8 (`llama.cpp fa1`) | **0.81×** | 落后（领先 `ncnn-MoE` 1.11×） |
-| `MNN-Pocket-0.3B Q8_0` | RTX 4060 | p=1024 g=64 | 7885.9 | 29922.6 (`llama.cpp`) | **0.26×** | 360.8 | 445.8 (`llama.cpp`) | **0.81×** | 落后（领先 `ncnn-MoE` 1.24×） |
-| `Qwen3-0.6B Q8_0` | CPU 1T | p=24 g=64 | 153.9 | 88.7 (`llama.cpp`) | **1.74×** | 8.6 | 6.3 (`llama.cpp`) | **1.38×** | 领先 |
-| `Qwen3-0.6B Q8_0` | CPU 1T | p=256 g=64 | 20.4 | 1813.3 (`llama.cpp`) | **0.01×** | 7.0 | 6.2 (`llama.cpp`) | **1.13×** | Prefill 落后 |
-| `Qwen3-0.6B Q8_0` | CPU 6T | p=24 g=64 | 633.9 | 261.2 (`llama.cpp`) | **2.43×** | 81.6 | 70.0 (`llama.cpp`) | **1.17×** | 领先 |
-| `Qwen3-0.6B Q8_0` | CPU 6T | p=256 g=64 | 692.4 | 2460.6 (`llama.cpp`) | **0.28×** | 42.7 | 62.9 (`llama.cpp`) | **0.68×** | 落后 |
-| `Qwen3-0.6B Q8_0` | CPU 14T | p=24 g=64 | 705.1 | 237.2 (`ncnn-MoE`) | **2.97×** | 87.4 | 66.0 (`llama.cpp`) | **1.32×** | 领先 |
-| `Qwen3-0.6B Q8_0` | CPU 14T | p=256 g=64 | 808.4 | 2266.2 (`llama.cpp`) | **0.36×** | 54.3 | 61.0 (`llama.cpp`) | **0.89×** | 落后 |
-| `Qwen3-0.6B Q8_0` | CPU 14T | p=1024 g=64 | 476.6 | 3537.8 (`llama.cpp`) | **0.14×** | 62.4 | 49.0 (`llama.cpp`) | **1.27×** | Prefill 落后 / Decode 领先 |
-| `Qwen3-0.6B Q8_0` | RTX 4060 | p=24 g=64 | 2278.4 | 4858.3 (`llama.cpp fa1`) | **0.47×** | 217.6 | 292.6 (`llama.cpp fa1`) | **0.74×** | 落后（领先 `ncnn-MoE` 1.03×） |
-| `Qwen3-0.6B Q8_0` | RTX 4060 | p=256 g=64 | 6269.3 | 17689.6 (`llama.cpp fa1`) | **0.35×** | 214.7 | 284.8 (`llama.cpp`) | **0.75×** | 落后（领先 `ncnn-MoE` 1.02×） |
-| `Qwen3-0.6B Q8_0` | RTX 4060 | p=1024 g=64 | 4187.8 | 18711.8 (`llama.cpp`) | **0.22×** | 210.2 | 259.6 (`llama.cpp`) | **0.81×** | 落后（领先 `ncnn-MoE` 1.11×） |
-| `Qwen3-0.6B ncnn-INT8` | CPU 1T | p=256 g=64 | 131.0 | 188.1 (`ncnn_llm`) | **0.70×** | 21.0 | 15.1 (`ncnn_llm`) | **1.39×** | Prefill 落后 / Decode 领先 |
-| `Qwen3-0.6B ncnn-INT8` | CPU 6T | p=256 g=64 | 635.4 | 534.8 (`ncnn_llm`) | **1.19×** | 53.6 | 29.7 (`ncnn_llm`) | **1.80×** | 领先 |
-| `Qwen3-0.6B ncnn-INT8` | CPU 14T | p=24 g=64 | 704.3 | 419.9 (`ncnn_llm`) | **1.68×** | 71.4 | 15.6 (`ncnn_llm`) | **4.58×** | 领先 |
-| `Qwen3-0.6B ncnn-INT8` | CPU 14T | p=256 g=64 | 796.2 | 679.8 (`ncnn_llm`) | **1.17×** | 65.3 | 15.3 (`ncnn_llm`) | **4.27×** | 领先 |
-| `Qwen3-0.6B ncnn-INT8` | CPU 14T | p=1024 g=64 | 513.4 | 552.8 (`ncnn_llm`) | **0.93×** | 49.7 | 14.6 (`ncnn_llm`) | **3.40×** | Prefill 略慢 / Decode 领先 |
+| `MNN-Pocket-0.3B Q8_0` | CPU 1T | p=24 g=64 | 286.1 | 155.9 (`llama.cpp`) | **1.835×** | 71.7 | 17.7 (`ncnn-MoE`) | **4.041×** | 双吞吐较高 |
+| `MNN-Pocket-0.3B Q8_0` | CPU 1T | p=256 g=64 | 133.9 | 3323.2 (`llama.cpp`) | **0.040×** | 13.6 | 11.7 (`llama.cpp`) | **1.167×** | Prefill 落后 |
+| `MNN-Pocket-0.3B Q8_0` | CPU 6T | p=24 g=64 | 1178.2 | 414.1 (`llama.cpp`) | **2.845×** | 167.9 | 153.7 (`llama.cpp`) | **1.092×** | 双吞吐较高 |
+| `MNN-Pocket-0.3B Q8_0` | CPU 6T | p=256 g=64 | 1108.7 | 3760.6 (`llama.cpp`) | **0.295×** | 151.0 | 131.8 (`llama.cpp`) | **1.146×** | Prefill 落后 |
+| `MNN-Pocket-0.3B Q8_0` | CPU 14T | p=24 g=64 | 1308.2 | 424.0 (`llama.cpp`) | **3.085×** | 158.0 | 126.8 (`llama.cpp`) | **1.246×** | 双吞吐较高 |
+| `MNN-Pocket-0.3B Q8_0` | CPU 14T | p=256 g=64 | 1336.1 | 3606.3 (`llama.cpp`) | **0.371×** | 150.4 | 122.2 (`llama.cpp`) | **1.231×** | Prefill 落后 |
+| `MNN-Pocket-0.3B Q8_0` | CPU 14T | p=1024 g=64 | 186.6 | 6201.1 (`llama.cpp`) | **0.030×** | 8.3 | 108.1 (`llama.cpp`) | **0.077×** | 落后（长上下文瓶颈） |
+| `MNN-Pocket-0.3B Q8_0` | RTX 4060 | p=24 g=64 | 3335.7 | 6838.4 (`llama.cpp fa1`) | **0.488×** | 418.5 | 468.5 (`llama.cpp`) | **0.893×** | 落后（高于 `ncnn-MoE` 1.25×） |
+| `MNN-Pocket-0.3B Q8_0` | RTX 4060 | p=256 g=64 | 11627.0 | 23996.8 (`llama.cpp`) | **0.485×** | 377.5 | 466.8 (`llama.cpp fa1`) | **0.809×** | 落后（高于 `ncnn-MoE` 1.11×） |
+| `MNN-Pocket-0.3B Q8_0` | RTX 4060 | p=1024 g=64 | 7885.9 | 29922.6 (`llama.cpp`) | **0.264×** | 360.8 | 445.8 (`llama.cpp`) | **0.809×** | 落后（高于 `ncnn-MoE` 1.24×） |
+| `Qwen3-0.6B Q8_0` | CPU 1T | p=24 g=64 | 153.9 | 88.7 (`llama.cpp`) | **1.735×** | 8.6 | 6.3 (`llama.cpp`) | **1.375×** | 双吞吐较高 |
+| `Qwen3-0.6B Q8_0` | CPU 1T | p=256 g=64 | 20.4 | 1813.3 (`llama.cpp`) | **0.011×** | 7.0 | 6.2 (`llama.cpp`) | **1.128×** | Prefill 落后 |
+| `Qwen3-0.6B Q8_0` | CPU 6T | p=24 g=64 | 633.9 | 261.2 (`llama.cpp`) | **2.427×** | 81.6 | 70.0 (`llama.cpp`) | **1.166×** | 双吞吐较高 |
+| `Qwen3-0.6B Q8_0` | CPU 6T | p=256 g=64 | 692.4 | 2460.6 (`llama.cpp`) | **0.281×** | 42.7 | 62.9 (`llama.cpp`) | **0.679×** | 落后 |
+| `Qwen3-0.6B Q8_0` | CPU 14T | p=24 g=64 | 705.1 | 237.2 (`ncnn-MoE`) | **2.973×** | 87.4 | 66.0 (`llama.cpp`) | **1.324×** | 双吞吐较高 |
+| `Qwen3-0.6B Q8_0` | CPU 14T | p=256 g=64 | 808.4 | 2266.2 (`llama.cpp`) | **0.357×** | 54.3 | 61.0 (`llama.cpp`) | **0.890×** | 落后 |
+| `Qwen3-0.6B Q8_0` | CPU 14T | p=1024 g=64 | 476.6 | 3537.8 (`llama.cpp`) | **0.135×** | 62.4 | 49.0 (`llama.cpp`) | **1.273×** | Prefill 落后 / Decode 较高 |
+| `Qwen3-0.6B Q8_0` | RTX 4060 | p=24 g=64 | 2278.4 | 4858.3 (`llama.cpp fa1`) | **0.469×** | 217.6 | 292.6 (`llama.cpp fa1`) | **0.744×** | 落后（高于 `ncnn-MoE` 1.03×） |
+| `Qwen3-0.6B Q8_0` | RTX 4060 | p=256 g=64 | 6269.3 | 17689.6 (`llama.cpp fa1`) | **0.354×** | 214.7 | 284.8 (`llama.cpp`) | **0.754×** | 落后（高于 `ncnn-MoE` 1.02×） |
+| `Qwen3-0.6B Q8_0` | RTX 4060 | p=1024 g=64 | 4187.8 | 18711.8 (`llama.cpp`) | **0.224×** | 210.2 | 259.6 (`llama.cpp`) | **0.810×** | 落后（高于 `ncnn-MoE` 1.11×） |
+| `Qwen3-0.6B ncnn-INT8` | CPU 1T | p=256 g=64 | 131.0 | 188.1 (`ncnn_llm`) | **0.696×** | 21.0 | 15.1 (`ncnn_llm`) | **1.391×** | Prefill 落后 / Decode 较高 |
+| `Qwen3-0.6B ncnn-INT8` | CPU 6T | p=256 g=64 | 635.4 | 534.8 (`ncnn_llm`) | **1.188×** | 53.6 | 29.7 (`ncnn_llm`) | **1.805×** | 双吞吐较高 |
+| `Qwen3-0.6B ncnn-INT8` | CPU 14T | p=24 g=64 | 704.3 | 419.9 (`ncnn_llm`) | **1.677×** | 71.4 | 15.6 (`ncnn_llm`) | **4.577×** | 双吞吐较高 |
+| `Qwen3-0.6B ncnn-INT8` | CPU 14T | p=256 g=64 | 796.2 | 679.8 (`ncnn_llm`) | **1.171×** | 65.3 | 15.3 (`ncnn_llm`) | **4.268×** | 双吞吐较高 |
+| `Qwen3-0.6B ncnn-INT8` | CPU 14T | p=1024 g=64 | 513.4 | 552.8 (`ncnn_llm`) | **0.929×** | 49.7 | 14.6 (`ncnn_llm`) | **3.404×** | Prefill 略慢 / Decode 较高 |
 
 - **贪心输出质量核验（`quality_check.json`）**：在 `Qwen3-0.6B Q8_0` 上，`nncoss` CPU Exact 与 RTX 4060 GPU Exact 生成的 24 个 token ID 逐一相同（`" Paris. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of China is Beijing. The"`）；`llama.cpp` 默认带聊天模板输出 `<think>...France's capital`，语义一致。
 - **近似模式单列**：RTX 4060 `--approximate` 将 `MNN-Pocket-0.3B Q8_0` decode 推升至 `437.9 tok/s`（p=24）/ `385.7 tok/s`（p=1024），`Qwen3-0.6B Q8_0` 推升至 `222.3 / 216.8 tok/s`，完整原始数据见 `compare.md`。
@@ -498,6 +498,43 @@ nncoss 基准程序的最终链接，用 rustc 给出的同一条链接命令交
 | `layer_norm` | `1024x1024` | 1.016 | 1.798（0.56×） | 1.694（0.60×） | 1.387 |
 
 - **`ncnn` 默认 `benchncnn` 独立参考**（`benchncnn.json`，`i7-13700H` `10T / 14T`，`loop=8`，不混入同模型主表）：`squeezenet` 2.55 / 3.35 ms、`mobilenet_v2` 3.10 / 3.87 ms、`resnet18` 6.21 / 7.23 ms、`resnet50` 21.57 / 19.28 ms、`yolov4-tiny` 20.22 / 19.63 ms、`nanodet_m` 7.81 / 8.46 ms、`vision_transformer` 82.91 / 71.19 ms。
+
+### Windows Schema v2 修正口径复测与 RTX 4060 0-ULP 长上下文 GPU 优化对照（2026-12-21）
+
+完整原始数据归档于 [bench/results/windows-x86_64/20261221-v2-gpu-opt](../bench/results/windows-x86_64/20261221-v2-gpu-opt/)（`compare_v2.json`、`compare_v2.md`，基于 `c1cd302` 吸收 `nn-bench.patch` / `nn-compare.patch` / `nn-ab.patch` 并在本地工作区叠加 0-ULP 长上下文 GPU 优化 v3）。
+
+#### 1. 0-ULP 长上下文 Vulkan GPU 优化改动与 RTX 4060 分阶段实测（`llm.exe --profile --compare`）
+
+- **核心优化（全部保持 0-ULP CPU↔GPU 逐位一致，RTX 4060 14/14 合成测试 + `Qwen3-0.6B Q8_0 p=256/1024 + 64 步 decode` 零位差、最大相对误差 `0.00e0`）**：
+  1. `Gpu::zeroed_many` / `Gpu::upload_many`：将 `Prefill::new()` + `Prefill::record()` 中约 128 次串行 WDDM `vkQueueSubmit + vkWaitForFences` 合并为 2 次批量提交（`Scratch::new()` 同步批量化）；
+  2. `attention_prefill`（f16 KV 打包 `QT=4 × KT=32` 共享内存 + 步长 129/65 消 bank 冲突 + 因果空段跳过，SMEM 仅 14.8 KB）与 `attention_prefill_f32`（`QT=8 × KT=16`）；
+  3. `gemm64_dot32` / `gemm64_add_dot32` / `gemm32_dot32` / `gemm32_add_dot32`（128 线程 **4×4 寄存器分块** `64 行 × 32 token`，仅 2.2 KB SMEM、4× 更少 SMEM 读取、128 位 `U32x4Buffer` 激活读取）。
+- **`Qwen3-0.6B Q8_0 p=1024` RTX 4060 Batch 1（256 token）分阶段耗时（优化前 → v3 优化后）**：
+  - `RMSNorm + Q/K/V`：`7.017 → 6.026 ms`（**-14.1%**）
+  - `注意力`：`9.424 → 6.040 ms`（**-35.9%**；Q4 `9.477 → 5.979 ms`，**-36.9%**）
+  - `合并 + o_proj`：`5.234 → 4.871 ms`（**-6.9%**）
+  - `RMSNorm + gate/up + SwiGLU`：`9.896 → 8.357 ms`（**-15.6%**）
+  - `down_proj`：`8.662 → 8.189 ms`（**-5.5%**）
+  - Batch 1 合计：`41.925 → 35.185 ms`（**-16.1%**）；`llm.exe` 冷会话端到端 `p=256` `3027.8 → 5686.7 tok/s`（**+87.8%**），`p=1024` `3555.4 → 4917.1 tok/s`（**+38.3%**），decode `211.2 → 213.4 tok/s`。
+
+#### 2. RTX 4060 Vulkan 6 组任务优化前后与 `llama.cpp` 对照（Schema v2 对齐 `decode=63`，未测 TTFT 留空）
+
+> 注：修正后 `nncoss bench llm` 每轮独立创建新会话（故 `p=24` 包含单次批量建图约 5–6 ms，较旧版复用会话显得偏低，但更反映真实单次首提示延迟）；`ncnn-MoE-Runtime` (`00991959a2`) 的 `done.timing` 未输出 `prompt_tokens`/`decode_tokens` 字段，按 schema v2 严格核验规则被标记失败、不凭空造倍率。下表列 `nncoss`（Exact / Approx）与严格对齐 `-d 0,p -n 63` 的 `llama.cpp b13550 -dev Vulkan1` 实测值。
+
+| 模型（RTX 4060 Vulkan） | 上下文（`decode=63`） | `3508e44` Prefill / Decode | v3 优化后 `nncoss` Exact（Prefill / Decode / TTFT / VRAM） | v3 Approx（Prefill / Decode） | `llama.cpp` Vulkan（Prefill / Decode / TTFT） | v3 相对 `llama.cpp`（Prefill / Decode） |
+|---|---|---:|---:|---:|---:|---:|
+| `MNN-Pocket-0.3B Q8_0` | `p=24` | 3335.7 / 418.5 | 2162.2 / 412.9 / 11.2 ms / 1069 MB | 2248.6 / 415.9 | 6244.1 / 465.1 / 未实测 | 0.346× / 0.888× |
+| `MNN-Pocket-0.3B Q8_0` | `p=256` | 11627.0 / 377.5 | 11407.3 / **383.8** / 22.8 ms / 1073 MB | 11881.5 / 388.7 | 22708.3 / 461.1 / 未实测 | 0.502× / 0.832× |
+| `MNN-Pocket-0.3B Q8_0` | `p=1024` | 7885.9 / 360.8 | **8850.6**（+12.2%） / **380.5**（+5.5%） / 115.8 ms / 1087 MB | 9400.5 / 385.4 | 28727.3 / 448.9 / 未实测 | 0.308× / 0.848× |
+| `Qwen3-0.6B Q8_0` | `p=24` | 2278.4 / 217.6 | 1478.5 / **227.9** / 16.3 ms / 1616 MB | 1615.7 / 244.3 | 4961.4 / 268.9 / 未实测 | 0.298× / 0.848× |
+| `Qwen3-0.6B Q8_0` | `p=256` | 6269.3 / 214.7 | **7236.7**（+15.4%） / **232.3**（+8.2%） / 35.6 ms / 1646 MB | 7352.6 / 211.4 | 17699.2 / 290.4 / 未实测 | 0.409× / 0.800× |
+| `Qwen3-0.6B Q8_0` | `p=1024` | 4187.8 / 210.2 | **5211.8**（**+24.5%**） / **223.3**（**+6.2%**） / 196.6 ms / 1737 MB | 5419.6 / 224.7 | 18598.6 / 259.1 / 未实测 | **0.280× / 0.862×** |
+
+#### 3. 同步 CPU 复测要点（Schema v2 对齐 `decode=63`，空闲整机）
+
+- **vs `ncnn_llm`（`Qwen3-0.6B ncnn INT8 p=256 tg63`）**：`t=6` `717.8 / 56.2` vs `378.5 / 28.8`（**1.90× / 1.95×**，双吞吐较高）；`t=14` `846.8 / 67.8` vs `648.7 / 15.3`（**1.30× / 4.43×**，双吞吐较高）；`t=1` `155.9 / 23.5` vs `258.7 / 21.6`（0.60× / 1.09×）。
+- **vs `llama.cpp` CPU（`Qwen3-0.6B Q8_0` & `MNN-Pocket-0.3B Q8_0`）**：`nncoss` Exact Decode 在全部测试线程与上下文均高于 `llama.cpp`（`Qwen3-0.6B` `t=1/6/14` 达 **1.13×–1.63×**，`MNN-0.3B t=14 p=1024` 达 `133.3 vs 97.6` = **1.37×**），`p=24` 双吞吐领先（**1.79×–3.90×** prefill）；但 CPU `p=256/1024` 长提示 prefill（`0.07×–0.34×`）仍明显落后于 `llama.cpp` 的分块 AVX2 GEMM。
+- **诚实未领先项说明**：RTX 4060 Vulkan 6 组虽在 `Qwen3-0.6B p=1024` 将相对倍率从 `0.224× / 0.810×` 提升至 **`0.280× / 0.862×`**，仍全面落后于 `llama.cpp` Vulkan（原因：`nncoss` 0-ULP 路径受限于 RTX 4060 标量 `IDP4A` ~14.5 TOPS 硬件上限与 `NoContraction` 严格顺序注意力，而 `llama.cpp` Vulkan 使用 `VK_KHR_cooperative_matrix` Tensor Core 100+ TOPS 与 FlashAttention 融合核）。
 
 ### 未领先项根因剖析与下一步优化路线（诚实记录）
 

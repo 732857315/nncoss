@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use nncoss_nn::task::{Options, Output, Task};
+use nncoss_nn::task::{Options, Task};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -179,18 +179,12 @@ pub unsafe fn adapt_run_task(
     unsafe {
         ffi_guard(err_out, || {
             let h = &*handle.cast::<BoxedTaskHandle>();
-            let req_str = str_from_raw(req_json_ptr, req_json_len)?;
-            let req_val: Value = if req_str.trim().is_empty() {
-                Value::Object(Default::default())
-            } else {
-                serde_json::from_str(req_str).map_err(|e| format!("请求 JSON 无效：{e}"))?
-            };
+            let req_bytes = slice_from_raw(req_json_ptr, req_json_len)?;
             let input = slice_from_raw(input_ptr, input_len)?;
-            let Output { json, bytes } = h.task.run(&req_val, input)?;
-            let json_str =
-                serde_json::to_string(&json).map_err(|e| format!("序列化结果 JSON 失败：{e}"))?;
-            *out_json = NncossPluginBuffer::from_string(json_str);
-            *out_bytes = NncossPluginBuffer::from_vec(bytes);
+            // 直连零中间 DOM 入口，避免插件边界每帧重复解析／重构 serde_json::Value。
+            let (json_bytes, out_bytes_vec) = h.task.run_bytes(req_bytes, input)?;
+            *out_json = NncossPluginBuffer::from_vec(json_bytes);
+            *out_bytes = NncossPluginBuffer::from_vec(out_bytes_vec);
             Ok(())
         })
     }

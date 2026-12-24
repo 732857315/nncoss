@@ -11,7 +11,7 @@ description = "板栗质检独立业务插件：将板栗分级、缺陷严重�
 crate-type = ["cdylib"]
 
 [dependencies]
-nncoss-nn = { path = "../../crates/nncoss-nn" }
+nncoss-nn = { path = "../../crates/nncoss-nn", default-features = false }
 nncoss-plugin = { path = "../../crates/nncoss-plugin", default-features = false }
 nncoss-vision = { path = "../../crates/nncoss-vision" }
 serde = { version = "1", features = ["derive"] }

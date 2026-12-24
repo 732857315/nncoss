@@ -20,7 +20,7 @@ pub use abi::{NNCOSS_PLUGIN_ABI_V1, NNCOSS_PLUGIN_OK, NncossPluginBuffer, Nncoss
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{InstalledPluginRecord, LoadedNativePlugin, PluginStore, PluginSummary};
 pub use manifest::{PluginKind, PluginManifest, PluginProvides, SemVer, VersionReq, WasmLimits};
-pub use registry::{PluginRegistry, StaticTaskLoader, StaticTaskProvider};
+pub use registry::{LoadTiming, PluginRegistry, StaticTaskLoader, StaticTaskProvider};
 pub use sdk::WireOpSpec;
 
 #[cfg(test)]

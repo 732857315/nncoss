@@ -1,0 +1,53 @@
+
+running 2 tests
+test tests::semver_and_manifest_validation_reject_bad_abi_and_traversal ... ok
+test tests::store_enforces_conflicts_dependencies_trust_and_rollback ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+
+running 3 tests
+test wasm_sandbox_rejects_bad_abi_and_stops_infinite_loop_by_fuel_limit ... ok
+test no_plugin_fallback_does_not_create_store_and_rejects_static_duplicates ... ok
+test native_plugin_old_session_survives_upgrade_rollback_disable_and_reload ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.98s
+
+
+running 6 tests
+test llm_abi::tests::ffi_helpers_convert_panics_to_errors_when_unwinding ... ok
+test llm_abi::tests::wasm_c_abi_reports_errors_and_shares_runtime_error_slot ... ok
+test tests::registry_and_options ... ok
+test llm_abi::tests::streaming_loader_abi_reports_errors_without_panicking ... ok
+test llm_abi::tests::wasm_c_abi_drives_a_complete_session ... ok
+test llm_abi::tests::streaming_loader_abi_matches_buffer_loader ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+   Compiling nncoss-gpu v0.1.0 (D:\prj2026\MyPrj2026\nncoss\crates\nncoss-gpu)
+   Compiling nncoss-nn v0.1.0 (D:\prj2026\MyPrj2026\nncoss\crates\nncoss-nn)
+   Compiling nncoss-llm v0.1.0 (D:\prj2026\MyPrj2026\nncoss\crates\nncoss-llm)
+   Compiling nncoss-plugin v0.1.0 (D:\prj2026\MyPrj2026\nncoss\crates\nncoss-plugin)
+   Compiling nncoss-audio v0.1.0 (D:\prj2026\MyPrj2026\nncoss\crates\nncoss-audio)
+   Compiling nncoss-diffusion v0.1.0 (D:\prj2026\MyPrj2026\nncoss\crates\nncoss-diffusion)
+   Compiling nncoss-vision v0.1.0 (D:\prj2026\MyPrj2026\nncoss\crates\nncoss-vision)
+   Compiling nncoss-asr v0.1.0 (D:\prj2026\MyPrj2026\nncoss\crates\nncoss-asr)
+   Compiling nncoss-tts v0.1.0 (D:\prj2026\MyPrj2026\nncoss\crates\nncoss-tts)
+   Compiling nncoss-runtime v0.1.0 (D:\prj2026\MyPrj2026\nncoss\crates\nncoss-runtime)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 13.35s
+     Running unittests src\lib.rs (target\debug\deps\nncoss_plugin-9295c947ea32cc5e.exe)
+     Running tests\lifecycle.rs (target\debug\deps\lifecycle-ca653469bd59c759.exe)
+     Running unittests src\lib.rs (target\debug\deps\nncoss_runtime-0867f8b0eb7a0660.exe)
+   Doc-tests nncoss_plugin
+   Doc-tests nncoss_runtime

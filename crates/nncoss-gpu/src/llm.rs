@@ -31,12 +31,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::{
-    ATTENTION, ATTENTION_F32, BF16_MATVEC, Buffer, DENSE_GEMM, DENSE_GEMM_ADD, DENSE_GEMM_SWIGLU,
-    DENSE_MATVEC, DENSE_MATVEC_ADD, DENSE_MATVEC_SWIGLU, EMBED_BF16, EMBED_F32, EMBED_Q8, Error,
-    FINISH_ROWS, GEMM32, GEMM32_ADD, GEMM32_ADD_DOT, GEMM32_DOT, GEMM64, GEMM64_ADD,
-    GEMM64_ADD_DOT, GEMM64_DOT, Gpu, Kernel, MATVEC_LOADED, MATVEC_LOADED_DOT, MATVEC_LOADED32,
-    MATVEC_LOADED32_DOT, MATVEC_MERGE_ADD, MATVEC_MERGE_ADD_DOT, MATVEC_MERGE_ADD32,
-    MATVEC_MERGE_ADD32_DOT, MATVEC_NORM, MATVEC_NORM_DOT, MATVEC_NORM_SWIGLU,
+    ATTENTION, ATTENTION_F32, ATTENTION_PREFILL, ATTENTION_PREFILL_F32, BF16_MATVEC, Buffer,
+    DENSE_GEMM, DENSE_GEMM_ADD, DENSE_GEMM_SWIGLU, DENSE_MATVEC, DENSE_MATVEC_ADD,
+    DENSE_MATVEC_SWIGLU, EMBED_BF16, EMBED_F32, EMBED_Q8, Error, FINISH_ROWS, GEMM32, GEMM32_ADD,
+    GEMM32_ADD_DOT, GEMM32_ADD_DOT32, GEMM32_DOT, GEMM32_DOT32, GEMM64, GEMM64_ADD, GEMM64_ADD_DOT,
+    GEMM64_ADD_DOT32, GEMM64_DOT, GEMM64_DOT32, Gpu, Kernel, MATVEC_LOADED, MATVEC_LOADED_DOT,
+    MATVEC_LOADED32, MATVEC_LOADED32_DOT, MATVEC_MERGE_ADD, MATVEC_MERGE_ADD_DOT,
+    MATVEC_MERGE_ADD32, MATVEC_MERGE_ADD32_DOT, MATVEC_NORM, MATVEC_NORM_DOT, MATVEC_NORM_SWIGLU,
     MATVEC_NORM_SWIGLU_DOT, MATVEC_NORM_SWIGLU32, MATVEC_NORM_SWIGLU32_DOT, MATVEC_NORM32,
     MATVEC_NORM32_DOT, MATVEC_QUANTIZE_ADD, MATVEC_QUANTIZE_ADD_DOT, MATVEC_QUANTIZE_ADD32,
     MATVEC_QUANTIZE_ADD32_DOT, MERGE_ROWS, NORM_ROWS, Pipeline, QK_ROPE_CACHE, QK_ROPE_CACHE_F32,
@@ -652,6 +653,7 @@ struct Pipelines {
     bf16: Option<Arc<Pipeline>>,
     rope: Arc<Pipeline>,
     attention: Arc<Pipeline>,
+    attention_prefill: Arc<Pipeline>,
     /// INT8 投影矩阵或 INT8 的 LM Head 用到时建立。
     int8: Option<Int8Pipelines>,
     /// Q4 模型建立。
@@ -671,6 +673,9 @@ struct Int8Pipelines {
     finish_rows: Arc<Pipeline>,
     gemm: Arc<Pipeline>,
     gemm_add: Arc<Pipeline>,
+    /// 支持整数点积指令时启用 4×4 寄存器分块 32-token prefill GEMM。
+    gemm32_tile: Option<Arc<Pipeline>>,
+    gemm32_tile_add: Option<Arc<Pipeline>>,
 }
 
 struct Q4Pipelines {
@@ -833,6 +838,24 @@ impl GpuModel {
                 finish_rows: gpu.cached_pipeline(FINISH_ROWS)?,
                 gemm: pick([GEMM64, GEMM32], [GEMM64_DOT, GEMM32_DOT])?,
                 gemm_add: pick([GEMM64_ADD, GEMM32_ADD], [GEMM64_ADD_DOT, GEMM32_ADD_DOT])?,
+                gemm32_tile: if gpu.integer_dot() {
+                    Some(gpu.cached_pipeline(if block == 64 {
+                        GEMM64_DOT32
+                    } else {
+                        GEMM32_DOT32
+                    })?)
+                } else {
+                    None
+                },
+                gemm32_tile_add: if gpu.integer_dot() {
+                    Some(gpu.cached_pipeline(if block == 64 {
+                        GEMM64_ADD_DOT32
+                    } else {
+                        GEMM32_ADD_DOT32
+                    })?)
+                } else {
+                    None
+                },
             })
         } else {
             None
@@ -891,6 +914,11 @@ impl GpuModel {
                 QK_ROPE_CACHE
             })?,
             attention: gpu.cached_pipeline(if f32_cache { ATTENTION_F32 } else { ATTENTION })?,
+            attention_prefill: gpu.cached_pipeline(if f32_cache {
+                ATTENTION_PREFILL_F32
+            } else {
+                ATTENTION_PREFILL
+            })?,
             int8,
             q4,
             dense,
@@ -1085,6 +1113,8 @@ struct Scratch {
     input_host: Buffer,
     /// 最后的 RMSNorm 的输出（LM Head 之前的隐藏状态）。
     hidden_host: Buffer,
+    capacity: usize,
+    v_offset: usize,
     chunks: usize,
 }
 
@@ -1569,14 +1599,41 @@ impl Scratch {
             Kind::Dense => head_dim,
         };
         let v_offset = kv_heads * capacity * row_words;
-        let mut caches = Vec::with_capacity(config.layer_count);
+        let head_width = hidden.next_multiple_of(model.block.max(1));
+        let mut zero_sizes = Vec::with_capacity(config.layer_count + 10);
         for _ in 0..config.layer_count {
-            caches.push(gpu.zeroed(2 * v_offset * 4)?);
+            zero_sizes.push(2 * v_offset * 4);
         }
-        let mut params: Vec<Buffer> = Vec::new();
+        zero_sizes.extend_from_slice(&[
+            hidden * 4,
+            hidden * 4,
+            (q_dim + 2 * kv_dim) * 4,
+            inner * 4,
+            chunks * heads * (head_dim + 2) * 4,
+            q_dim * 4,
+            config.vocab_size * 4,
+            head_width * 4,
+            (head_width / 32) * 4,
+            (head_width / 32) * 4,
+        ]);
+        let mut zeroed = gpu.zeroed_many(&zero_sizes)?;
+        let mut z_tail = zeroed.split_off(config.layer_count).into_iter();
+        let caches = zeroed;
+        let state = z_tail.next().expect("state");
+        let normalized = z_tail.next().expect("normalized");
+        let qkv = z_tail.next().expect("qkv");
+        let hidden_buf = z_tail.next().expect("hidden");
+        let partials = z_tail.next().expect("partials");
+        let merged = z_tail.next().expect("merged");
+        let logits = z_tail.next().expect("logits");
+        let head_values = z_tail.next().expect("head_values");
+        let head_sums = z_tail.next().expect("head_sums");
+        let head_scales = z_tail.next().expect("head_scales");
+
+        let mut raw_params: Vec<Vec<u32>> = Vec::new();
         let mut constant = |values: &[u32]| -> Result<usize> {
-            params.push(gpu.upload(bytes_of(values))?);
-            Ok(params.len() - 1)
+            raw_params.push(values.to_vec());
+            Ok(raw_params.len() - 1)
         };
         let embed = match &model.embedding {
             Table::Int8(matrix) => {
@@ -1590,7 +1647,6 @@ impl Scratch {
             _ => constant(&[hidden as u32])?,
         };
         let norm = constant(&[hidden as u32, epsilon])?;
-        let head_width = hidden.next_multiple_of(model.block.max(1));
         let head_norm = constant(&[hidden as u32, epsilon, shift, head_width as u32])?;
         let rope = constant(&[
             heads as u32,
@@ -1705,20 +1761,22 @@ impl Scratch {
             Table::Bf16(_) => constant(&[config.vocab_size as u32, hidden as u32])?,
         };
         let merge = constant(&[heads as u32, head_dim as u32, q_dim as u32, chunks as u32])?;
+        let param_slices: Vec<&[u8]> = raw_params.iter().map(|v| bytes_of(v)).collect();
+        let params = gpu.upload_many(&param_slices)?;
         Ok(Self {
-            state: gpu.zeroed(hidden * 4)?,
-            normalized: gpu.zeroed(hidden * 4)?,
-            qkv: gpu.zeroed((q_dim + 2 * kv_dim) * 4)?,
-            hidden: gpu.zeroed(inner * 4)?,
-            partials: gpu.zeroed(chunks * heads * (head_dim + 2) * 4)?,
-            merged: gpu.zeroed(q_dim * 4)?,
-            logits: gpu.zeroed(config.vocab_size * 4)?,
+            state,
+            normalized,
+            qkv,
+            hidden: hidden_buf,
+            partials,
+            merged,
+            logits,
             rope: gpu.upload(bytes_of(&table))?,
             caches,
             params,
-            head_values: gpu.zeroed(head_width * 4)?,
-            head_sums: gpu.zeroed((head_width / 32) * 4)?,
-            head_scales: gpu.zeroed((head_width / 32) * 4)?,
+            head_values,
+            head_sums,
+            head_scales,
             indices: Indices {
                 embed,
                 norm,
@@ -1734,6 +1792,8 @@ impl Scratch {
             logits_host: gpu.readback_buffer(config.vocab_size * 4)?,
             input_host: gpu.host_buffer(hidden * 4)?,
             hidden_host: gpu.readback_buffer(hidden * 4)?,
+            capacity,
+            v_offset,
             chunks,
         })
     }
@@ -2184,20 +2244,33 @@ impl Prefill {
             .next_multiple_of(32);
         let chunks = capacity.div_ceil(ATTENTION_CHUNK);
         // 每个输出缓冲区末尾留一个空位，GEMM 把超出范围的结果写到那里。f32 模型的 SwiGLU 输出
-        // （每个 token 一行 intermediate 个）也写在 gate_up 里。
+        // （每个 token 一行 intermediate 个）也写在 gate_up 里。单次批量清零消除 8 次 WDDM 栅栏等待。
+        let words_bytes = if model.kind == Kind::Q4 {
+            batch * (width / 32) * 8 * 4
+        } else {
+            16
+        };
+        let mut z = gpu
+            .zeroed_many(&[
+                (batch * hidden + 1) * 4,
+                (batch * (q_dim + 2 * kv_dim) + 1) * 4,
+                (batch * 2 * inner + 1) * 4,
+                batch * chunks * heads * (head_dim + 2) * 4,
+                batch * width * 4,
+                batch * (width / 32) * 4,
+                batch * (width / 32) * 4,
+                words_bytes,
+            ])?
+            .into_iter();
         Ok(Self {
-            state: gpu.zeroed((batch * hidden + 1) * 4)?,
-            qkv: gpu.zeroed((batch * (q_dim + 2 * kv_dim) + 1) * 4)?,
-            gate_up: gpu.zeroed((batch * 2 * inner + 1) * 4)?,
-            partials: gpu.zeroed(batch * chunks * heads * (head_dim + 2) * 4)?,
-            values: gpu.zeroed(batch * width * 4)?,
-            sums: gpu.zeroed(batch * (width / 32) * 4)?,
-            scales: gpu.zeroed(batch * (width / 32) * 4)?,
-            words: if model.kind == Kind::Q4 {
-                gpu.zeroed(batch * (width / 32) * 8 * 4)?
-            } else {
-                gpu.zeroed(16)?
-            },
+            state: z.next().expect("state"),
+            qkv: z.next().expect("qkv"),
+            gate_up: z.next().expect("gate_up"),
+            partials: z.next().expect("partials"),
+            values: z.next().expect("values"),
+            sums: z.next().expect("sums"),
+            scales: z.next().expect("scales"),
+            words: z.next().expect("words"),
             step: gpu.host_buffer((1 + batch) * 4)?,
             input: gpu.host_buffer(batch * hidden * 4)?,
             batches: HashMap::new(),
@@ -2246,10 +2319,10 @@ impl Prefill {
         let chunks = scratch.chunks;
         let dummy = &model.dummy;
         let step = &self.step;
-        let mut params: Vec<Buffer> = Vec::new();
+        let mut raw_params: Vec<Vec<u32>> = Vec::new();
         let mut constant = |values: &[u32]| -> Result<usize> {
-            params.push(gpu.upload(bytes_of(values))?);
-            Ok(params.len() - 1)
+            raw_params.push(values.to_vec());
+            Ok(raw_params.len() - 1)
         };
         let hidden_width = hidden.next_multiple_of(block);
         let inner_width = inner.next_multiple_of(block);
@@ -2261,6 +2334,17 @@ impl Prefill {
             shift,
             q_dim as u32,
             chunks as u32,
+        ])?;
+        let scale = (head_dim as f32).sqrt().recip();
+        let prefill_attn = constant(&[
+            heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+            scratch.capacity as u32,
+            (65536usize).div_ceil(heads / kv_heads) as u32,
+            tokens as u32,
+            scale.to_bits(),
+            scratch.v_offset as u32,
         ])?;
         // INT8：[rows, blocks, 偏置, tokens, width, 输出每行的长度, 空位]
         let gemm = |matrix: &RowsMatrix, bias: bool, width: usize, stride: usize, spare: usize| {
@@ -2365,6 +2449,8 @@ impl Prefill {
                 ],
             });
         }
+        let param_slices: Vec<&[u8]> = raw_params.iter().map(|v| bytes_of(v)).collect();
+        let params = gpu.upload_many(&param_slices)?;
         let token_groups = tokens.div_ceil(16) as u32;
         let rows = tokens as u32;
         // Q4 模型每层最多 13 次调度。
@@ -2426,14 +2512,37 @@ impl Prefill {
                 )?,
             }
             let activation = [&self.values, &self.sums, &self.scales];
+            let use_int8_gemm32 = tokens > 16
+                && pipelines
+                    .int8
+                    .as_ref()
+                    .is_some_and(|p| p.gemm32_tile.is_some());
+            let int8_token_groups = if use_int8_gemm32 {
+                tokens.div_ceil(32) as u32
+            } else {
+                token_groups
+            };
             // INT8：每个 token 一行的激活（码、每块码之和、还原系数）× 每个线程一行的权重。
             let gemm = |dispatch: &mut Dispatch<'_>,
                         stage: Stage,
-                        pipeline: &Pipeline,
+                        add: bool,
                         matrix: &RowsMatrix,
                         output: &Buffer,
                         bias: &Buffer,
                         params: usize| {
+                let int8 = pipelines.int8();
+                let pipeline = match (use_int8_gemm32, add) {
+                    (true, false) => int8
+                        .gemm32_tile
+                        .as_deref()
+                        .expect("已检查 gemm32_tile 存在"),
+                    (true, true) => int8
+                        .gemm32_tile_add
+                        .as_deref()
+                        .expect("已检查 gemm32_tile_add 存在"),
+                    (false, false) => &int8.gemm,
+                    (false, true) => &int8.gemm_add,
+                };
                 dispatch(
                     stage,
                     pipeline,
@@ -2447,7 +2556,7 @@ impl Prefill {
                         bias,
                         p(params),
                     ],
-                    [matrix.groups(), token_groups, 1],
+                    [matrix.groups(), int8_token_groups, 1],
                 )
             };
             // INT8：RMSNorm 后量化。
@@ -2543,7 +2652,7 @@ impl Prefill {
                             gemm(
                                 &mut dispatch,
                                 Stage::Qkv,
-                                &pipelines.int8().gemm,
+                                false,
                                 &weights.qkv,
                                 &self.qkv,
                                 bias,
@@ -2596,19 +2705,40 @@ impl Prefill {
                         ],
                         [(heads + 2 * kv_heads) as u32, rows, 1],
                     )?;
-                    dispatch(
-                        Stage::Attention,
-                        &pipelines.attention,
-                        &[
-                            &self.qkv,
-                            cache,
-                            cache,
-                            &self.partials,
-                            step,
-                            &scratch.params[scratch.indices.attention],
-                        ],
-                        [chunks as u32, heads as u32, rows],
-                    )?;
+                    if head_dim <= 128 && tokens >= 8 {
+                        let q_tile_rows = if model.kind == Kind::Dense { 8 } else { 4 };
+                        dispatch(
+                            Stage::Attention,
+                            &pipelines.attention_prefill,
+                            &[
+                                &self.qkv,
+                                cache,
+                                cache,
+                                &self.partials,
+                                step,
+                                p(prefill_attn),
+                            ],
+                            [
+                                chunks as u32,
+                                heads as u32,
+                                tokens.div_ceil(q_tile_rows) as u32,
+                            ],
+                        )?;
+                    } else {
+                        dispatch(
+                            Stage::Attention,
+                            &pipelines.attention,
+                            &[
+                                &self.qkv,
+                                cache,
+                                cache,
+                                &self.partials,
+                                step,
+                                &scratch.params[scratch.indices.attention],
+                            ],
+                            [chunks as u32, heads as u32, rows],
+                        )?;
+                    }
                     match &layer.projections {
                         Projections::Int8 {
                             prefill: weights, ..
@@ -2629,7 +2759,7 @@ impl Prefill {
                             gemm(
                                 &mut dispatch,
                                 Stage::Output,
-                                &pipelines.int8().gemm_add,
+                                true,
                                 &weights.o,
                                 &self.state,
                                 dummy,
@@ -2701,7 +2831,7 @@ impl Prefill {
                             gemm(
                                 &mut dispatch,
                                 Stage::GateUp,
-                                &pipelines.int8().gemm,
+                                false,
                                 &weights.gate_up,
                                 &self.gate_up,
                                 dummy,
@@ -2723,7 +2853,7 @@ impl Prefill {
                             gemm(
                                 &mut dispatch,
                                 Stage::Down,
-                                &pipelines.int8().gemm_add,
+                                true,
                                 &weights.down,
                                 &self.state,
                                 dummy,

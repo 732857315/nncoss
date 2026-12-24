@@ -960,6 +960,25 @@ impl Gpu {
         Ok(buffer)
     }
 
+    /// 批量分配并在单次命令提交内清零多块显存缓冲，避免大量串行栅栏等待（WDDM 每次提交约 0.4 ms）。
+    pub fn zeroed_many(&self, sizes: &[usize]) -> Result<Vec<Buffer>> {
+        if sizes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut buffers = Vec::with_capacity(sizes.len());
+        for &bytes in sizes {
+            buffers.push(self.buffer(bytes)?);
+        }
+        self.submit(|command| unsafe {
+            for buffer in &buffers {
+                self.device
+                    .device
+                    .cmd_fill_buffer(command, buffer.buffer, 0, vk::WHOLE_SIZE, 0);
+            }
+        })?;
+        Ok(buffers)
+    }
+
     /// 经暂存区把数据复制到显存。
     pub fn upload(&self, data: &[u8]) -> Result<Buffer> {
         let target = self.buffer(data.len())?;
@@ -967,6 +986,42 @@ impl Gpu {
         staging.write(0, data);
         self.copy(&staging, &target, data.len())?;
         Ok(target)
+    }
+
+    /// 经单次暂存区与单次队列提交批量上传多块数据（例如参数常量缓冲），消除上百次往返栅栏等待。
+    pub fn upload_many(&self, slices: &[&[u8]]) -> Result<Vec<Buffer>> {
+        if slices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut targets = Vec::with_capacity(slices.len());
+        let mut offsets = Vec::with_capacity(slices.len());
+        let mut total = 0usize;
+        for slice in slices {
+            targets.push(self.buffer(slice.len())?);
+            offsets.push(total);
+            total += slice.len().max(16).next_multiple_of(16);
+        }
+        let mut staging = self.host_buffer(total.max(16))?;
+        for (slice, &offset) in slices.iter().zip(&offsets) {
+            if !slice.is_empty() {
+                staging.write(offset, slice);
+            }
+        }
+        self.submit(|command| unsafe {
+            for ((slice, &offset), target) in slices.iter().zip(&offsets).zip(&targets) {
+                if !slice.is_empty() {
+                    self.device.device.cmd_copy_buffer(
+                        command,
+                        staging.buffer,
+                        target.buffer,
+                        &[vk::BufferCopy::default()
+                            .src_offset(offset as u64)
+                            .size(slice.len() as u64)],
+                    );
+                }
+            }
+        })?;
+        Ok(targets)
     }
 
     /// 经单次暂存区与单次队列提交成对上传两块权重缓冲（如 codes+descales 或 nibbles+meta），减半上传往返。

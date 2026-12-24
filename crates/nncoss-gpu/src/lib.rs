@@ -68,6 +68,7 @@ kernels! {
     BF16_MATVEC = "bf16_matvec", 64, 4;
     QK_ROPE_CACHE = "qk_rope_cache", 128, 6;
     ATTENTION = "attention", 128, 6;
+    ATTENTION_PREFILL = "attention_prefill", 128, 6;
     NORM_ROWS = "norm_rows", 256, 6;
     SWIGLU_ROWS = "swiglu_rows", 64, 6;
     QUANTIZE_ROWS_Q8 = "quantize_rows_q8", 64, 6;
@@ -78,6 +79,7 @@ kernels! {
     GEMM32_ADD = "gemm32_add", 64, 8;
     QK_ROPE_CACHE_F32 = "qk_rope_cache_f32", 128, 6;
     ATTENTION_F32 = "attention_f32", 128, 6;
+    ATTENTION_PREFILL_F32 = "attention_prefill_f32", 128, 6;
     MERGE_ROWS = "merge_rows", 128, 4;
     DENSE_MATVEC = "dense_matvec", 256, 5;
     DENSE_MATVEC_ADD = "dense_matvec_add", 256, 5;
@@ -99,6 +101,10 @@ kernels! {
     GEMM64_ADD_DOT = "gemm64_add_dot", 64, 8;
     GEMM32_DOT = "gemm32_dot", 64, 8;
     GEMM32_ADD_DOT = "gemm32_add_dot", 64, 8;
+    GEMM64_DOT32 = "gemm64_dot32", 128, 8;
+    GEMM64_ADD_DOT32 = "gemm64_add_dot32", 128, 8;
+    GEMM32_DOT32 = "gemm32_dot32", 128, 8;
+    GEMM32_ADD_DOT32 = "gemm32_add_dot32", 128, 8;
     MATVEC_Q4_NORM = "matvec_q4_norm", 256, 8;
     MATVEC_Q4_NORM_SWIGLU = "matvec_q4_norm_swiglu", 256, 8;
     MATVEC_Q4_QUANTIZE_ADD = "matvec_q4_quantize_add", 256, 8;

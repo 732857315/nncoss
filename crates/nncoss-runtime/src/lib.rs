@@ -18,7 +18,7 @@ use nncoss_nn::Source;
 pub use nncoss_nn::task::{Options, Output, Task};
 
 #[cfg(feature = "plugins")]
-pub use nncoss_plugin::{PluginRegistry, StaticTaskLoader};
+pub use nncoss_plugin::{LoadTiming, PluginRegistry, StaticTaskLoader};
 
 /// 加载函数：由模型的来源与选项得到 [`Task`]。
 pub type Loader = fn(&Source, &Options) -> Result<Box<dyn Task>, String>;
@@ -125,13 +125,60 @@ pub fn open_with_registry(
     reg.open_with_builtins(MODELS, source, resolved_kind, options)
 }
 
+/// 与 [`open_with_registry`] 语义完全一致，同时返回四阶段加载耗时分解（查找、完整性校验、动态加载、模型打开）。
+#[cfg(feature = "plugins")]
+pub fn open_with_registry_timed(
+    reg: &PluginRegistry,
+    source: &Source,
+    kind: Option<&str>,
+    options: &Options,
+) -> Result<(Box<dyn Task>, LoadTiming), String> {
+    let resolved_kind = match (kind, source.kind()) {
+        (Some(explicit), _) => {
+            if MODELS.iter().any(|(name, _)| *name == explicit) {
+                source.expect_kind(explicit)?;
+            }
+            explicit
+        }
+        (None, Some(pkg_kind)) => pkg_kind,
+        (None, None) => {
+            return Err(format!(
+                "{} 是 Hugging Face 目录，没有记录模型的种类：请给出种类（{}），或先用 nncoss pack 生成模型包",
+                source.path().display(),
+                reg.all_kinds(MODELS).join("、")
+            ));
+        }
+    };
+    reg.open_with_builtins_timed(MODELS, source, resolved_kind, options)
+}
+
+/// 按路径在显式给定的 [`PluginRegistry`] 上打开任务并返回四阶段加载耗时；
+/// 当显式 `kind` 命中外部插件时，宿主不预先打开 `Source`，消除双重模型头解析开销。
+#[cfg(feature = "plugins")]
+pub fn open_path_with_registry_timed(
+    reg: &PluginRegistry,
+    path: &Path,
+    kind: Option<&str>,
+    options: &Options,
+) -> Result<(Box<dyn Task>, LoadTiming), String> {
+    reg.open_path_with_builtins_timed(MODELS, path, kind, options)
+}
+
 /// 打开路径（模型包或 Hugging Face 目录）并加载。
 pub fn open_path(
     path: &Path,
     kind: Option<&str>,
     options: &Options,
 ) -> Result<Box<dyn Task>, String> {
-    open(&Source::open(path)?, kind, options)
+    #[cfg(feature = "plugins")]
+    {
+        open_path_with_registry_timed(PluginRegistry::global(), path, kind, options)
+            .map(|(task, _)| task)
+    }
+    #[cfg(not(feature = "plugins"))]
+    {
+        open(&Source::open(path)?, kind, options)
+    }
 }
 
 /// 加载选项的 JSON：`{"kind": "asr", "precision": "int8", "device": "gpu"}`，字段都可以省略；kind 之外的字段

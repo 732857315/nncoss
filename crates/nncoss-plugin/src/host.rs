@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use libloading::Library;
 use nncoss_core::sha256::sha256_file;
@@ -28,6 +28,7 @@ use crate::abi::{
     NncossPluginV1, PluginEntryV1Fn,
 };
 use crate::manifest::{PluginKind, PluginManifest, SemVer, VersionReq};
+use crate::registry::{LoadTiming, TimedTask};
 use crate::sdk::WireOpSpec;
 #[cfg(feature = "wasm-plugins")]
 use crate::wasm::LoadedWasmPlugin;
@@ -90,6 +91,16 @@ impl LoadedNativePlugin {
         entry_path: &Path,
         expected_sha256: &str,
     ) -> Result<Arc<Self>, String> {
+        Self::load_timed(manifest, entry_path, expected_sha256).map(|(lib, _, _)| lib)
+    }
+
+    /// 加载原生动态库并返回 `(插件句柄, integrity_ms, dlopen_ms)`；始终执行完整 SHA-256 校验。
+    pub fn load_timed(
+        manifest: &PluginManifest,
+        entry_path: &Path,
+        expected_sha256: &str,
+    ) -> Result<(Arc<Self>, f64, f64), String> {
+        let t_integrity = Instant::now();
         let actual = sha256_file(entry_path)
             .map_err(|e| format!("计算插件 '{}' 产物 SHA-256 失败：{e}", manifest.id))?;
         if !actual.eq_ignore_ascii_case(expected_sha256) {
@@ -98,7 +109,9 @@ impl LoadedNativePlugin {
                 manifest.id, expected_sha256, actual
             ));
         }
+        let integrity_ms = t_integrity.elapsed().as_secs_f64() * 1e3;
 
+        let t_dlopen = Instant::now();
         let library = unsafe { Library::new(entry_path) }.map_err(|e| {
             format!(
                 "加载原生插件 '{}' ({}) 失败：{e}",
@@ -194,14 +207,19 @@ impl LoadedNativePlugin {
             }
         }
 
-        Ok(Arc::new(Self {
-            id: manifest.id.clone(),
-            version: manifest.version.clone(),
-            sha256: actual,
-            _library: library,
-            vtable,
-            op_specs,
-        }))
+        let dlopen_ms = t_dlopen.elapsed().as_secs_f64() * 1e3;
+        Ok((
+            Arc::new(Self {
+                id: manifest.id.clone(),
+                version: manifest.version.clone(),
+                sha256: actual,
+                _library: library,
+                vtable,
+                op_specs,
+            }),
+            integrity_ms,
+            dlopen_ms,
+        ))
     }
 
     pub fn open_task(
@@ -268,24 +286,12 @@ impl LoadedNativePlugin {
             ));
         }
 
-        // 在加载阶段缓存 info，避免热路径反复跨 FFI 查询。
-        let mut info_buf = NncossPluginBuffer::EMPTY;
-        let mut info_err = NncossPluginBuffer::EMPTY;
-        let irc = unsafe { info_fn(handle, &mut info_buf, &mut info_err) };
-        let info_val = if irc == NNCOSS_PLUGIN_OK {
-            let bytes =
-                unsafe { NncossPluginBuffer::take_and_free(info_buf, self.vtable.free_buffer) };
-            serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({"kind": kind}))
-        } else {
-            let _ = unsafe { NncossPluginBuffer::take_and_free(info_err, self.vtable.free_buffer) };
-            serde_json::json!({"kind": kind})
-        };
-
         Ok(Box::new(NativePluginTask {
             _lib: Arc::clone(self),
             kind: kind.to_string(),
             handle,
-            info: info_val,
+            info: OnceLock::new(),
+            info_fn,
             run_fn,
             destroy_fn,
             free_fn: self.vtable.free_buffer,
@@ -316,7 +322,9 @@ struct NativePluginTask {
     _lib: Arc<LoadedNativePlugin>,
     kind: String,
     handle: *mut c_void,
-    info: Value,
+    // 按需惰性缓存 info，避免加载阶段为未查询 info 的调用支付额外 FFI + JSON 往返。
+    info: OnceLock<Value>,
+    info_fn: crate::abi::PluginTaskInfoFn,
     run_fn: crate::abi::PluginRunTaskFn,
     destroy_fn: crate::abi::PluginDestroyTaskFn,
     free_fn: crate::abi::PluginFreeBufferFn,
@@ -340,19 +348,37 @@ impl Task for NativePluginTask {
     }
 
     fn info(&self) -> Value {
-        self.info.clone()
+        self.info
+            .get_or_init(|| {
+                let mut info_buf = NncossPluginBuffer::EMPTY;
+                let mut info_err = NncossPluginBuffer::EMPTY;
+                let irc = unsafe { (self.info_fn)(self.handle, &mut info_buf, &mut info_err) };
+                if irc == NNCOSS_PLUGIN_OK {
+                    let bytes =
+                        unsafe { NncossPluginBuffer::take_and_free(info_buf, self.free_fn) };
+                    serde_json::from_slice(&bytes)
+                        .unwrap_or_else(|_| serde_json::json!({"kind": self.kind}))
+                } else {
+                    let _ = unsafe { NncossPluginBuffer::take_and_free(info_err, self.free_fn) };
+                    serde_json::json!({"kind": self.kind})
+                }
+            })
+            .clone()
     }
 
-    fn run(&self, request: &Value, input: &[u8]) -> Result<Output, String> {
-        let req_str = serde_json::to_string(request).map_err(|e| format!("序列化请求失败：{e}"))?;
+    fn run_bytes(&self, request_json: &[u8], input: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
         let mut out_json = NncossPluginBuffer::EMPTY;
         let mut out_bytes = NncossPluginBuffer::EMPTY;
         let mut err_buf = NncossPluginBuffer::EMPTY;
         let rc = unsafe {
             (self.run_fn)(
                 self.handle,
-                req_str.as_ptr(),
-                req_str.len(),
+                if request_json.is_empty() {
+                    std::ptr::null()
+                } else {
+                    request_json.as_ptr()
+                },
+                request_json.len(),
                 if input.is_empty() {
                     std::ptr::null()
                 } else {
@@ -376,6 +402,12 @@ impl Task for NativePluginTask {
         }
         let j_bytes = unsafe { NncossPluginBuffer::take_and_free(out_json, self.free_fn) };
         let bytes = unsafe { NncossPluginBuffer::take_and_free(out_bytes, self.free_fn) };
+        Ok((j_bytes, bytes))
+    }
+
+    fn run(&self, request: &Value, input: &[u8]) -> Result<Output, String> {
+        let req_bytes = serde_json::to_vec(request).map_err(|e| format!("序列化请求失败：{e}"))?;
+        let (j_bytes, bytes) = self.run_bytes(&req_bytes, input)?;
         let json: Value = if j_bytes.is_empty() {
             Value::Null
         } else {
@@ -839,22 +871,30 @@ impl PluginStore {
         &self,
         rec: &InstalledPluginRecord,
     ) -> Result<Arc<LoadedNativePlugin>, String> {
+        self.ensure_loaded_native_timed(rec).map(|(lib, _, _)| lib)
+    }
+
+    fn ensure_loaded_native_timed(
+        &self,
+        rec: &InstalledPluginRecord,
+    ) -> Result<(Arc<LoadedNativePlugin>, f64, f64), String> {
         {
             let guard = self.loaded.read().unwrap_or_else(|e| e.into_inner());
             if let Some(LoadedRuntime::Native(lib)) = guard.get(&rec.id)
                 && lib.version == rec.active_version
                 && lib.sha256.eq_ignore_ascii_case(&rec.trusted_sha256)
             {
-                return Ok(Arc::clone(lib));
+                return Ok((Arc::clone(lib), 0.0, 0.0));
             }
         }
         let entry = self
             .version_dir(&rec.id, &rec.active_version)
             .join(&rec.manifest.entry);
-        let lib = LoadedNativePlugin::load(&rec.manifest, &entry, &rec.trusted_sha256)?;
+        let (lib, integrity_ms, dlopen_ms) =
+            LoadedNativePlugin::load_timed(&rec.manifest, &entry, &rec.trusted_sha256)?;
         let mut guard = self.loaded.write().unwrap_or_else(|e| e.into_inner());
         guard.insert(rec.id.clone(), LoadedRuntime::Native(Arc::clone(&lib)));
-        Ok(lib)
+        Ok((lib, integrity_ms, dlopen_ms))
     }
 
     #[cfg(feature = "wasm-plugins")]
@@ -940,6 +980,18 @@ impl PluginStore {
         model_path: &Path,
         options: &Options,
     ) -> Result<Option<Box<dyn Task>>, String> {
+        self.open_task_timed(kind, model_path, options)
+            .map(|opt| opt.map(|(task, _)| task))
+    }
+
+    /// 与 [`Self::open_task`] 语义完全一致，同时返回四阶段加载耗时分解（查找、完整性校验、动态加载、模型打开）。
+    pub fn open_task_timed(
+        &self,
+        kind: &str,
+        model_path: &Path,
+        options: &Options,
+    ) -> Result<Option<TimedTask>, String> {
+        let t_discover = Instant::now();
         let state = self.read_state()?;
         let Some(rec) = state
             .plugins
@@ -950,10 +1002,22 @@ impl PluginStore {
         };
         let mut seen = BTreeSet::new();
         Self::check_deps_ready(&state, &rec.id, &mut seen)?;
+        let discover_ms = t_discover.elapsed().as_secs_f64() * 1e3;
         match rec.manifest.kind {
             PluginKind::Native => {
-                let lib = self.ensure_loaded_native(rec)?;
-                lib.open_task(kind, model_path, options).map(Some)
+                let (lib, integrity_ms, dlopen_ms) = self.ensure_loaded_native_timed(rec)?;
+                let t_open = Instant::now();
+                let task = lib.open_task(kind, model_path, options)?;
+                let model_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+                Ok(Some((
+                    task,
+                    LoadTiming {
+                        discover_ms,
+                        integrity_ms,
+                        dlopen_ms,
+                        model_open_ms,
+                    },
+                )))
             }
             PluginKind::Wasm => Err(format!(
                 "WASM 插件 '{}' 当前仅支持自定义算子（ops），暂不支持整模型文件任务加载",

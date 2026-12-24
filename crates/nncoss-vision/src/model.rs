@@ -23,7 +23,7 @@ use nncoss_nn::{Array, Device, DeviceKind, DeviceOptions, GpuPrecision, Packed, 
 
 use crate::KIND;
 use crate::config::{CropArch, DetectorArch, VisionConfig};
-use crate::image::RgbImage;
+use crate::image::{RgbImage, RgbView};
 use crate::jepa::{JepaWorldModel, TrackQueryPrior, bbox_to_norm_cxcywh};
 use crate::rfdetr::{DinoCropClassifier, RfDetrDetector};
 use crate::tracker::{BBox, DetectionObservation, l2_normalize};
@@ -544,7 +544,7 @@ impl VisionModel {
 
     fn refine_with_crop_backend(
         &self,
-        image: &RgbImage,
+        image: RgbView<'_>,
         boxes: &[BBox],
         scores: &[f32],
     ) -> Result<Vec<DetectionObservation>, String> {
@@ -558,14 +558,14 @@ impl VisionModel {
                 let csz = self.config.crop_size;
                 let crops_rgb: Vec<Vec<f32>> = if boxes.len() >= 2 {
                     parallel_map(boxes.len(), csz * csz * 8, &|idx| {
-                        let crop_img = crop_box_with_margin(image, boxes[idx], 0.02);
+                        let crop_img = crop_box_with_margin_view(image, boxes[idx], 0.02);
                         letterbox_crop_for_classifier(&crop_img, csz)
                     })
                 } else {
                     boxes
                         .iter()
                         .map(|&orig_box| {
-                            let crop_img = crop_box_with_margin(image, orig_box, 0.02);
+                            let crop_img = crop_box_with_margin_view(image, orig_box, 0.02);
                             letterbox_crop_for_classifier(&crop_img, csz)
                         })
                         .collect()
@@ -679,6 +679,16 @@ impl VisionModel {
         score_override: Option<f32>,
         track_priors: &[TrackQueryPrior],
     ) -> Result<DetectOutput, String> {
+        self.detect_with_tracks_view(image.as_view(), score_override, track_priors)
+    }
+
+    /// 零拷贝只读 RGB24 视图整帧推理（供 `Task::run` 与流式热路径复用，免去整帧像素复制）。
+    pub fn detect_with_tracks_view(
+        &self,
+        image: RgbView<'_>,
+        score_override: Option<f32>,
+        track_priors: &[TrackQueryPrior],
+    ) -> Result<DetectOutput, String> {
         with_cpu_approximate(self.cpu_approximate, || {
             self.detect_with_tracks_inner(image, score_override, track_priors)
         })
@@ -686,7 +696,7 @@ impl VisionModel {
 
     fn detect_with_tracks_inner(
         &self,
-        image: &RgbImage,
+        image: RgbView<'_>,
         score_override: Option<f32>,
         track_priors: &[TrackQueryPrior],
     ) -> Result<DetectOutput, String> {
@@ -977,7 +987,12 @@ pub fn pack(
     nncoss_nn::pack(directory, output, KIND, VisionModel::from_source)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn crop_box_with_margin(image: &RgbImage, bbox: BBox, margin: f32) -> RgbImage {
+    crop_box_with_margin_view(image.as_view(), bbox, margin)
+}
+
+pub(crate) fn crop_box_with_margin_view(image: RgbView<'_>, bbox: BBox, margin: f32) -> RgbImage {
     let bw = bbox.width().max(2.0);
     let bh = bbox.height().max(2.0);
     let pad_x = bw * margin;

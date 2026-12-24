@@ -4,14 +4,16 @@
     "crates/nncoss-gpu-kernels/src/gpu.rs": "150d02a6de3fa2fd510c2c4d6a972944061e27bf8af8af8b2c9851db733a2748",
     "crates/nncoss-gpu-kernels/src/kquant.rs": "5f5204efee686c7c5cf8eee6bb029e6684655ef187b53609a633b729be1e44fb",
     "crates/nncoss-gpu-kernels/src/lib.rs": "bbe2c637bfc9db8b731a5838a1c84471f5743166c07f8c4cebac849435b0db70",
-    "crates/nncoss-gpu-kernels/src/llm.rs": "71e02facda2dc6cf202dd80f59e0f9c0594a41b2e1433bcb5cf2c438e2e7708c",
+    "crates/nncoss-gpu-kernels/src/llm.rs": "099c5196118b3e20daf85882e684efda16d04f4d721f2e15cd40fa482ae68264",
     "crates/nncoss-gpu-kernels/src/math.rs": "bc1dfa9cf1e6441689452261193bc1274e6bed3854dbe03834eef2abcc89b077",
     "crates/nncoss-gpu-kernels/src/nn.rs": "20fc9ba401e6b575ef787660176e06cf7ae74f1abff2d22b34a802df015ce68c",
-    "crates/nncoss-gpu-kernels/src/prefill.rs": "217de81fd32baac072e48e1fcc5889ac098c45d08350b2241289115d1aaec207",
+    "crates/nncoss-gpu-kernels/src/prefill.rs": "6e7c2af44017c8885ce1e0919709f6b97b4335795fd8859e637d710876ec08db",
     "crates/nncoss-gpu-kernels/src/probe.rs": "95f930025988279bdf0f7f8070148a5d259de72a99bb8ae54e74576e13892efb",
     "crates/nncoss-gpu-kernels/src/q4.rs": "d68a287e4681d3bc892dbdcd1400fb8e63e7d50f4eee0b26ea32d74a11fb702d",
-    "crates/nncoss-gpu/kernels/attention.spv": "2a832b81ed2cb5c294150f8bf7c41ed49c50a5945d03b92574ab37b00d1e1a1a",
-    "crates/nncoss-gpu/kernels/attention_f32.spv": "e618dfb583f242df4f117ae54cbb0033062f876801e3219c1e3246a5c1b8ddad",
+    "crates/nncoss-gpu/kernels/attention.spv": "8ce16c344ac6a92ce42920444edabddae79e0306af6b41f78b57c836e0b7c610",
+    "crates/nncoss-gpu/kernels/attention_f32.spv": "8fcb817eb00cdc3eab93b1f861ba647061b61b6c88ca94c6e111126c83bc5c28",
+    "crates/nncoss-gpu/kernels/attention_prefill.spv": "2aa23202f438027da49da6fd519309368c83a577bc66d0807f6f76ed017b1b5d",
+    "crates/nncoss-gpu/kernels/attention_prefill_f32.spv": "2a603689d25a38d75c8f503a884d45b1935e0a3ef24406722e07fb588231e193",
     "crates/nncoss-gpu/kernels/bf16_matvec.spv": "e0783561523e084a25da0cfdec0ab8fe2e8ed3e759e95e36185b40897e77008a",
     "crates/nncoss-gpu/kernels/dense_gemm.spv": "a43a134df30b1dd3a333e667cc64f1c0174cb58990301f3f30df59e8b2a5cc60",
     "crates/nncoss-gpu/kernels/dense_gemm_add.spv": "9824bc9acaf2c61dcbe177ea40d1d5fc21f260426efaf7caf35989846c1d7936",
@@ -27,11 +29,15 @@
     "crates/nncoss-gpu/kernels/gemm32.spv": "be8a9c9f1e46ecdb00b3fd6373889a67106ee241085fed9df69534ff74d10c8a",
     "crates/nncoss-gpu/kernels/gemm32_add.spv": "c4ab1a3bc6ab5b41d464313b8145a2f27c44eed4db2334b7dd62c4951cdfefb1",
     "crates/nncoss-gpu/kernels/gemm32_add_dot.spv": "214206548b659a539e1b8a4494e19936031c679b18e7e7349ac237c27b47de91",
+    "crates/nncoss-gpu/kernels/gemm32_add_dot32.spv": "104369cad561986758625480d569d404264bc3f459f6a822c3c6f6a4c417017a",
     "crates/nncoss-gpu/kernels/gemm32_dot.spv": "46791f0a3c3ce80b2fdb26921829f91187e32bf3908025670c25a0d55d3fcc70",
+    "crates/nncoss-gpu/kernels/gemm32_dot32.spv": "2156bd75e271cb2a0e0b1930fa1e627cb2244a20fbce01f3b302694d71ff0ec0",
     "crates/nncoss-gpu/kernels/gemm64.spv": "6999c42e274aab91e0b6fc452d191e9a8902322dc1e51eca32a85ff673ea2318",
     "crates/nncoss-gpu/kernels/gemm64_add.spv": "46b8542ac4bc61be63718b5bea544c2bda139a918d589164d1f2186a2eb0a625",
     "crates/nncoss-gpu/kernels/gemm64_add_dot.spv": "5e3a6136b9463d475e1a089ba6b233fba0507129fc628a4e6922163b3b583b08",
+    "crates/nncoss-gpu/kernels/gemm64_add_dot32.spv": "26efbde7bf0974d795566568f880ba093ea9f4072d40a1d21492ebe749a9e020",
     "crates/nncoss-gpu/kernels/gemm64_dot.spv": "514ba6e2f32f6ca63829d7210dac1001b1e863315bcd5098227244fe12010f93",
+    "crates/nncoss-gpu/kernels/gemm64_dot32.spv": "bf5b9cfae01a16516421932919156f2a6dccb658946c671fc03560c208ef470a",
     "crates/nncoss-gpu/kernels/gemm_q4.spv": "2584e2a9a2d7c259b35011bc2ab0f0455bb9b8f50994c0e79d275af65bc8e7ae",
     "crates/nncoss-gpu/kernels/gemm_q4_add.spv": "556b0800432574be11083754310215d2637cbc9de665d38d0be2bfd737f8ade1",
     "crates/nncoss-gpu/kernels/gemm_q4_add_dot.spv": "c177fee73ba5cfd75586116a199dbc0ec3e523ec767bea7ff25b971cd63ded35",
@@ -219,6 +225,10 @@
       128
     ],
     [
+      "attention_prefill",
+      128
+    ],
+    [
       "norm_rows",
       256
     ],
@@ -256,6 +266,10 @@
     ],
     [
       "attention_f32",
+      128
+    ],
+    [
+      "attention_prefill_f32",
       128
     ],
     [
@@ -341,6 +355,22 @@
     [
       "gemm32_add_dot",
       64
+    ],
+    [
+      "gemm64_dot32",
+      128
+    ],
+    [
+      "gemm64_add_dot32",
+      128
+    ],
+    [
+      "gemm32_dot32",
+      128
+    ],
+    [
+      "gemm32_add_dot32",
+      128
     ],
     [
       "matvec_q4_norm",

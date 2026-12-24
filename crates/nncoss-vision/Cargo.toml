@@ -13,6 +13,6 @@ path = "src/lib.rs"
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "pnm"] }
 nncoss-core = { path = "../nncoss-core" }
-nncoss-nn = { path = "../nncoss-nn" }
+nncoss-nn = { path = "../nncoss-nn", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

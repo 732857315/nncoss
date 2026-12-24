@@ -149,7 +149,7 @@ struct Options {
     hybrid: bool,
 }
 
-fn parse_options() -> Result<Options, String> {
+fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut preset = PRESETS[0];
     let mut iterations = 5;
     let mut write_model = None;
@@ -166,7 +166,6 @@ fn parse_options() -> Result<Options, String> {
     let mut sparsity = InputSparsity::NONE;
     let mut sparsity_compare = Vec::new();
     let mut hybrid = false;
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} 需要参数"));
         match arg.as_str() {
@@ -235,12 +234,18 @@ fn parse_options() -> Result<Options, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "用法：bench [--preset tiny|small] [--iterations N] [--write-model PATH]\n      bench --model MODEL.nncoss [--prompt N | --tokens FILE] [--decode N] [--greedy] [--print-tokens] [--kv f32|f16|i8] [--sparsity DROP|attn=…,mlp=…,head=…] [--generate [--eos IDS]] [--iterations N]\n      bench --model PATH --tokens FILE --kv-compare\n      bench --model PATH --tokens FILE --sparsity-compare SPEC [--sparsity-compare SPEC …]"
+                    "用法：bench [--preset tiny|small] [--iterations N] [--write-model PATH]\n      bench --model MODEL.nncoss [--prompt N | --tokens FILE] [--decode N] [--greedy] [--print-tokens] [--kv f32|f16|i8] [--hybrid] [--sparsity DROP|attn=…,mlp=…,head=…] [--generate [--eos IDS]] [--iterations N]\n      bench --model PATH --tokens FILE --kv-compare\n      bench --model PATH --tokens FILE --sparsity-compare SPEC [--sparsity-compare SPEC …]"
                         .into(),
                 );
             }
             _ => return Err(format!("未知参数：{arg}")),
         }
+    }
+    if model.is_none() && (generate || hybrid || kv.is_some()) {
+        return Err("--generate、--hybrid 和 --kv 需要 --model".into());
+    }
+    if (kv_compare || !sparsity_compare.is_empty()) && (generate || hybrid || kv.is_some()) {
+        return Err("分布对比模式不能与 --generate、--hybrid 或 --kv 同用".into());
     }
     Ok(Options {
         preset,
@@ -265,6 +270,67 @@ fn parse_options() -> Result<Options, String> {
 fn median(values: &mut [f64]) -> f64 {
     values.sort_by(f64::total_cmp);
     values[values.len() / 2]
+}
+
+/// 两条基准路径共用配置。GPU 权重只上传一次，各轮使用独立 KV 缓存和相同采样种子。
+fn session_factory(
+    model: &Arc<Model>,
+    context: usize,
+    options: &Options,
+) -> Result<impl Fn() -> Result<Session, String>, String> {
+    let sampling = if options.greedy {
+        SamplingConfig::default()
+    } else {
+        SamplingConfig {
+            temperature: 0.6,
+            top_k: 20,
+            top_p: 0.95,
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    if options.hybrid {
+        return Err("WASM 基准不支持 --hybrid".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let hybrid_state = if options.hybrid {
+        let gpu = nncoss_gpu::Gpu::new(nncoss_gpu::Preference::Discrete)
+            .map_err(|e| format!("打开独立显卡失败：{e}"))?;
+        let t_up = Instant::now();
+        let state = Arc::new(nncoss_llm::HybridDense::new(&gpu, model)?);
+        let up_ms = t_up.elapsed().as_secs_f64() * 1e3;
+        println!("hybrid_gpu: {}  hybrid_upload_ms: {up_ms:.2}", gpu.name());
+        println!("hybrid_config: {state:?}");
+        Some(state)
+    } else {
+        None
+    };
+    Ok(move || {
+        let mut session = Session::new(model.clone(), context).map_err(|e| e.to_string())?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref state) = hybrid_state {
+            session.set_hybrid(Some(Arc::clone(state)));
+        }
+        if let Some(precision) = options.kv {
+            session.set_kv_precision(precision);
+        }
+        session
+            .set_input_sparsity(options.sparsity)
+            .map_err(|e| e.to_string())?;
+        session
+            .set_sampler(sampling, 42)
+            .map_err(|e| e.to_string())?;
+        Ok(session)
+    })
+}
+
+// is_hybrid 表示会话已挂接混合状态。具体算子仍可能在 CPU 上执行。
+fn report_session(session: &Session) {
+    let kv = match session.kv_precision() {
+        KvPrecision::F32 => "f32",
+        KvPrecision::F16 => "f16",
+        KvPrecision::I8 => "i8",
+    };
+    println!("session: kv={kv} hybrid_attached={}", session.is_hybrid());
 }
 
 fn run_model(path: &str, options: &Options) -> Result<(), String> {
@@ -294,54 +360,24 @@ fn run_model(path: &str, options: &Options) -> Result<(), String> {
         return Err("prompt 不能为空".into());
     }
     let context = prompt.len() + options.decode + 1;
-    let sampling = if options.greedy {
-        SamplingConfig::default()
-    } else {
-        SamplingConfig {
-            temperature: 0.6,
-            top_k: 20,
-            top_p: 0.95,
-        }
-    };
-    if options.generate {
-        return compare_generation(&model, &prompt, context, sampling, options);
-    }
     if options.kv_compare {
         return compare_kv(&model, &prompt);
     }
     if !options.sparsity_compare.is_empty() {
         return compare_sparsity(&model, &prompt, &options.sparsity_compare);
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let hybrid_state = if options.hybrid {
-        let gpu = nncoss_gpu::Gpu::new(nncoss_gpu::Preference::Discrete)
-            .map_err(|e| format!("打开独立显卡失败：{e}"))?;
-        let t_up = Instant::now();
-        let state = Arc::new(nncoss_llm::HybridDense::new(&gpu, &model)?);
-        let up_ms = t_up.elapsed().as_secs_f64() * 1e3;
-        println!("hybrid_gpu: {}  hybrid_upload_ms: {up_ms:.2}", gpu.name());
-        Some(state)
-    } else {
-        None
-    };
+    let new_session = session_factory(&model, context, options)?;
+    if options.generate {
+        return compare_generation(&prompt, options, new_session);
+    }
     let mut prefill_ms = Vec::new();
     let mut decode_ms = Vec::new();
     let mut generated = Vec::new();
     for iteration in 0..=options.iterations {
-        let mut session = Session::new(model.clone(), context).map_err(|e| e.to_string())?;
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(ref state) = hybrid_state {
-            session.set_hybrid(Some(Arc::clone(state)));
+        let mut session = new_session()?;
+        if iteration == 0 {
+            report_session(&session);
         }
-        if let Some(precision) = options.kv {
-            session.set_kv_precision(precision);
-        }
-        session
-            .set_input_sparsity(options.sparsity)
-            .map_err(|e| e.to_string())?;
-        session
-            .set_sampler(sampling, 42)
-            .map_err(|e| e.to_string())?;
         let started = Instant::now();
         session.prefill(&prompt).map_err(|e| e.to_string())?;
         let prefill = started.elapsed().as_secs_f64() * 1e3;
@@ -508,28 +544,43 @@ fn compare_sessions(
     Ok(())
 }
 
+// 对照第一轮普通贪心输出，覆盖两种模式的预热和每一轮计时，包括遇到 EOS 的空输出。
+fn check_greedy(
+    reference: &mut Option<Vec<u32>>,
+    generated: Vec<u32>,
+    speculation: bool,
+    iteration: usize,
+) -> Result<(), String> {
+    if let Some(expected) = reference {
+        if *expected != generated {
+            println!("greedy_outputs_identical: false");
+            return Err(format!(
+                "贪心输出不一致（speculation={speculation}, iteration={iteration}）"
+            ));
+        }
+    } else {
+        *reference = Some(generated);
+    }
+    Ok(())
+}
+
 fn compare_generation(
-    model: &Arc<Model>,
     prompt: &[u32],
-    context: usize,
-    sampling: SamplingConfig,
     options: &Options,
+    new_session: impl Fn() -> Result<Session, String>,
 ) -> Result<(), String> {
     let (history, last) = prompt.split_at(prompt.len() - 1);
-    let mut outputs = Vec::new();
+    let mut reference = None;
     for speculation in [false, true] {
         let mut rates = Vec::new();
         let mut counts = (0, 0);
-        let mut output = Vec::new();
+        let mut generated_count = 0;
         for iteration in 0..=options.iterations {
-            let mut session = Session::new(model.clone(), context).map_err(|e| e.to_string())?;
-            session
-                .set_sampler(sampling, 42)
-                .map_err(|e| e.to_string())?;
+            let mut session = new_session()?;
             session.set_speculation(speculation);
-            session
-                .set_input_sparsity(options.sparsity)
-                .map_err(|e| e.to_string())?;
+            if iteration == 0 {
+                report_session(&session);
+            }
             if !history.is_empty() {
                 session.prefill(history).map_err(|e| e.to_string())?;
             }
@@ -542,19 +593,19 @@ fn compare_generation(
                 rates.push(generated.len() as f64 / seconds);
             }
             counts = session.speculation_counts();
-            output = generated;
+            generated_count = generated.len();
+            if options.greedy {
+                check_greedy(&mut reference, generated, speculation, iteration)?;
+            }
         }
         let rate = median(&mut rates);
         println!(
             "speculation={speculation}: generated={} tokens_per_s={rate:.1} drafted={} accepted={}",
-            output.len(),
-            counts.0,
-            counts.1
+            generated_count, counts.0, counts.1
         );
-        outputs.push(output);
     }
     if options.greedy {
-        println!("greedy_outputs_identical: {}", outputs[0] == outputs[1]);
+        println!("greedy_outputs_identical: true");
     }
     Ok(())
 }
@@ -644,11 +695,67 @@ fn run(options: Options) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match parse_options().and_then(run) {
+    match parse_options(std::env::args().skip(1)).and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(args: &[&str]) -> Result<Options, String> {
+        parse_options(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn generate_uses_requested_kv_in_every_session() {
+        let model = Arc::new(Model::from_bytes(&PRESETS[0].model_bytes()).unwrap());
+        let opts = options(&[
+            "--model",
+            "tiny",
+            "--generate",
+            "--greedy",
+            "--kv",
+            "i8",
+            "--iterations",
+            "2",
+            "--decode",
+            "3",
+        ])
+        .unwrap();
+        let create = session_factory(&model, 16, &opts).unwrap();
+        let calls = std::cell::Cell::new(0);
+        compare_generation(&[1, 2, 3], &opts, || {
+            let session = create()?;
+            assert_eq!(session.kv_precision(), KvPrecision::I8);
+            assert!(!session.is_hybrid());
+            calls.set(calls.get() + 1);
+            Ok(session)
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 2 * (opts.iterations + 1));
+    }
+
+    #[test]
+    fn greedy_mismatch_is_an_error_even_before_last_iteration() {
+        let mut reference = None;
+        check_greedy(&mut reference, vec![], false, 0).unwrap();
+        assert!(check_greedy(&mut reference, vec![1], false, 1).is_err());
+        assert!(check_greedy(&mut reference, vec![1], true, 0).is_err());
+        check_greedy(&mut reference, vec![], true, 2).unwrap();
+    }
+
+    #[test]
+    fn never_silently_ignore_requested_backend() {
+        assert!(options(&["--generate", "--hybrid"]).is_err());
+        assert!(options(&["--model", "tiny", "--kv-compare", "--hybrid"]).is_err());
+        let opts = options(&["--model", "tiny", "--generate", "--hybrid", "--kv", "f16"]).unwrap();
+        assert!(opts.hybrid && opts.generate);
+        assert_eq!(opts.kv, Some(KvPrecision::F16));
     }
 }

@@ -1,0 +1,31 @@
+{
+  "meta": {
+    "nncoss_exe_bytes": 25795584,
+    "nncoss_exe_mtime": 1797803338.7794964,
+    "plugin_dll_bytes": 3865088,
+    "plugin_dll_mtime": 1797803613.076604,
+    "build_profile": {
+      "opt_level": "3",
+      "lto": "thin",
+      "codegen_units": "16",
+      "strip": "symbols"
+    },
+    "model": "chestnut-vision-v10-cnn448.nncoss",
+    "image": "0003_multi_white_tray_c0f6a11b.jpg"
+  },
+  "check_bench_task_rows": 12,
+  "pairs": {
+    "registry": {
+      "exit_code": 2,
+      "overall_status": "INCONCLUSIVE"
+    },
+    "static": {
+      "exit_code": 1,
+      "overall_status": "FAIL"
+    },
+    "plugin": {
+      "exit_code": 1,
+      "overall_status": "FAIL"
+    }
+  }
+}

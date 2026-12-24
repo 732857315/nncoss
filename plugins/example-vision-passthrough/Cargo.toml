@@ -11,7 +11,7 @@ description = "用于零退化 A/B 验收的外部视觉透传插件（隔离 C 
 crate-type = ["cdylib"]
 
 [dependencies]
-nncoss-nn = { path = "../../crates/nncoss-nn" }
+nncoss-nn = { path = "../../crates/nncoss-nn", default-features = false }
 nncoss-plugin = { path = "../../crates/nncoss-plugin", default-features = false }
 nncoss-vision = { path = "../../crates/nncoss-vision" }
 serde_json = "1"

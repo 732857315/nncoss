@@ -13,7 +13,7 @@ wasm-plugins = ["dep:wasmi"]
 
 [dependencies]
 nncoss-core = { path = "../nncoss-core" }
-nncoss-nn = { path = "../nncoss-nn" }
+nncoss-nn = { path = "../nncoss-nn", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

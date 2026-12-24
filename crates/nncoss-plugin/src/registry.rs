@@ -1,5 +1,6 @@
 //! 统一插件与任务注册表：静态内置零开销快路径 + 外部动态库／WASM 按需绑定。
 
+use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use nncoss_nn::Source;
@@ -8,6 +9,51 @@ use nncoss_nn::task::{Options, Task};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::host::PluginStore;
+
+/// 任务加载四阶段耗时分解（毫秒）：查找、完整性校验、动态加载、模型打开。
+/// 始终严格执行完整 SHA-256 校验，绝不因测速跳过任何安全检查。
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct LoadTiming {
+    pub discover_ms: f64,
+    pub integrity_ms: f64,
+    pub dlopen_ms: f64,
+    pub model_open_ms: f64,
+}
+
+/// 带四阶段加载耗时分解的任务句柄。
+pub type TimedTask = (Box<dyn Task>, LoadTiming);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct Stopwatch(std::time::Instant);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Stopwatch {
+    #[inline]
+    fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    #[inline]
+    fn elapsed_ms(&self) -> f64 {
+        self.0.elapsed().as_secs_f64() * 1e3
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct Stopwatch;
+
+#[cfg(target_arch = "wasm32")]
+impl Stopwatch {
+    #[inline]
+    fn start() -> Self {
+        Self
+    }
+
+    #[inline]
+    fn elapsed_ms(&self) -> f64 {
+        0.0
+    }
+}
 
 /// 内置静态模型加载函数签名（与 `nncoss_runtime::Loader` 完全一致）。
 pub type StaticTaskLoader = fn(&Source, &Options) -> Result<Box<dyn Task>, String>;
@@ -168,6 +214,150 @@ impl PluginRegistry {
             "不支持种类为 {kind} 的模型（支持：{}）",
             self.all_kinds(builtins).join("、")
         ))
+    }
+
+    /// 与 [`Self::open_with_builtins`] 语义完全一致，但额外返回四阶段加载耗时分解
+    /// （查找、完整性校验、动态加载、模型打开），供基准剖析使用，不跳过任何安全校验。
+    pub fn open_with_builtins_timed(
+        &self,
+        builtins: &[(&str, StaticTaskLoader)],
+        source: &Source,
+        kind: &str,
+        options: &Options,
+    ) -> Result<TimedTask, String> {
+        let t_find = Stopwatch::start();
+        for &(name, loader) in builtins {
+            if name == kind {
+                let discover_ms = t_find.elapsed_ms();
+                let t_open = Stopwatch::start();
+                let task = loader(source, options)?;
+                return Ok((
+                    task,
+                    LoadTiming {
+                        discover_ms,
+                        integrity_ms: 0.0,
+                        dlopen_ms: 0.0,
+                        model_open_ms: t_open.elapsed_ms(),
+                    },
+                ));
+            }
+        }
+
+        let static_loader = {
+            let guard = self.static_tasks.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .find(|(k, _)| k == kind)
+                .map(|(_, f)| Arc::clone(f))
+        };
+        if let Some(loader) = static_loader {
+            let discover_ms = t_find.elapsed_ms();
+            let t_open = Stopwatch::start();
+            let task = loader(source, options)?;
+            return Ok((
+                task,
+                LoadTiming {
+                    discover_ms,
+                    integrity_ms: 0.0,
+                    dlopen_ms: 0.0,
+                    model_open_ms: t_open.elapsed_ms(),
+                },
+            ));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(pair) = self.store.open_task_timed(kind, source.path(), options)? {
+                return Ok(pair);
+            }
+        }
+
+        Err(format!(
+            "不支持种类为 {kind} 的模型（支持：{}）",
+            self.all_kinds(builtins).join("、")
+        ))
+    }
+
+    /// 按路径打开任务并返回四阶段加载耗时：显式指定外部插件种类时直接交由外部插件读取模型，
+    /// 避免宿主先 `Source::open` 一次、插件内部再 `Source::open` 一次的双重解析开销。
+    pub fn open_path_with_builtins_timed(
+        &self,
+        builtins: &[(&str, StaticTaskLoader)],
+        path: &Path,
+        kind: Option<&str>,
+        options: &Options,
+    ) -> Result<TimedTask, String> {
+        if let Some(explicit) = kind {
+            let t_find = Stopwatch::start();
+            for &(name, loader) in builtins {
+                if name == explicit {
+                    let discover_ms = t_find.elapsed_ms();
+                    let t_open = Stopwatch::start();
+                    let source = Source::open(path)?;
+                    source.expect_kind(explicit)?;
+                    let task = loader(&source, options)?;
+                    return Ok((
+                        task,
+                        LoadTiming {
+                            discover_ms,
+                            integrity_ms: 0.0,
+                            dlopen_ms: 0.0,
+                            model_open_ms: t_open.elapsed_ms(),
+                        },
+                    ));
+                }
+            }
+
+            let static_loader = {
+                let guard = self.static_tasks.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .iter()
+                    .find(|(k, _)| k == explicit)
+                    .map(|(_, f)| Arc::clone(f))
+            };
+            if let Some(loader) = static_loader {
+                let discover_ms = t_find.elapsed_ms();
+                let t_open = Stopwatch::start();
+                let source = Source::open(path)?;
+                let task = loader(&source, options)?;
+                return Ok((
+                    task,
+                    LoadTiming {
+                        discover_ms,
+                        integrity_ms: 0.0,
+                        dlopen_ms: 0.0,
+                        model_open_ms: t_open.elapsed_ms(),
+                    },
+                ));
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if let Some(pair) = self.store.open_task_timed(explicit, path, options)? {
+                    return Ok(pair);
+                }
+            }
+
+            return Err(format!(
+                "不支持种类为 {explicit} 的模型（支持：{}）",
+                self.all_kinds(builtins).join("、")
+            ));
+        }
+
+        let t_src = Stopwatch::start();
+        let source = Source::open(path)?;
+        let src_ms = t_src.elapsed_ms();
+        let Some(pkg_kind) = source.kind() else {
+            return Err(format!(
+                "{} 是 Hugging Face 目录，没有记录模型的种类：请给出种类（{}），或先用 nncoss pack 生成模型包",
+                source.path().display(),
+                self.all_kinds(builtins).join("、")
+            ));
+        };
+        let (task, mut timing) =
+            self.open_with_builtins_timed(builtins, &source, pkg_kind, options)?;
+        timing.model_open_ms += src_ms;
+        Ok((task, timing))
     }
 
     /// 按需解析并绑定自定义算子（先查已注册内存表，未命中再从已启用外部插件惰性加载）。

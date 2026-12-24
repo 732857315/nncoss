@@ -1,0 +1,251 @@
+{
+  "title": "Windows Same-Commit Release 4-Path A/B: Direct vs External Native DLL (vision-plugin-bench)",
+  "baseline_label": "direct (release, same-commit)",
+  "candidate_label": "plugin (release, same-commit)",
+  "cases": [
+    {
+      "name": "v10_cnn448_rtx4060_direct_vs_plugin",
+      "gpu": true,
+      "hash_key": "output_hash",
+      "rounds": 12,
+      "max_rounds": 36,
+      "ci_rel_limit_pct": 1.5,
+      "cmd_a": [
+        "D:\\prj2026\\MyPrj2026\\nncoss\\target\\release\\nncoss.exe",
+        "bench",
+        "task",
+        "--model",
+        "D:\\prj2026\\MyPrj2026\\nncoss\\model\\chestnut-vision\\chestnut-vision-v10-cnn448.nncoss",
+        "--image",
+        "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\chestnut_v4_clean\\yolo_val\\images\\0003_multi_white_tray_c0f6a11b.jpg",
+        "--device",
+        "gpu",
+        "--path",
+        "direct",
+        "--plugin-dir",
+        "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\win-plugin-store-v2",
+        "--warmup",
+        "5",
+        "--rounds",
+        "15",
+        "--json"
+      ],
+      "cmd_b": [
+        "D:\\prj2026\\MyPrj2026\\nncoss\\target\\release\\nncoss.exe",
+        "bench",
+        "task",
+        "--model",
+        "D:\\prj2026\\MyPrj2026\\nncoss\\model\\chestnut-vision\\chestnut-vision-v10-cnn448.nncoss",
+        "--image",
+        "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\chestnut_v4_clean\\yolo_val\\images\\0003_multi_white_tray_c0f6a11b.jpg",
+        "--device",
+        "gpu",
+        "--path",
+        "plugin",
+        "--kind",
+        "vision-plugin-bench",
+        "--plugin-dir",
+        "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\win-plugin-store-v2",
+        "--warmup",
+        "5",
+        "--rounds",
+        "15",
+        "--json"
+      ],
+      "env_a": {
+        "NNCOSS_THREADS": "10",
+        "NNCOSS_GPU_REQUIRED": "1"
+      },
+      "env_b": {
+        "NNCOSS_THREADS": "10",
+        "NNCOSS_GPU_REQUIRED": "1"
+      },
+      "metrics": [
+        {
+          "name": "p50_ms",
+          "key": "p50_ms",
+          "higher_is_better": false,
+          "gate": true
+        },
+        {
+          "name": "p95_ms",
+          "key": "p95_ms",
+          "higher_is_better": false,
+          "gate": false
+        },
+        {
+          "name": "fps",
+          "key": "fps",
+          "higher_is_better": true,
+          "gate": true
+        },
+        {
+          "name": "load_ms",
+          "key": "load_ms",
+          "higher_is_better": false,
+          "gate": true
+        },
+        {
+          "name": "load_discover_ms",
+          "key": "load_breakdown_ms.discover_ms",
+          "higher_is_better": false,
+          "gate": false
+        },
+        {
+          "name": "load_integrity_ms",
+          "key": "load_breakdown_ms.integrity_ms",
+          "higher_is_better": false,
+          "gate": false
+        },
+        {
+          "name": "load_dlopen_ms",
+          "key": "load_breakdown_ms.dlopen_ms",
+          "higher_is_better": false,
+          "gate": false
+        },
+        {
+          "name": "load_model_open_ms",
+          "key": "load_breakdown_ms.model_open_ms",
+          "higher_is_better": false,
+          "gate": false
+        },
+        {
+          "name": "first_frame_ms",
+          "key": "first_frame_ms",
+          "higher_is_better": false,
+          "gate": false
+        },
+        {
+          "name": "peak_rss_mb",
+          "key": "peak_rss_mb",
+          "higher_is_better": false,
+          "gate": false
+        },
+        {
+          "name": "peak_vram_mb",
+          "source": "vram_mb",
+          "higher_is_better": false,
+          "gate": false
+        }
+      ]
+    },
+    {
+      "name": "v10_cnn448_cpu10_direct_vs_plugin",
+      "gpu": false,
+      "hash_key": "output_hash",
+      "rounds": 12,
+      "max_rounds": 36,
+      "ci_rel_limit_pct": 1.5,
+      "cmd_a": [
+        "D:\\prj2026\\MyPrj2026\\nncoss\\target\\release\\nncoss.exe",
+        "bench",
+        "task",
+        "--model",
+        "D:\\prj2026\\MyPrj2026\\nncoss\\model\\chestnut-vision\\chestnut-vision-v10-cnn448.nncoss",
+        "--image",
+        "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\chestnut_v4_clean\\yolo_val\\images\\0003_multi_white_tray_c0f6a11b.jpg",
+        "--device",
+        "cpu",
+        "--path",
+        "direct",
+        "--plugin-dir",
+        "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\win-plugin-store-v2",
+        "--warmup",
+        "5",
+        "--rounds",
+        "15",
+        "--json"
+      ],
+      "cmd_b": [
+        "D:\\prj2026\\MyPrj2026\\nncoss\\target\\release\\nncoss.exe",
+        "bench",
+        "task",
+        "--model",
+        "D:\\prj2026\\MyPrj2026\\nncoss\\model\\chestnut-vision\\chestnut-vision-v10-cnn448.nncoss",
+        "--image",
+        "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\chestnut_v4_clean\\yolo_val\\images\\0003_multi_white_tray_c0f6a11b.jpg",
+        "--device",
+        "cpu",
+        "--path",
+        "plugin",
+        "--kind",
+        "vision-plugin-bench",
+        "--plugin-dir",
+        "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\win-plugin-store-v2",
+        "--warmup",
+        "5",
+        "--rounds",
+        "15",
+        "--json"
+      ],
+      "env_a": {
+        "NNCOSS_THREADS": "10"
+      },
+      "env_b": {
+        "NNCOSS_THREADS": "10"
+      },
+      "metrics": [
+        {
+          "name": "p50_ms",
+          "key": "p50_ms",
+          "higher_is_better": false,
+          "gate": true
+        },
+        {
+          "name": "p95_ms",
+          "key": "p95_ms",
+          "higher_is_better": false,
+          "gate": false
+        },
+        {
+          "name": "fps",
+          "key": "fps",
+          "higher_is_better": true,
+          "gate": true
+        },
+        {
+          "name": "load_ms",
+          "key": "load_ms",
+          "higher_is_better": false,
+          "gate": true
+        },
+        {
+          "name": "load_discover_ms",
+          "key": "load_breakdown_ms.discover_ms",
+          "higher_is_better": false,
+          "gate": false
+        },
+        {
+          "name": "load_integrity_ms",
+          "key": "load_breakdown_ms.integrity_ms",
+          "higher_is_better": false,
+          "gate": false
+        },
+        {
+          "name": "load_dlopen_ms",
+          "key": "load_breakdown_ms.dlopen_ms",
+          "higher_is_better": false,
+          "gate": false
+        },
+        {
+          "name": "load_model_open_ms",
+          "key": "load_breakdown_ms.model_open_ms",
+          "higher_is_better": false,
+          "gate": false
+        },
+        {
+          "name": "first_frame_ms",
+          "key": "first_frame_ms",
+          "higher_is_better": false,
+          "gate": false
+        },
+        {
+          "name": "peak_rss_mb",
+          "key": "peak_rss_mb",
+          "higher_is_better": false,
+          "gate": false
+        }
+      ]
+    }
+  ]
+}

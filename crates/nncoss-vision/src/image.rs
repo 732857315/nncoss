@@ -19,6 +19,48 @@ pub struct RgbImage {
     pub data: Vec<u8>,
 }
 
+/// 零拷贝只读 RGB24 图像视图（用于 `Task::run` 与外部插件热路径，避免每帧复制整张图像）。
+#[derive(Debug, Clone, Copy)]
+pub struct RgbView<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub data: &'a [u8],
+}
+
+impl<'a> RgbView<'a> {
+    pub fn new(width: usize, height: usize, data: &'a [u8]) -> Result<Self, String> {
+        let expected = width
+            .checked_mul(height)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| format!("RGB24 图像尺寸溢出：{width}×{height}"))?;
+        if width == 0 || height == 0 || data.len() != expected {
+            return Err(format!(
+                "RGB24 图像尺寸不符：{width}×{height} 需要 {expected} 字节，实际 {} 字节",
+                data.len()
+            ));
+        }
+        Ok(Self {
+            width,
+            height,
+            data,
+        })
+    }
+
+    #[inline]
+    fn pixel(&self, x: usize, y: usize) -> [u8; 3] {
+        let off = (y * self.width + x) * 3;
+        [self.data[off], self.data[off + 1], self.data[off + 2]]
+    }
+
+    pub fn to_owned_image(&self) -> RgbImage {
+        RgbImage {
+            width: self.width,
+            height: self.height,
+            data: self.data.to_vec(),
+        }
+    }
+}
+
 /// Letterbox 预处理结果与坐标逆映射参数。
 #[derive(Debug, Clone)]
 pub struct Letterbox {
@@ -152,8 +194,39 @@ impl RgbImage {
         self.data[off..off + 3].copy_from_slice(&color);
     }
 
+    #[inline]
+    pub fn as_view(&self) -> RgbView<'_> {
+        RgbView {
+            width: self.width,
+            height: self.height,
+            data: &self.data,
+        }
+    }
+
     /// 裁剪子区域 `[x0..x0+width, y0..y0+height]`（自动夹紧到图像边界内，至少 1×1）。
     pub fn crop(&self, x0: usize, y0: usize, width: usize, height: usize) -> Self {
+        self.as_view().crop(x0, y0, width, height)
+    }
+
+    /// 确定性双线性等比 Letterbox 缩放（灰边填充 0.45，等价于 PyTorch `align_corners=False`）。
+    pub fn letterbox(&self, input_size: usize) -> Letterbox {
+        self.as_view().letterbox(input_size)
+    }
+
+    /// 在检测框内进行前景-背景自适应分离并拟合主轴／次轴椭圆轮廓（用于精确尺寸与体积估算）。
+    pub fn extract_foreground_ellipse(&self, bbox: BBox) -> ContourEllipse {
+        self.as_view().extract_foreground_ellipse(bbox)
+    }
+
+    /// 提取目标区域表皮颜色与纹理描述子（32 维 L2 归一化，用于跨图 Re-ID 辅助匹配）。
+    pub fn shell_descriptor(&self, bbox: BBox) -> [f32; 32] {
+        self.as_view().shell_descriptor(bbox)
+    }
+}
+
+impl<'a> RgbView<'a> {
+    /// 裁剪子区域 `[x0..x0+width, y0..y0+height]`（自动夹紧到图像边界内，至少 1×1）。
+    pub fn crop(&self, x0: usize, y0: usize, width: usize, height: usize) -> RgbImage {
         let sx = x0.min(self.width.saturating_sub(1));
         let sy = y0.min(self.height.saturating_sub(1));
         let cw = width.max(1).min(self.width - sx);
@@ -164,7 +237,7 @@ impl RgbImage {
             let off = (row * self.width + sx) * 3;
             data.extend_from_slice(&self.data[off..off + row_bytes]);
         }
-        Self {
+        RgbImage {
             width: cw,
             height: ch,
             data,
@@ -470,7 +543,9 @@ impl RgbImage {
         out.copy_from_slice(&norm);
         out
     }
+}
 
+impl RgbImage {
     /// 2 倍最近邻清晰放大（避免 256×256 小图上 HUD 文字与检测框拥挤重叠）。
     fn upscale_integer(&self, factor: usize) -> RgbImage {
         if factor <= 1 {

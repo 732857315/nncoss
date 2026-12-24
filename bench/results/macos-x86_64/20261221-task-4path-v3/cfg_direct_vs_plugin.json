@@ -1,0 +1,257 @@
+{
+  "title": "macOS Same-Commit Release v3 Strict A/B (In-Process Typed Bind): Direct vs External Native Dylib (vision-plugin-bench, C ABI zero-DOM)",
+  "baseline_label": "direct (release, same-commit, v3)",
+  "candidate_label": "plugin (release, same-commit, v3)",
+  "cases": [
+    {
+      "name": "v10_cnn448_cpu6_direct_vs_plugin",
+      "gpu": false,
+      "hash_key": "output_hash",
+      "rounds": 14,
+      "max_rounds": 28,
+      "ci_rel_limit_pct": 1.5,
+      "cmd_a": [
+        "/Users/admin/Desktop/prj2026/nncoss/target/release/nncoss",
+        "bench",
+        "task",
+        "--model",
+        "/Users/admin/Desktop/prj2026/nncoss/tmp/mac_real_vision/chestnut-vision-v10-cnn448.nncoss",
+        "--image",
+        "/Users/admin/Desktop/prj2026/nncoss/tmp/mac_real_vision/0003_multi_white_tray_c0f6a11b.jpg",
+        "--device",
+        "cpu",
+        "--path",
+        "direct",
+        "--plugin-dir",
+        "/Users/admin/Desktop/prj2026/nncoss/tmp/mac-plugin-store-v4",
+        "--warmup",
+        "3",
+        "--rounds",
+        "10",
+        "--json"
+      ],
+      "cmd_b": [
+        "/Users/admin/Desktop/prj2026/nncoss/target/release/nncoss",
+        "bench",
+        "task",
+        "--model",
+        "/Users/admin/Desktop/prj2026/nncoss/tmp/mac_real_vision/chestnut-vision-v10-cnn448.nncoss",
+        "--image",
+        "/Users/admin/Desktop/prj2026/nncoss/tmp/mac_real_vision/0003_multi_white_tray_c0f6a11b.jpg",
+        "--device",
+        "cpu",
+        "--path",
+        "plugin",
+        "--kind",
+        "vision-plugin-bench",
+        "--plugin-dir",
+        "/Users/admin/Desktop/prj2026/nncoss/tmp/mac-plugin-store-v4",
+        "--warmup",
+        "3",
+        "--rounds",
+        "10",
+        "--json"
+      ],
+      "env_a": {
+        "NNCOSS_THREADS": "6"
+      },
+      "env_b": {
+        "NNCOSS_THREADS": "6"
+      },
+      "metrics": [
+        {
+          "name": "p50_ms",
+          "key": "p50_ms",
+          "higher_is_better": false,
+          "gate": true
+        },
+        {
+          "name": "p95_ms",
+          "key": "p95_ms",
+          "higher_is_better": false,
+          "gate": true
+        },
+        {
+          "name": "fps",
+          "key": "fps",
+          "higher_is_better": true,
+          "gate": true
+        },
+        {
+          "name": "load_ms",
+          "key": "load_ms",
+          "higher_is_better": false,
+          "gate": true
+        },
+        {
+          "name": "first_frame_ms",
+          "key": "first_frame_ms",
+          "higher_is_better": false,
+          "gate": true
+        },
+        {
+          "name": "peak_rss_mb",
+          "key": "peak_rss_mb",
+          "higher_is_better": false,
+          "gate": true
+        },
+        {
+          "name": "load_discover_ms",
+          "key": "load_breakdown_ms.discover_ms",
+          "higher_is_better": false,
+          "gate": false,
+          "diagnostic": true
+        },
+        {
+          "name": "load_integrity_ms",
+          "key": "load_breakdown_ms.integrity_ms",
+          "higher_is_better": false,
+          "gate": false,
+          "diagnostic": true
+        },
+        {
+          "name": "load_dlopen_ms",
+          "key": "load_breakdown_ms.dlopen_ms",
+          "higher_is_better": false,
+          "gate": false,
+          "diagnostic": true
+        },
+        {
+          "name": "load_model_open_ms",
+          "key": "load_breakdown_ms.model_open_ms",
+          "higher_is_better": false,
+          "gate": false,
+          "diagnostic": true
+        }
+      ]
+    },
+    {
+      "name": "v10_cnn448_moltenvk555x_direct_vs_plugin",
+      "gpu": false,
+      "hash_key": "output_hash",
+      "rounds": 14,
+      "max_rounds": 28,
+      "ci_rel_limit_pct": 1.5,
+      "cmd_a": [
+        "/Users/admin/Desktop/prj2026/nncoss/target/release/nncoss",
+        "bench",
+        "task",
+        "--model",
+        "/Users/admin/Desktop/prj2026/nncoss/tmp/mac_real_vision/chestnut-vision-v10-cnn448.nncoss",
+        "--image",
+        "/Users/admin/Desktop/prj2026/nncoss/tmp/mac_real_vision/0003_multi_white_tray_c0f6a11b.jpg",
+        "--device",
+        "gpu",
+        "--path",
+        "direct",
+        "--plugin-dir",
+        "/Users/admin/Desktop/prj2026/nncoss/tmp/mac-plugin-store-v4",
+        "--warmup",
+        "3",
+        "--rounds",
+        "10",
+        "--json"
+      ],
+      "cmd_b": [
+        "/Users/admin/Desktop/prj2026/nncoss/target/release/nncoss",
+        "bench",
+        "task",
+        "--model",
+        "/Users/admin/Desktop/prj2026/nncoss/tmp/mac_real_vision/chestnut-vision-v10-cnn448.nncoss",
+        "--image",
+        "/Users/admin/Desktop/prj2026/nncoss/tmp/mac_real_vision/0003_multi_white_tray_c0f6a11b.jpg",
+        "--device",
+        "gpu",
+        "--path",
+        "plugin",
+        "--kind",
+        "vision-plugin-bench",
+        "--plugin-dir",
+        "/Users/admin/Desktop/prj2026/nncoss/tmp/mac-plugin-store-v4",
+        "--warmup",
+        "3",
+        "--rounds",
+        "10",
+        "--json"
+      ],
+      "env_a": {
+        "NNCOSS_THREADS": "6",
+        "NNCOSS_GPU_REQUIRED": "1",
+        "DYLD_LIBRARY_PATH": "/Users/admin/Desktop/prj2026/nncoss/tmp/vulkan/lib",
+        "VK_ICD_FILENAMES": "/Users/admin/Desktop/prj2026/nncoss/tmp/vulkan/share/vulkan/icd.d/MoltenVK_icd.json"
+      },
+      "env_b": {
+        "NNCOSS_THREADS": "6",
+        "NNCOSS_GPU_REQUIRED": "1",
+        "DYLD_LIBRARY_PATH": "/Users/admin/Desktop/prj2026/nncoss/tmp/vulkan/lib",
+        "VK_ICD_FILENAMES": "/Users/admin/Desktop/prj2026/nncoss/tmp/vulkan/share/vulkan/icd.d/MoltenVK_icd.json"
+      },
+      "metrics": [
+        {
+          "name": "p50_ms",
+          "key": "p50_ms",
+          "higher_is_better": false,
+          "gate": true
+        },
+        {
+          "name": "p95_ms",
+          "key": "p95_ms",
+          "higher_is_better": false,
+          "gate": true
+        },
+        {
+          "name": "fps",
+          "key": "fps",
+          "higher_is_better": true,
+          "gate": true
+        },
+        {
+          "name": "load_ms",
+          "key": "load_ms",
+          "higher_is_better": false,
+          "gate": true
+        },
+        {
+          "name": "first_frame_ms",
+          "key": "first_frame_ms",
+          "higher_is_better": false,
+          "gate": true
+        },
+        {
+          "name": "peak_rss_mb",
+          "key": "peak_rss_mb",
+          "higher_is_better": false,
+          "gate": true
+        },
+        {
+          "name": "load_discover_ms",
+          "key": "load_breakdown_ms.discover_ms",
+          "higher_is_better": false,
+          "gate": false,
+          "diagnostic": true
+        },
+        {
+          "name": "load_integrity_ms",
+          "key": "load_breakdown_ms.integrity_ms",
+          "higher_is_better": false,
+          "gate": false,
+          "diagnostic": true
+        },
+        {
+          "name": "load_dlopen_ms",
+          "key": "load_breakdown_ms.dlopen_ms",
+          "higher_is_better": false,
+          "gate": false,
+          "diagnostic": true
+        },
+        {
+          "name": "load_model_open_ms",
+          "key": "load_breakdown_ms.model_open_ms",
+          "higher_is_better": false,
+          "gate": false,
+          "diagnostic": true
+        }
+      ]
+    }
+  ]
+}

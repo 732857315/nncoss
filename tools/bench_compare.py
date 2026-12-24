@@ -22,7 +22,7 @@ import threading
 import time
 from pathlib import Path
 
-if sys.stdout:
+if __name__ == "__main__" and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
@@ -48,12 +48,12 @@ def summarize(vals: list[float]) -> dict:
     std = statistics.stdev(vals) if len(vals) > 1 else 0.0
     cv = (std / mean) if mean > 0 else 0.0
     return {
-        "p50": round(percentile(vals, 50.0), 3),
+        "p50": percentile(vals, 50.0),
         "p95": round(percentile(vals, 95.0), 3),
         "mean": round(mean, 3),
         "std": round(std, 3),
         "cv": round(cv, 4),
-        "samples": [round(v, 3) for v in vals],
+        "samples": vals,
     }
 
 
@@ -98,7 +98,23 @@ def run_with_vram(cmd: list[str], env: dict[str, str], use_gpu: bool, cwd: str |
     return proc, peak_vram, wall_ms
 
 
+def workload(spec: dict) -> tuple[int, int]:
+    """gen_tokens includes the first token from prefill. Only subsequent steps are timed."""
+    prompt = spec.get("prompt_tokens")
+    total = spec.get("gen_tokens", 64)
+    if type(prompt) is not int or prompt <= 0 or type(total) is not int or total < 2:
+        raise ValueError("need positive prompt_tokens and gen_tokens >= 2 for decode")
+    return prompt, total - 1
+
+
+def check_counts(result: dict, prompt: int, steps: int) -> None:
+    for key, count in (("prompt_tokens", prompt), ("decode_tokens", steps)):
+        if type(result.get(key)) is not int or result[key] != count:
+            raise ValueError(f"expected measured {key}={count}, got {result.get(key)!r}")
+
+
 def run_nncoss_llm(cfg: dict, spec: dict, round_idx: int) -> dict:
+    prompt, steps = workload(spec)
     env = os.environ.copy()
     if spec.get("threads"):
         env["NNCOSS_THREADS"] = str(spec["threads"])
@@ -111,9 +127,9 @@ def run_nncoss_llm(cfg: dict, spec: dict, round_idx: int) -> dict:
         "--device",
         spec["device"],
         "--prompt-tokens",
-        str(spec["prompt_tokens"]),
+        str(prompt),
         "--gen",
-        str(spec.get("gen_tokens", 64)),
+        str(steps + 1),
         "--rounds",
         "1",
         "--warmup",
@@ -128,7 +144,12 @@ def run_nncoss_llm(cfg: dict, spec: dict, round_idx: int) -> dict:
     if proc.returncode != 0:
         raise RuntimeError(f"nncoss bench llm failed: {proc.stderr[-600:]}")
     data = json.loads(proc.stdout)
-    c = data["results"][0]
+    c, = data["results"]
+    if c.get("skipped"):
+        raise ValueError(c["skipped"])
+    if (c["gen_tokens"], c["device"], c["precision"]) != (steps + 1, spec["device"], precision_for(spec)):
+        raise ValueError("nncoss returned a different workload or precision")
+    check_counts(c, prompt, steps)
     return {
         "prefill_tps": float(c["prefill_tps"]),
         "decode_tps": float(c["decode_tps"]),
@@ -143,8 +164,7 @@ def run_nncoss_llm(cfg: dict, spec: dict, round_idx: int) -> dict:
 
 def run_llama_cpp(cfg: dict, spec: dict, _round_idx: int) -> dict:
     env = os.environ.copy()
-    p_tok = int(spec["prompt_tokens"])
-    n_tok = int(spec.get("gen_tokens", 64))
+    p_tok, n_tok = workload(spec)
     ngl = "99" if spec["device"] == "gpu" else "0"
     threads = str(spec.get("threads", 1))
     # Run pp<p> (depth 0) and tg<n> at depth <p> to match real prefill+decode workload
@@ -175,22 +195,18 @@ def run_llama_cpp(cfg: dict, spec: dict, _round_idx: int) -> dict:
     if proc.returncode != 0:
         raise RuntimeError(f"llama-bench failed: {proc.stderr[-600:]}")
     rows = json.loads(proc.stdout)
-    pf = 0.0
-    dc = 0.0
-    for r in rows:
-        if r.get("n_prompt", 0) == p_tok and r.get("n_gen", 0) == 0 and r.get("n_depth", 0) == 0:
-            pf = float(r.get("avg_ts", 0.0))
-        if r.get("n_gen", 0) == n_tok and r.get("n_prompt", 0) == 0 and r.get("n_depth", 0) == p_tok:
-            dc = float(r.get("avg_ts", 0.0))
-    if dc == 0.0:
-        for r in rows:
-            if r.get("n_gen", 0) == n_tok and r.get("n_prompt", 0) == 0:
-                dc = float(r.get("avg_ts", 0.0))
-    ttft = (p_tok / pf * 1000.0) if pf > 0 else 0.0
+
+    def rate(prompt, gen, depth):
+        matches = [r for r in rows if (r.get("n_prompt"), r.get("n_gen"), r.get("n_depth"))
+                   == (prompt, gen, depth)]
+        if len(matches) != 1:
+            raise ValueError(f"expected one llama-bench row for pp={prompt}, tg={gen}, n_depth={depth}")
+        return float(matches[0]["avg_ts"])
+
     return {
-        "prefill_tps": pf,
-        "decode_tps": dc,
-        "ttft_ms": ttft,
+        "prefill_tps": rate(p_tok, 0, 0),
+        "decode_tps": rate(0, n_tok, p_tok),
+        "ttft_ms": None,
         "peak_rss_mb": None,
         "peak_vram_mb": vram,
         "greedy_hash": None,
@@ -198,38 +214,34 @@ def run_llama_cpp(cfg: dict, spec: dict, _round_idx: int) -> dict:
 
 
 def run_ncnn_llm(cfg: dict, spec: dict, _round_idx: int) -> dict:
+    prompt, steps = workload(spec)
     env = os.environ.copy()
     threads = str(spec.get("threads", 1))
     # benchllm <model_dir_or_id> <threads> [prompt] [gen]
     cmd = [cfg["exe"]] + [
         s.replace("{threads}", threads)
         .replace("{model}", spec["model_path"])
-        .replace("{prompt}", str(spec["prompt_tokens"]))
-        .replace("{gen}", str(spec.get("gen_tokens", 64)))
-        for s in cfg.get("args_template", ["{model}", "{threads}"])
+        .replace("{prompt}", str(prompt))
+        .replace("{gen}", str(steps))
+        for s in cfg.get("args_template", ["{model}", "{threads}", "{prompt}", "{gen}"])
     ]
     proc, vram, _ = run_with_vram(cmd, env, spec["device"] == "gpu", cwd=cfg.get("cwd"))
     if proc.returncode != 0:
         raise RuntimeError(f"ncnn_llm failed: {proc.stderr[-600:]}\n{proc.stdout[-400:]}")
     txt = proc.stdout + "\n" + proc.stderr
-    m_pf = re.search(
-        r"SUMMARY\s+pp\d+:.*?\(([0-9.]+)\s*tokens/s\)|pp\d+\s*\|\s*([0-9.]+)\s*(?:t/s|tok/s)?|prefill[^0-9]*([0-9.]+)\s*(?:t/s|tok/s)",
-        txt,
-        re.I,
-    )
-    m_dc = re.search(
-        r"SUMMARY\s+tg\d+:.*?\(([0-9.]+)\s*tokens/s\)|tg\d+\s*\|\s*([0-9.]+)\s*(?:t/s|tok/s)?|decode[^0-9]*([0-9.]+)\s*(?:t/s|tok/s)",
-        txt,
-        re.I,
-    )
-    pf = float(next(g for g in m_pf.groups() if g is not None)) if m_pf else 0.0
-    dc = float(next(g for g in m_dc.groups() if g is not None)) if m_dc else 0.0
-    if pf == 0.0 and dc == 0.0:
-        raise RuntimeError(f"Could not parse ncnn_llm output:\n{txt[-800:]}")
+
+    def rate(label):
+        pattern = (rf"SUMMARY\s+{label}:.*?\(([0-9.]+)\s*tokens/s\)"
+                   rf"|\b{label}\s*\|\s*([0-9.]+)(?=\s|\||$)")
+        matches = list(re.finditer(pattern, txt, re.I))
+        if len(matches) != 1:
+            raise ValueError(f"expected one ncnn_llm result for {label}")
+        return float(next(g for g in matches[0].groups() if g is not None))
+
     return {
-        "prefill_tps": pf,
-        "decode_tps": dc,
-        "ttft_ms": (int(spec["prompt_tokens"]) / pf * 1000.0) if pf > 0 else 0.0,
+        "prefill_tps": rate(f"pp{prompt}"),
+        "decode_tps": rate(f"tg{steps}"),
+        "ttft_ms": None,
         "peak_rss_mb": None,
         "peak_vram_mb": vram,
         "greedy_hash": None,
@@ -240,8 +252,8 @@ def run_ncnn_moe(cfg: dict, spec: dict, _round_idx: int) -> dict:
     env = os.environ.copy()
     threads = int(spec.get("threads", 1))
     env["OMP_NUM_THREADS"] = str(threads)
-    p_tok = int(spec["prompt_tokens"])
-    n_tok = int(spec.get("gen_tokens", 64))
+    p_tok, steps = workload(spec)
+    n_tok = steps + 1  # generate API, not a tg microbenchmark
     cmd = [cfg["exe"], spec["model_path"]]
     if spec["device"] == "gpu":
         cmd.extend(["--backend", "hybrid"])
@@ -342,16 +354,17 @@ def run_ncnn_moe(cfg: dict, spec: dict, _round_idx: int) -> dict:
             proc.kill()
             proc.wait(timeout=5)
     stderr_txt = proc.stderr.read() if proc.stderr else ""
-    if err_msg or done_run is None:
+    if proc.returncode != 0 or err_msg or done_run is None:
         raise RuntimeError(f"ncnn_moe_worker failed: err={err_msg} stderr={stderr_txt[-500:]}")
     timing = done_run.get("timing", {})
+    check_counts(timing, p_tok, steps)
     pf = float(timing.get("prompt_tps") or 0.0)
     dc = float(timing.get("gen_tps") or 0.0)
     peak_vram = round(max(vram), 1) if vram else None
     return {
         "prefill_tps": pf,
         "decode_tps": dc,
-        "ttft_ms": (p_tok / pf * 1000.0) if pf > 0 else 0.0,
+        "ttft_ms": timing.get("ttft_ms"),
         "peak_rss_mb": None,
         "peak_vram_mb": peak_vram,
         "greedy_hash": None,
@@ -366,6 +379,10 @@ RUNNERS = {
 }
 
 
+def precision_for(spec: dict) -> str:
+    return spec.get("precision", "approximate" if spec.get("approximate") else "exact")
+
+
 def render_markdown(report: dict) -> str:
     lines: list[str] = []
     lines.append(f"## {report.get('title', '跨框架同机横评')}")
@@ -373,6 +390,7 @@ def render_markdown(report: dict) -> str:
     meta = report.get("metadata", {})
     lines.append(f"- **平台**：{meta.get('platform', platform.platform())}")
     lines.append(f"- **轮次策略**：正序/倒序交替 {report.get('rounds', 3)} 轮，报告 P50 / P95 / CV")
+    lines.append("- 生成总数包含首 token，Decode 步数为生成总数减一。")
     lines.append("")
     if report.get("frameworks"):
         lines.append("### 参评框架与构建元数据")
@@ -398,10 +416,10 @@ def render_markdown(report: dict) -> str:
             else:
                 pf = entry["prefill"]["p50"]
                 dc = entry["decode"]["p50"]
-                ttft = entry["ttft_ms"]["p50"]
+                ttft = f"{entry['ttft_ms']['p50']:.1f}" if entry.get("ttft_ms") else "未实测"
                 cv = f"{entry['decode']['cv']*100:.1f}%"
                 vram = f"{entry['peak_vram_mb']:.0f}" if entry.get("peak_vram_mb") else "-"
-                lines.append(f"| {label} | `{entry['framework']}` | {entry.get('precision', 'exact')} | {pf:.1f} | {dc:.1f} | {ttft:.1f} | {cv} | {vram} | ok |")
+                lines.append(f"| {label} | `{entry['framework']}` | {entry.get('precision', 'exact')} | {pf:.1f} | {dc:.1f} | {ttft} | {cv} | {vram} | ok |")
 
     lines.append("")
     lines.append("### 相对最快可比对手倍率汇总")
@@ -413,7 +431,7 @@ def render_markdown(report: dict) -> str:
         if s.get("status") != "compared":
             lines.append(f"| {task['label']} | - | - | - | - | - | - | 未完整对照（{s.get('reason', 'missing')}） |")
         else:
-            verdict = "领先" if (s["prefill_ratio"] >= 1.0 and s["decode_ratio"] >= 1.0) else "部分/全部落后"
+            verdict = "两项吞吐均较高" if min(s["prefill_ratio"], s["decode_ratio"]) > 1.0 else "持平或有落后项"
             lines.append(
                 f"| {task['label']} | {s['nncoss_prefill']:.1f} | {s['best_comp_prefill']:.1f} ({s['best_comp_prefill_name']}) | "
                 f"**{s['prefill_ratio']:.2f}×** | {s['nncoss_decode']:.1f} | {s['best_comp_decode']:.1f} ({s['best_comp_decode_name']}) | "
@@ -433,7 +451,7 @@ def main() -> int:
     rounds = int(cfg.get("rounds", 3))
     frameworks = cfg["frameworks"]
     report: dict = {
-        "schema_version": 1,
+        "schema_version": 2,
         "title": cfg.get("title", "跨框架同机横评"),
         "rounds": rounds,
         "metadata": cfg.get("metadata", {}),
@@ -447,12 +465,14 @@ def main() -> int:
         acc: dict[str, dict] = {}
         for c in candidates:
             fid = c["id"]
+            if fid in acc:
+                raise ValueError(f"{label}: duplicate candidate {fid}")
             fw = frameworks[c["framework"]]
             if fw.get("status") != "ok" or not c.get("model_path") or not Path(c["model_path"]).exists():
                 acc[fid] = {
                     "id": fid,
                     "framework": c["framework"],
-                    "precision": c.get("precision", "exact"),
+                    "precision": precision_for(c),
                     "status": "unverified",
                     "reason": fw.get("reason") or f"missing model or binary ({c.get('model_path')})",
                 }
@@ -460,7 +480,7 @@ def main() -> int:
                 acc[fid] = {
                     "id": fid,
                     "framework": c["framework"],
-                    "precision": c.get("precision", "exact"),
+                    "precision": precision_for(c),
                     "status": "ok",
                     "pf": [],
                     "dc": [],
@@ -468,7 +488,6 @@ def main() -> int:
                     "rss": [],
                     "vram": [],
                     "hashes": [],
-                    "spec": c,
                 }
 
         active = [c for c in candidates if acc[c["id"]]["status"] == "ok"]
@@ -481,17 +500,27 @@ def main() -> int:
                 fw = frameworks[c["framework"]]
                 runner = RUNNERS[fw["runner"]]
                 try:
+                    acc[fid]["prompt_tokens"], acc[fid]["decode_tokens"] = workload(c)
                     res = runner(fw, c, r)
+                    ttft = res.get("ttft_ms")
+                    for key in ("prefill_tps", "decode_tps", "ttft_ms"):
+                        value = res.get(key)
+                        if key == "ttft_ms" and value is None:
+                            continue
+                        if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+                            raise ValueError(f"invalid {key}: {value!r}")
                     acc[fid]["pf"].append(res["prefill_tps"])
                     acc[fid]["dc"].append(res["decode_tps"])
-                    acc[fid]["ttft"].append(res["ttft_ms"])
+                    if ttft is not None:
+                        acc[fid]["ttft"].append(ttft)
                     if res.get("peak_rss_mb"):
                         acc[fid]["rss"].append(res["peak_rss_mb"])
                     if res.get("peak_vram_mb"):
                         acc[fid]["vram"].append(res["peak_vram_mb"])
-                    if res.get("greedy_hash"):
+                    if isinstance(res.get("greedy_hash"), str) and res["greedy_hash"].strip():
                         acc[fid]["hashes"].append(res["greedy_hash"])
-                    print(f"[r{r+1}/{rounds}] {label} | {fid:24s} pf={res['prefill_tps']:7.1f} dc={res['decode_tps']:6.1f} ttft={res['ttft_ms']:6.1f}ms", flush=True)
+                    ttft_text = f"{ttft:.1f}ms" if ttft is not None else "unmeasured"
+                    print(f"[r{r+1}/{rounds}] {label} | {fid:24s} pf={res['prefill_tps']:7.1f} dc={res['decode_tps']:6.1f} ttft={ttft_text}", flush=True)
                 except Exception as exc:
                     acc[fid]["status"] = "failed"
                     acc[fid]["reason"] = str(exc)[:300]
@@ -500,17 +529,26 @@ def main() -> int:
         entries = []
         for c in candidates:
             a = acc[c["id"]]
+            if a["status"] == "ok" and (rounds < 3 or len(a["pf"]) != rounds or len(a["dc"]) != rounds):
+                a.update(status="unverified", reason="need at least 3 complete rounds")
+            if a["status"] == "ok" and a["framework"] == "nncoss" and a["precision"] == "exact":
+                if len(a["hashes"]) != rounds or len(set(a["hashes"])) != 1:
+                    a.update(status="unverified", reason="missing or inconsistent Exact tokens_hash across rounds")
             if a["status"] != "ok":
-                entries.append({k: a[k] for k in ("id", "framework", "precision", "status", "reason")})
+                entries.append({k: a[k] for k in ("id", "framework", "precision", "status", "reason",
+                                                   "prompt_tokens", "decode_tokens", "pf", "dc", "ttft", "hashes") if k in a})
             else:
                 entries.append({
                     "id": a["id"],
                     "framework": a["framework"],
                     "precision": a["precision"],
                     "status": "ok",
+                    "prompt_tokens": a["prompt_tokens"],
+                    "decode_tokens": a["decode_tokens"],
                     "prefill": summarize(a["pf"]),
                     "decode": summarize(a["dc"]),
-                    "ttft_ms": summarize(a["ttft"]),
+                    "ttft_ms": summarize(a["ttft"]) if len(a["ttft"]) == rounds else None,
+                    **({"partial_ttft_ms": a["ttft"]} if 0 < len(a["ttft"]) < rounds else {}),
                     "peak_rss_mb": round(max(a["rss"]), 1) if a["rss"] else None,
                     "peak_vram_mb": round(max(a["vram"]), 1) if a["vram"] else None,
                     "greedy_hashes": a["hashes"],
@@ -518,10 +556,9 @@ def main() -> int:
 
         # Compute summary ratio vs fastest comparable competitor (Exact nncoss primary)
         nn_ok = [e for e in entries if e["framework"] == "nncoss" and e["status"] == "ok" and e.get("precision") == "exact"]
-        if not nn_ok:
-            nn_ok = [e for e in entries if e["framework"] == "nncoss" and e["status"] == "ok"]
-        comp_ok = [e for e in entries if e["framework"] != "nncoss" and e["status"] == "ok"]
-        if nn_ok and comp_ok:
+        comp_ok = [e for e in entries if e["framework"] != "nncoss"]
+        sizes = {(e.get("prompt_tokens"), e.get("decode_tokens")) for e in nn_ok + comp_ok}
+        if len(nn_ok) == 1 and comp_ok and len(sizes) == 1 and all(e["status"] == "ok" for e in comp_ok):
             nn = nn_ok[0]
             best_pf = max(comp_ok, key=lambda e: e["prefill"]["p50"])
             best_dc = max(comp_ok, key=lambda e: e["decode"]["p50"])
@@ -530,16 +567,16 @@ def main() -> int:
                 "nncoss_prefill": nn["prefill"]["p50"],
                 "best_comp_prefill": best_pf["prefill"]["p50"],
                 "best_comp_prefill_name": best_pf["id"],
-                "prefill_ratio": round(nn["prefill"]["p50"] / max(best_pf["prefill"]["p50"], 1e-9), 3),
+                "prefill_ratio": round(nn["prefill"]["p50"] / best_pf["prefill"]["p50"], 3),
                 "nncoss_decode": nn["decode"]["p50"],
                 "best_comp_decode": best_dc["decode"]["p50"],
                 "best_comp_decode_name": best_dc["id"],
-                "decode_ratio": round(nn["decode"]["p50"] / max(best_dc["decode"]["p50"], 1e-9), 3),
+                "decode_ratio": round(nn["decode"]["p50"] / best_dc["decode"]["p50"], 3),
             }
         else:
             summary = {
                 "status": "unverified",
-                "reason": "missing nncoss or competitor measurement",
+                "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts",
             }
         report["tasks"].append({"label": label, "entries": entries, "summary": summary})
 

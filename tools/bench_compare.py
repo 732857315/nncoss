@@ -217,18 +217,35 @@ def run_ncnn_llm(cfg: dict, spec: dict, _round_idx: int) -> dict:
     prompt, steps = workload(spec)
     env = os.environ.copy()
     threads = str(spec.get("threads", 1))
-    # benchllm <model_dir_or_id> <threads> [prompt] [gen]
+    # benchllm selects CPU/Vulkan via a positional argument, so one framework
+    # can use different templates for its CPU and GPU candidates.
+    template = spec.get("args_template", cfg.get("args_template", ["{model}", "{threads}", "{prompt}", "{gen}"]))
     cmd = [cfg["exe"]] + [
         s.replace("{threads}", threads)
         .replace("{model}", spec["model_path"])
         .replace("{prompt}", str(prompt))
         .replace("{gen}", str(steps))
-        for s in cfg.get("args_template", ["{model}", "{threads}", "{prompt}", "{gen}"])
+        for s in template
     ]
     proc, vram, _ = run_with_vram(cmd, env, spec["device"] == "gpu", cwd=cfg.get("cwd"))
     if proc.returncode != 0:
         raise RuntimeError(f"ncnn_llm failed: {proc.stderr[-600:]}\n{proc.stdout[-400:]}")
     txt = proc.stdout + "\n" + proc.stderr
+
+    # SUMMARY repeats the requested lengths even if tokenization or EOS
+    # changed the actual counts. Check the measured pass(es) first.
+    if re.search(r"SUMMARY\s+pp\d+:", txt, re.I):
+        settings = re.findall(r"Threads = (\d+), PP = (\d+), TG = (\d+), Loop = (\d+), Vulkan = (on|off)", txt)
+        vulkan = "on" if spec["device"] == "gpu" else "off"
+        if len(settings) != 1 or settings[0][:3] != (threads, str(prompt), str(steps)) or settings[0][4] != vulkan:
+            raise ValueError(f"ncnn_llm settings mismatch: {settings}")
+        prompts = re.findall(r'prompt: .*?\((\d+) tokens, ([^)]+)\)', txt)
+        passes = re.findall(r"pass (\d+): .*?\((\d+)/(\d+) tok,", txt)
+        loops = int(settings[0][3])
+        if prompts != [(str(prompt), "exact")] or not passes or len(passes) != loops or any(
+            row != (str(i), str(steps), str(steps)) for i, row in enumerate(passes, 1)
+        ):
+            raise ValueError(f"ncnn_llm incomplete or ambiguous measurement: {prompts}, {passes}")
 
     def rate(label):
         pattern = (rf"SUMMARY\s+{label}:.*?\(([0-9.]+)\s*tokens/s\)"
@@ -248,6 +265,24 @@ def run_ncnn_llm(cfg: dict, spec: dict, _round_idx: int) -> dict:
     }
 
 
+def moe_timing(done: dict, prompt: int, steps: int) -> dict:
+    """Validate a complete worker response before accepting either throughput."""
+    if done.get("ok") is not True or done.get("stop") != "max_tokens":
+        raise ValueError(f"ncnn_moe_worker incomplete generation: {done.get('stop')!r}")
+    if type(done.get("tokens")) is not int or done["tokens"] != steps + 1:
+        raise ValueError(f"expected {steps + 1} generated tokens, got {done.get('tokens')!r}")
+    timing = done["timing"]
+    # ncnn-moe-v3 includes the prefill token in output_tokens but excludes
+    # it from gen_tps. Reject conflicting counts when both schemas are present.
+    if "input_tokens" in timing or "output_tokens" in timing:
+        output = timing.get("output_tokens")
+        check_counts({"prompt_tokens": timing.get("input_tokens"),
+                      "decode_tokens": output - 1 if type(output) is int else None}, prompt, steps)
+    if "prompt_tokens" in timing or "decode_tokens" in timing or "input_tokens" not in timing:
+        check_counts(timing, prompt, steps)
+    return timing
+
+
 def run_ncnn_moe(cfg: dict, spec: dict, _round_idx: int) -> dict:
     env = os.environ.copy()
     threads = int(spec.get("threads", 1))
@@ -264,29 +299,6 @@ def run_ncnn_moe(cfg: dict, spec: dict, _round_idx: int) -> dict:
     if spec.get("extra_args"):
         cmd.extend(spec["extra_args"])
 
-    # Deterministic prompt token IDs matching nncoss bench llm formula (safe in vocab)
-    prompt_ids = [((i * 37 + 17) % 32000) + 16 for i in range(p_tok)]
-    reqs = [
-        {"op": "create_session", "session_id": "warm"},
-        {
-            "op": "generate",
-            "session_id": "warm",
-            "prompt_tokens": prompt_ids,
-            "stop_tokens": [],
-            "max_new_tokens": min(16, n_tok),
-            "temperature": 0.0,
-        },
-        {"op": "create_session", "session_id": "run"},
-        {
-            "op": "generate",
-            "session_id": "run",
-            "prompt_tokens": prompt_ids,
-            "stop_tokens": [],
-            "max_new_tokens": n_tok,
-            "temperature": 0.0,
-        },
-        {"op": "shutdown"},
-    ]
     vram: list[float] = []
     stop = threading.Event()
     t = None
@@ -304,48 +316,43 @@ def run_ncnn_moe(cfg: dict, spec: dict, _round_idx: int) -> dict:
         encoding="utf-8",
         errors="replace",
     )
-    done_run = None
-    err_msg = None
-    try:
-        # Wait for ready
-        while True:
-            ln = proc.stdout.readline()
-            if not ln:
-                break
-            ln = ln.strip()
-            if not ln.startswith("{"):
+    def send(**req):
+        proc.stdin.write(json.dumps(req) + "\n")
+        proc.stdin.flush()
+
+    def receive(event, session=None):
+        for line in proc.stdout:
+            if not line.lstrip().startswith("{"):
                 continue
-            ev = json.loads(ln)
-            if ev.get("e") == "ready":
-                break
-            if ev.get("e") == "error":
-                err_msg = ev.get("message", ln)
-                break
-        if err_msg is None:
-            for req in reqs:
-                proc.stdin.write(json.dumps(req) + "\n")
-                proc.stdin.flush()
-                if req["op"] == "shutdown":
-                    break
-                want = "session_created" if req["op"] == "create_session" else "done"
-                while True:
-                    ln = proc.stdout.readline()
-                    if not ln:
-                        break
-                    ln = ln.strip()
-                    if not ln.startswith("{"):
-                        continue
-                    ev = json.loads(ln)
-                    if ev.get("e") == "error":
-                        err_msg = ev.get("message", ln)
-                        break
-                    if ev.get("e") == want:
-                        if want == "done" and ev.get("session_id") == "run":
-                            done_run = ev
-                        break
-                if err_msg is not None:
-                    break
+            ev = json.loads(line)
+            if ev.get("e") in ("error", "context_overflow"):
+                raise RuntimeError(f"ncnn_moe_worker: {line[:300]}")
+            if ev.get("e") == event:
+                if session is not None and ev.get("session_id") != session:
+                    raise ValueError(f"unexpected {event} session: {ev.get('session_id')!r}")
+                return ev
+        raise RuntimeError(f"ncnn_moe_worker exited before {event}: {proc.stderr.read()[-500:]}")
+
+    try:
+        ready = receive("ready")
+        backend = "hybrid" if spec["device"] == "gpu" else "cpu"
+        if ready["resources"]["backend"] != backend or ready["hardware"]["cpu_threads"] != threads:
+            raise ValueError(f"ncnn_moe_worker did not select {backend} with {threads} threads")
+        vocab = ready["model"]["vocabulary_size"]
+        if type(vocab) is not int or vocab <= 0:
+            raise ValueError(f"invalid ncnn_moe_worker vocabulary size: {vocab!r}")
+        # Match nncoss bench llm even when the prompt wraps the vocabulary.
+        prompt_ids = [((i * 37 + 17) % max(vocab - 16, 1)) + min(16, vocab - 1) for i in range(p_tok)]
+        for session, count in (("warm", min(16, n_tok)), ("run", n_tok)):
+            send(op="create_session", session_id=session)
+            receive("session_created", session)
+            send(op="generate", session_id=session, prompt_tokens=prompt_ids,
+                 stop_tokens=[], max_new_tokens=count, temperature=0.0)
+            timing = moe_timing(receive("done", session), p_tok, count - 1)
+        send(op="shutdown")
         proc.wait(timeout=30)
+        if proc.returncode:
+            raise RuntimeError(f"ncnn_moe_worker failed: {proc.stderr.read()[-500:]}")
     finally:
         stop.set()
         if t is not None:
@@ -353,11 +360,9 @@ def run_ncnn_moe(cfg: dict, spec: dict, _round_idx: int) -> dict:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
-    stderr_txt = proc.stderr.read() if proc.stderr else ""
-    if proc.returncode != 0 or err_msg or done_run is None:
-        raise RuntimeError(f"ncnn_moe_worker failed: err={err_msg} stderr={stderr_txt[-500:]}")
-    timing = done_run.get("timing", {})
-    check_counts(timing, p_tok, steps)
+        proc.stdin.close()
+        proc.stdout.close()
+        proc.stderr.close()
     pf = float(timing.get("prompt_tps") or 0.0)
     dc = float(timing.get("gen_tps") or 0.0)
     peak_vram = round(max(vram), 1) if vram else None
@@ -383,6 +388,30 @@ def precision_for(spec: dict) -> str:
     return spec.get("precision", "approximate" if spec.get("approximate") else "exact")
 
 
+def compare_rates(nn: dict, competitors: list[dict], basis: str) -> dict:
+    """Compare only rates whose timers stop at the same boundary."""
+    if basis == "through_first_token":
+        if not nn.get("ttft_ms"):
+            return {"status": "unverified", "reason": "need measured nncoss TTFT for all rounds"}
+        nn_pf = statistics.median(nn["prompt_tokens"] * 1000 / ms for ms in nn["ttft_ms"]["samples"])
+    else:
+        nn_pf = nn["prefill"]["p50"]
+    best_pf = max(competitors, key=lambda e: e["prefill"]["p50"])
+    best_dc = max(competitors, key=lambda e: e["decode"]["p50"])
+    return {
+        "status": "compared",
+        "prefill_basis": basis,
+        "nncoss_prefill": nn_pf,
+        "best_comp_prefill": best_pf["prefill"]["p50"],
+        "best_comp_prefill_name": best_pf["id"],
+        "prefill_ratio": round(nn_pf / best_pf["prefill"]["p50"], 3),
+        "nncoss_decode": nn["decode"]["p50"],
+        "best_comp_decode": best_dc["decode"]["p50"],
+        "best_comp_decode_name": best_dc["id"],
+        "decode_ratio": round(nn["decode"]["p50"] / best_dc["decode"]["p50"], 3),
+    }
+
+
 def render_markdown(report: dict) -> str:
     lines: list[str] = []
     lines.append(f"## {report.get('title', '跨框架同机横评')}")
@@ -391,6 +420,9 @@ def render_markdown(report: dict) -> str:
     lines.append(f"- **平台**：{meta.get('platform', platform.platform())}")
     lines.append(f"- **轮次策略**：正序/倒序交替 {report.get('rounds', 3)} 轮，报告 P50 / P95 / CV")
     lines.append("- 生成总数包含首 token，Decode 步数为生成总数减一。")
+    lines.append("- 明细保留各引擎原始读数。ncnn_llm 和 ncnn-MoE-Runtime 的提示计时含首 token，"
+                 "倍率按 nncoss 每轮提示长度除以实测 TTFT 后的中位数计算，和 llama.cpp 的纯 Prefill 分列。")
+    lines.append("- llama-bench 与 benchllm 各自构造输入，benchllm 还包含分词。MoE 的 GPU 路径使用 hybrid。")
     lines.append("")
     if report.get("frameworks"):
         lines.append("### 参评框架与构建元数据")
@@ -409,7 +441,7 @@ def render_markdown(report: dict) -> str:
     lines.append("| 任务 / 模型 / 设备 / 上下文 | 框架 | 精度 | Prefill P50 (tok/s) | Decode P50 (tok/s) | TTFT P50 (ms) | Decode CV | 峰值显存 (MB) | 状态 |")
     lines.append("|---|---|---|---:|---:|---:|---:|---:|---|")
     for task in report.get("tasks", []):
-        label = task["label"]
+        label = task["label"].replace("|", r"\|")
         for entry in task.get("entries", []):
             if entry["status"] != "ok":
                 lines.append(f"| {label} | `{entry['framework']}` | {entry.get('precision', '-')} | - | - | - | - | - | {entry['status']}: {entry.get('reason', '')} |")
@@ -427,13 +459,16 @@ def render_markdown(report: dict) -> str:
     lines.append("| 任务 | nncoss Prefill | 最快对手 Prefill | Prefill 倍率 | nncoss Decode | 最快对手 Decode | Decode 倍率 | 判定 |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|---|")
     for task in report.get("tasks", []):
-        s = task.get("summary", {})
-        if s.get("status") != "compared":
-            lines.append(f"| {task['label']} | - | - | - | - | - | - | 未完整对照（{s.get('reason', 'missing')}） |")
-        else:
+        summary = task.get("summary", {})
+        label = task["label"].replace("|", r"\|")
+        for s in summary.get("comparisons", [summary]):
+            if s.get("status") != "compared":
+                lines.append(f"| {label} | - | - | - | - | - | - | 未完整对照（{s.get('reason', 'missing')}） |")
+                continue
+            basis = "含首 token" if s.get("prefill_basis") == "through_first_token" else "纯 Prefill"
             verdict = "两项吞吐均较高" if min(s["prefill_ratio"], s["decode_ratio"]) > 1.0 else "持平或有落后项"
             lines.append(
-                f"| {task['label']} | {s['nncoss_prefill']:.1f} | {s['best_comp_prefill']:.1f} ({s['best_comp_prefill_name']}) | "
+                f"| {label}（{basis}） | {s['nncoss_prefill']:.1f} | {s['best_comp_prefill']:.1f} ({s['best_comp_prefill_name']}) | "
                 f"**{s['prefill_ratio']:.2f}×** | {s['nncoss_decode']:.1f} | {s['best_comp_decode']:.1f} ({s['best_comp_decode_name']}) | "
                 f"**{s['decode_ratio']:.2f}×** | {verdict} |"
             )
@@ -560,19 +595,13 @@ def main() -> int:
         sizes = {(e.get("prompt_tokens"), e.get("decode_tokens")) for e in nn_ok + comp_ok}
         if len(nn_ok) == 1 and comp_ok and len(sizes) == 1 and all(e["status"] == "ok" for e in comp_ok):
             nn = nn_ok[0]
-            best_pf = max(comp_ok, key=lambda e: e["prefill"]["p50"])
-            best_dc = max(comp_ok, key=lambda e: e["decode"]["p50"])
-            summary = {
-                "status": "compared",
-                "nncoss_prefill": nn["prefill"]["p50"],
-                "best_comp_prefill": best_pf["prefill"]["p50"],
-                "best_comp_prefill_name": best_pf["id"],
-                "prefill_ratio": round(nn["prefill"]["p50"] / best_pf["prefill"]["p50"], 3),
-                "nncoss_decode": nn["decode"]["p50"],
-                "best_comp_decode": best_dc["decode"]["p50"],
-                "best_comp_decode_name": best_dc["id"],
-                "decode_ratio": round(nn["decode"]["p50"] / best_dc["decode"]["p50"], 3),
-            }
+            groups = {}
+            for entry in comp_ok:
+                runner = frameworks[entry["framework"]]["runner"]
+                basis = "through_first_token" if runner in ("ncnn_llm", "ncnn-MoE-Runtime") else "prefill"
+                groups.setdefault(basis, []).append(entry)
+            comparisons = [compare_rates(nn, group, basis) for basis, group in groups.items()]
+            summary = comparisons[0] if len(comparisons) == 1 else {"status": "separate", "comparisons": comparisons}
         else:
             summary = {
                 "status": "unverified",

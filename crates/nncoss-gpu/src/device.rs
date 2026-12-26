@@ -63,13 +63,12 @@ pub(crate) struct Device {
 }
 
 impl Device {
-    /// 提交一个命令缓冲（与其他线程的提交互斥），不等待完成。
+    /// 依次提交命令缓冲（与其他线程的提交互斥），不等待完成。
     fn submit(
         &self,
-        command: vk::CommandBuffer,
+        commands: &[vk::CommandBuffer],
         fence: vk::Fence,
     ) -> std::result::Result<(), vk::Result> {
-        let commands = [command];
         let _guard = self
             .submit
             .lock()
@@ -77,7 +76,7 @@ impl Device {
         unsafe {
             self.device.queue_submit(
                 self.queue,
-                &[vk::SubmitInfo::default().command_buffers(&commands)],
+                &[vk::SubmitInfo::default().command_buffers(commands)],
                 fence,
             )
         }
@@ -1098,7 +1097,7 @@ impl Gpu {
                 .map_err(|e| error("结束录制", e))?;
             let started = Instant::now();
             self.device
-                .submit(transfer.command, transfer.fence)
+                .submit(&[transfer.command], transfer.fence)
                 .and_then(|_| device.wait_for_fences(&[transfer.fence], true, u64::MAX))
                 .map_err(|e| error("提交并等待", e))?;
             Ok(started.elapsed().as_secs_f64())
@@ -1493,7 +1492,7 @@ impl Gpu {
                 }
                 return Err(error("重置复用栅栏", e));
             }
-            if let Err(e) = self.device.submit(batch.command, batch.fence) {
+            if let Err(e) = self.device.submit(&[batch.command], batch.fence) {
                 if let Some(qp) = query_pool {
                     device.destroy_query_pool(qp, None);
                 }
@@ -1540,15 +1539,26 @@ impl Gpu {
 
     /// 非阻塞提交录制好的命令缓冲，供调用方在 GPU 执行期间并行推进 CPU 计算，随后调用 [`Gpu::wait`]。
     pub fn submit_async(&self, recording: &Recording) -> Result<()> {
+        self.submit_commands(&[recording.command], recording.fence)
+    }
+
+    fn submit_commands(&self, commands: &[vk::CommandBuffer], fence: vk::Fence) -> Result<()> {
         unsafe {
             let device = &self.device.device;
             device
-                .reset_fences(&[recording.fence])
+                .reset_fences(&[fence])
                 .map_err(|e| error("重置栅栏", e))?;
             self.device
-                .submit(recording.command, recording.fence)
+                .submit(commands, fence)
                 .map_err(|e| error("提交命令", e))
         }
+    }
+
+    /// 同一会话的两个已录制命令按顺序在一个队列提交中执行。第一段末尾的
+    /// `release` 已包含计算和传输屏障，第二段可直接使用其输出；一次栅栏等待覆盖两段。
+    pub(crate) fn run_pair(&self, first: &Recording, last: &Recording) -> Result<()> {
+        self.submit_commands(&[first.command, last.command], last.fence)?;
+        self.wait(last)
     }
 
     /// 等待先前经 [`Gpu::submit_async`] 提交的命令缓冲执行完毕。

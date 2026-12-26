@@ -105,41 +105,30 @@ impl RowMajor {
             if tensor.block() != block {
                 return Err(unsupported(format!("{name} 的块长与模型不同")));
             }
-            let (codes, descales) = tensor.row_major();
             let width = tensor.blocks() * block;
             if matrix.width != 0 && width != matrix.width {
                 return Err(unsupported(format!("{name} 的各部分列数不同")));
             }
+            let (codes, descales) = tensor.row_major();
+            if matrix.rows == 0 {
+                // 单一矩阵直接接管已解包的存储；拼接时一次保留其余各部分的空间。
+                matrix.codes = codes;
+                matrix.descales = descales;
+                let remaining: usize = views.iter().skip(1).map(|v| v.rows).sum();
+                matrix.codes.reserve_exact(remaining * width);
+                matrix.descales.reserve_exact(remaining * tensor.blocks());
+            } else {
+                matrix.codes.extend_from_slice(&codes);
+                matrix.descales.extend_from_slice(&descales);
+            }
             matrix.width = width;
             matrix.rows += view.rows;
-            matrix.codes.extend_from_slice(&codes);
-            matrix.descales.extend_from_slice(&descales);
         }
         Ok(matrix)
     }
 
     fn blocks(&self, block: usize) -> usize {
         self.width / block
-    }
-
-    /// 第 row 行（码与还原系数）追加到 target；row 为 None 时追加零行。
-    fn push_row(&self, row: Option<usize>, block: usize, target: &mut RowMajor) {
-        let blocks = self.blocks(block);
-        match row {
-            Some(row) => {
-                target
-                    .codes
-                    .extend_from_slice(&self.codes[row * self.width..(row + 1) * self.width]);
-                target
-                    .descales
-                    .extend_from_slice(&self.descales[row * blocks..(row + 1) * blocks]);
-            }
-            None => {
-                target.codes.resize(target.codes.len() + self.width, 0);
-                target.descales.resize(target.descales.len() + blocks, 0.0);
-            }
-        }
-        target.rows += 1;
     }
 }
 
@@ -154,6 +143,18 @@ pub(crate) fn rows_per_group(blocks: usize) -> usize {
 
 /// 改排成分块布局（与内核 `tiled_int8_word` 相同），行数补齐到每组行数的倍数，补齐的行为零。
 pub(crate) fn tile_int8_raw(
+    codes: &[i8],
+    descales: &[f32],
+    rows: usize,
+    width: usize,
+    block: usize,
+    group_rows: usize,
+) -> (Vec<u8>, Vec<f32>) {
+    tile_int8::<false>(codes, descales, rows, width, block, group_rows)
+}
+
+/// 门控投影把连续存放的 gate 和 up 直接交错到每组的前、后半部，避免再次解包与整表复制。
+fn tile_int8<const GATE_UP: bool>(
     codes: &[i8],
     descales: &[f32],
     rows: usize,
@@ -180,10 +181,20 @@ pub(crate) fn tile_int8_raw(
             unsafe { std::slice::from_raw_parts_mut(desc_ptr.get().add(group * items), items) };
         for (item, desc_slot) in dst_desc.iter_mut().enumerate() {
             let (block_index, slot) = (item / group_rows, item % group_rows);
-            let row = group * group_rows + slot;
-            if row >= rows {
-                continue;
-            }
+            let row = if GATE_UP {
+                let half = group_rows / 2;
+                let row = group * half + (slot & (half - 1));
+                if row >= rows / 2 {
+                    continue;
+                }
+                if slot < half { row } else { row + rows / 2 }
+            } else {
+                let row = group * group_rows + slot;
+                if row >= rows {
+                    continue;
+                }
+                row
+            };
             *desc_slot = descales[row * blocks + block_index];
             let (chunk, lane) = (item / MATVEC, item % MATVEC);
             for part in 0..vectors {
@@ -208,35 +219,34 @@ pub(crate) fn tile_int8_raw(
     (tiled, tiled_descales)
 }
 
-fn tile_int8(matrix: &RowMajor, block: usize, group_rows: usize) -> (Vec<u8>, Vec<f32>) {
-    tile_int8_raw(
+fn upload_matrix<const GATE_UP: bool>(
+    gpu: &Gpu,
+    matrix: &RowMajor,
+    block: usize,
+    name: &str,
+) -> Result<Matrix> {
+    let blocks = matrix.blocks(block);
+    let group_rows = rows_per_group(blocks).max(if GATE_UP { 2 } else { 1 });
+    if group_rows * blocks > MAX_ITEMS || matrix.width > MAX_ACTIVATION {
+        return Err(unsupported(format!("{name} 的列数 {}", matrix.width)));
+    }
+    let (tiled, descales) = tile_int8::<GATE_UP>(
         &matrix.codes,
         &matrix.descales,
         matrix.rows,
         matrix.width,
         block,
         group_rows,
-    )
-}
-
-fn upload_matrix(
-    gpu: &Gpu,
-    matrix: &RowMajor,
-    block: usize,
-    group_rows: usize,
-    outputs: usize,
-    name: &str,
-) -> Result<Matrix> {
-    let blocks = matrix.blocks(block);
-    if group_rows * blocks > MAX_ITEMS || matrix.width > MAX_ACTIVATION {
-        return Err(unsupported(format!("{name} 的列数 {}", matrix.width)));
-    }
-    let (tiled, descales) = tile_int8(matrix, block, group_rows);
+    );
     let (codes, descales) = gpu.upload_pair(&tiled, bytes_of(&descales))?;
     Ok(Matrix {
         codes,
         descales,
-        outputs,
+        outputs: if GATE_UP {
+            matrix.rows / 2
+        } else {
+            matrix.rows
+        },
         rows: matrix.rows.div_ceil(group_rows) * group_rows,
         row_shift: group_rows.trailing_zeros(),
         blocks,
@@ -246,38 +256,7 @@ fn upload_matrix(
 /// 把若干个列数相同的 INT8 矩阵按行拼起来上传。
 fn upload_int8(gpu: &Gpu, views: &[TensorView<'_>], block: usize, name: &str) -> Result<Matrix> {
     let matrix = RowMajor::new(views, block, name)?;
-    let group_rows = rows_per_group(matrix.blocks(block));
-    let outputs = matrix.rows;
-    upload_matrix(gpu, &matrix, block, group_rows, outputs, name)
-}
-
-/// gate 与 up 按组交错：每组前 R/2 行是 gate 的第 j..j+R/2 行，后 R/2 行是 up 的同样几行。
-fn upload_gate_up(
-    gpu: &Gpu,
-    gate: TensorView<'_>,
-    up: TensorView<'_>,
-    block: usize,
-) -> Result<Matrix> {
-    let gate = RowMajor::new(&[gate], block, "gate_proj")?;
-    let up = RowMajor::new(&[up], block, "up_proj")?;
-    let group_rows = rows_per_group(gate.blocks(block)).max(2);
-    let half = group_rows / 2;
-    let outputs = gate.rows;
-    let mut interleaved = RowMajor {
-        codes: Vec::new(),
-        descales: Vec::new(),
-        rows: 0,
-        width: gate.width,
-    };
-    for group in 0..outputs.div_ceil(half) {
-        for source in [&gate, &up] {
-            for slot in 0..half {
-                let row = group * half + slot;
-                source.push_row((row < outputs).then_some(row), block, &mut interleaved);
-            }
-        }
-    }
-    upload_matrix(gpu, &interleaved, block, group_rows, outputs, "gate/up")
+    upload_matrix::<false>(gpu, &matrix, block, name)
 }
 
 /// prefill 用的 INT8 矩阵：每个线程一行的布局（见内核 `prefill::gemm`），码为 code + 128。
@@ -751,29 +730,41 @@ impl GpuModel {
         for index in 0..config.layer_count {
             let view = model.layer(index);
             let bias = match (view.q_bias, view.k_bias, view.v_bias) {
-                (Some(q), Some(k), Some(v)) => Some(gpu.upload(bytes_of(&[q, k, v].concat()))?),
+                (Some(q), Some(k), Some(v)) => Some([q, k, v].concat()),
                 (None, None, None) => None,
                 _ => return Err(unsupported("只有部分 Q/K/V 有偏置")),
             };
             let norms = match (view.q_norm, view.k_norm) {
-                (Some(q), Some(k)) => Some(gpu.upload(bytes_of(&[q, k].concat()))?),
+                (Some(q), Some(k)) => Some([q, k].concat()),
                 _ => None,
             };
+            // 每层的归一化权重和可选偏置合并上传，只等待一次传输。
+            let mut constants = vec![bytes_of(view.attn_norm), bytes_of(view.ffn_norm)];
+            if let Some(values) = &bias {
+                constants.push(bytes_of(values));
+            }
+            if let Some(values) = &norms {
+                constants.push(bytes_of(values));
+            }
+            let mut buffers = gpu.upload_many(&constants)?.into_iter();
+            let attn_norm = buffers.next().expect("attn_norm");
+            let ffn_norm = buffers.next().expect("ffn_norm");
+            let bias = bias.map(|_| buffers.next().expect("bias"));
+            let norms = norms.map(|_| buffers.next().expect("norms"));
             let projections = match kind {
                 Kind::Int8 => {
+                    if view.gate.rows != view.up.rows {
+                        return Err(unsupported("gate/up 的行数不同"));
+                    }
                     let qkv = RowMajor::new(&[view.q, view.k, view.v], block, "Q/K/V")?;
                     let o = RowMajor::new(&[view.o], block, "o_proj")?;
                     let gate_up = RowMajor::new(&[view.gate, view.up], block, "gate/up")?;
                     let down = RowMajor::new(&[view.down], block, "down_proj")?;
-                    let tiled = |matrix: &RowMajor, name: &str| {
-                        let group_rows = rows_per_group(matrix.blocks(block));
-                        upload_matrix(gpu, matrix, block, group_rows, matrix.rows, name)
-                    };
                     Projections::Int8 {
-                        qkv: tiled(&qkv, "Q/K/V")?,
-                        o: tiled(&o, "o_proj")?,
-                        gate_up: upload_gate_up(gpu, view.gate, view.up, block)?,
-                        down: tiled(&down, "down_proj")?,
+                        qkv: upload_matrix::<false>(gpu, &qkv, block, "Q/K/V")?,
+                        o: upload_matrix::<false>(gpu, &o, block, "o_proj")?,
+                        gate_up: upload_matrix::<true>(gpu, &gate_up, block, "gate/up")?,
+                        down: upload_matrix::<false>(gpu, &down, block, "down_proj")?,
                         prefill: Box::new(PrefillWeights {
                             qkv: RowsMatrix::new(gpu, &qkv, block)?,
                             o: RowsMatrix::new(gpu, &o, block)?,
@@ -796,10 +787,10 @@ impl GpuModel {
                 },
             };
             layers.push(Layer {
-                attn_norm: gpu.upload(bytes_of(view.attn_norm))?,
+                attn_norm,
                 bias,
                 norms,
-                ffn_norm: gpu.upload(bytes_of(view.ffn_norm))?,
+                ffn_norm,
                 projections,
                 attention_skipped: view.attention_skipped,
                 mlp_skipped: view.mlp_skipped,
@@ -1072,6 +1063,28 @@ impl Stage {
     }
 }
 
+/// 各层形状相同的投影通常使用相同的只读参数。按完整位模式复用缓冲区，避免每层
+/// 都为几个 u32 新建 Vulkan 分配；不同的偏置标志、矩阵布局和补齐长度仍会分开。
+#[derive(Default)]
+struct Constants {
+    words: Vec<Vec<u32>>,
+}
+
+impl Constants {
+    fn intern(&mut self, values: &[u32]) -> usize {
+        if let Some(index) = self.words.iter().position(|v| v == values) {
+            return index;
+        }
+        self.words.push(values.to_vec());
+        self.words.len() - 1
+    }
+
+    fn upload(self, gpu: &Gpu) -> Result<Vec<Buffer>> {
+        let slices: Vec<_> = self.words.iter().map(|v| bytes_of(v)).collect();
+        gpu.upload_many(&slices)
+    }
+}
+
 /// 参数缓冲区在 `Scratch::params` 中的位置。
 struct Indices {
     embed: usize,
@@ -1278,7 +1291,6 @@ impl GpuSession {
                 0,
                 bytes_of(&embeddings[first * hidden..(first + batch) * hidden]),
             );
-            vec![]
         })
     }
 
@@ -1396,48 +1408,46 @@ impl GpuSession {
                     .write(0, bytes_of(&[position as u32, tokens[index]]));
             });
         }
-        self.run_prefill(tokens.len(), false, |_, first, batch| {
-            tokens[first..first + batch].to_vec()
+        self.run_prefill(tokens.len(), false, |prefill, first, batch| {
+            prefill
+                .step
+                .write(4, bytes_of(&tokens[first..first + batch]));
         })
     }
 
-    /// 按批 prefill `count` 个位置：`fill(prefill, 第一个, 个数)` 写入这一批的输入（嵌入写进
-    /// prefill.input），返回这一批的 token（以嵌入为输入时为空）。最后按需算出 logits 与隐藏状态。
+    /// 按批 prefill `count` 个位置：`fill(prefill, 第一个, 个数)` 把 token 或嵌入直接写到
+    /// 常驻映射缓冲区。最后一批与 LM Head 一并提交，只等一次栅栏。
     fn run_prefill(
         &mut self,
         count: usize,
         embedded: bool,
-        mut fill: impl FnMut(&mut Prefill, usize, usize) -> Vec<u32>,
+        mut fill: impl FnMut(&mut Prefill, usize, usize),
     ) -> Result<()> {
         if self.prefill.is_none() {
             self.prefill = Some(Prefill::new(&self.model, self.capacity)?);
         }
         let started = std::time::Instant::now();
-        let mut first = 0;
-        while first < count {
-            let batch = PREFILL_BATCH.min(count - first);
-            let prefill = self.prefill.as_mut().expect("刚建立");
-            let mut step = vec![self.position as u32];
-            step.extend(fill(prefill, first, batch));
-            prefill.step.write(0, bytes_of(&step));
-            let recording = prefill.recording(&self.model, &self.scratch, batch, embedded)?;
-            self.model.gpu.run(recording)?;
-            self.position += batch;
-            first += batch;
+        let io = self.io(false);
+        if (io.logits || io.hidden) && !self.finishers.contains_key(&io) {
+            let recording = self
+                .scratch
+                .record(&self.model, &|stage| stage == Stage::Head, io)?;
+            self.finishers.insert(io, recording);
         }
-        let io = Io {
-            embedded: false,
-            logits: self.compute_logits,
-            hidden: self.capture_hidden,
-        };
-        if io.logits || io.hidden {
-            if !self.finishers.contains_key(&io) {
-                let recording =
-                    self.scratch
-                        .record(&self.model, &|stage| stage == Stage::Head, io)?;
-                self.finishers.insert(io, recording);
+        self.has_logits = false;
+        self.has_hidden = false;
+        let prefill = self.prefill.as_mut().expect("刚建立");
+        for first in (0..count).step_by(PREFILL_BATCH) {
+            let batch = PREFILL_BATCH.min(count - first);
+            prefill.step.write(0, bytes_of(&[self.position as u32]));
+            fill(prefill, first, batch);
+            let recording = prefill.recording(&self.model, &self.scratch, batch, embedded)?;
+            if first + batch == count && (io.logits || io.hidden) {
+                self.model.gpu.run_pair(recording, &self.finishers[&io])?;
+            } else {
+                self.model.gpu.run(recording)?;
             }
-            self.model.gpu.run(&self.finishers[&io])?;
+            self.position += batch;
         }
         self.collect(io);
         self.seconds = started.elapsed().as_secs_f64();
@@ -1630,25 +1640,21 @@ impl Scratch {
         let head_sums = z_tail.next().expect("head_sums");
         let head_scales = z_tail.next().expect("head_scales");
 
-        let mut raw_params: Vec<Vec<u32>> = Vec::new();
-        let mut constant = |values: &[u32]| -> Result<usize> {
-            raw_params.push(values.to_vec());
-            Ok(raw_params.len() - 1)
-        };
+        let mut constants = Constants::default();
         let embed = match &model.embedding {
             Table::Int8(matrix) => {
-                constant(&[hidden as u32, matrix.row_shift, matrix.blocks as u32, shift])?
+                constants.intern(&[hidden as u32, matrix.row_shift, matrix.blocks as u32, shift])
             }
-            Table::Q4(matrix) => constant(&[
+            Table::Q4(matrix) => constants.intern(&[
                 hidden as u32,
                 matrix.groups as u32,
                 matrix.scale_offset as u32,
-            ])?,
-            _ => constant(&[hidden as u32])?,
+            ]),
+            _ => constants.intern(&[hidden as u32]),
         };
-        let norm = constant(&[hidden as u32, epsilon])?;
-        let head_norm = constant(&[hidden as u32, epsilon, shift, head_width as u32])?;
-        let rope = constant(&[
+        let norm = constants.intern(&[hidden as u32, epsilon]);
+        let head_norm = constants.intern(&[hidden as u32, epsilon, shift, head_width as u32]);
+        let rope = constants.intern(&[
             heads as u32,
             kv_heads as u32,
             head_dim as u32,
@@ -1660,9 +1666,9 @@ impl Scratch {
             },
             epsilon,
             v_offset as u32,
-        ])?;
+        ]);
         let scale = (head_dim as f32).sqrt().recip();
-        let attention = constant(&[
+        let attention = constants.intern(&[
             heads as u32,
             kv_heads as u32,
             head_dim as u32,
@@ -1671,7 +1677,7 @@ impl Scratch {
             0,
             scale.to_bits(),
             v_offset as u32,
-        ])?;
+        ]);
         // [输出个数, row_shift, blocks, block_shift, 偏置, n, eps 的位, heads, log2(head_dim)]
         let matvec = |matrix: &Matrix, bias: bool, n: usize| {
             [
@@ -1701,11 +1707,11 @@ impl Scratch {
             ]
         };
         // Q4 的 LM Head 先量化一次：[n, 组数, 每行的长度]。
-        let head_quantize = constant(&[
+        let head_quantize = constants.intern(&[
             hidden as u32,
             hidden.div_ceil(Q4_GROUP) as u32,
             hidden as u32,
-        ])?;
+        ]);
         // f32 矩阵：[输出个数, 列数, 偏置]。
         let dense = |matrix: &Dense, bias: bool| {
             [
@@ -1725,10 +1731,10 @@ impl Scratch {
                     down,
                     ..
                 } => [
-                    constant(&matvec(qkv, bias, hidden))?,
-                    constant(&matvec(o, false, q_dim))?,
-                    constant(&matvec(gate_up, false, hidden))?,
-                    constant(&matvec(down, false, inner))?,
+                    constants.intern(&matvec(qkv, bias, hidden)),
+                    constants.intern(&matvec(o, false, q_dim)),
+                    constants.intern(&matvec(gate_up, false, hidden)),
+                    constants.intern(&matvec(down, false, inner)),
                 ],
                 Projections::Q4 {
                     qkv,
@@ -1736,10 +1742,10 @@ impl Scratch {
                     gate_up,
                     down,
                 } => [
-                    constant(&q4(qkv, bias, hidden))?,
-                    constant(&q4(o, false, q_dim))?,
-                    constant(&q4(gate_up, false, hidden))?,
-                    constant(&q4(down, false, inner))?,
+                    constants.intern(&q4(qkv, bias, hidden)),
+                    constants.intern(&q4(o, false, q_dim)),
+                    constants.intern(&q4(gate_up, false, hidden)),
+                    constants.intern(&q4(down, false, inner)),
                 ],
                 Projections::Dense {
                     qkv,
@@ -1747,22 +1753,21 @@ impl Scratch {
                     gate_up,
                     down,
                 } => [
-                    constant(&dense(qkv, bias))?,
-                    constant(&dense(o, false))?,
-                    constant(&dense(gate_up, false))?,
-                    constant(&dense(down, false))?,
+                    constants.intern(&dense(qkv, bias)),
+                    constants.intern(&dense(o, false)),
+                    constants.intern(&dense(gate_up, false)),
+                    constants.intern(&dense(down, false)),
                 ],
             });
         }
         let head = match model.head.as_ref().unwrap_or(&model.embedding) {
-            Table::Int8(matrix) => constant(&matvec(matrix, false, hidden))?,
-            Table::Q4(matrix) => constant(&q4(matrix, false, hidden))?,
-            Table::F32(matrix) => constant(&dense(matrix, false))?,
-            Table::Bf16(_) => constant(&[config.vocab_size as u32, hidden as u32])?,
+            Table::Int8(matrix) => constants.intern(&matvec(matrix, false, hidden)),
+            Table::Q4(matrix) => constants.intern(&q4(matrix, false, hidden)),
+            Table::F32(matrix) => constants.intern(&dense(matrix, false)),
+            Table::Bf16(_) => constants.intern(&[config.vocab_size as u32, hidden as u32]),
         };
-        let merge = constant(&[heads as u32, head_dim as u32, q_dim as u32, chunks as u32])?;
-        let param_slices: Vec<&[u8]> = raw_params.iter().map(|v| bytes_of(v)).collect();
-        let params = gpu.upload_many(&param_slices)?;
+        let merge = constants.intern(&[heads as u32, head_dim as u32, q_dim as u32, chunks as u32]);
+        let params = constants.upload(gpu)?;
         Ok(Self {
             state,
             normalized,
@@ -2227,7 +2232,7 @@ impl Prefill {
     fn new(model: &GpuModel, capacity: usize) -> Result<Self> {
         let config = &model.config;
         let gpu = &model.gpu;
-        let batch = PREFILL_BATCH;
+        let batch = PREFILL_BATCH.min(capacity);
         let (hidden, inner, heads) = (
             config.hidden_size,
             config.intermediate_size,
@@ -2319,24 +2324,20 @@ impl Prefill {
         let chunks = scratch.chunks;
         let dummy = &model.dummy;
         let step = &self.step;
-        let mut raw_params: Vec<Vec<u32>> = Vec::new();
-        let mut constant = |values: &[u32]| -> Result<usize> {
-            raw_params.push(values.to_vec());
-            Ok(raw_params.len() - 1)
-        };
+        let mut constants = Constants::default();
         let hidden_width = hidden.next_multiple_of(block);
         let inner_width = inner.next_multiple_of(block);
-        let norm = constant(&[hidden as u32, epsilon, shift, hidden_width as u32])?;
-        let swiglu = constant(&[inner as u32, 0, shift, inner_width as u32])?;
-        let finish = constant(&[
+        let norm = constants.intern(&[hidden as u32, epsilon, shift, hidden_width as u32]);
+        let swiglu = constants.intern(&[inner as u32, 0, shift, inner_width as u32]);
+        let finish = constants.intern(&[
             heads as u32,
             head_dim as u32,
             shift,
             q_dim as u32,
             chunks as u32,
-        ])?;
+        ]);
         let scale = (head_dim as f32).sqrt().recip();
-        let prefill_attn = constant(&[
+        let prefill_attn = constants.intern(&[
             heads as u32,
             kv_heads as u32,
             head_dim as u32,
@@ -2345,7 +2346,7 @@ impl Prefill {
             tokens as u32,
             scale.to_bits(),
             scratch.v_offset as u32,
-        ])?;
+        ]);
         // INT8：[rows, blocks, 偏置, tokens, width, 输出每行的长度, 空位]
         let gemm = |matrix: &RowsMatrix, bias: bool, width: usize, stride: usize, spare: usize| {
             [
@@ -2360,9 +2361,9 @@ impl Prefill {
         };
         // Q4 激活的量化：[n, 组数, 输入每行的长度]。
         let quantize = |n: usize| [n as u32, n.div_ceil(Q4_GROUP) as u32, n as u32];
-        let quantize_hidden = constant(&quantize(hidden))?;
-        let quantize_q = constant(&quantize(q_dim))?;
-        let quantize_inner = constant(&quantize(inner))?;
+        let quantize_hidden = constants.intern(&quantize(hidden));
+        let quantize_q = constants.intern(&quantize(q_dim));
+        let quantize_inner = constants.intern(&quantize(inner));
         // Q4：[输出个数, scale_offset, 组数, 偏置, tokens, 输出每行的长度, 空位]
         let q4 = |matrix: &Q4Weights, bias: bool, stride: usize, spare: usize| {
             [
@@ -2394,34 +2395,28 @@ impl Prefill {
                 Projections::Int8 {
                     prefill: weights, ..
                 } => [
-                    constant(&gemm(
+                    constants.intern(&gemm(
                         &weights.qkv,
                         bias,
                         hidden_width,
                         qkv_dim,
-                        PREFILL_BATCH * qkv_dim,
-                    ))?,
-                    constant(&gemm(
-                        &weights.o,
-                        false,
-                        q_dim,
-                        hidden,
-                        PREFILL_BATCH * hidden,
-                    ))?,
-                    constant(&gemm(
+                        tokens * qkv_dim,
+                    )),
+                    constants.intern(&gemm(&weights.o, false, q_dim, hidden, tokens * hidden)),
+                    constants.intern(&gemm(
                         &weights.gate_up,
                         false,
                         hidden_width,
                         2 * inner,
-                        PREFILL_BATCH * 2 * inner,
-                    ))?,
-                    constant(&gemm(
+                        tokens * 2 * inner,
+                    )),
+                    constants.intern(&gemm(
                         &weights.down,
                         false,
                         inner_width,
                         hidden,
-                        PREFILL_BATCH * hidden,
-                    ))?,
+                        tokens * hidden,
+                    )),
                 ],
                 Projections::Q4 {
                     qkv,
@@ -2429,11 +2424,11 @@ impl Prefill {
                     gate_up,
                     down,
                 } => [
-                    constant(&q4(qkv, bias, qkv_dim, PREFILL_BATCH * qkv_dim))?,
-                    constant(&q4(o, false, hidden, PREFILL_BATCH * hidden))?,
+                    constants.intern(&q4(qkv, bias, qkv_dim, tokens * qkv_dim)),
+                    constants.intern(&q4(o, false, hidden, tokens * hidden)),
                     // SwiGLU 的输出写在 gate_up 缓冲区里，每个 token 一行 intermediate 个。
-                    constant(&q4(gate_up, false, inner, PREFILL_BATCH * 2 * inner))?,
-                    constant(&q4(down, false, hidden, PREFILL_BATCH * hidden))?,
+                    constants.intern(&q4(gate_up, false, inner, tokens * 2 * inner)),
+                    constants.intern(&q4(down, false, hidden, tokens * hidden)),
                 ],
                 Projections::Dense {
                     qkv,
@@ -2441,16 +2436,15 @@ impl Prefill {
                     gate_up,
                     down,
                 } => [
-                    constant(&dense(qkv, bias, hidden, qkv_dim, PREFILL_BATCH * qkv_dim))?,
-                    constant(&dense(o, false, q_dim, hidden, PREFILL_BATCH * hidden))?,
+                    constants.intern(&dense(qkv, bias, hidden, qkv_dim, tokens * qkv_dim)),
+                    constants.intern(&dense(o, false, q_dim, hidden, tokens * hidden)),
                     // SwiGLU 的输出写在 gate_up 缓冲区里，每个 token 一行 intermediate 个。
-                    constant(&dense(gate_up, false, hidden, inner, PREFILL_BATCH * inner))?,
-                    constant(&dense(down, false, inner, hidden, PREFILL_BATCH * hidden))?,
+                    constants.intern(&dense(gate_up, false, hidden, inner, tokens * inner)),
+                    constants.intern(&dense(down, false, inner, hidden, tokens * hidden)),
                 ],
             });
         }
-        let param_slices: Vec<&[u8]> = raw_params.iter().map(|v| bytes_of(v)).collect();
-        let params = gpu.upload_many(&param_slices)?;
+        let params = constants.upload(gpu)?;
         let token_groups = tokens.div_ceil(16) as u32;
         let rows = tokens as u32;
         // Q4 模型每层最多 13 次调度。

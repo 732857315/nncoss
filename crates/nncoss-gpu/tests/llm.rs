@@ -301,7 +301,7 @@ fn int8_with_tied_f32_embeddings_matches_the_cpu_bit_for_bit() {
     compare_prefill(&gpu, spec, weights, 40);
 }
 
-/// 批量 prefill（多个 64 个 token 的批与一个不满的批，跨过一个注意力段）与 CPU 的 prefill
+/// 批量 prefill（整批与不满的尾批，跨过一个注意力段）与 CPU 的 prefill
 /// 逐位相同，之后的 decode 也相同。
 fn compare_prefill(gpu: &Gpu, spec: SyntheticSpec, weights: SyntheticWeights, prompt: usize) {
     let model = Arc::new(spec.model(weights));
@@ -405,6 +405,38 @@ fn check_step(
     if let Err(message) = agree(gpu, &cpu, on_gpu.hidden_state().unwrap()) {
         panic!("{label} {what}的隐藏状态不一致：{message}");
     }
+}
+
+/// 在短上下文内反复复用同一条批量命令，切换尾部调度（包含不需要尾部调度的情况）。
+#[test]
+fn reused_prefill_with_optional_outputs_matches_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let weights = SyntheticWeights::Int8 {
+        block: 32,
+        embeddings: SyntheticEmbeddings::Int8,
+    };
+    let model = Arc::new(BASE.model(weights));
+    let gpu_model = Arc::new(GpuModel::new(&gpu, &model).unwrap());
+    const BATCH: usize = 17;
+    let mut on_gpu = GpuSession::new(gpu_model, 4 * BATCH).unwrap();
+    let mut on_cpu = Session::new(model, 4 * BATCH).unwrap();
+    for (logits, hidden) in [(true, false), (false, true), (false, false), (true, true)] {
+        let start = on_gpu.position();
+        let tokens: Vec<_> = (start..start + BATCH).map(|i| (7 * i) as u32).collect();
+        on_cpu.set_compute_logits(logits);
+        on_gpu.set_compute_logits(logits);
+        on_gpu.set_capture_hidden(hidden);
+        on_cpu.prefill(&tokens).unwrap();
+        on_gpu.prefill(&tokens).unwrap();
+        assert_eq!(on_gpu.position(), start + BATCH);
+        check_step(&gpu, "INT8", "分批 prefill", &on_cpu, &mut on_gpu, logits);
+    }
+    on_gpu.reset();
+    on_cpu.reset();
+    let full = [9; 4 * BATCH];
+    on_cpu.prefill(&full).unwrap();
+    on_gpu.prefill(&full).unwrap();
+    check_step(&gpu, "INT8", "满容量 prefill", &on_cpu, &mut on_gpu, true);
 }
 
 /// 以嵌入为输入的 prefill 与 decode、读回隐藏状态与关闭 logits（语音识别与语音合成的解码器这样用）

@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use nncoss_core::mem::peak_rss_bytes;
+use nncoss_core::sampler::argmax_total;
 use nncoss_nn::{Device, DeviceKind, DeviceOptions, GpuPrecision, GpuPreference, Source};
 use serde_json::json;
 
@@ -268,12 +269,7 @@ fn run_llm(raw: Vec<String>) -> Result<(), String> {
                     // 用同一时钟测量两个边界。TTFT 还包括读取 logits 和贪心选出首 token。
                     let pf_ms = t0.elapsed().as_secs_f64() * 1e3;
                     let first = session.last_logits()?;
-                    let mut token = first
-                        .iter()
-                        .enumerate()
-                        .max_by(|a, b| a.1.total_cmp(b.1))
-                        .map(|(idx, _)| idx as u32)
-                        .unwrap_or(0);
+                    let mut token = argmax_total(first).ok_or("空 logits")? as u32;
                     let first_ms = t0.elapsed().as_secs_f64() * 1e3;
                     let mut out_ids = Vec::with_capacity(gen_len);
                     out_ids.push(token);
@@ -281,12 +277,7 @@ fn run_llm(raw: Vec<String>) -> Result<(), String> {
                     for _ in 1..gen_len {
                         session.decode(token)?;
                         let logits = session.last_logits()?;
-                        token = logits
-                            .iter()
-                            .enumerate()
-                            .max_by(|a, b| a.1.total_cmp(b.1))
-                            .map(|(idx, _)| idx as u32)
-                            .unwrap_or(0);
+                        token = argmax_total(logits).ok_or("空 logits")? as u32;
                         out_ids.push(token);
                     }
                     let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;

@@ -15,6 +15,22 @@ const MIN_PEAK: f32 = 1.0e-30;
 #[cfg(target_arch = "x86_64")]
 const PREFETCH_BYTES: usize = 4096;
 
+// Rust 1.88 尚无稳定的 avxvnni 检测宏或 _mm256_dpbusd_avx_epi32。
+// 先检测 AVX2（含 OS 对 YMM 的支持），再检查 CPUID.7.1:EAX[4]。
+#[cfg(target_arch = "x86_64")]
+fn has_avx_vnni() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        use std::arch::x86_64::__cpuid_count;
+        #[allow(unused_unsafe)] // Rust 1.88 中 __cpuid_count 是 unsafe。
+        unsafe {
+            std::arch::is_x86_feature_detected!("avx2")
+                && __cpuid_count(7, 0).eax >= 1
+                && __cpuid_count(7, 1).eax & (1 << 4) != 0
+        }
+    })
+}
+
 pub const fn supported_block(block: usize) -> bool {
     block == 32 || block == 64
 }
@@ -245,6 +261,10 @@ impl Q8Matrix {
         let last_group = rows.end.div_ceil(PANEL_ROWS);
         let panel_bytes = self.width * PANEL_ROWS;
         let strip_groups = (131_072 / panel_bytes.max(1)).clamp(8, 64);
+        let vnni = has_avx_vnni()
+            && activations
+                .iter()
+                .all(|a| a.int8.corrections.len() >= self.blocks);
         let mut group_begin = first_group;
         while group_begin < last_group {
             let group_end = (group_begin + strip_groups).min(last_group);
@@ -256,6 +276,9 @@ impl Q8Matrix {
                     let mut lanes = [[0.0_f32; PANEL_ROWS]; 8];
                     unsafe {
                         match width {
+                            8 if vnni => self.group_vnni::<8, 1>(tile, group, &mut lanes),
+                            4 if vnni => self.group_vnni::<4, 1>(tile, group, &mut lanes),
+                            1 if vnni => self.group_vnni::<1, 4>(tile, group, &mut lanes),
                             1 => self.group_avx2::<1>(tile, group, &mut lanes),
                             2 => self.group_avx2::<2>(tile, group, &mut lanes),
                             3 => self.group_avx2::<3>(tile, group, &mut lanes),
@@ -283,6 +306,86 @@ impl Q8Matrix {
                 first += width;
             }
             group_begin = group_end;
+        }
+    }
+
+    /// AVX-VNNI 的 VPDPBUSD 计算无符号权重与有符号激活的整数点积。
+    /// 每步只对 8 行共享的权重翻转一次符号位，把 w 映射到 w + 128。
+    /// 从每块 -128 × sum(a) 起累加，得到原始整数点积，再按标量次序缩放。
+    /// 最长 64 元素块的中间值绝对值 ≤ 64 × 127 × (255 + 128) < 2^31。
+    ///
+    /// # Safety
+    /// 仅当 has_avx_vnni() 为真且激活已按相同块长量化时调用。
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn group_vnni<const TOKENS: usize, const CHAINS: usize>(
+        &self,
+        activations: &[Activation],
+        group: usize,
+        lanes: &mut [[f32; PANEL_ROWS]; 8],
+    ) {
+        use std::arch::x86_64::*;
+
+        const { assert!(CHAINS == 1 || CHAINS == 4) }
+        let per_block = self.block / STEP;
+        let panel = unsafe { self.panels.as_ptr().add(group * self.width * PANEL_ROWS) };
+        let descales = unsafe { self.descales.as_ptr().add(group * self.blocks * PANEL_ROWS) };
+        let codes: [*const i8; TOKENS] =
+            std::array::from_fn(|token| activations[token].int8.chunks.as_ptr().cast());
+        let corrections: [*const i32; TOKENS] =
+            std::array::from_fn(|token| activations[token].int8.corrections.as_ptr());
+        let scales: [*const f32; TOKENS] =
+            std::array::from_fn(|token| activations[token].int8.descales.as_ptr());
+        for index in 0..self.blocks {
+            // 单 token 时分成四条独立的整数累加链，避免连续点积的延迟串行化。
+            // 每块有 8 或 16 步，恰好能整分。
+            let mut sums = [[_mm256_setzero_si256(); TOKENS]; CHAINS];
+            sums[0] = std::array::from_fn(|token| unsafe {
+                _mm256_set1_epi32(*corrections[token].add(index))
+            });
+            for start in (index * per_block..(index + 1) * per_block).step_by(CHAINS) {
+                for (offset, chain) in sums.iter_mut().enumerate() {
+                    let step = start + offset;
+                    unsafe {
+                        let source = panel.add(step * PANEL_ROWS * STEP);
+                        if TOKENS == 1 && offset % 2 == 0 {
+                            _mm_prefetch::<_MM_HINT_T0>(source.wrapping_add(PREFETCH_BYTES).cast());
+                        }
+                        let weights = _mm256_xor_si256(
+                            _mm256_loadu_si256(source.cast()),
+                            _mm256_set1_epi8(i8::MIN),
+                        );
+                        for token in 0..TOKENS {
+                            let input = _mm256_set1_epi32(
+                                codes[token].add(step * STEP).cast::<i32>().read_unaligned(),
+                            );
+                            // 强制 VEX 编码，不能依赖 AVX-512VL。
+                            std::arch::asm!(
+                                "{{vex}} vpdpbusd {sum}, {w}, {a}",
+                                sum = inout(ymm_reg) chain[token],
+                                w = in(ymm_reg) weights,
+                                a = in(ymm_reg) input,
+                                options(pure, nomem, nostack, preserves_flags),
+                            );
+                        }
+                    }
+                }
+            }
+            let row_scales = unsafe { _mm256_loadu_ps(descales.add(index * PANEL_ROWS)) };
+            for token in 0..TOKENS {
+                unsafe {
+                    let mut dot = sums[0][token];
+                    for chain in &sums[1..] {
+                        dot = _mm256_add_epi32(dot, chain[token]);
+                    }
+                    let scale =
+                        _mm256_mul_ps(row_scales, _mm256_set1_ps(*scales[token].add(index)));
+                    let current = _mm256_loadu_ps(lanes[token].as_ptr());
+                    let updated =
+                        _mm256_add_ps(current, _mm256_mul_ps(_mm256_cvtepi32_ps(dot), scale));
+                    _mm256_storeu_ps(lanes[token].as_mut_ptr(), updated);
+                }
+            }
         }
     }
 
@@ -499,6 +602,9 @@ pub struct Activation8 {
     /// 每个码的绝对值（码在 ±127 内，不会溢出）。AVX2 内核直接拿它做 vpmaddubsw 的无符号操作数，
     /// 不必对每一行权重重新算一遍。
     magnitudes: Vec<Chunk>,
+    /// 每块 -128 × sum(a)，由所有行面板共享。
+    #[cfg(target_arch = "x86_64")]
+    corrections: Vec<i32>,
     descales: Vec<f32>,
 }
 
@@ -564,6 +670,15 @@ impl Activation8 {
         }
         if full < blocks {
             self.quantize_block(full, &input[full * block..]);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if has_avx_vnni() {
+            self.corrections.clear();
+            self.corrections.extend(
+                self.chunks.chunks_exact(block / CHUNK).map(|chunks| {
+                    -128 * chunks.iter().flat_map(|c| c.0).map(i32::from).sum::<i32>()
+                }),
+            );
         }
     }
 
@@ -874,6 +989,8 @@ mod tests {
                     chunks: vec![Chunk([0; CHUNK]); count * block / CHUNK],
                     magnitudes: vec![Chunk([0; CHUNK]); count * block / CHUNK],
                     descales: vec![0.0; count],
+                    #[cfg(target_arch = "x86_64")]
+                    corrections: Vec::new(),
                 };
                 for index in 0..count {
                     let end = ((index + 1) * block).min(columns);
@@ -934,6 +1051,60 @@ mod tests {
                     dispatched.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     "block={block} {rows}x{columns}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn signed_int8_panels_match_scalar_with_partial_blocks_and_strided_rows() {
+        // 8 + 4 个 token 同时覆盖两种 VNNI 切片；两侧非对齐行和步长留空部分必须不写。
+        for block in BLOCKS {
+            let (rows, columns, stride) = (21, 3 * block + 5, 25);
+            let mut weights = pseudo_random(rows * columns, 335);
+            weights[..columns].fill(1.0);
+            weights[columns..2 * columns].fill(-1.0);
+            weights[2 * columns..3 * columns].fill(0.0);
+            let matrix =
+                Q8Matrix::new(rows, columns, block, encode(&weights, rows, columns, block))
+                    .unwrap();
+            let bias = pseudo_random(rows, 333);
+            let activations: Vec<_> = (0..12)
+                .map(|token| {
+                    let mut input = pseudo_random(columns, 83 + token);
+                    match token % 4 {
+                        0 => input.fill(-1.0),
+                        1 => input.fill(1.0),
+                        2 => input.fill(0.0),
+                        _ => {}
+                    }
+                    activation(&input, block)
+                })
+                .collect();
+            let mut output = vec![f32::INFINITY; activations.len() * stride];
+            for range in [0..2, 2..19] {
+                unsafe {
+                    matrix.compute_rows(
+                        &activations,
+                        range.clone(),
+                        Some(&bias),
+                        output.as_mut_ptr().add(range.start),
+                        stride,
+                    );
+                }
+            }
+            for (token, act) in activations.iter().enumerate() {
+                for row in 0..stride {
+                    let expected = if row < 19 {
+                        matrix.row_scalar(&act.int8, row, Some(&bias))
+                    } else {
+                        f32::INFINITY
+                    };
+                    assert_eq!(
+                        output[token * stride + row].to_bits(),
+                        expected.to_bits(),
+                        "block={block} token={token} row={row}"
+                    );
+                }
             }
         }
     }

@@ -731,6 +731,14 @@ impl Session {
             Input::Embeddings(values) => scratch.state[..count * hidden].copy_from_slice(values),
         }
         for (layer_index, layer) in model.layers.iter().enumerate() {
+            // 最后一层仍需写入全部位置的 K/V。之后每一行只影响自己的输出，
+            // 普通 prefill 仅消费末行；推测解码验证则需要保留两行。
+            let first_output = if !every && layer_index + 1 == model.layers.len() {
+                count - 1
+            } else {
+                0
+            };
+            let state_range = first_output * hidden..count * hidden;
             // 输出投影全为零的子层对残差没有贡献，跳过它与结果逐位相同（见 LayerWeights::refresh_skips）。
             if !layer.attn_skipped {
                 normalize(
@@ -894,7 +902,9 @@ impl Session {
                 {
                     return Err(Error::Allocation);
                 }
-                let queries = &scratch.query[..count * q_dim];
+                let queries = &scratch.query[first_output * q_dim..count * q_dim];
+                let start = start + first_output;
+                let count = count - first_output;
                 let attended = &mut scratch.attended[..count * q_dim];
                 match cache.layer(layer_index) {
                     KvLayer::F32(view) => {
@@ -920,15 +930,16 @@ impl Session {
                     }],
                 );
                 rows_in_parallel(
-                    &mut scratch.state[..count * hidden],
+                    &mut scratch.state[state_range.clone()],
                     &scratch.projected[..count * hidden],
                     hidden,
                     add_assign,
                 );
             }
             if !layer.mlp_skipped {
+                let count = count - first_output;
                 normalize(
-                    &scratch.state,
+                    &scratch.state[state_range.clone()],
                     &layer.ffn_norm,
                     config.norm_eps,
                     &mut scratch.normalized,
@@ -1036,7 +1047,7 @@ impl Session {
                     }],
                 );
                 rows_in_parallel(
-                    &mut scratch.state[..count * hidden],
+                    &mut scratch.state[state_range],
                     &scratch.projected[..count * hidden],
                     hidden,
                     add_assign,
@@ -1490,6 +1501,43 @@ mod tests {
                 bits(split.last_logits().unwrap()),
                 bits(stepped.last_logits().unwrap())
             );
+        }
+    }
+
+    #[test]
+    fn last_layer_prefill_keeps_every_cached_key_and_value() {
+        // 跨过 256 行大块，跨批量 prefill、嵌入 prefill 和后续 decode 检查逐位一致。
+        let spec = TinySpec {
+            max_context: 320,
+            ..LONG
+        };
+        let tokens: Vec<u32> = (0..277).map(|idx| (idx * 7 + 2) % 23).collect();
+        let model = Arc::new(spec.int8_model_with(32, true));
+        let mut batched = Session::new(model.clone(), 0).unwrap();
+        let mut stepped = Session::new(model.clone(), 0).unwrap();
+        batched.prefill(&tokens[..260]).unwrap();
+        let mut embeddings = vec![0.0; 17 * spec.hidden];
+        for (&token, row) in tokens[260..]
+            .iter()
+            .zip(embeddings.chunks_exact_mut(spec.hidden))
+        {
+            model.token_embedding.row_into(token as usize, row);
+        }
+        batched.prefill_embeddings(&embeddings).unwrap();
+        for &token in &tokens {
+            stepped.decode(token).unwrap();
+        }
+        for next in [6, 2, 11] {
+            assert_eq!(
+                bits(batched.hidden_state().unwrap()),
+                bits(stepped.hidden_state().unwrap())
+            );
+            assert_eq!(
+                bits(batched.last_logits().unwrap()),
+                bits(stepped.last_logits().unwrap())
+            );
+            stepped.decode(next).unwrap();
+            batched.decode(next).unwrap();
         }
     }
 

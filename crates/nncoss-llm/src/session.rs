@@ -371,13 +371,26 @@ impl Session {
         Ok(())
     }
 
+    // INT8 大批量下复用同一份权重，减少逐层读取和线程池同步。
+    // 九个主要 f32 工作区按 16 MiB 预算估算，至少保留原来的 32 行。
+    // 稀疏路径可能对单 token 尾批启用剪枝，必须保留原分块。
+    fn prefill_block(&self) -> usize {
+        let cfg = &self.model.config;
+        if !cfg.int8 || self.sparsity.is_enabled() || cfg!(target_arch = "wasm32") {
+            return PREFILL_BLOCK;
+        }
+        let floats = 3 * cfg.hidden_size + 2 * (cfg.q_dim() + cfg.kv_dim() + cfg.intermediate_size);
+        let rows = (16 << 20) / (floats * size_of::<f32>()).max(1);
+        rows.clamp(PREFILL_BLOCK, 256) / PREFILL_BLOCK * PREFILL_BLOCK
+    }
+
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
         if tokens.is_empty() {
             return Err(Error::InvalidArgument("prefill tokens 不能为空"));
         }
         self.validate_tokens(tokens)?;
         let start = self.cache.len();
-        for block in tokens.chunks(PREFILL_BLOCK) {
+        for block in tokens.chunks(self.prefill_block()) {
             if let Err(error) = self.forward(Input::Tokens(block), false) {
                 self.rewind_to(start);
                 return Err(error);
@@ -401,7 +414,7 @@ impl Session {
         let hidden = self.model.config.hidden_size;
         self.validate_embeddings(embeddings)?;
         let start = self.cache.len();
-        for block in embeddings.chunks(PREFILL_BLOCK * hidden) {
+        for block in embeddings.chunks(self.prefill_block() * hidden) {
             if let Err(error) = self.forward(Input::Embeddings(block), false) {
                 self.rewind_to(start);
                 return Err(error);
@@ -624,7 +637,6 @@ impl Session {
             return;
         }
         let config = &self.model.config;
-        self.logits.clear();
         self.logits.resize(config.vocab_size, 0.0);
         let hidden = self.model.config.hidden_size;
         let head_columns = if decoding && self.sparsity.head > 0.0 {
@@ -868,11 +880,13 @@ impl Session {
                         }
                     }
                 });
-                for offset in 0..count {
-                    let key = &scratch.key[offset * kv_dim..(offset + 1) * kv_dim];
-                    let value = &scratch.value[offset * kv_dim..(offset + 1) * kv_dim];
-                    cache.write(layer_index, start + offset, key, value, *max_context)?;
-                }
+                cache.write(
+                    layer_index,
+                    start,
+                    &scratch.key[..count * kv_dim],
+                    &scratch.value[..count * kv_dim],
+                    *max_context,
+                )?;
                 #[cfg(test)]
                 if layer_index + 1 == model.layers.len()
                     && fail_at_position

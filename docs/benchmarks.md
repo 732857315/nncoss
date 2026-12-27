@@ -4,6 +4,37 @@
 
 在同一台机器上、用同一份权重，比较 nncoss 与 llama.cpp、ncnn_llm、ncnn-MoE-Runtime 的 prefill 与 decode 速度。结果只代表这台机器和这几个模型，不构成性能承诺。方法与历次结果的来龙去脉见[决策记录](decisions.md)，模型来源与校验值见[模型说明](models.md)。本轮结果保存在仓库的 `bench/results/` 下。历史数据另见 Hugging Face 数据集 [w732857315/nncoss](https://huggingface.co/datasets/w732857315/nncoss)。编译器、链接器与代码位置的影响见[编译器与工具链](#编译器与工具链)一节。
 
+## 2026-12-27 Windows 长上下文分批与会话复用
+
+在 i7-13700H、RTX 4060 Laptop 上，Qwen3-0.6B Q8_0 的长提示速度与先前分配的会话有关。三轮交替测量均使用 Exact、6 线程、单序列、一次预热和 64 个生成 token。首 token 由预填充产生，解码计余下 63 步。下表为中位数，版本间输入和输出哈希一致。[测试环境和命令](../bench/results/windows-x86_64/20261227-6e1ec0c/env.json)包含二进制校验值。
+
+| 同一进程中的输入顺序 | 对照版本 | 4032 预填充 tok/s | 4032 解码 tok/s |
+|---|---|---:|---:|
+| [只跑 4032](../bench/results/windows-x86_64/20261227-6e1ec0c/separate.json) | `7e4c135` → `75a970c` | 1641.0 → 2946.1 | 166.6 → 165.1 |
+| [256、1024、4032](../bench/results/windows-x86_64/20261227-6e1ec0c/ascending.json) | `75a970c` → `6e1ec0c` | 1456.2 → 2945.0 | 32.4 → 162.8 |
+
+第一组包含前面几次 GPU 优化。容量 4096、查询宽度 2048 时，分段注意力的中间向量从 32 MiB 降至 16 MiB，预填充从每批 256 行改为 128 行。1024 输入加 64 生成的会话容量取整到 1280，仍跑 256 行。使用 `llm --compare` 检查 3969 个输入和随后 8 步，全部 logits 与 CPU 逐位相同。
+
+第二组单独测回收同卡过小空闲会话的影响。按输入长度升序运行时，前两组的预填充和解码中位数变化均小于 1%。此前[发现问题的初测](../bench/results/windows-x86_64/20261227-6e1ec0c/baseline-ascending.json)首轮与本地检查重叠，仅供排查。显卡有其它进程占用，结果不可直接外推到空闲机器。
+
+### 与 llama.cpp 的原生接口对照
+
+在这台机器上，**三个长度的预填充都还有差距**。同一份 GGUF、同一串输入 ID，双方均以贪心方式生成满 64 个 token。llama.cpp b13550 通过 C 接口运行，29 层全部卸载至同一张显卡。每个进程先预热，再清空 KV 并检查序列位置，复用上下文计时。预填充截至前向计算同步完成，解码包含选词。llama.cpp 含 Python 调用 C 接口的开销。两个引擎分开测量，表内为各三次的中位数，单位为 tok/s。所有轮次的 64 个输出 ID 哈希一致。4032 组生成的全是结束标记，这组数据只衡量固定负载。
+
+| 输入 token | [nncoss `6e1ec0c`](../bench/results/windows-x86_64/20261227-6e1ec0c/ascending.json) 预填充 / 解码 | llama.cpp 默认上限 512 | llama.cpp 按 nncoss 批量 |
+|---:|---:|---:|---:|
+| 256 | 8795.0 / 235.5 | 13481.2 / 227.1 | 同左，单批 256 |
+| 1024 | 6701.9 / 226.5 | 1018.1 / 208.0 | 16861.7 / 206.3 |
+| 4032 | 2945.0 / 162.8 | 1176.9 / 23.0 | 4242.4 / 23.2 |
+
+[默认微批量](../bench/results/windows-x86_64/20261227-6e1ec0c/llama-warm.json)和[调整微批量](../bench/results/windows-x86_64/20261227-6e1ec0c/llama-matched.json)使用相同的模型和采样参数。256 组的默认上限被运行时截到 320，实际输入只需一批。对 1024 和 4032，分别把 llama.cpp 的 `n_ubatch` 从 512 调至 256 和 128，日志中的 Vulkan 计算缓冲区从 300.75 MiB 降至 150.38 和 75.19 MiB。本机对工作区大小敏感，不能只用默认值判定领先。较早的 HTTP 服务端数据使用不同的计时边界，分表保留。
+
+### 中文长提示对照
+
+另用[4032 个输入 ID](../bench/results/windows-x86_64/20261227-6e1ec0c/inspection-ids.csv)重放一份合成的中文质检日报，要求模型从中挑选车间并计算次品率。只测这一长度，内部批量均为 128。[三轮原始记录](../bench/results/windows-x86_64/20261227-6e1ec0c/inspection.json)中，nncoss `6e1ec0c` 预填充和解码中位数分别为 2955.4、164.2 tok/s，llama.cpp b13550 分别为 4225.9、23.3 tok/s。两个引擎从第 11 个生成 token 开始不同（114116 和 109363），这组只用于诊断，不能据此判定通过验收。
+
+用 `nncoss-gpu` 的 `llm` 示例指定同一份 GGUF 以及 `--tokens bench/results/windows-x86_64/20261227-6e1ec0c/inspection-ids.csv --decode 63 --iterations 1 --compare`，检查 nncoss 自身的 CPU 和 Vulkan Exact。预填充与后续 63 步的全部 logits 逐位相同，64 次贪心选词一致。
+
 ## 2026-12-27 Windows 长上下文与批量投影复测
 
 **尚未全面领先。** 在 i7-13700H、RTX 4060 Laptop 上，基线为 `7e4c135`。Q4 使用 `86ef5e6` 的实现，GPU 使用 `e7bf54e`。完整的构建与模型校验值见[测试环境](../bench/results/windows-x86_64/20261227-e7bf54e/env.json)。nncoss 使用 Exact、6 线程、批量 1，生成 64 个 token，解码计 63 步。每个进程先预热一轮，按轮次反转测试顺序，表内是各自的中位数。新旧 nncoss 在各组内生成的 token 哈希相同。

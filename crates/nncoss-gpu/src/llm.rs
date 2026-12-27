@@ -1388,19 +1388,7 @@ impl GpuSession {
     /// [`SMALL_PREFILL`] 个时逐个 decode。每个 token 的运算与 [`GpuSession::decode`] 相同，结果
     /// 逐位相同，也与 CPU 的 prefill 相同。
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
-        let config = &self.model.config;
-        if tokens.is_empty() {
-            return Err(Error("prefill 的 token 不能为空".into()));
-        }
-        if self.position + tokens.len() > self.capacity {
-            return Err(Error(format!("上下文已满（{} 个位置）", self.capacity)));
-        }
-        if let Some(token) = tokens
-            .iter()
-            .find(|token| **token as usize >= config.vocab_size)
-        {
-            return Err(Error(format!("token {token} 超出词表")));
-        }
+        self.validate_prompt(tokens)?;
         if tokens.len() < SMALL_PREFILL {
             return self.steps(tokens.len(), false, |scratch, position, index| {
                 scratch
@@ -1471,12 +1459,27 @@ impl GpuSession {
         self.recording.dispatches()
     }
 
+    fn validate_prompt(&self, tokens: &[u32]) -> Result<()> {
+        if tokens.is_empty() {
+            return Err(Error("prefill 的 token 不能为空".into()));
+        }
+        if tokens.len() > self.capacity - self.position {
+            return Err(Error(format!("上下文已满（{} 个位置）", self.capacity)));
+        }
+        let vocab = self.model.config.vocab_size;
+        if let Some(token) = tokens.iter().find(|token| **token as usize >= vocab) {
+            return Err(Error(format!("token {token} 超出词表")));
+        }
+        Ok(())
+    }
+
     /// 从当前位置起，对一批 `tokens` 个 token 的 prefill 分别计时每一类调度（毫秒，一批的总时间）。
     /// 会覆盖 KV Cache，之后需 [`GpuSession::reset`] 或丢弃这个上下文。
     pub fn profile_prefill(&mut self, tokens: &[u32], repeat: usize) -> Result<Vec<(Stage, f64)>> {
-        if tokens.len() > PREFILL_BATCH || self.position + tokens.len() > self.capacity {
+        if tokens.len() > PREFILL_BATCH {
             return Err(Error("profile_prefill：token 太多".into()));
         }
+        self.validate_prompt(tokens)?;
         if self.prefill.is_none() {
             self.prefill = Some(Prefill::new(&self.model, self.capacity)?);
         }
@@ -1584,6 +1587,12 @@ impl<'a> MatvecCall<'a> {
     }
 }
 
+/// f16 的 K 按 8 个维度一组、组内位置连续存放。容量上限 4096，高位可标记布局。
+/// RoPE 写缓存、单步解码与批量注意力必须使用同一个标记。
+fn cache_capacity(kind: Kind, capacity: usize) -> u32 {
+    capacity as u32 | (u32::from(kind != Kind::Dense) << 31)
+}
+
 impl Scratch {
     fn new(model: &GpuModel, capacity: usize) -> Result<Self> {
         let config = &model.config;
@@ -1658,7 +1667,7 @@ impl Scratch {
             heads as u32,
             kv_heads as u32,
             head_dim as u32,
-            capacity as u32,
+            cache_capacity(model.kind, capacity),
             u32::from(config.qk_norm),
             match config.rope_mode {
                 RopeMode::HalfSplit => 0,
@@ -1672,7 +1681,7 @@ impl Scratch {
             heads as u32,
             kv_heads as u32,
             head_dim as u32,
-            capacity as u32,
+            cache_capacity(model.kind, capacity),
             (65536usize).div_ceil(heads / kv_heads) as u32,
             0,
             scale.to_bits(),
@@ -2319,7 +2328,16 @@ impl Prefill {
         let (q_dim, kv_dim) = (config.q_dim(), config.kv_dim());
         let qkv_dim = q_dim + 2 * kv_dim;
         let block = model.block.max(1);
-        let shift = model.shift();
+        let use_int8_gemm32 = model.kind == Kind::Int8
+            && tokens > 16
+            && pipelines
+                .int8
+                .as_ref()
+                .is_some_and(|p| p.gemm32_tile.is_some());
+        // 同一批次的三种量化调度与四次矩阵乘必须同时切换布局。高位标记见
+        // prefill::PACKED_CODES；16-token GEMM、LM Head 和不支持整数点积的设备保留 f32 码。
+        let packed = u32::from(use_int8_gemm32) << 31;
+        let shift = model.shift() | packed;
         let epsilon = config.norm_eps.to_bits();
         let chunks = scratch.chunks;
         let dummy = &model.dummy;
@@ -2341,14 +2359,14 @@ impl Prefill {
             heads as u32,
             kv_heads as u32,
             head_dim as u32,
-            scratch.capacity as u32,
+            cache_capacity(model.kind, scratch.capacity),
             (65536usize).div_ceil(heads / kv_heads) as u32,
             tokens as u32,
             scale.to_bits(),
             scratch.v_offset as u32,
         ]);
-        // INT8：[rows, blocks, 偏置, tokens, width, 输出每行的长度, 空位]
-        let gemm = |matrix: &RowsMatrix, bias: bool, width: usize, stride: usize, spare: usize| {
+        // INT8：[rows, blocks, 偏置, tokens, width, 输出每行的长度, 打包码标记]
+        let gemm = |matrix: &RowsMatrix, bias: bool, width: usize, stride: usize| {
             [
                 matrix.rows as u32,
                 matrix.blocks as u32,
@@ -2356,7 +2374,7 @@ impl Prefill {
                 tokens as u32,
                 width as u32,
                 stride as u32,
-                spare as u32,
+                packed,
             ]
         };
         // Q4 激活的量化：[n, 组数, 输入每行的长度]。
@@ -2395,28 +2413,10 @@ impl Prefill {
                 Projections::Int8 {
                     prefill: weights, ..
                 } => [
-                    constants.intern(&gemm(
-                        &weights.qkv,
-                        bias,
-                        hidden_width,
-                        qkv_dim,
-                        tokens * qkv_dim,
-                    )),
-                    constants.intern(&gemm(&weights.o, false, q_dim, hidden, tokens * hidden)),
-                    constants.intern(&gemm(
-                        &weights.gate_up,
-                        false,
-                        hidden_width,
-                        2 * inner,
-                        tokens * 2 * inner,
-                    )),
-                    constants.intern(&gemm(
-                        &weights.down,
-                        false,
-                        inner_width,
-                        hidden,
-                        tokens * hidden,
-                    )),
+                    constants.intern(&gemm(&weights.qkv, bias, hidden_width, qkv_dim)),
+                    constants.intern(&gemm(&weights.o, false, q_dim, hidden)),
+                    constants.intern(&gemm(&weights.gate_up, false, hidden_width, 2 * inner)),
+                    constants.intern(&gemm(&weights.down, false, inner_width, hidden)),
                 ],
                 Projections::Q4 {
                     qkv,
@@ -2506,11 +2506,6 @@ impl Prefill {
                 )?,
             }
             let activation = [&self.values, &self.sums, &self.scales];
-            let use_int8_gemm32 = tokens > 16
-                && pipelines
-                    .int8
-                    .as_ref()
-                    .is_some_and(|p| p.gemm32_tile.is_some());
             let int8_token_groups = if use_int8_gemm32 {
                 tokens.div_ceil(32) as u32
             } else {
@@ -2700,7 +2695,7 @@ impl Prefill {
                         [(heads + 2 * kv_heads) as u32, rows, 1],
                     )?;
                     if head_dim <= 128 && tokens >= 8 {
-                        let q_tile_rows = if model.kind == Kind::Dense { 8 } else { 4 };
+                        let q_tile_rows = 8;
                         dispatch(
                             Stage::Attention,
                             &pipelines.attention_prefill,

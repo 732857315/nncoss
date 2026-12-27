@@ -44,6 +44,7 @@ const BASE: SyntheticSpec = SyntheticSpec {
 /// 两组 logits 是否一致：bit_exact 的设备上逐位相同；其他设备
 /// 上最大误差不超过最大 logit 的 5%（INT8 激活的取整会放大细小的差别），仍能发现下标与布局的错误。
 fn agree(gpu: &Gpu, cpu: &[f32], other: &[f32]) -> Result<(), String> {
+    assert_eq!(cpu.len(), other.len());
     if gpu.bit_exact() {
         return match (0..cpu.len()).find(|&index| cpu[index].to_bits() != other[index].to_bits()) {
             None => Ok(()),
@@ -339,6 +340,14 @@ fn batched_prefill_matches_the_cpu_bit_for_bit() {
         embeddings: SyntheticEmbeddings::Bf16,
     };
     compare_prefill(&gpu, BASE, weights, 290);
+    // 256 维头绕过批量注意力，仍需按相同的 K 布局跨段续写。奇数容量检查向量步长。
+    let wide = SyntheticSpec {
+        head_dim: 256,
+        max_context: 273,
+        layers: 1,
+        ..BASE
+    };
+    compare_prefill(&gpu, wide, weights, 263);
     let spec = SyntheticSpec {
         heads: 8,
         kv_heads: 2,
@@ -499,4 +508,208 @@ fn embedding_inputs_and_hidden_states_match_the_cpu_bit_for_bit() {
     compare_embeddings(&gpu, BASE, int8, 40);
     compare_embeddings(&gpu, BASE, SyntheticWeights::Q4, 20);
     compare_embeddings(&gpu, BASE, SyntheticWeights::F32, 20);
+}
+
+fn synthetic_tokens(vocab: usize, count: usize, salt: usize) -> Vec<u32> {
+    let mut state = (salt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5eed_cafe_1234_5678;
+    (0..count)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) % vocab as u64) as u32
+        })
+        .collect()
+}
+
+fn prefill_and_check(
+    gpu: &Gpu,
+    label: &str,
+    what: &str,
+    on_cpu: &mut Session,
+    on_gpu: &mut GpuSession,
+    tokens: &[u32],
+) {
+    let expected = on_gpu.position() + tokens.len();
+    on_cpu.prefill(tokens).unwrap();
+    on_gpu.prefill(tokens).unwrap();
+    assert_eq!(on_gpu.position(), expected, "{label} {what}后位置错误");
+    check_step(gpu, label, what, on_cpu, on_gpu, true);
+}
+
+fn decode_and_check(
+    gpu: &Gpu,
+    label: &str,
+    what: &str,
+    on_cpu: &mut Session,
+    on_gpu: &mut GpuSession,
+    tokens: &[u32],
+) {
+    for (step, &token) in tokens.iter().enumerate() {
+        let expected = on_gpu.position() + 1;
+        on_cpu.decode(token).unwrap();
+        on_gpu.decode(token).unwrap();
+        assert_eq!(
+            on_gpu.position(),
+            expected,
+            "{label} {what}第 {step} 步 decode 后位置错误"
+        );
+        check_step(gpu, label, what, on_cpu, on_gpu, true);
+    }
+}
+
+/// 4096 容量长上下文 Exact prefill 逐位对拍：覆盖 256 注意力段边界（255/256/257/512/768/1024）、
+/// 非零起始、跨多批超过 1024 个位置，以及 reset 后用不同输入复用同一 4096 容量会话。
+#[test]
+fn long_context_prefill_chunk_boundaries_and_reset_match_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    const CAPACITY: usize = 4096;
+    let spec = SyntheticSpec {
+        vocab: 64,
+        hidden: 128,
+        // 不是 32 或 64 的倍数，覆盖权重行与激活块补齐。
+        intermediate: 144,
+        layers: 2,
+        heads: 2,
+        kv_heads: 1,
+        head_dim: 128,
+        max_context: CAPACITY,
+        tied: false,
+        qkv_bias: false,
+        qk_norm: true,
+        rope_mode: RopeMode::HalfSplit,
+        rope_theta: 1_000_000.0,
+        seed: 0x4096,
+    };
+    let weights = SyntheticWeights::Int8 {
+        block: 32,
+        embeddings: SyntheticEmbeddings::Bf16,
+    };
+    let label = "INT8(block=32,cap=4096)";
+    let model = Arc::new(spec.model(weights));
+    let gpu_model = Arc::new(GpuModel::new(&gpu, &model).unwrap());
+    let mut on_gpu = GpuSession::new(gpu_model, CAPACITY).unwrap();
+    let mut on_cpu = Session::new(model, CAPACITY).unwrap();
+    assert_eq!(on_gpu.capacity(), CAPACITY);
+    assert!(on_gpu.profile_prefill(&[], 1).is_err());
+    assert!(on_gpu.profile_prefill(&[spec.vocab as u32], 1).is_err());
+    assert!(on_gpu.profile_prefill(&[0; 257], 1).is_err());
+    assert_eq!(on_gpu.position(), 0);
+
+    // 先到 255，从非零起点跨 256、512，再以 256 + 256 + 17 跨到第 5 段。
+    // reset 后换 token，确保旧 KV 不影响段数回落、恰好对齐边界和从段界起步。
+    for (salt, batches) in [
+        (1, &[238, 17, 17, 256, 529][..]),
+        (101, &[17, 33, 206, 32][..]),
+    ] {
+        on_cpu.reset();
+        on_gpu.reset();
+        assert_eq!(on_gpu.position(), 0);
+        for (index, &count) in batches.iter().enumerate() {
+            let tokens = synthetic_tokens(spec.vocab, count, salt + index);
+            let what = format!("从 {} 预填充 {count} 个 token", on_gpu.position());
+            prefill_and_check(&gpu, label, &what, &mut on_cpu, &mut on_gpu, &tokens);
+        }
+        let next = synthetic_tokens(spec.vocab, 2, salt + batches.len());
+        decode_and_check(&gpu, label, "续写", &mut on_cpu, &mut on_gpu, &next);
+    }
+}
+
+fn check_int8_unaligned_batches(
+    gpu: &Gpu,
+    spec: SyntheticSpec,
+    weights: SyntheticWeights,
+    label: &str,
+    salt_base: usize,
+) {
+    let model = Arc::new(spec.model(weights));
+    let gpu_model = Arc::new(GpuModel::new(gpu, &model).unwrap());
+    let mut on_gpu = GpuSession::new(gpu_model, spec.max_context).unwrap();
+    let mut on_cpu = Session::new(model, spec.max_context).unwrap();
+
+    // 独立与非零起始的小批：覆盖 16/17 切换点、32 整块与 33 跨 32 块不齐尾批。
+    for (index, (count, what)) in [
+        (17, "0..17 尾批"),
+        (16, "17..33 整 16 批"),
+        (32, "33..65 整 32 批"),
+        (33, "65..98 跨 32 尾批"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tokens = synthetic_tokens(spec.vocab, count, salt_base + index + 1);
+        prefill_and_check(gpu, label, what, &mut on_cpu, &mut on_gpu, &tokens);
+    }
+
+    // reset 后跨 256 段的多批预填充：分别以 17、32、33 作为 256 满批后的尾批。
+    for (index, tail) in [17usize, 32, 33].into_iter().enumerate() {
+        on_cpu.reset();
+        on_gpu.reset();
+        assert_eq!(on_gpu.position(), 0, "{label} reset 后位置未清零");
+        let tokens = synthetic_tokens(spec.vocab, 256 + tail, salt_base + 10 * (index + 1));
+        let what = format!("reset 后 256+{tail} 尾批");
+        prefill_and_check(gpu, label, &what, &mut on_cpu, &mut on_gpu, &tokens);
+    }
+    let tail_decode = synthetic_tokens(spec.vocab, 2, salt_base + 99);
+    decode_and_check(
+        gpu,
+        label,
+        "256+33 后 decode",
+        &mut on_cpu,
+        &mut on_gpu,
+        &tail_decode,
+    );
+}
+
+/// INT8 块长 32 与 64 在不满行组、偏置、不齐尾批（17/32/33）及跨 256 满批尾批下的逐位对拍。
+#[test]
+fn int8_prefill_blocks_and_unaligned_tail_batches_match_the_cpu() {
+    let Some(mut gpu) = gpu() else { return };
+    let spec = SyntheticSpec {
+        vocab: 80,
+        hidden: 144,
+        // 144 与 208 均不是 32 或 64 的倍数，同时覆盖残差加与偏置写出的不满行组。
+        intermediate: 208,
+        layers: 2,
+        heads: 2,
+        kv_heads: 1,
+        head_dim: 64,
+        max_context: 320,
+        tied: true,
+        qkv_bias: true,
+        qk_norm: false,
+        rope_mode: RopeMode::Interleaved,
+        rope_theta: 10_000.0,
+        seed: 0x3264,
+    };
+    let variants = [
+        (
+            SyntheticWeights::Int8 {
+                block: 32,
+                embeddings: SyntheticEmbeddings::Int8,
+            },
+            "INT8(block=32)",
+            1_000,
+        ),
+        (
+            SyntheticWeights::Int8 {
+                block: 64,
+                embeddings: SyntheticEmbeddings::Bf16,
+            },
+            "INT8(block=64)",
+            2_000,
+        ),
+    ];
+    // 支持加速的设备默认可能已经使用整数点积，先显式覆盖通用路径。
+    gpu.set_integer_dot(false);
+    for (weights, label, salt) in variants {
+        check_int8_unaligned_batches(&gpu, spec, weights, label, salt);
+    }
+    // 强制启用整数点积路径（覆盖 GEMM32/64_DOT32 的 4×4 寄存器分块 32-token 尾批）。
+    if gpu.set_integer_dot(true) {
+        for (weights, label, salt) in variants {
+            let dot_label = format!("{label}+dot");
+            check_int8_unaligned_batches(&gpu, spec, weights, &dot_label, salt + 500);
+        }
+    }
 }

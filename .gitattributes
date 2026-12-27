@@ -1,2 +1,7 @@
 modelbook/**/*.parquet filter=lfs diff=lfs merge=lfs -text
 modelbook/**/*.jsonl filter=lfs diff=lfs merge=lfs -text
+# The GPU manifest hashes the source bytes on disk, including line endings.
+crates/nncoss-gpu-kernels/src/*.rs text eol=lf
+crates/nncoss-gpuc/src/lib.rs text eol=lf
+crates/nncoss-gpu/kernels/manifest.json text eol=lf
+crates/nncoss-gpu/kernels/*.spv binary

@@ -1,14 +1,15 @@
 //! prefill：一次处理多个 token。每个 token 的运算与 decode 完全相同（逐位一致），只是一个权重块
 //! 读进来后用于多个 token，读权重的次数少得多。
 //!
-//! 激活的格式（每个 token 一行）：码以 f32 存放（[-127, 127] 的整数），每块一个码之和与一个还原系数。
+//! 激活的格式（每个 token 一行）：通常以 f32 存放 [-127, 127] 的整数码、每块码之和与还原系数。
+//! 32-token 整数点积路径可在量化阶段把每 4 个码打包为 u32；只需额外保存每块还原系数。
 //! 权重为“每个线程一行”的布局（见 [`gemm`]），码以 code + 128 的无符号字节存放：
 //! Σ (w + 128) × a 的每个部分和都是绝对值小于 2^24 的整数，在 f32 中精确，与求和顺序无关；
 //! 减去 128 × Σa 就是 CPU 的整数点积，之后的缩放与按块累加的顺序与 CPU 相同。
 
 use crate::gpu::{
     F32Buffer, SharedF32, SharedU32, U32Buffer, U32x4Buffer, barrier, dot4_i8, from_bits, group_id,
-    local_id, sqrt, to_i32,
+    local_id, sqrt, to_bits, to_i32,
 };
 use crate::llm::{
     CHUNK, Lanes, MIN_PEAK, attention_weight, min_u32, not_finite, padded, sum_squares,
@@ -30,6 +31,9 @@ const SWIGLU: (u32, u32, u32, u32) = (68, 4, 2, 64);
 /// finish_rows 的一组：一个头，head_dim ≤ 256。
 const HEAD: (u32, u32, u32, u32) = (272, 16, 8, 256);
 
+/// 量化调度的 block_shift 与 32-token GEMM 第 6 号参数的高位。未置位时保持原布局。
+const PACKED_CODES: u32 = 1 << 31;
+
 /// 把共享内存 Values 中的 count 个值（元素位置 offset..offset + count，offset 是块长的倍数）按块
 /// 量化（CPU `Activation8::quantize`），写出第 token 个 token 的码（f32）、每块码之和与还原系数。
 /// width 为整个激活补齐到整块的长度；这一段补齐到整块，超出 count 的码为零。组内所有线程都要调用。
@@ -42,9 +46,11 @@ fn quantize_rows<const VALUES: u32, const PEAKS: u32, const SCALES: u32, const C
     count: u32,
     width: u32,
     shift: u32,
-    outputs: (F32Buffer<2>, F32Buffer<3>, F32Buffer<4>),
+    outputs: (U32Buffer<2>, F32Buffer<3>, F32Buffer<4>),
 ) {
     let (values_out, sums_out, scales_out) = outputs;
+    let packed = (shift & PACKED_CODES) != 0;
+    let shift = shift & !PACKED_CODES;
     let (values, peaks) = (Values::<VALUES> {}, Peaks::<PEAKS> {});
     let (block_scales, codes) = (BlockScales::<SCALES> {}, Codes::<CODES> {});
     let local = local_id(0);
@@ -109,20 +115,36 @@ fn quantize_rows<const VALUES: u32, const PEAKS: u32, const SCALES: u32, const C
         let code = min(max(round_away(value * scale), -127.0), 127.0);
         let code = if inside & (scale != 0.0) { code } else { 0.0 };
         codes.set(element, code);
-        values_out.set(token * width + offset + element, code);
+        if !packed {
+            values_out.set(token * width + offset + element, to_bits(code));
+        }
         element += threads;
     }
     barrier();
-    let mut index = local;
-    while index < blocks {
-        let mut sum = 0.0f32;
-        let mut k = 0u32;
-        while k < block {
-            sum += codes.get(index * block + k);
-            k += 1;
+    if packed {
+        // 复用原先求块和之前的同步。span 已补齐到 32 或 64 的倍数，末块的无效码为零。
+        let mut word = local;
+        while word < span / 4 {
+            let i = word * 4;
+            let value = packed_code(codes.get(i))
+                | (packed_code(codes.get(i + 1)) << 8)
+                | (packed_code(codes.get(i + 2)) << 16)
+                | (packed_code(codes.get(i + 3)) << 24);
+            values_out.set((token * width + offset) / 4 + word, value);
+            word += threads;
         }
-        sums_out.set(token * all_blocks + (offset >> shift) + index, sum);
-        index += threads;
+    } else {
+        let mut index = local;
+        while index < blocks {
+            let mut sum = 0.0f32;
+            let mut k = 0u32;
+            while k < block {
+                sum += codes.get(index * block + k);
+                k += 1;
+            }
+            sums_out.set(token * all_blocks + (offset >> shift) + index, sum);
+            index += threads;
+        }
     }
     barrier();
 }
@@ -156,7 +178,7 @@ pub extern "C" fn norm_rows() {
         index += 256;
     }
     barrier();
-    let outputs = (F32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
+    let outputs = (U32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
     quantize_rows::<{ ROW.0 }, { ROW.1 }, { ROW.2 }, { ROW.3 }>(
         256, token, 0, n, width, shift, outputs,
     );
@@ -182,7 +204,7 @@ pub extern "C" fn swiglu_rows() {
     values.set(padded(local), value);
     barrier();
     let count = if first + 64 < n { 64 } else { n - first };
-    let outputs = (F32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
+    let outputs = (U32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
     quantize_rows::<{ SWIGLU.0 }, { SWIGLU.1 }, { SWIGLU.2 }, { SWIGLU.3 }>(
         64, token, first, count, width, shift, outputs,
     );
@@ -208,7 +230,7 @@ pub extern "C" fn quantize_rows_q8() {
     values.set(padded(local), value);
     barrier();
     let count = if first + 64 < n { 64 } else { n - first };
-    let outputs = (F32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
+    let outputs = (U32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
     quantize_rows::<{ SWIGLU.0 }, { SWIGLU.1 }, { SWIGLU.2 }, { SWIGLU.3 }>(
         64, token, first, count, width, shift, outputs,
     );
@@ -252,7 +274,7 @@ pub extern "C" fn finish_rows() {
         d += 128;
     }
     barrier();
-    let outputs = (F32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
+    let outputs = (U32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
     let offset = head * head_dim;
     quantize_rows::<{ HEAD.0 }, { HEAD.1 }, { HEAD.2 }, { HEAD.3 }>(
         128, token, offset, head_dim, width, shift, outputs,
@@ -306,7 +328,7 @@ fn dot16(w: (u32, u32, u32, u32), first: u32) -> f32 {
 /// MODE：0 写出（参数 2 非零时加偏置），1 加到输出上（残差）。
 /// 缓冲区：0 码（u32x4），1 还原系数，2 激活码（f32），3 每块码之和，4 每块还原系数，
 /// 5 输出，6 偏置，7 参数 [rows, blocks, 偏置, tokens, width（激活补齐后的长度）, 输出每行的长度,
-/// 输出末尾空位的下标]。
+/// 预留（32-token GEMM 使用高位标记打包码）]。
 #[inline(always)]
 fn gemm<const VECTORS: u32, const MODE: u32>() {
     let (weights, params) = (U32x4Buffer::<0>, U32Buffer::<7>);
@@ -421,235 +443,24 @@ fn gemm<const VECTORS: u32, const MODE: u32>() {
         barrier();
         block += 1;
     }
-    // 不按条件写：超出 rows 或 tokens 的结果写到输出末尾的一个空位（参数 6）。
     let target = group * 64 + row;
-    let output = F32Buffer::<5>;
-    let spare = params.get(6);
-    let bias_value = F32Buffer::<6>.get(min_u32(target, rows - 1));
-    let token = first_token;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t0
-    } else if bias != 0 {
-        t0 + bias_value
-    } else {
-        t0
-    };
-    output.set(at, value);
-    let token = first_token + 1;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t1
-    } else if bias != 0 {
-        t1 + bias_value
-    } else {
-        t1
-    };
-    output.set(at, value);
-    let token = first_token + 2;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t2
-    } else if bias != 0 {
-        t2 + bias_value
-    } else {
-        t2
-    };
-    output.set(at, value);
-    let token = first_token + 3;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t3
-    } else if bias != 0 {
-        t3 + bias_value
-    } else {
-        t3
-    };
-    output.set(at, value);
-    let token = first_token + 4;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t4
-    } else if bias != 0 {
-        t4 + bias_value
-    } else {
-        t4
-    };
-    output.set(at, value);
-    let token = first_token + 5;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t5
-    } else if bias != 0 {
-        t5 + bias_value
-    } else {
-        t5
-    };
-    output.set(at, value);
-    let token = first_token + 6;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t6
-    } else if bias != 0 {
-        t6 + bias_value
-    } else {
-        t6
-    };
-    output.set(at, value);
-    let token = first_token + 7;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t7
-    } else if bias != 0 {
-        t7 + bias_value
-    } else {
-        t7
-    };
-    output.set(at, value);
-    let token = first_token + 8;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t8
-    } else if bias != 0 {
-        t8 + bias_value
-    } else {
-        t8
-    };
-    output.set(at, value);
-    let token = first_token + 9;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t9
-    } else if bias != 0 {
-        t9 + bias_value
-    } else {
-        t9
-    };
-    output.set(at, value);
-    let token = first_token + 10;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t10
-    } else if bias != 0 {
-        t10 + bias_value
-    } else {
-        t10
-    };
-    output.set(at, value);
-    let token = first_token + 11;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t11
-    } else if bias != 0 {
-        t11 + bias_value
-    } else {
-        t11
-    };
-    output.set(at, value);
-    let token = first_token + 12;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t12
-    } else if bias != 0 {
-        t12 + bias_value
-    } else {
-        t12
-    };
-    output.set(at, value);
-    let token = first_token + 13;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t13
-    } else if bias != 0 {
-        t13 + bias_value
-    } else {
-        t13
-    };
-    output.set(at, value);
-    let token = first_token + 14;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t14
-    } else if bias != 0 {
-        t14 + bias_value
-    } else {
-        t14
-    };
-    output.set(at, value);
-    let token = first_token + 15;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t15
-    } else if bias != 0 {
-        t15 + bias_value
-    } else {
-        t15
-    };
-    output.set(at, value);
+    let out = Output::new(target, rows, first_token, tokens, stride, bias);
+    out.store::<MODE>(0, t0);
+    out.store::<MODE>(1, t1);
+    out.store::<MODE>(2, t2);
+    out.store::<MODE>(3, t3);
+    out.store::<MODE>(4, t4);
+    out.store::<MODE>(5, t5);
+    out.store::<MODE>(6, t6);
+    out.store::<MODE>(7, t7);
+    out.store::<MODE>(8, t8);
+    out.store::<MODE>(9, t9);
+    out.store::<MODE>(10, t10);
+    out.store::<MODE>(11, t11);
+    out.store::<MODE>(12, t12);
+    out.store::<MODE>(13, t13);
+    out.store::<MODE>(14, t14);
+    out.store::<MODE>(15, t15);
 }
 
 /// 块长 64，写出（可加偏置）。
@@ -703,30 +514,46 @@ struct Output {
     first_token: u32,
     tokens: u32,
     stride: u32,
-    spare: u32,
     bias: u32,
     bias_value: f32,
 }
 
 impl Output {
-    /// 不按条件写：超出 rows 或 tokens 的结果写到输出末尾的一个空位。
+    /// 无偏置时第 6 号绑定是占位缓冲区，不按行号读取。
+    #[inline(always)]
+    fn new(target: u32, rows: u32, first_token: u32, tokens: u32, stride: u32, bias: u32) -> Self {
+        let bias_value = if (bias != 0) & (target < rows) {
+            F32Buffer::<6>.get(target)
+        } else {
+            0.0
+        };
+        Self {
+            target,
+            rows,
+            first_token,
+            tokens,
+            stride,
+            bias,
+            bias_value,
+        }
+    }
+
+    /// 尾块的补齐线程不读写输出，避免同时更新同一个空位。
     #[inline(always)]
     fn store<const MODE: u32>(self, offset: u32, total: f32) {
         let output = F32Buffer::<5>;
         let token = self.first_token + offset;
-        let at = if (token < self.tokens) & (self.target < self.rows) {
-            token * self.stride + self.target
-        } else {
-            self.spare
-        };
-        let value = if MODE == 1 {
-            output.get(at) + total
-        } else if self.bias != 0 {
-            total + self.bias_value
-        } else {
-            total
-        };
-        output.set(at, value);
+        if (token < self.tokens) & (self.target < self.rows) {
+            let at = token * self.stride + self.target;
+            let value = if MODE == 1 {
+                output.get(at) + total
+            } else if self.bias != 0 {
+                total + self.bias_value
+            } else {
+                total
+            };
+            output.set(at, value);
+        }
     }
 }
 
@@ -847,16 +674,7 @@ fn gemm_dot<const VECTORS: u32, const MODE: u32>() {
         block += 1;
     }
     let target = group * 64 + row;
-    let out = Output {
-        target,
-        rows,
-        first_token,
-        tokens,
-        stride,
-        spare: params.get(6),
-        bias,
-        bias_value: F32Buffer::<6>.get(min_u32(target, rows - 1)),
-    };
+    let out = Output::new(target, rows, first_token, tokens, stride, bias);
     out.store::<MODE>(0, t0);
     out.store::<MODE>(1, t1);
     out.store::<MODE>(2, t2);
@@ -912,7 +730,8 @@ type TileScales32 = SharedF32<10, 32>; // 32 tokens (128 B)
 #[inline(always)]
 fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
     const SIGN: u32 = 0x8080_8080;
-    let (weights, values, params) = (U32x4Buffer::<0>, U32x4Buffer::<2>, U32Buffer::<7>);
+    let (weights, values, params) = (U32x4Buffer::<0>, U32Buffer::<2>, U32Buffer::<7>);
+    let packed = (params.get(6) & PACKED_CODES) != 0;
     let (descales, scales) = (F32Buffer::<1>, F32Buffer::<4>);
     let (tile_a, tile_scales) = (TilePacked32 {}, TileScales32 {});
     let (rows, blocks, bias) = (params.get(0), params.get(1), params.get(2));
@@ -944,13 +763,16 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
             let (i, word) = (index / words, index % words);
             let token = min_u32(block_first_token + i, last_token);
             let unit = (token * width + block * block_length) / 4 + word;
-            tile_a.set(
-                i * TILE32_STRIDE + word,
-                packed_code(from_bits(values.get::<0>(unit)))
-                    | (packed_code(from_bits(values.get::<1>(unit))) << 8)
-                    | (packed_code(from_bits(values.get::<2>(unit))) << 16)
-                    | (packed_code(from_bits(values.get::<3>(unit))) << 24),
-            );
+            let value = if packed {
+                values.get(unit)
+            } else {
+                let at = unit * 4;
+                packed_code(from_bits(values.get(at)))
+                    | (packed_code(from_bits(values.get(at + 1))) << 8)
+                    | (packed_code(from_bits(values.get(at + 2))) << 16)
+                    | (packed_code(from_bits(values.get(at + 3))) << 24)
+            };
+            tile_a.set(i * TILE32_STRIDE + word, value);
             index += 128;
         }
         if local < TOKENS32 {
@@ -1080,66 +902,29 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
     }
 
     let first_tok = block_first_token + s_base;
-    let spare = params.get(6);
     let r0 = group * 64 + r_base;
-    let out0 = Output {
-        target: r0,
-        rows,
-        first_token: first_tok,
-        tokens,
-        stride,
-        spare,
-        bias,
-        bias_value: F32Buffer::<6>.get(min_u32(r0, rows - 1)),
-    };
+    let out0 = Output::new(r0, rows, first_tok, tokens, stride, bias);
     out0.store::<MODE>(0, t00);
     out0.store::<MODE>(1, t01);
     out0.store::<MODE>(2, t02);
     out0.store::<MODE>(3, t03);
 
     let r1 = r0 + 16;
-    let out1 = Output {
-        target: r1,
-        rows,
-        first_token: first_tok,
-        tokens,
-        stride,
-        spare,
-        bias,
-        bias_value: F32Buffer::<6>.get(min_u32(r1, rows - 1)),
-    };
+    let out1 = Output::new(r1, rows, first_tok, tokens, stride, bias);
     out1.store::<MODE>(0, t10);
     out1.store::<MODE>(1, t11);
     out1.store::<MODE>(2, t12);
     out1.store::<MODE>(3, t13);
 
     let r2 = r0 + 32;
-    let out2 = Output {
-        target: r2,
-        rows,
-        first_token: first_tok,
-        tokens,
-        stride,
-        spare,
-        bias,
-        bias_value: F32Buffer::<6>.get(min_u32(r2, rows - 1)),
-    };
+    let out2 = Output::new(r2, rows, first_tok, tokens, stride, bias);
     out2.store::<MODE>(0, t20);
     out2.store::<MODE>(1, t21);
     out2.store::<MODE>(2, t22);
     out2.store::<MODE>(3, t23);
 
     let r3 = r0 + 48;
-    let out3 = Output {
-        target: r3,
-        rows,
-        first_token: first_tok,
-        tokens,
-        stride,
-        spare,
-        bias,
-        bias_value: F32Buffer::<6>.get(min_u32(r3, rows - 1)),
-    };
+    let out3 = Output::new(r3, rows, first_tok, tokens, stride, bias);
     out3.store::<MODE>(0, t30);
     out3.store::<MODE>(1, t31);
     out3.store::<MODE>(2, t32);

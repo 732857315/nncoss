@@ -736,10 +736,19 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
     let (tile_a, tile_scales) = (TilePacked32 {}, TileScales32 {});
     let (rows, blocks, bias) = (params.get(0), params.get(1), params.get(2));
     let (tokens, width, stride) = (params.get(3), params.get(4), params.get(5));
-    let (group, local) = (group_id(0), local_id(0));
+    let local = local_id(0);
+    // 残差投影的输入通常比输出宽。同一组权重先服务相邻的 8 个 token 块，
+    // 减少重新读取。原调度的 x 是行组、y 是 token 块，展平后重新划分，
+    // 总组数不变。只在恰好 8 块时重排，尾块仍由 Output 按实际长度保护。
+    let (group, token_group) = if MODE == 1 && tokens > 7 * TOKENS32 && tokens <= 8 * TOKENS32 {
+        let linear = group_id(1) * ((rows + 63) >> 6) + group_id(0);
+        (linear >> 3, linear & 7)
+    } else {
+        (group_id(0), group_id(1))
+    };
     let r_base = local & 15;
     let t_quad = local >> 4;
-    let block_first_token = group_id(1) * TOKENS32;
+    let block_first_token = token_group * TOKENS32;
     let last_token = tokens - 1;
     let block_length = VECTORS * 16;
     let words = VECTORS * 4;

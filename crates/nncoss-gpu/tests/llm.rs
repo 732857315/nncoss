@@ -641,13 +641,16 @@ fn check_int8_unaligned_batches(
         prefill_and_check(gpu, label, what, &mut on_cpu, &mut on_gpu, &tokens);
     }
 
-    // reset 后跨 256 段的多批预填充：分别以 17、32、33 作为 256 满批后的尾批。
-    for (index, tail) in [17usize, 32, 33].into_iter().enumerate() {
+    // 224 / 225 验证残差投影开始重排的边界，再覆盖跨 256 的三种尾批。
+    for (index, count) in [224usize, 225, 256 + 17, 256 + 32, 256 + 33]
+        .into_iter()
+        .enumerate()
+    {
         on_cpu.reset();
         on_gpu.reset();
         assert_eq!(on_gpu.position(), 0, "{label} reset 后位置未清零");
-        let tokens = synthetic_tokens(spec.vocab, 256 + tail, salt_base + 10 * (index + 1));
-        let what = format!("reset 后 256+{tail} 尾批");
+        let tokens = synthetic_tokens(spec.vocab, count, salt_base + 10 * (index + 1));
+        let what = format!("reset 后 {count} 个 token");
         prefill_and_check(gpu, label, &what, &mut on_cpu, &mut on_gpu, &tokens);
     }
     let tail_decode = synthetic_tokens(spec.vocab, 2, salt_base + 99);

@@ -1611,6 +1611,24 @@ fn query_chunk_len(step0: u32, first_token: u32, q: u32, tokens: u32, begin: u32
     }
 }
 
+/// 半精度缓存的一个字正好是相邻两个维度。全精度时两组查询复用同一个值。
+#[inline(always)]
+fn prefill_value_pair<const F32: bool>(
+    values: U32Buffer<2>,
+    base: u32,
+    position: u32,
+    head_dim: u32,
+    d: u32,
+) -> (f32, f32) {
+    if F32 {
+        let v = from_bits(values.get(base + position * head_dim + d));
+        (v, v)
+    } else {
+        let word = values.get(base + position * (head_dim / 2) + d / 2);
+        (unpack_half::<0>(word), unpack_half::<1>(word))
+    }
+}
+
 /// f16 缓存按维度组存 K 时每组算 8 个查询。旧的按行缓存仍为 4 个查询。
 #[unsafe(no_mangle)]
 pub extern "C" fn attention_prefill() {
@@ -1803,138 +1821,143 @@ fn attention_prefill_with<const F32: bool>() {
             partials.set(slot + 1, total);
         }
 
-        // 4. 按维度 d = local 合并读取 V，每个 V[j][d] 在寄存器中复用于全部 8 个查询（严格顺序累加）。
-        let len0 = query_chunk_len(step0, first_token, 0, tokens, begin);
-        let len1 = query_chunk_len(step0, first_token, 1, tokens, begin);
-        let len2 = query_chunk_len(step0, first_token, 2, tokens, begin);
-        let len3 = query_chunk_len(step0, first_token, 3, tokens, begin);
-        let len4 = query_chunk_len(step0, first_token, 4, tokens, begin);
-        let len5 = query_chunk_len(step0, first_token, 5, tokens, begin);
-        let len6 = query_chunk_len(step0, first_token, 6, tokens, begin);
-        let len7 = query_chunk_len(step0, first_token, 7, tokens, begin);
-        if local < head_dim {
-            let d = local;
+        // 4. 每线程仍有 8 个累加器。f32 计算 8 个查询的同一维度，f16 让两组
+        // 各 64 线程分别负责前后 4 个查询，同时使用同一个字的低、高半部。
+        let q0 = if F32 { 0u32 } else { (local >> 6) * 4 };
+        let q1 = if F32 { 4u32 } else { q0 };
+        let d0 = if F32 { local } else { (local & 63) * 2 };
+        let d1 = if F32 { d0 } else { d0 + 1 };
+        if d0 < head_dim && first_token + q0 < tokens {
             let v_base = v_offset + k_head_base;
+            let p0 = q0 * CHUNK;
+            let p1 = q1 * CHUNK;
+            let len0 = query_chunk_len(step0, first_token, q0, tokens, begin);
+            let len1 = query_chunk_len(step0, first_token, q0 + 1, tokens, begin);
+            let len2 = query_chunk_len(step0, first_token, q0 + 2, tokens, begin);
+            let len3 = query_chunk_len(step0, first_token, q0 + 3, tokens, begin);
+            let len4 = query_chunk_len(step0, first_token, q1, tokens, begin);
+            let len5 = query_chunk_len(step0, first_token, q1 + 1, tokens, begin);
+            let len6 = query_chunk_len(step0, first_token, q1 + 2, tokens, begin);
+            let len7 = query_chunk_len(step0, first_token, q1 + 3, tokens, begin);
             let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
             let (mut s4, mut s5, mut s6, mut s7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
             let mut j = 0u32;
-            // 非对角完整块（所有 8 个查询均看到全部 max_len 个位置）走无分支展开快路径。
             let min_len = min_u32(
                 min_u32(min_u32(len0, len1), min_u32(len2, len3)),
                 min_u32(min_u32(len4, len5), min_u32(len6, len7)),
             );
             while j + 4 <= min_len {
-                let v0 = value_at::<F32>(values, v_base, j, head_dim, d);
-                let v1 = value_at::<F32>(values, v_base, j + 1, head_dim, d);
-                let v2 = value_at::<F32>(values, v_base, j + 2, head_dim, d);
-                let v3 = value_at::<F32>(values, v_base, j + 3, head_dim, d);
-                s0 += pp.get(j) * v0;
-                s0 += pp.get(j + 1) * v1;
-                s0 += pp.get(j + 2) * v2;
-                s0 += pp.get(j + 3) * v3;
-                s1 += pp.get(256 + j) * v0;
-                s1 += pp.get(256 + j + 1) * v1;
-                s1 += pp.get(256 + j + 2) * v2;
-                s1 += pp.get(256 + j + 3) * v3;
-                s2 += pp.get(512 + j) * v0;
-                s2 += pp.get(512 + j + 1) * v1;
-                s2 += pp.get(512 + j + 2) * v2;
-                s2 += pp.get(512 + j + 3) * v3;
-                s3 += pp.get(768 + j) * v0;
-                s3 += pp.get(768 + j + 1) * v1;
-                s3 += pp.get(768 + j + 2) * v2;
-                s3 += pp.get(768 + j + 3) * v3;
-                s4 += pp.get(1024 + j) * v0;
-                s4 += pp.get(1024 + j + 1) * v1;
-                s4 += pp.get(1024 + j + 2) * v2;
-                s4 += pp.get(1024 + j + 3) * v3;
-                s5 += pp.get(1280 + j) * v0;
-                s5 += pp.get(1280 + j + 1) * v1;
-                s5 += pp.get(1280 + j + 2) * v2;
-                s5 += pp.get(1280 + j + 3) * v3;
-                s6 += pp.get(1536 + j) * v0;
-                s6 += pp.get(1536 + j + 1) * v1;
-                s6 += pp.get(1536 + j + 2) * v2;
-                s6 += pp.get(1536 + j + 3) * v3;
-                s7 += pp.get(1792 + j) * v0;
-                s7 += pp.get(1792 + j + 1) * v1;
-                s7 += pp.get(1792 + j + 2) * v2;
-                s7 += pp.get(1792 + j + 3) * v3;
+                let (v0, w0) = prefill_value_pair::<F32>(values, v_base, j, head_dim, d0);
+                let (v1, w1) = prefill_value_pair::<F32>(values, v_base, j + 1, head_dim, d0);
+                let (v2, w2) = prefill_value_pair::<F32>(values, v_base, j + 2, head_dim, d0);
+                let (v3, w3) = prefill_value_pair::<F32>(values, v_base, j + 3, head_dim, d0);
+                s0 += pp.get(p0 + j) * v0;
+                s4 += pp.get(p1 + j) * w0;
+                s0 += pp.get(p0 + j + 1) * v1;
+                s4 += pp.get(p1 + j + 1) * w1;
+                s0 += pp.get(p0 + j + 2) * v2;
+                s4 += pp.get(p1 + j + 2) * w2;
+                s0 += pp.get(p0 + j + 3) * v3;
+                s4 += pp.get(p1 + j + 3) * w3;
+                s1 += pp.get(p0 + j + 256) * v0;
+                s5 += pp.get(p1 + j + 256) * w0;
+                s1 += pp.get(p0 + j + 257) * v1;
+                s5 += pp.get(p1 + j + 257) * w1;
+                s1 += pp.get(p0 + j + 258) * v2;
+                s5 += pp.get(p1 + j + 258) * w2;
+                s1 += pp.get(p0 + j + 259) * v3;
+                s5 += pp.get(p1 + j + 259) * w3;
+                s2 += pp.get(p0 + j + 512) * v0;
+                s6 += pp.get(p1 + j + 512) * w0;
+                s2 += pp.get(p0 + j + 513) * v1;
+                s6 += pp.get(p1 + j + 513) * w1;
+                s2 += pp.get(p0 + j + 514) * v2;
+                s6 += pp.get(p1 + j + 514) * w2;
+                s2 += pp.get(p0 + j + 515) * v3;
+                s6 += pp.get(p1 + j + 515) * w3;
+                s3 += pp.get(p0 + j + 768) * v0;
+                s7 += pp.get(p1 + j + 768) * w0;
+                s3 += pp.get(p0 + j + 769) * v1;
+                s7 += pp.get(p1 + j + 769) * w1;
+                s3 += pp.get(p0 + j + 770) * v2;
+                s7 += pp.get(p1 + j + 770) * w2;
+                s3 += pp.get(p0 + j + 771) * v3;
+                s7 += pp.get(p1 + j + 771) * w3;
                 j += 4;
             }
             while j < max_len {
-                let v = value_at::<F32>(values, v_base, j, head_dim, d);
+                let (v, w) = prefill_value_pair::<F32>(values, v_base, j, head_dim, d0);
                 if j < len0 {
-                    s0 += pp.get(j) * v;
-                }
-                if j < len1 {
-                    s1 += pp.get(256 + j) * v;
-                }
-                if j < len2 {
-                    s2 += pp.get(512 + j) * v;
-                }
-                if j < len3 {
-                    s3 += pp.get(768 + j) * v;
+                    s0 += pp.get(p0 + j) * v;
                 }
                 if j < len4 {
-                    s4 += pp.get(1024 + j) * v;
+                    s4 += pp.get(p1 + j) * w;
+                }
+                if j < len1 {
+                    s1 += pp.get(p0 + j + 256) * v;
                 }
                 if j < len5 {
-                    s5 += pp.get(1280 + j) * v;
+                    s5 += pp.get(p1 + j + 256) * w;
+                }
+                if j < len2 {
+                    s2 += pp.get(p0 + j + 512) * v;
                 }
                 if j < len6 {
-                    s6 += pp.get(1536 + j) * v;
+                    s6 += pp.get(p1 + j + 512) * w;
+                }
+                if j < len3 {
+                    s3 += pp.get(p0 + j + 768) * v;
                 }
                 if j < len7 {
-                    s7 += pp.get(1792 + j) * v;
+                    s7 += pp.get(p1 + j + 768) * w;
                 }
                 j += 1;
             }
             if len0 > 0 {
                 partials.set(
-                    ((first_token * chunks + chunk) * heads + head) * width + 2 + d,
+                    (((first_token + q0) * chunks + chunk) * heads + head) * width + 2 + d0,
                     s0,
-                );
-            }
-            if len1 > 0 {
-                partials.set(
-                    (((first_token + 1) * chunks + chunk) * heads + head) * width + 2 + d,
-                    s1,
-                );
-            }
-            if len2 > 0 {
-                partials.set(
-                    (((first_token + 2) * chunks + chunk) * heads + head) * width + 2 + d,
-                    s2,
-                );
-            }
-            if len3 > 0 {
-                partials.set(
-                    (((first_token + 3) * chunks + chunk) * heads + head) * width + 2 + d,
-                    s3,
                 );
             }
             if len4 > 0 {
                 partials.set(
-                    (((first_token + 4) * chunks + chunk) * heads + head) * width + 2 + d,
+                    (((first_token + q1) * chunks + chunk) * heads + head) * width + 2 + d1,
                     s4,
+                );
+            }
+            if len1 > 0 {
+                partials.set(
+                    (((first_token + q0 + 1) * chunks + chunk) * heads + head) * width + 2 + d0,
+                    s1,
                 );
             }
             if len5 > 0 {
                 partials.set(
-                    (((first_token + 5) * chunks + chunk) * heads + head) * width + 2 + d,
+                    (((first_token + q1 + 1) * chunks + chunk) * heads + head) * width + 2 + d1,
                     s5,
+                );
+            }
+            if len2 > 0 {
+                partials.set(
+                    (((first_token + q0 + 2) * chunks + chunk) * heads + head) * width + 2 + d0,
+                    s2,
                 );
             }
             if len6 > 0 {
                 partials.set(
-                    (((first_token + 6) * chunks + chunk) * heads + head) * width + 2 + d,
+                    (((first_token + q1 + 2) * chunks + chunk) * heads + head) * width + 2 + d1,
                     s6,
+                );
+            }
+            if len3 > 0 {
+                partials.set(
+                    (((first_token + q0 + 3) * chunks + chunk) * heads + head) * width + 2 + d0,
+                    s3,
                 );
             }
             if len7 > 0 {
                 partials.set(
-                    (((first_token + 7) * chunks + chunk) * heads + head) * width + 2 + d,
+                    (((first_token + q1 + 3) * chunks + chunk) * heads + head) * width + 2 + d1,
                     s7,
                 );
             }

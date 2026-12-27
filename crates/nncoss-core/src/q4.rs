@@ -453,10 +453,11 @@ impl Q4Matrix {
 
         const ROWS: usize = 4;
         let groups = self.groups;
-        let codes: [*const u8; ROWS] =
-            std::array::from_fn(|r| self.row_codes(first_row + r).as_ptr());
-        let nibbles: [*const u8; ROWS] =
-            std::array::from_fn(|r| self.row_nibbles(first_row + r).as_ptr());
+        // 按组为连续四行各检查一次范围。每个组码对应 16 个半字节对。
+        let first = first_row.checked_mul(groups).expect("validated Q4 rows");
+        let codes = &self.codes()[first..][..ROWS * groups];
+        let packed_groups = self.nibbles().as_chunks::<NIBBLE_BYTES>().0;
+        let nibbles = &packed_groups[first..][..ROWS * groups];
         let blocks = activation.blocks.as_ptr();
         let scales = activation.scales.as_ptr();
         let mask = _mm256_set1_epi8(0x0f);
@@ -468,29 +469,39 @@ impl Q4Matrix {
                 let input = _mm256_load_si256(block.codes.as_ptr().cast());
                 let correction = _mm256_load_si256(block.correction.as_ptr().cast());
                 let act_scale = *scales.add(group);
-                for r in 0..ROWS {
+                for (r, lane) in lanes.iter_mut().enumerate() {
+                    // r < ROWS 且 group < groups，上面已核对两个切片的全部 ROWS * groups 项。
+                    let index = r * groups + group;
                     let packed = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                        nibbles[r].add(group * NIBBLE_BYTES).cast::<__m128i>(),
+                        nibbles.as_ptr().add(index).cast::<__m128i>(),
                     ));
                     let quartets = _mm256_and_si256(_mm256_srlv_epi64(packed, shifts), mask);
                     let products = dot_quartets::<VNNI>(quartets, input, correction);
-                    let weight = _mm256_set1_ps(group_code(*codes[r].add(group)) * act_scale);
-                    lanes[r] = _mm256_add_ps(lanes[r], _mm256_mul_ps(products, weight));
+                    let weight = _mm256_set1_ps(group_code(*codes.as_ptr().add(index)) * act_scale);
+                    *lane = _mm256_add_ps(*lane, _mm256_mul_ps(products, weight));
                 }
             }
         }
-        for (r, lane) in lanes.iter().enumerate() {
-            let row = first_row + r;
-            let mut stored = [0.0_f32; LANES];
-            unsafe {
-                _mm256_storeu_ps(stored.as_mut_ptr(), *lane);
-                output.add(r).write(finish_row(
-                    self.row_scale(row),
-                    sum_lanes(stored),
-                    bias,
-                    row,
-                ));
+        // 与 sum_lanes 同序，先合并每行的低高四路，再合并 0+2 和 1+3，最后相加。
+        let mut halves = [_mm_setzero_ps(); ROWS];
+        for (half, lane) in halves.iter_mut().zip(lanes) {
+            *half = _mm_add_ps(
+                _mm256_castps256_ps128(lane),
+                _mm256_extractf128_ps::<1>(lane),
+            );
+        }
+        let pair = |a, b| _mm_add_ps(_mm_movelh_ps(a, b), _mm_movehl_ps(b, a));
+        let sums = _mm_hadd_ps(pair(halves[0], halves[1]), pair(halves[2], halves[3]));
+        // x86-64 为小端，首行不要求 16 字节对齐。无偏置时保留乘积的负零。
+        let row_scales = &self.bytes.as_chunks::<SCALE_BYTES>().0[first_row..][..ROWS];
+        unsafe {
+            let scales = _mm_loadu_ps(row_scales.as_ptr().cast());
+            let mut values = _mm_mul_ps(scales, sums);
+            if let Some(bias) = bias {
+                let addends = &bias[first_row..][..ROWS];
+                values = _mm_add_ps(values, _mm_loadu_ps(addends.as_ptr()));
             }
+            _mm_storeu_ps(output, values);
         }
     }
 
@@ -1792,6 +1803,29 @@ mod tests {
                 scalar.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 dispatched.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             );
+        }
+    }
+
+    #[test]
+    fn four_row_decode_preserves_reduction_and_signed_zero() {
+        let (rows, columns) = (12, 1024 + 13);
+        let (_, mut matrix) = matrix(rows, columns, 700);
+        // 非对齐起点、两个完整四行组、三行尾部。全零输入且无偏置时，首个输出为负零。
+        matrix.bytes[SCALE_BYTES..2 * SCALE_BYTES].copy_from_slice(&(-0.0_f32).to_le_bytes());
+        let mut activation = Activation::default();
+        let bias = pseudo_random(rows, 701);
+        for input in [vec![0.0; columns], pseudo_random(columns, 702)] {
+            activation.quantize(&input);
+            for add in [None, Some(bias.as_slice())] {
+                let mut actual = vec![f32::INFINITY; rows + 1];
+                matrix.compute_rows_into(&activation, 1..rows, add, &mut actual[1..rows]);
+                assert_eq!(actual[0], f32::INFINITY);
+                assert_eq!(actual[rows], f32::INFINITY);
+                for (row, value) in actual.iter().enumerate().take(rows).skip(1) {
+                    let expected = matrix.row_scalar(&activation, row, add);
+                    assert_eq!(value.to_bits(), expected.to_bits(), "row={row}");
+                }
+            }
         }
     }
 

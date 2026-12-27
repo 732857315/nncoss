@@ -25,6 +25,23 @@ def run(exe, tmp):
             env={**os.environ, "NNCOSS_THREADS": "2"}, timeout=90)
 
     models = check_wasm.build_tiny_packages(exe)
+    ids = Path(tmp) / "ids.txt"
+    def replay(*extra):
+        return cli(models[0], "--prompt-ids", str(ids), "--gen", "4", "--rounds", "1", *extra)
+    for bad in ("", "1,", "1,-1", "too big", "0,4294967295"):
+        ids.write_text(bad, encoding="ascii")
+        out = replay()
+        check(out.returncode != 0 and "--prompt-ids" in out.stderr and "panicked" not in out.stderr, out)
+    prompts = []
+    for tokens in ("1, 2,3,4\n", "4,3,2,1"):
+        ids.write_text(tokens, encoding="ascii")
+        out = replay()
+        out.check_returncode()
+        row, = json.loads(out.stdout)["results"]
+        check(row["prompt_tokens"] == 4 and row["key"].endswith("|ids=" + row["prompt_hash"]), row)
+        prompts.append(row["prompt_hash"])
+    check(prompts[0] != prompts[1], prompts)
+    check(replay("--prompt-tokens", "4").returncode != 0, "ambiguous prompt")
     for model in models:
         for gen in (1, 8):
             out = cli(model, "--prompt-tokens", "8,16", "--gen", str(gen),
@@ -39,7 +56,10 @@ def run(exe, tmp):
                 check(r["decode_tokens"] == gen - 1 and r["gen_tokens"] == gen, r)
                 check(all(0 < p <= t < math.inf for p, t in zip(pf, tt)), r)
                 check(r["cold_ttft_ms"] > 0, r)
-                for phase, values in (("prefill", pf), ("ttft", tt)):
+                for phase, values in (("prefill", pf), ("ttft", tt), ("decode", dc)):
+                    if not values:
+                        check(phase == "decode" and r["decode_p50_ms"] is None and r["decode_p95_ms"] is None, r)
+                        continue
                     p50 = statistics.median(values)
                     p95 = statistics.quantiles(values, n=100, method="inclusive")[94]
                     check(math.isclose(r[phase + "_p50_ms"], p50), r)

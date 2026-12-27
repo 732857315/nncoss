@@ -102,6 +102,9 @@ def workload(spec: dict) -> tuple[int, int]:
     """gen_tokens includes the first token from prefill. Only subsequent steps are timed."""
     prompt = spec.get("prompt_tokens")
     total = spec.get("gen_tokens", 64)
+    path = spec.get("prompt_ids_path")
+    if path is not None and (not isinstance(path, str) or not path.strip()):
+        raise ValueError("prompt_ids_path must be a nonempty file path")
     if type(prompt) is not int or prompt <= 0 or type(total) is not int or total < 2:
         raise ValueError("need positive prompt_tokens and gen_tokens >= 2 for decode")
     return prompt, total - 1
@@ -115,6 +118,7 @@ def check_counts(result: dict, prompt: int, steps: int) -> None:
 
 def run_nncoss_llm(cfg: dict, spec: dict, round_idx: int) -> dict:
     prompt, steps = workload(spec)
+    ids_path = spec.get("prompt_ids_path")
     env = os.environ.copy()
     if spec.get("threads"):
         env["NNCOSS_THREADS"] = str(spec["threads"])
@@ -126,8 +130,8 @@ def run_nncoss_llm(cfg: dict, spec: dict, round_idx: int) -> dict:
         spec["model_path"],
         "--device",
         spec["device"],
-        "--prompt-tokens",
-        str(prompt),
+        "--prompt-ids" if ids_path else "--prompt-tokens",
+        ids_path or str(prompt),
         "--gen",
         str(steps + 1),
         "--rounds",
@@ -150,6 +154,10 @@ def run_nncoss_llm(cfg: dict, spec: dict, round_idx: int) -> dict:
     if (c["gen_tokens"], c["device"], c["precision"]) != (steps + 1, spec["device"], precision_for(spec)):
         raise ValueError("nncoss returned a different workload or precision")
     check_counts(c, prompt, steps)
+    if spec.get("threads") and c.get("threads") != spec["threads"]:
+        raise ValueError("nncoss returned a different thread count")
+    if ids_path and not c.get("prompt_hash"):
+        raise ValueError("missing prompt_hash for explicit token IDs")
     return {
         "prefill_tps": float(c["prefill_tps"]),
         "decode_tps": float(c["decode_tps"]),
@@ -159,10 +167,13 @@ def run_nncoss_llm(cfg: dict, spec: dict, round_idx: int) -> dict:
         "peak_rss_mb": float(c.get("peak_rss_mb") or 0.0),
         "peak_vram_mb": vram,
         "greedy_hash": c.get("tokens_hash"),
+        "prompt_hash": c.get("prompt_hash"),
     }
 
 
 def run_llama_cpp(cfg: dict, spec: dict, _round_idx: int) -> dict:
+    if spec.get("prompt_ids_path") is not None:
+        raise ValueError("llama-bench does not accept prompt_ids_path")
     env = os.environ.copy()
     p_tok, n_tok = workload(spec)
     ngl = "99" if spec["device"] == "gpu" else "0"
@@ -214,6 +225,8 @@ def run_llama_cpp(cfg: dict, spec: dict, _round_idx: int) -> dict:
 
 
 def run_ncnn_llm(cfg: dict, spec: dict, _round_idx: int) -> dict:
+    if spec.get("prompt_ids_path") is not None:
+        raise ValueError("benchllm does not accept prompt_ids_path")
     prompt, steps = workload(spec)
     env = os.environ.copy()
     threads = str(spec.get("threads", 1))
@@ -283,6 +296,32 @@ def moe_timing(done: dict, prompt: int, steps: int) -> dict:
     return timing
 
 
+def moe_prompt_ids(spec: dict, vocab: int) -> list[int]:
+    """Replay the exact input, or use the same synthetic sequence as nncoss."""
+    count = spec["prompt_tokens"]
+    if spec.get("prompt_ids_path") is None:
+        return [((i * 37 + 17) % max(vocab - 16, 1)) + min(16, vocab - 1) for i in range(count)]
+    fields = Path(spec["prompt_ids_path"]).read_text(encoding="utf-8").split(",")
+    if len(fields) != count:
+        raise ValueError(f"expected {count} prompt IDs, got {len(fields)}")
+    tokens = []
+    for i, field in enumerate(fields, 1):
+        value = field.strip()
+        if not re.fullmatch(r"[+]?[0-9]+", value) or int(value) >= min(vocab, 1 << 32):
+            raise ValueError(f"invalid prompt ID at position {i}")
+        tokens.append(int(value))
+    return tokens
+
+
+def prompt_hash(ids: list[int]) -> str:
+    """Same FNV-1a over little-endian u32 as nncoss bench llm."""
+    h = 0xcbf29ce484222325
+    for token in ids:
+        for byte in token.to_bytes(4, "little"):
+            h = ((h ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+    return f"{h:016x}"
+
+
 def run_ncnn_moe(cfg: dict, spec: dict, _round_idx: int) -> dict:
     env = os.environ.copy()
     threads = int(spec.get("threads", 1))
@@ -341,8 +380,7 @@ def run_ncnn_moe(cfg: dict, spec: dict, _round_idx: int) -> dict:
         vocab = ready["model"]["vocabulary_size"]
         if type(vocab) is not int or vocab <= 0:
             raise ValueError(f"invalid ncnn_moe_worker vocabulary size: {vocab!r}")
-        # Match nncoss bench llm even when the prompt wraps the vocabulary.
-        prompt_ids = [((i * 37 + 17) % max(vocab - 16, 1)) + min(16, vocab - 1) for i in range(p_tok)]
+        prompt_ids = moe_prompt_ids(spec, vocab)
         for session, count in (("warm", min(16, n_tok)), ("run", n_tok)):
             send(op="create_session", session_id=session)
             receive("session_created", session)
@@ -370,6 +408,7 @@ def run_ncnn_moe(cfg: dict, spec: dict, _round_idx: int) -> dict:
         "prefill_tps": pf,
         "decode_tps": dc,
         "ttft_ms": timing.get("ttft_ms"),
+        "prompt_hash": prompt_hash(prompt_ids),
         "peak_rss_mb": None,
         "peak_vram_mb": peak_vram,
         "greedy_hash": None,
@@ -523,6 +562,7 @@ def main() -> int:
                     "rss": [],
                     "vram": [],
                     "hashes": [],
+                    "prompt_hashes": [],
                 }
 
         active = [c for c in candidates if acc[c["id"]]["status"] == "ok"]
@@ -554,6 +594,8 @@ def main() -> int:
                         acc[fid]["vram"].append(res["peak_vram_mb"])
                     if isinstance(res.get("greedy_hash"), str) and res["greedy_hash"].strip():
                         acc[fid]["hashes"].append(res["greedy_hash"])
+                    if res.get("prompt_hash"):
+                        acc[fid]["prompt_hashes"].append(res["prompt_hash"])
                     ttft_text = f"{ttft:.1f}ms" if ttft is not None else "unmeasured"
                     print(f"[r{r+1}/{rounds}] {label} | {fid:24s} pf={res['prefill_tps']:7.1f} dc={res['decode_tps']:6.1f} ttft={ttft_text}", flush=True)
                 except Exception as exc:
@@ -569,6 +611,9 @@ def main() -> int:
             if a["status"] == "ok" and a["framework"] == "nncoss" and a["precision"] == "exact":
                 if len(a["hashes"]) != rounds or len(set(a["hashes"])) != 1:
                     a.update(status="unverified", reason="missing or inconsistent Exact tokens_hash across rounds")
+            if a["status"] == "ok" and a["prompt_hashes"] and (
+                    len(a["prompt_hashes"]) != rounds or len(set(a["prompt_hashes"])) != 1):
+                a.update(status="unverified", reason="inconsistent prompt_hash across rounds")
             if a["status"] != "ok":
                 entries.append({k: a[k] for k in ("id", "framework", "precision", "status", "reason",
                                                    "prompt_tokens", "decode_tokens", "pf", "dc", "ttft", "hashes") if k in a})
@@ -587,13 +632,17 @@ def main() -> int:
                     "peak_rss_mb": round(max(a["rss"]), 1) if a["rss"] else None,
                     "peak_vram_mb": round(max(a["vram"]), 1) if a["vram"] else None,
                     "greedy_hashes": a["hashes"],
+                    "prompt_hash": next(iter(a["prompt_hashes"]), None),
                 })
 
         # Compute summary ratio vs fastest comparable competitor (Exact nncoss primary)
         nn_ok = [e for e in entries if e["framework"] == "nncoss" and e["status"] == "ok" and e.get("precision") == "exact"]
         comp_ok = [e for e in entries if e["framework"] != "nncoss"]
         sizes = {(e.get("prompt_tokens"), e.get("decode_tokens")) for e in nn_ok + comp_ok}
-        if len(nn_ok) == 1 and comp_ok and len(sizes) == 1 and all(e["status"] == "ok" for e in comp_ok):
+        prompts = {e["prompt_hash"] for e in nn_ok + comp_ok if e.get("prompt_hash")}
+        if len(prompts) > 1:
+            summary = {"status": "unverified", "reason": "different prompt_hash across candidates"}
+        elif len(nn_ok) == 1 and comp_ok and len(sizes) == 1 and all(e["status"] == "ok" for e in comp_ok):
             nn = nn_ok[0]
             groups = {}
             for entry in comp_ok:

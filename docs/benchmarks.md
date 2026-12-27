@@ -4,6 +4,24 @@
 
 在同一台机器上、用同一份权重，比较 nncoss 与 llama.cpp、ncnn_llm、ncnn-MoE-Runtime 的 prefill 与 decode 速度。结果只代表这台机器和这几个模型，不构成性能承诺。方法与历次结果的来龙去脉见[决策记录](decisions.md)，模型来源与校验值见[模型说明](models.md)。每次运行的结果与各框架基准程序的原始输出发布在 Hugging Face 数据集 [w732857315/nncoss](https://huggingface.co/datasets/w732857315/nncoss)。编译器、链接器与代码位置的影响见[编译器与工具链](#编译器与工具链)一节。
 
+## 重放相同的输入
+
+用 `nncoss bench llm --prompt-ids` 重放对照引擎实际接收的 token。输入文件为逗号分隔的十进制 ID，可在 ID 两侧留空白。必须使用相同的分词器、词表和特殊 token 约定。命令不会自动添加 BOS 或 EOS，也不能同时传 `--prompt-tokens`。
+
+```sh
+nncoss bench llm --model "$MODEL" --device cpu --prompt-ids tmp/prompt.txt --gen 64 --warmup 1 --rounds 3 --out tmp/cpu.json
+nncoss bench llm --model "$MODEL" --device gpu --prompt-ids tmp/prompt.txt --gen 64 --warmup 1 --rounds 3 --out tmp/gpu.json
+cargo run --release -p nncoss-gpu --example llm -- --model "$MODEL" --tokens tmp/prompt.txt --decode 63 --compare
+```
+
+前两条命令统计首 token 和后续 63 步。JSON 中 `prompt_hash` 用于核对输入序列，`tokens_hash` 用于核对输出序列。两者都使用按小端 u32 字节计算的 FNV-1a，不能代替逐位校验。第三条命令对稠密 GPU 模型逐步比较全部 logits，Exact 模式下有差异即返回失败。
+
+跨框架配置中的 nncoss 与 ncnn-MoE-Runtime 候选可指定 `prompt_ids_path`，仍须保留 `prompt_tokens` 核对实际长度。省略路径或设为 `null` 时使用合成序列。llama-bench 与 benchllm 自己生成输入，给这两项传路径会报错。已知输入哈希不同的候选不计算倍率。哈希缺失时仍须单独核实输入。
+
+`decode_p50_ms` 和 `decode_p95_ms` 衡量每轮从首 token 到生成结束的总延迟，查看慢请求时使用后者。`decode_p95_tps` 是吞吐量的高分位。仅生成首 token 时，这三项均为 `null`。
+
+`tools/bench_compare.py` 单列两种计时边界。与 llama-bench 比较时取纯预填充，与 ncnn_llm、ncnn-MoE-Runtime 比较时用提示长度除以首 token 延迟。后者还可能包含分词、采样或输出处理开销。ncnn-MoE-Runtime 的 GPU 配置使用 hybrid，须单列为混合后端。没有复核实际输入、权重和设备的结果仅供诊断。
+
 ## 复核本地生成基准
 
 下面的命令用于核对 `nncoss-llm` 的普通和推测生成。将 `$MODEL` 指向同一份对话模型包，固定设备、线程数、提示和采样配置。

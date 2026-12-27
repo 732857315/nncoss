@@ -25,6 +25,7 @@ LLM 选项:
   --approximate               启用近似模式（CPU AVX2+FMA / GPU _fast 快速核）
   --gpu-preference <d|i>      GPU 偏好（discrete|integrated，默认 discrete）
   --prompt-tokens <列表>      逗号分隔的提示长度（默认 24,256,1024）
+  --prompt-ids <文件>         读取逗号分隔的 token ID，与 --prompt-tokens 互斥
   --gen <数量>                每次生成的 token 数（默认 64，1 仅测首 token 和预填充）
   --rounds <轮数>             正式重复轮数（默认 5）
   --warmup <轮数>             预热轮数（默认 1）
@@ -116,7 +117,8 @@ fn parse_device_opts(args: &[String]) -> Result<(DeviceOptions, Vec<String>), St
 fn run_llm(raw: Vec<String>) -> Result<(), String> {
     let (dev_opts, rest) = parse_device_opts(&raw)?;
     let mut model: Option<PathBuf> = None;
-    let mut prompts: Vec<usize> = vec![24, 256, 1024];
+    let mut prompts = None;
+    let mut prompt_ids: Option<Vec<u32>> = None;
     let mut gen_len = 64usize;
     let mut rounds = 5usize;
     let mut warmup = 1usize;
@@ -133,15 +135,32 @@ fn run_llm(raw: Vec<String>) -> Result<(), String> {
             "--prompt-tokens" => {
                 i += 1;
                 let s = rest.get(i).ok_or("--prompt-tokens 缺少值")?;
-                prompts = s
-                    .split(',')
-                    .filter(|t| !t.trim().is_empty())
-                    .map(|t| {
-                        t.trim()
-                            .parse::<usize>()
-                            .map_err(|_| format!("无效提示长度：{t}"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                prompts = Some(
+                    s.split(',')
+                        .filter(|t| !t.trim().is_empty())
+                        .map(|t| {
+                            t.trim()
+                                .parse::<usize>()
+                                .map_err(|_| format!("无效提示长度：{t}"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
+            }
+            "--prompt-ids" => {
+                i += 1;
+                let path = rest.get(i).ok_or("--prompt-ids 缺少文件路径")?;
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| format!("--prompt-ids 无法读取 {path}，{e}"))?;
+                prompt_ids = Some(
+                    text.split(',')
+                        .enumerate()
+                        .map(|(i, id)| {
+                            id.trim()
+                                .parse::<u32>()
+                                .map_err(|_| format!("--prompt-ids 第 {} 个 ID 无效", i + 1))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
             }
             "--gen" => {
                 i += 1;
@@ -188,6 +207,11 @@ fn run_llm(raw: Vec<String>) -> Result<(), String> {
         }
         i += 1;
     }
+    let prompts = match (&prompt_ids, prompts) {
+        (Some(_), Some(_)) => return Err("--prompt-ids 与 --prompt-tokens 不能同时指定".into()),
+        (Some(ids), None) => vec![ids.len()],
+        (None, lengths) => lengths.unwrap_or_else(|| vec![24, 256, 1024]),
+    };
     if prompts.is_empty() || prompts.contains(&0) {
         return Err("--prompt-tokens 需要至少一个正整数，且长度不能为零".into());
     }
@@ -225,6 +249,13 @@ fn run_llm(raw: Vec<String>) -> Result<(), String> {
     }
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
     let vocab = decoder.config().vocab_size.max(1);
+    if let Some(id) = prompt_ids
+        .iter()
+        .flatten()
+        .find(|&&id| id as usize >= vocab)
+    {
+        return Err(format!("--prompt-ids 的 ID {id} 超出词表范围 0..{vocab}"));
+    }
     let max_ctx = decoder.config().max_context;
     let threads = nncoss_core::pool::threads();
     let approx =
@@ -246,12 +277,21 @@ fn run_llm(raw: Vec<String>) -> Result<(), String> {
             }));
             continue;
         }
-        let prompt: Vec<u32> = (0..pt)
-            .map(|idx| {
-                ((idx.wrapping_mul(37) + 17) % vocab.saturating_sub(16).max(1)) as u32
-                    + 16.min(vocab.saturating_sub(1) as u32)
-            })
-            .collect();
+        let custom_prompt = prompt_ids.is_some();
+        let prompt = prompt_ids.take().unwrap_or_else(|| {
+            (0..pt)
+                .map(|idx| {
+                    ((idx.wrapping_mul(37) + 17) % vocab.saturating_sub(16).max(1)) as u32
+                        + 16.min(vocab.saturating_sub(1) as u32)
+                })
+                .collect()
+        });
+        let prompt_hash = fnv1a_tokens(&prompt);
+        let prompt_suffix = if custom_prompt {
+            format!("|ids={prompt_hash}")
+        } else {
+            String::new()
+        };
         let mut ttft_ms = Vec::with_capacity(rounds);
         let mut prefill_ms = Vec::with_capacity(rounds);
         let mut decode_ms = Vec::with_capacity(rounds);
@@ -263,7 +303,7 @@ fn run_llm(raw: Vec<String>) -> Result<(), String> {
         for r in 0..iterations {
             let generated =
                 nncoss_core::pool::with_cpu_approximate(approx, || -> Result<_, String> {
-                    let mut session = decoder.session(&device, pt + gen_len)?;
+                    let mut session = decoder.session_strict(&device, pt + gen_len)?;
                     let t0 = Instant::now();
                     session.prefill(&prompt)?;
                     // 用同一时钟测量两个边界。TTFT 还包括读取 logits 和贪心选出首 token。
@@ -305,12 +345,14 @@ fn run_llm(raw: Vec<String>) -> Result<(), String> {
         }
         let (ttft_p50, ttft_p95, ttft_mean, _, ttft_cv) = stats(&ttft_ms);
         let (pf_ms_p50, pf_ms_p95, ..) = stats(&prefill_ms);
+        let (dc_ms_p50, dc_ms_p95, ..) = stats(&decode_ms);
         let (pf_p50, pf_p95, pf_mean, _, pf_cv) = stats(&prefill_tps);
         let (dc_p50, dc_p95, dc_mean, _, dc_cv) = stats(&decode_tps);
         let rss_mb = peak_rss_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
         results.push(json!({
             "kind": "llm",
-            "key": format!("llm|{model_name}|{device_kind}|{precision}|t{threads}|p{pt}|g{gen_len}"),
+            "key": format!("llm|{model_name}|{device_kind}|{precision}|t{threads}|p{pt}|g{gen_len}{prompt_suffix}"),
+            "prompt_hash": prompt_hash,
             "model": model_name,
             "device": device_kind,
             "device_name": device_name,
@@ -327,6 +369,8 @@ fn run_llm(raw: Vec<String>) -> Result<(), String> {
             "ttft_samples_ms": ttft_ms,
             "decode_samples_ms": decode_ms,
             "decode_tokens": gen_len - 1,
+            "decode_p50_ms": (gen_len > 1).then_some(dc_ms_p50),
+            "decode_p95_ms": (gen_len > 1).then_some(dc_ms_p95),
             "prefill_p50_ms": pf_ms_p50,
             "prefill_p95_ms": pf_ms_p95,
             "ttft_p50_ms": ttft_p50,

@@ -722,17 +722,17 @@ pub extern "C" fn gemm32_add_dot() {
 
 const TOKENS32: u32 = 32;
 type TilePacked32 = SharedU32<9, 512>; // 每个 token 占 8 或 16 个紧排的 u32
-type TileScales32 = SharedF32<10, 32>;
+type TileScales32<const SIZE: u32> = SharedF32<10, SIZE>;
 
 /// 每线程计算相隔 32 的两行和相同的 8 个 token。相邻 32 个线程读取连续的权重，
 /// 共享相同激活。仍由整个工作组同步，不依赖子组宽度。
 #[inline(always)]
-fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
+fn gemm_dot_32<const VECTORS: u32, const MODE: u32, const SCALES: u32>() {
     const SIGN: u32 = 0x8080_8080;
     let (weights, values, params) = (U32x4Buffer::<0>, U32Buffer::<2>, U32Buffer::<7>);
     let packed = (params.get(6) & PACKED_CODES) != 0;
     let (descales, scales) = (F32Buffer::<1>, F32Buffer::<4>);
-    let (tile_a, tile_scales) = (TilePacked32 {}, TileScales32 {});
+    let (tile_a, tile_scales) = (TilePacked32 {}, TileScales32::<SCALES> {});
     let (rows, blocks, bias) = (params.get(0), params.get(1), params.get(2));
     let (tokens, width, stride) = (params.get(3), params.get(4), params.get(5));
     let local = local_id(0);
@@ -759,6 +759,9 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
 
     let mut block = 0u32;
     while block < blocks {
+        let page = if VECTORS == 2 { block & 1 } else { 0 };
+        let code_base = page * (TOKENS32 * words);
+        let scale_base = page * TOKENS32;
         let mut index = local;
         while index < TOKENS32 * words {
             let (i, word) = (index / words, index % words);
@@ -773,12 +776,12 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
                     | (packed_code(from_bits(values.get(at + 2))) << 16)
                     | (packed_code(from_bits(values.get(at + 3))) << 24)
             };
-            tile_a.set(index, value);
+            tile_a.set(code_base + index, value);
             index += 128;
         }
         if local < TOKENS32 {
             let at = min_u32(block_first_token + local, last_token) * blocks + block;
-            tile_scales.set(local, scales.get(at));
+            tile_scales.set(scale_base + local, scales.get(at));
         }
         barrier();
 
@@ -805,7 +808,8 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
             );
 
             // 顺次消费每组 4 个打包字，缩短各激活的存活时间。
-            let at = s_base * words + part * 4;
+            let a_base = code_base + s_base * words + part * 4;
+            let at = a_base;
             let (a0, a1, a2, a3) = (
                 tile_a.get(at),
                 tile_a.get(at + 1),
@@ -814,7 +818,7 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
             );
             d00 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
             d10 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
-            let at = (s_base + 1) * words + part * 4;
+            let at = a_base + words;
             let (a0, a1, a2, a3) = (
                 tile_a.get(at),
                 tile_a.get(at + 1),
@@ -823,7 +827,7 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
             );
             d01 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
             d11 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
-            let at = (s_base + 2) * words + part * 4;
+            let at = a_base + 2 * words;
             let (a0, a1, a2, a3) = (
                 tile_a.get(at),
                 tile_a.get(at + 1),
@@ -832,7 +836,7 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
             );
             d02 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
             d12 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
-            let at = (s_base + 3) * words + part * 4;
+            let at = a_base + 3 * words;
             let (a0, a1, a2, a3) = (
                 tile_a.get(at),
                 tile_a.get(at + 1),
@@ -841,7 +845,7 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
             );
             d03 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
             d13 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
-            let at = (s_base + 4) * words + part * 4;
+            let at = a_base + 4 * words;
             let (a0, a1, a2, a3) = (
                 tile_a.get(at),
                 tile_a.get(at + 1),
@@ -850,7 +854,7 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
             );
             d04 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
             d14 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
-            let at = (s_base + 5) * words + part * 4;
+            let at = a_base + 5 * words;
             let (a0, a1, a2, a3) = (
                 tile_a.get(at),
                 tile_a.get(at + 1),
@@ -859,7 +863,7 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
             );
             d05 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
             d15 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
-            let at = (s_base + 6) * words + part * 4;
+            let at = a_base + 6 * words;
             let (a0, a1, a2, a3) = (
                 tile_a.get(at),
                 tile_a.get(at + 1),
@@ -868,7 +872,7 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
             );
             d06 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
             d16 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
-            let at = (s_base + 7) * words + part * 4;
+            let at = a_base + 7 * words;
             let (a0, a1, a2, a3) = (
                 tile_a.get(at),
                 tile_a.get(at + 1),
@@ -883,32 +887,35 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
         let desc_base = (group * blocks + block) * 64 + r_base;
         let desc0 = descales.get(desc_base);
         let desc1 = descales.get(desc_base + 32);
-        let s = tile_scales.get(s_base);
+        let s = tile_scales.get(scale_base + s_base);
         t00 += d00 as f32 * (desc0 * s);
         t10 += d10 as f32 * (desc1 * s);
-        let s = tile_scales.get(s_base + 1);
+        let s = tile_scales.get(scale_base + s_base + 1);
         t01 += d01 as f32 * (desc0 * s);
         t11 += d11 as f32 * (desc1 * s);
-        let s = tile_scales.get(s_base + 2);
+        let s = tile_scales.get(scale_base + s_base + 2);
         t02 += d02 as f32 * (desc0 * s);
         t12 += d12 as f32 * (desc1 * s);
-        let s = tile_scales.get(s_base + 3);
+        let s = tile_scales.get(scale_base + s_base + 3);
         t03 += d03 as f32 * (desc0 * s);
         t13 += d13 as f32 * (desc1 * s);
-        let s = tile_scales.get(s_base + 4);
+        let s = tile_scales.get(scale_base + s_base + 4);
         t04 += d04 as f32 * (desc0 * s);
         t14 += d14 as f32 * (desc1 * s);
-        let s = tile_scales.get(s_base + 5);
+        let s = tile_scales.get(scale_base + s_base + 5);
         t05 += d05 as f32 * (desc0 * s);
         t15 += d15 as f32 * (desc1 * s);
-        let s = tile_scales.get(s_base + 6);
+        let s = tile_scales.get(scale_base + s_base + 6);
         t06 += d06 as f32 * (desc0 * s);
         t16 += d16 as f32 * (desc1 * s);
-        let s = tile_scales.get(s_base + 7);
+        let s = tile_scales.get(scale_base + s_base + 7);
         t07 += d07 as f32 * (desc0 * s);
         t17 += d17 as f32 * (desc1 * s);
 
-        barrier();
+        // 32 码块的两页交替写入。重用同一页前已通过下一块的写后屏障。
+        if VECTORS != 2 {
+            barrier();
+        }
         block += 1;
     }
 
@@ -938,23 +945,23 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
 /// 2×8 寄存器分块 32-token `gemm64_dot`。
 #[unsafe(no_mangle)]
 pub extern "C" fn gemm64_dot32() {
-    gemm_dot_32::<4, 0>();
+    gemm_dot_32::<4, 0, 32>();
 }
 
 /// 2×8 寄存器分块 32-token `gemm64_add_dot`。
 #[unsafe(no_mangle)]
 pub extern "C" fn gemm64_add_dot32() {
-    gemm_dot_32::<4, 1>();
+    gemm_dot_32::<4, 1, 32>();
 }
 
 /// 2×8 寄存器分块 32-token `gemm32_dot`。
 #[unsafe(no_mangle)]
 pub extern "C" fn gemm32_dot32() {
-    gemm_dot_32::<2, 0>();
+    gemm_dot_32::<2, 0, 64>();
 }
 
 /// 2×8 寄存器分块 32-token `gemm32_add_dot`。
 #[unsafe(no_mangle)]
 pub extern "C" fn gemm32_add_dot32() {
-    gemm_dot_32::<2, 1>();
+    gemm_dot_32::<2, 1, 64>();
 }

@@ -2755,7 +2755,13 @@ impl Prefill {
                         [(heads + 2 * kv_heads) as u32, rows, 1],
                     )?;
                     if head_dim <= 128 && tokens >= 8 {
-                        let q_tile_rows = 8;
+                        let tiles = tokens.div_ceil(8) as u32;
+                        // 与 attention_prefill 中按 KV 布局选择的 x、z 轴对应。
+                        let grid = if model.kind == Kind::Dense || chunks <= 16 {
+                            [chunks as u32, heads as u32, tiles]
+                        } else {
+                            [tiles, heads as u32, chunks as u32]
+                        };
                         dispatch(
                             Stage::Attention,
                             &pipelines.attention_prefill,
@@ -2767,11 +2773,7 @@ impl Prefill {
                                 step,
                                 p(prefill_attn),
                             ],
-                            [
-                                chunks as u32,
-                                heads as u32,
-                                tokens.div_ceil(q_tile_rows) as u32,
-                            ],
+                            grid,
                         )?;
                     } else {
                         dispatch(

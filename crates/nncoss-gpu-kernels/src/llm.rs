@@ -1661,7 +1661,8 @@ fn prefill_value_pair<const F32: bool>(
     }
 }
 
-/// f16 缓存按维度组存 K 时每组算 8 个查询。旧的按行缓存仍为 4 个查询。
+/// f16 缓存按维度组存 K 时每组算 8 个查询。超过 16 段时网格为 (ceil(tokens / 8), heads, chunks)。
+/// 其余情况为 (chunks, heads, 查询块数)，旧的按行缓存仍为每组 4 个查询。
 #[unsafe(no_mangle)]
 pub extern "C" fn attention_prefill() {
     attention_prefill_with::<false>();
@@ -1692,9 +1693,15 @@ fn attention_prefill_with<const F32: bool>() {
         from_bits(params.get(6)),
         params.get(7),
     );
-    let (chunk, head, q_tile) = (group_id(0), group_id(1), group_id(2));
-    let kv_head = (head * group_magic) >> 16;
     let (capacity, striped) = cache_layout::<F32>(capacity);
+    // 大容量 f16 缓存让相邻查询块复用同一段 KV，轴序与主机 Prefill::record 一致。
+    let (chunk, q_tile) = if striped && capacity > 16 * CHUNK {
+        (group_id(2), group_id(0))
+    } else {
+        (group_id(0), group_id(2))
+    };
+    let head = group_id(1);
+    let kv_head = (head * group_magic) >> 16;
     let tile = if F32 || striped { 8 } else { 4 };
     let first_token = q_tile * tile;
     let tokens = min_u32(tokens, first_token + tile);

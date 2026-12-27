@@ -333,6 +333,32 @@ fn compare_prefill(gpu: &Gpu, spec: SyntheticSpec, weights: SyntheticWeights, pr
 }
 
 #[test]
+fn prefill_grid_matches_the_cpu_across_sixteen_chunks() {
+    let Some(gpu) = gpu() else { return };
+    // 17 段与 3 个查询块，最后一块仅一个查询。f32 和 f16 的 x、z 轴顺序不同。
+    for max_context in [4096, 4097] {
+        let spec = SyntheticSpec {
+            vocab: 64,
+            hidden: 128,
+            intermediate: 256,
+            layers: 1,
+            max_context,
+            ..BASE
+        };
+        for kind in [
+            SyntheticWeights::Int8 {
+                block: 64,
+                embeddings: SyntheticEmbeddings::Bf16,
+            },
+            SyntheticWeights::Q4,
+            SyntheticWeights::F32,
+        ] {
+            compare_prefill(&gpu, spec, kind, 17);
+        }
+    }
+}
+
+#[test]
 fn batched_prefill_matches_the_cpu_bit_for_bit() {
     let Some(gpu) = gpu() else { return };
     let weights = SyntheticWeights::Int8 {

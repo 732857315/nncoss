@@ -733,6 +733,41 @@ fn check_int8_unaligned_batches(
     );
 }
 
+/// 奇数中间宽度让 up 从 64 行组中部开始，解码与预填充共用权重，词表仍走旧布局。
+#[test]
+fn int8_shared_projections_cover_split_gate_up_and_tail_groups() {
+    let Some(mut gpu) = gpu() else { return };
+    for dot in [false, true] {
+        if !gpu.set_integer_dot(dot) && dot {
+            continue;
+        }
+        // gate/up 分别用 128、64 和 32 行解码，覆盖跨组、整组和半组。
+        for (hidden, intermediate, block, tied) in [
+            (144, 131, 32, true),
+            (1120, 67, 64, false),
+            (1120, 67, 32, true),
+        ] {
+            let spec = SyntheticSpec {
+                vocab: 97,
+                hidden,
+                intermediate,
+                layers: 1,
+                heads: 3,
+                kv_heads: 1,
+                max_context: 32,
+                tied,
+                qkv_bias: true,
+                ..BASE
+            };
+            let weights = SyntheticWeights::Int8 {
+                block,
+                embeddings: SyntheticEmbeddings::Int8,
+            };
+            compare_prefill(&gpu, spec, weights, 19);
+        }
+    }
+}
+
 /// INT8 块长 32 与 64 在不满行组、偏置、不齐尾批（17/32/33）及跨 256 满批尾批下的逐位对拍。
 #[test]
 fn int8_prefill_blocks_and_unaligned_tail_batches_match_the_cpu() {

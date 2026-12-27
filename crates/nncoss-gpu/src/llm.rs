@@ -64,21 +64,22 @@ fn unsupported(what: impl Into<String>) -> Error {
     Error(format!("GPU 暂不支持：{}", what.into()))
 }
 
-/// 显存中的 INT8 矩阵，分块布局（见内核 `tiled_int8_word`）：每 2^row_shift 行一组。
+/// 投影矩阵共用 64 行布局。词表和输出头仍用单步解码的分块布局。
 struct Matrix {
     codes: Buffer,
     descales: Buffer,
     /// 输出的个数（SwiGLU 的 gate/up 矩阵为 intermediate）。
     outputs: usize,
-    /// 补齐后的行数（组数 × 每组行数）。
+    /// 不含填充的行数。gate 和 up 的行数相加。
     rows: usize,
+    shared_rows: bool,
     row_shift: u32,
     blocks: usize,
 }
 
 impl Matrix {
     fn groups(&self) -> u32 {
-        (self.rows >> self.row_shift) as u32
+        self.rows.div_ceil(1 << self.row_shift) as u32
     }
 }
 
@@ -150,18 +151,6 @@ pub(crate) fn tile_int8_raw(
     block: usize,
     group_rows: usize,
 ) -> (Vec<u8>, Vec<f32>) {
-    tile_int8::<false>(codes, descales, rows, width, block, group_rows)
-}
-
-/// 门控投影把连续存放的 gate 和 up 直接交错到每组的前、后半部，避免再次解包与整表复制。
-fn tile_int8<const GATE_UP: bool>(
-    codes: &[i8],
-    descales: &[f32],
-    rows: usize,
-    width: usize,
-    block: usize,
-    group_rows: usize,
-) -> (Vec<u8>, Vec<f32>) {
     let blocks = width / block;
     let vectors = block / 16;
     let items = group_rows * blocks;
@@ -181,20 +170,10 @@ fn tile_int8<const GATE_UP: bool>(
             unsafe { std::slice::from_raw_parts_mut(desc_ptr.get().add(group * items), items) };
         for (item, desc_slot) in dst_desc.iter_mut().enumerate() {
             let (block_index, slot) = (item / group_rows, item % group_rows);
-            let row = if GATE_UP {
-                let half = group_rows / 2;
-                let row = group * half + (slot & (half - 1));
-                if row >= rows / 2 {
-                    continue;
-                }
-                if slot < half { row } else { row + rows / 2 }
-            } else {
-                let row = group * group_rows + slot;
-                if row >= rows {
-                    continue;
-                }
-                row
-            };
+            let row = group * group_rows + slot;
+            if row >= rows {
+                continue;
+            }
             *desc_slot = descales[row * blocks + block_index];
             let (chunk, lane) = (item / MATVEC, item % MATVEC);
             for part in 0..vectors {
@@ -219,35 +198,56 @@ fn tile_int8<const GATE_UP: bool>(
     (tiled, tiled_descales)
 }
 
-fn upload_matrix<const GATE_UP: bool>(
+#[derive(Clone, Copy)]
+enum MatrixLayout {
+    Tiled,
+    Shared,
+    SharedGateUp,
+}
+
+fn upload_matrix(
     gpu: &Gpu,
     matrix: &RowMajor,
     block: usize,
     name: &str,
+    layout: MatrixLayout,
 ) -> Result<Matrix> {
+    let shared_rows = !matches!(layout, MatrixLayout::Tiled);
+    let gate_up = matches!(layout, MatrixLayout::SharedGateUp);
     let blocks = matrix.blocks(block);
-    let group_rows = rows_per_group(blocks).max(if GATE_UP { 2 } else { 1 });
+    let group_rows = rows_per_group(blocks).max(if gate_up { 2 } else { 1 });
     if group_rows * blocks > MAX_ITEMS || matrix.width > MAX_ACTIVATION {
         return Err(unsupported(format!("{name} 的列数 {}", matrix.width)));
     }
-    let (tiled, descales) = tile_int8::<GATE_UP>(
-        &matrix.codes,
-        &matrix.descales,
-        matrix.rows,
-        matrix.width,
-        block,
-        group_rows,
-    );
+    let (tiled, descales) = if shared_rows {
+        crate::nn::pack_q8_rows(
+            &matrix.codes,
+            &matrix.descales,
+            matrix.rows,
+            matrix.width,
+            block,
+        )
+    } else {
+        tile_int8_raw(
+            &matrix.codes,
+            &matrix.descales,
+            matrix.rows,
+            matrix.width,
+            block,
+            group_rows,
+        )
+    };
     let (codes, descales) = gpu.upload_pair(&tiled, bytes_of(&descales))?;
     Ok(Matrix {
         codes,
         descales,
-        outputs: if GATE_UP {
+        outputs: if gate_up {
             matrix.rows / 2
         } else {
             matrix.rows
         },
-        rows: matrix.rows.div_ceil(group_rows) * group_rows,
+        rows: matrix.rows,
+        shared_rows,
         row_shift: group_rows.trailing_zeros(),
         blocks,
     })
@@ -256,47 +256,7 @@ fn upload_matrix<const GATE_UP: bool>(
 /// 把若干个列数相同的 INT8 矩阵按行拼起来上传。
 fn upload_int8(gpu: &Gpu, views: &[TensorView<'_>], block: usize, name: &str) -> Result<Matrix> {
     let matrix = RowMajor::new(views, block, name)?;
-    upload_matrix::<false>(gpu, &matrix, block, name)
-}
-
-/// prefill 用的 INT8 矩阵：每个线程一行的布局（见内核 `prefill::gemm`），码为 code + 128。
-struct RowsMatrix {
-    codes: Buffer,
-    descales: Buffer,
-    rows: usize,
-    blocks: usize,
-}
-
-impl RowsMatrix {
-    fn new(gpu: &Gpu, matrix: &RowMajor, block: usize) -> Result<Self> {
-        let blocks = matrix.blocks(block);
-        let (codes, descales) = crate::nn::pack_q8_rows(
-            &matrix.codes,
-            &matrix.descales,
-            matrix.rows,
-            matrix.width,
-            block,
-        );
-        let (codes, descales) = gpu.upload_pair(&codes, bytes_of(&descales))?;
-        Ok(Self {
-            codes,
-            descales,
-            rows: matrix.rows,
-            blocks,
-        })
-    }
-
-    fn groups(&self) -> u32 {
-        self.rows.div_ceil(64) as u32
-    }
-}
-
-/// 一层的 prefill 权重。gate/up 不交错：输出前 intermediate 个为 gate，后面为 up。
-struct PrefillWeights {
-    qkv: RowsMatrix,
-    o: RowsMatrix,
-    gate_up: RowsMatrix,
-    down: RowsMatrix,
+    upload_matrix(gpu, &matrix, block, name, MatrixLayout::Tiled)
 }
 
 use crate::nn::{Q4_BLOCK_ROWS, tile_bf16};
@@ -591,13 +551,12 @@ enum Kind {
 
 /// 一层的投影矩阵。
 enum Projections {
-    /// decode 用分块布局，prefill 另存一份每个线程一行的布局。
+    /// 解码和预填充共用投影权重，gate 和 up 按行依次存放。
     Int8 {
         qkv: Matrix,
         o: Matrix,
         gate_up: Matrix,
         down: Matrix,
-        prefill: Box<PrefillWeights>,
     },
     /// decode 与 prefill 读同一份。
     Q4 {
@@ -761,16 +720,16 @@ impl GpuModel {
                     let gate_up = RowMajor::new(&[view.gate, view.up], block, "gate/up")?;
                     let down = RowMajor::new(&[view.down], block, "down_proj")?;
                     Projections::Int8 {
-                        qkv: upload_matrix::<false>(gpu, &qkv, block, "Q/K/V")?,
-                        o: upload_matrix::<false>(gpu, &o, block, "o_proj")?,
-                        gate_up: upload_matrix::<true>(gpu, &gate_up, block, "gate/up")?,
-                        down: upload_matrix::<false>(gpu, &down, block, "down_proj")?,
-                        prefill: Box::new(PrefillWeights {
-                            qkv: RowsMatrix::new(gpu, &qkv, block)?,
-                            o: RowsMatrix::new(gpu, &o, block)?,
-                            gate_up: RowsMatrix::new(gpu, &gate_up, block)?,
-                            down: RowsMatrix::new(gpu, &down, block)?,
-                        }),
+                        qkv: upload_matrix(gpu, &qkv, block, "Q/K/V", MatrixLayout::Shared)?,
+                        o: upload_matrix(gpu, &o, block, "o_proj", MatrixLayout::Shared)?,
+                        gate_up: upload_matrix(
+                            gpu,
+                            &gate_up,
+                            block,
+                            "gate/up",
+                            MatrixLayout::SharedGateUp,
+                        )?,
+                        down: upload_matrix(gpu, &down, block, "down_proj", MatrixLayout::Shared)?,
                     }
                 }
                 Kind::Q4 => Projections::Q4 {
@@ -1732,7 +1691,7 @@ impl Scratch {
         let matvec = |matrix: &Matrix, bias: bool, n: usize| {
             [
                 matrix.outputs as u32,
-                matrix.row_shift,
+                matrix.row_shift | (u32::from(matrix.shared_rows) << 31),
                 matrix.blocks as u32,
                 shift,
                 u32::from(bias),
@@ -1779,7 +1738,6 @@ impl Scratch {
                     o,
                     gate_up,
                     down,
-                    ..
                 } => [
                     constants.intern(&matvec(qkv, bias, hidden)),
                     constants.intern(&matvec(o, false, q_dim)),
@@ -2432,7 +2390,7 @@ impl Prefill {
             scratch.v_offset as u32,
         ]);
         // INT8：[rows, blocks, 偏置, tokens, width, 输出每行的长度, 打包码标记]
-        let gemm = |matrix: &RowsMatrix, bias: bool, width: usize, stride: usize| {
+        let gemm = |matrix: &Matrix, bias: bool, width: usize, stride: usize| {
             [
                 matrix.rows as u32,
                 matrix.blocks as u32,
@@ -2477,12 +2435,15 @@ impl Prefill {
             let bias = layer.bias.is_some();
             layers.push(match &layer.projections {
                 Projections::Int8 {
-                    prefill: weights, ..
+                    qkv,
+                    o,
+                    gate_up,
+                    down,
                 } => [
-                    constants.intern(&gemm(&weights.qkv, bias, hidden_width, qkv_dim)),
-                    constants.intern(&gemm(&weights.o, false, q_dim, hidden)),
-                    constants.intern(&gemm(&weights.gate_up, false, hidden_width, 2 * inner)),
-                    constants.intern(&gemm(&weights.down, false, inner_width, hidden)),
+                    constants.intern(&gemm(qkv, bias, hidden_width, qkv_dim)),
+                    constants.intern(&gemm(o, false, q_dim, hidden)),
+                    constants.intern(&gemm(gate_up, false, hidden_width, 2 * inner)),
+                    constants.intern(&gemm(down, false, inner_width, hidden)),
                 ],
                 Projections::Q4 {
                     qkv,
@@ -2581,7 +2542,7 @@ impl Prefill {
             let gemm = |dispatch: &mut Dispatch<'_>,
                         stage: Stage,
                         add: bool,
-                        matrix: &RowsMatrix,
+                        matrix: &Matrix,
                         output: &Buffer,
                         bias: &Buffer,
                         params: usize| {
@@ -2611,7 +2572,7 @@ impl Prefill {
                         bias,
                         p(params),
                     ],
-                    [matrix.groups(), int8_token_groups, 1],
+                    [matrix.rows.div_ceil(64) as u32, int8_token_groups, 1],
                 )
             };
             // INT8：RMSNorm 后量化。
@@ -2700,15 +2661,13 @@ impl Prefill {
                 if !layer.attention_skipped {
                     let bias = layer.bias.as_ref().unwrap_or(dummy);
                     match &layer.projections {
-                        Projections::Int8 {
-                            prefill: weights, ..
-                        } => {
+                        Projections::Int8 { qkv, .. } => {
                             norm_rows(&mut dispatch, Stage::Qkv, &layer.attn_norm)?;
                             gemm(
                                 &mut dispatch,
                                 Stage::Qkv,
                                 false,
-                                &weights.qkv,
+                                qkv,
                                 &self.qkv,
                                 bias,
                                 index[0],
@@ -2795,9 +2754,7 @@ impl Prefill {
                         )?;
                     }
                     match &layer.projections {
-                        Projections::Int8 {
-                            prefill: weights, ..
-                        } => {
+                        Projections::Int8 { o, .. } => {
                             dispatch(
                                 Stage::Output,
                                 &pipelines.int8().finish_rows,
@@ -2815,7 +2772,7 @@ impl Prefill {
                                 &mut dispatch,
                                 Stage::Output,
                                 true,
-                                &weights.o,
+                                o,
                                 &self.state,
                                 dummy,
                                 index[1],
@@ -2879,15 +2836,13 @@ impl Prefill {
                 }
                 if !layer.mlp_skipped {
                     match &layer.projections {
-                        Projections::Int8 {
-                            prefill: weights, ..
-                        } => {
+                        Projections::Int8 { gate_up, down, .. } => {
                             norm_rows(&mut dispatch, Stage::GateUp, &layer.ffn_norm)?;
                             gemm(
                                 &mut dispatch,
                                 Stage::GateUp,
                                 false,
-                                &weights.gate_up,
+                                gate_up,
                                 &self.gate_up,
                                 dummy,
                                 index[2],
@@ -2909,7 +2864,7 @@ impl Prefill {
                                 &mut dispatch,
                                 Stage::Down,
                                 true,
-                                &weights.down,
+                                down,
                                 &self.state,
                                 dummy,
                                 index[3],

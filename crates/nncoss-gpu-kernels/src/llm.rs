@@ -498,18 +498,20 @@ fn quantize<S: Source>(source: S, n: u32, width: u32, shift: u32) {
 fn block_dot<const VECTORS: u32, D: Dot4>(
     weights: U32x4Buffer<0>,
     first_unit: u32,
+    part_stride: u32,
+    sign: u32,
     block: u32,
 ) -> i32 {
     let codes = Codes {};
     let mut dot = 0i32;
     let mut part = 0u32;
     while part < VECTORS {
-        let unit = first_unit + part * MATVEC;
+        let unit = first_unit + part * part_stride;
         let activation = (block * VECTORS + part) * 4;
-        dot += D::dot4(weights.get::<0>(unit), codes.get(activation))
-            + D::dot4(weights.get::<1>(unit), codes.get(activation + 1))
-            + D::dot4(weights.get::<2>(unit), codes.get(activation + 2))
-            + D::dot4(weights.get::<3>(unit), codes.get(activation + 3));
+        dot += D::dot4(weights.get::<0>(unit) ^ sign, codes.get(activation))
+            + D::dot4(weights.get::<1>(unit) ^ sign, codes.get(activation + 1))
+            + D::dot4(weights.get::<2>(unit) ^ sign, codes.get(activation + 2))
+            + D::dot4(weights.get::<3>(unit) ^ sign, codes.get(activation + 3));
         part += 1;
     }
     dot
@@ -524,6 +526,8 @@ struct Shape {
     blocks: u32,
     items: u32,
     chunks: u32,
+    shared_rows: bool,
+    row: u32,
 }
 
 impl Shape {
@@ -539,14 +543,24 @@ impl Shape {
     /// 第 chunk 段中本线程那一项的第一个 16 字节。
     #[inline(always)]
     fn unit<const VECTORS: u32>(self, chunk: u32) -> u32 {
-        (self.group * self.chunks + chunk) * VECTORS * MATVEC + self.local
+        if self.shared_rows {
+            let base = (self.row >> 6) * self.blocks + self.block(chunk);
+            base * VECTORS * 64 + (self.row & 63)
+        } else {
+            (self.group * self.chunks + chunk) * VECTORS * MATVEC + self.local
+        }
     }
 
     /// 写出 点积 × (权重系数 × 激活系数)（CPU：`dot as f32 * (descale_w * descale_a)`）。
     #[inline(always)]
     fn term(self, chunk: u32, dot: i32) {
         let item = chunk * MATVEC + self.local;
-        let descale = F32Buffer::<1>.get(self.group * self.items + min_u32(item, self.items - 1));
+        let offset = if self.shared_rows {
+            ((self.row >> 6) * self.blocks + self.block(chunk)) * 64 + (self.row & 63)
+        } else {
+            self.group * self.items + min_u32(item, self.items - 1)
+        };
+        let descale = F32Buffer::<1>.get(offset);
         let scale = CodeScales {}.get(self.block(chunk));
         Terms {}.set(item, dot as f32 * (descale * scale));
     }
@@ -556,6 +570,12 @@ impl Shape {
         block_dot::<VECTORS, D>(
             U32x4Buffer::<0>,
             self.unit::<VECTORS>(chunk),
+            if self.shared_rows { 64 } else { MATVEC },
+            if self.shared_rows {
+                0x80808080u32
+            } else {
+                0u32
+            },
             self.block(chunk),
         )
     }
@@ -713,18 +733,32 @@ impl Prologue for Loaded {
 ///
 /// 缓冲区：0 码（u32x4），1 还原系数，2 输入，3 范数权重，4 输出，5 偏置，6 参数，7 step。
 /// 参数：[rows（SwiGLU 时为输出个数）, row_shift, blocks, block_shift, 偏置, n, eps 的位, heads,
-/// log2(head_dim)]。R × blocks ≤ 2048，补齐到整块的激活长度 ≤ 6144。
+/// log2(head_dim)]。row_shift 最高位置 1 时共用预填充权重，读取码后翻转各字节符号位。
+/// R × blocks ≤ 2048，补齐到整块的激活长度 ≤ 6144。
 #[inline(always)]
 fn matvec<const VECTORS: u32, D: Dot4, P: Prologue, const EPILOGUE: u32>() {
     let params = U32Buffer::<6>;
     P::run(params);
     let local = local_id(0);
-    let (rows, row_shift, blocks) = (params.get(0), params.get(1), params.get(2));
+    let (rows, layout, blocks) = (params.get(0), params.get(1), params.get(2));
+    let row_shift = layout & 0x7fffffff;
+    let shared_rows = (layout >> 31) != 0;
     let group = group_id(0);
     let rows_per_group = 1u32 << row_shift;
     let items = rows_per_group * blocks;
     let chunks = (items + MATVEC - 1) / MATVEC;
+    // 预填充每 64 行一组，gate 和 up 分居上下半表。尾组中多余的线程
+    // 仍参与屏障，但只借用最后一行，结果由输出范围检查丢弃。
+    let slot = local & (rows_per_group - 1);
+    let row = if EPILOGUE == 2 {
+        let half = rows_per_group / 2;
+        min_u32(group * half + (slot & (half - 1)), rows - 1) + if slot < half { 0 } else { rows }
+    } else {
+        min_u32(group * rows_per_group + slot, rows - 1)
+    };
     let shape = Shape {
+        row,
+        shared_rows,
         group,
         local,
         row_shift,

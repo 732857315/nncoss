@@ -378,12 +378,16 @@ impl Session {
         Ok(())
     }
 
-    // INT8 大批量下复用同一份权重，减少逐层读取和线程池同步。
-    // 九个主要 f32 工作区按 16 MiB 预算估算，至少保留原来的 32 行。
+    // INT8 和 Q4 大批量下复用同一份权重，减少逐层读取和线程池同步。
+    // 16 MiB 只估算九个主要 f32 工作区，不含 Q4 激活码和点积补偿等临时缓冲。
+    // 至少保留原来的 32 行。
     // 稀疏路径可能对单 token 尾批启用剪枝，必须保留原分块。
     fn prefill_block(&self) -> usize {
         let cfg = &self.model.config;
-        if !cfg.int8 || self.sparsity.is_enabled() || cfg!(target_arch = "wasm32") {
+        if !(cfg.int8 || cfg.quantized)
+            || self.sparsity.is_enabled()
+            || cfg!(target_arch = "wasm32")
+        {
             return PREFILL_BLOCK;
         }
         let floats = 3 * cfg.hidden_size + 2 * (cfg.q_dim() + cfg.kv_dim() + cfg.intermediate_size);

@@ -18,7 +18,7 @@ const PREFETCH_BYTES: usize = 4096;
 // Rust 1.88 尚无稳定的 avxvnni 检测宏或 _mm256_dpbusd_avx_epi32。
 // 先检测 AVX2（含 OS 对 YMM 的支持），再检查 CPUID.7.1:EAX[4]。
 #[cfg(target_arch = "x86_64")]
-fn has_avx_vnni() -> bool {
+pub(crate) fn has_avx_vnni() -> bool {
     static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SUPPORTED.get_or_init(|| {
         use std::arch::x86_64::__cpuid_count;

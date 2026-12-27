@@ -1186,21 +1186,27 @@ fn half_of(w0: u32, w1: u32, w2: u32, w3: u32, element: u32) -> f32 {
     }
 }
 
-/// 一个 Q 头对一个 K 行的点积（CPU `dot_rows`：low、high 各 8 路，每次前进 16 维，
-/// 最后 `horizontal_sum(low + high)`）。`row` 和 `stride` 分别为 K 的起点与维度步长，单位为 16 字节。
+/// 两个 Q 与同一 K 的点积共用半精度读取和解包。每个 Q 仍按 CPU 的 low、high 各 8 路
+/// 累加后以相同次序求和。解码只取第一个返回值，内联后去掉第二组累加器。
+/// Q 起点与相邻查询的间距以 f32 为单位，K 的行起点和维度步长以 16 字节为单位。
 #[inline(always)]
 fn key_dot<const ID: u32, const SIZE: u32>(
     keys: U32x4Buffer<1>,
     query: SharedF32<ID, SIZE>,
     q_base: u32,
+    q_step: u32,
     row: u32,
     stride: u32,
     head_dim: u32,
-) -> f32 {
+) -> (f32, f32) {
     let (mut l0, mut l1, mut l2, mut l3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut l_next0, mut l_next1, mut l_next2, mut l_next3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let (mut l4, mut l5, mut l6, mut l7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut l_next4, mut l_next5, mut l_next6, mut l_next7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let (mut h0, mut h1, mut h2, mut h3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut h_next0, mut h_next1, mut h_next2, mut h_next3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let (mut h4, mut h5, mut h6, mut h7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut h_next4, mut h_next5, mut h_next6, mut h_next7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let mut offset = 0u32;
     while offset < head_dim {
         let low = row + (offset / 8) * stride;
@@ -1218,35 +1224,62 @@ fn key_dot<const ID: u32, const SIZE: u32>(
             keys.get::<3>(high),
         );
         l0 += query.get(q_base + offset) * half_of(a0, a1, a2, a3, 0);
+        l_next0 += query.get(q_base + q_step + offset) * half_of(a0, a1, a2, a3, 0);
         l1 += query.get(q_base + offset + 1) * half_of(a0, a1, a2, a3, 1);
+        l_next1 += query.get(q_base + q_step + offset + 1) * half_of(a0, a1, a2, a3, 1);
         l2 += query.get(q_base + offset + 2) * half_of(a0, a1, a2, a3, 2);
+        l_next2 += query.get(q_base + q_step + offset + 2) * half_of(a0, a1, a2, a3, 2);
         l3 += query.get(q_base + offset + 3) * half_of(a0, a1, a2, a3, 3);
+        l_next3 += query.get(q_base + q_step + offset + 3) * half_of(a0, a1, a2, a3, 3);
         l4 += query.get(q_base + offset + 4) * half_of(a0, a1, a2, a3, 4);
+        l_next4 += query.get(q_base + q_step + offset + 4) * half_of(a0, a1, a2, a3, 4);
         l5 += query.get(q_base + offset + 5) * half_of(a0, a1, a2, a3, 5);
+        l_next5 += query.get(q_base + q_step + offset + 5) * half_of(a0, a1, a2, a3, 5);
         l6 += query.get(q_base + offset + 6) * half_of(a0, a1, a2, a3, 6);
+        l_next6 += query.get(q_base + q_step + offset + 6) * half_of(a0, a1, a2, a3, 6);
         l7 += query.get(q_base + offset + 7) * half_of(a0, a1, a2, a3, 7);
+        l_next7 += query.get(q_base + q_step + offset + 7) * half_of(a0, a1, a2, a3, 7);
         h0 += query.get(q_base + offset + 8) * half_of(b0, b1, b2, b3, 0);
+        h_next0 += query.get(q_base + q_step + offset + 8) * half_of(b0, b1, b2, b3, 0);
         h1 += query.get(q_base + offset + 9) * half_of(b0, b1, b2, b3, 1);
+        h_next1 += query.get(q_base + q_step + offset + 9) * half_of(b0, b1, b2, b3, 1);
         h2 += query.get(q_base + offset + 10) * half_of(b0, b1, b2, b3, 2);
+        h_next2 += query.get(q_base + q_step + offset + 10) * half_of(b0, b1, b2, b3, 2);
         h3 += query.get(q_base + offset + 11) * half_of(b0, b1, b2, b3, 3);
+        h_next3 += query.get(q_base + q_step + offset + 11) * half_of(b0, b1, b2, b3, 3);
         h4 += query.get(q_base + offset + 12) * half_of(b0, b1, b2, b3, 4);
+        h_next4 += query.get(q_base + q_step + offset + 12) * half_of(b0, b1, b2, b3, 4);
         h5 += query.get(q_base + offset + 13) * half_of(b0, b1, b2, b3, 5);
+        h_next5 += query.get(q_base + q_step + offset + 13) * half_of(b0, b1, b2, b3, 5);
         h6 += query.get(q_base + offset + 14) * half_of(b0, b1, b2, b3, 6);
+        h_next6 += query.get(q_base + q_step + offset + 14) * half_of(b0, b1, b2, b3, 6);
         h7 += query.get(q_base + offset + 15) * half_of(b0, b1, b2, b3, 7);
+        h_next7 += query.get(q_base + q_step + offset + 15) * half_of(b0, b1, b2, b3, 7);
         offset += 16;
     }
-    sum_lanes(
-        l0 + h0,
-        l1 + h1,
-        l2 + h2,
-        l3 + h3,
-        l4 + h4,
-        l5 + h5,
-        l6 + h6,
-        l7 + h7,
+    (
+        sum_lanes(
+            l0 + h0,
+            l1 + h1,
+            l2 + h2,
+            l3 + h3,
+            l4 + h4,
+            l5 + h5,
+            l6 + h6,
+            l7 + h7,
+        ),
+        sum_lanes(
+            l_next0 + h_next0,
+            l_next1 + h_next1,
+            l_next2 + h_next2,
+            l_next3 + h_next3,
+            l_next4 + h_next4,
+            l_next5 + h_next5,
+            l_next6 + h_next6,
+            l_next7 + h_next7,
+        ),
     )
 }
-
 /// f32 缓存的 [`key_dot`]：16 字节是 4 个 f32，每次前进 16 维读 4 个 16 字节。
 #[inline(always)]
 fn key_dot_f32(keys: U32x4Buffer<1>, query: Query, row: u32, head_dim: u32) -> f32 {
@@ -1408,7 +1441,7 @@ fn attention_with<const F32: bool>() {
                 } else {
                     (row, 1)
                 };
-                key_dot(keys, query, 0, base, stride, head_dim)
+                key_dot(keys, query, 0, 0, base, stride, head_dim).0
             };
             let score = dot * scale;
             probabilities.set(j, score);
@@ -1686,18 +1719,35 @@ fn attention_prefill_with<const F32: bool>() {
             let pos_stride = if striped { 1 } else { vectors };
             let dim_stride = if striped { capacity } else { 1 };
             let vector_base = kv_head * capacity * vectors + begin * pos_stride;
-            let mut j = k_sub;
-            while j < q_len {
-                let score = key_dot(
+            // 每 32 个线程共算相邻两个查询，K 的读取和解包减半。尾批和因果段边界
+            // 可能只有一个查询可见，分别限制写入。共享 Q 已用本批最后一行补齐。
+            let pair = q_idx & !1u32;
+            let n0 = query_chunk_len(step0, first_token, pair, tokens, begin);
+            let n1 = query_chunk_len(step0, first_token, pair + 1, tokens, begin);
+            let mut j = local & 31;
+            while j < n0 || j < n1 {
+                let (x, y) = key_dot(
                     U32x4Buffer::<1>,
                     pq,
-                    q_idx * PREF_STRIDE,
+                    pair * PREF_STRIDE,
+                    PREF_STRIDE,
                     vector_base + j * pos_stride,
                     dim_stride,
                     head_dim,
-                ) * scale;
-                pp.set(q_idx * CHUNK + j, score);
-                cand = max(cand, score);
+                );
+                if j < n0 {
+                    pp.set(pair * CHUNK + j, x * scale);
+                }
+                if j < n1 {
+                    pp.set((pair + 1) * CHUNK + j, y * scale);
+                }
+                j += 32;
+            }
+            // 点积阶段每对查询用 32 路，求最大值和权重时恢复到每个查询 16 路。
+            barrier();
+            let mut j = k_sub;
+            while j < q_len {
+                cand = max(cand, pp.get(q_idx * CHUNK + j));
                 j += 16;
             }
         }

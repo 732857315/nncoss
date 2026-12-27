@@ -4,6 +4,57 @@
 
 在同一台机器上、用同一份权重，比较 nncoss 与 llama.cpp、ncnn_llm、ncnn-MoE-Runtime 的 prefill 与 decode 速度。结果只代表这台机器和这几个模型，不构成性能承诺。方法与历次结果的来龙去脉见[决策记录](decisions.md)，模型来源与校验值见[模型说明](models.md)。本轮结果保存在仓库的 `bench/results/` 下。历史数据另见 Hugging Face 数据集 [w732857315/nncoss](https://huggingface.co/datasets/w732857315/nncoss)。编译器、链接器与代码位置的影响见[编译器与工具链](#编译器与工具链)一节。
 
+## 2026-12-27 Windows 长上下文与批量投影复测
+
+**尚未全面领先。** 在 i7-13700H、RTX 4060 Laptop 上，基线为 `7e4c135`。Q4 使用 `86ef5e6` 的实现，GPU 使用 `e7bf54e`。完整的构建与模型校验值见[测试环境](../bench/results/windows-x86_64/20261227-e7bf54e/env.json)。nncoss 使用 Exact、6 线程、批量 1，生成 64 个 token，解码计 63 步。每个进程先预热一轮，按轮次反转测试顺序，表内是各自的中位数。新旧 nncoss 在各组内生成的 token 哈希相同。
+
+### 原生 Q4
+
+用同一份 Qwen3-0.6B Q4 模型做[四轮交替测试](../bench/results/windows-x86_64/20261227-e7bf54e/q4.json)。预填充分块扩大后，三个长度合并测量的进程峰值工作集中位数从 440.1 增至 467.8 MiB。短提示解码没有显著改善。样本波动较大，构建工具也曾在后台运行。
+
+| 输入 token | 预填充 tok/s | 解码 tok/s |
+|---:|---:|---:|
+| 24 | 329.5 → 429.7 | 94.1 → 93.9 |
+| 256 | 231.8 → 301.2 | 68.1 → 77.8 |
+| 1024 | 194.7 → 237.6 | 55.2 → 58.1 |
+
+### GPU 分项耗时
+
+同一份 Qwen3-0.6B Q8_0 GGUF，容量 1088，在位置 0 和 768 分别处理 256 个 token。按 `(37 × i + 17) mod 151920 + 16` 生成输入。每个位置分别用 `GpuSession::profile_prefill` 测量，先预热，取三组样本的中位数，每组每阶段重复 5 次。投影一栏合计 QKV、输出、gate/up、down 四个阶段的中位数，含阶段内归一化、激活量化和残差等操作。[原始分项数据](../bench/results/windows-x86_64/20261227-e7bf54e/profile-ms.json)以毫秒为单位。
+
+| 起始位置 | 注意力 ms | 四个投影阶段合计 ms |
+|---:|---:|---:|
+| 0 | 6.046 → 4.262 | 27.697 → 23.209 |
+| 768 | 34.303 → 22.966 | 28.322 → 23.910 |
+
+接近上下文上限时收益没有延续。[4032 个输入加 64 个生成 token 的三轮测试](../bench/results/windows-x86_64/20261227-e7bf54e/long.json)中，预填充从 1462.4 降到 1443.3 tok/s，解码从 165.7 降到 164.6 tok/s。此处只比较 nncoss 的两个版本，样本不足以判断差异来源。
+
+在 RTX 4060 上用 `nncoss-gpu` 的 `llm` 示例执行 `--compare --decode 8`，分别为 Q8_0、Q4 和 INT8 提供 1025、257 和 225 个提示 token。每次预填充结束和之后 8 步的全部 logits 均与 CPU 逐位一致。
+
+### 相同输入的外部对照
+
+[CPU 三轮样本](../bench/results/windows-x86_64/20261227-e7bf54e/cross-cpu.json)和 [Vulkan 三轮样本](../bench/results/windows-x86_64/20261227-e7bf54e/cross-gpu.json)包含输入 ID、每轮耗时或速率和可取得的输出哈希。CPU 的 INT8 与 Q8_0 对照使用首版 GPU 改动的构建，未改这两种格式的 CPU 运算。主机存在其他负载，设备显存统计是整卡采样，旧版与新版的差异受系统波动影响。尤其是 INT8 CPU 解码，本次从 44.0 降至 40.3 tok/s，仍需复测。
+
+Q8_0 组用同一个 GGUF。llama.cpp 以 `llama-server` 运行，关闭提示缓存，确认 `cache_n=0`。表内的预填充使用引擎内部计时，不含 HTTP。CPU 关闭算子和 KV 卸载。箭头从基线指向新版。输出哈希不同的行仅作诊断。
+
+| 设备 | 输入 token | nncoss 预填充 tok/s | llama.cpp 预填充 tok/s | nncoss 解码 tok/s | llama.cpp 解码 tok/s | 生成哈希 |
+|---|---:|---:|---:|---:|---:|---|
+| CPU | 256 | 834.9 → 966.2 | 332.6 | 49.5 → 50.9 | 51.2 | 不同 |
+| CPU | 1024 | 443.5 → 472.5 | 276.1 | 44.7 → 43.4 | 37.4 | 一致 |
+| Vulkan | 256 | 7295.5 → 8685.5 | 11821.8 | 223.5 → 237.6 | 149.2 | 一致 |
+| Vulkan | 1024 | 5224.5 → 6700.7 | 15000.6 | 227.1 → 224.4 | 71.6 | 一致 |
+
+Vulkan 预填充在这两个长度都落后于 llama.cpp。CPU 的 Q8_0 预填充在 256 个输入时波动较大，新版三轮为 782.6、1053.7、966.2 tok/s，不能把中位数上升归功于本轮 Q4 优化。该组 nncoss 新旧版在 CPU 与 GPU 上的输出哈希均为 `0b51510c7a68c8ab`，与 llama.cpp Vulkan 相同。llama.cpp CPU 产生了 `b26d8b15094e7560`。
+
+与 ncnn 的对照统一使用 256 个输入 token，按首 token 到达时间折算提示吞吐。ncnn-MoE-Runtime 用 Q8_0 GGUF，GPU 走混合模式。ncnn_llm 用对应的 INT8 转换权重，重放其分词得到的 ID，计时还含分词和回调。两者均缺少可比的完整输出哈希，以下速率不能单独证明数值等价。
+
+| 对照引擎 | 设备 | nncoss 提示 tok/s | 对照提示 tok/s | nncoss 解码 tok/s | 对照解码 tok/s |
+|---|---|---:|---:|---:|---:|
+| ncnn-MoE-Runtime | CPU | 966.1 | 128.6 | 50.9 | 6.4 |
+| ncnn_llm | CPU | 1123.3 | 548.9 | 40.3 | 25.9 |
+| ncnn-MoE-Runtime | Vulkan | 8674.6 | 1630.1 | 237.6 | 124.0 |
+| ncnn_llm | Vulkan | 8201.9 | 179.8 | 215.8 | 20.1 |
+
 ## 2026-12-27 Windows 稠密推理复测
 
 **仍未达到全面领先目标。** 在 i7-13700H 与 RTX 4060 Laptop 上用同一份 Qwen3-0.6B Q8_0 GGUF 对比 [7e8604a 的基线](../bench/results/windows-x86_64/20261227-b69841e/baseline.json) 和 [b69841e 的结果](../bench/results/windows-x86_64/20261227-b69841e/llm.json)。两版均为 Exact、6 线程、批量 1，预热 1 轮，正式 3 轮，生成 64 个 token，解码计 63 步。表内为中位数，箭头从基线指向新版本。各长度的基线与新版、CPU 与 GPU 输出 token 哈希一致。

@@ -577,9 +577,14 @@ fn adaptive_prefill_survives_profiling_and_embedding_reuse() {
         embeddings: SyntheticEmbeddings::Bf16,
     }));
     let gpu_model = Arc::new(GpuModel::new(&gpu, &model).unwrap());
-    let mut on_gpu = GpuSession::new(gpu_model, spec.max_context).unwrap();
-    let mut on_cpu = Session::new(model, spec.max_context).unwrap();
     let tokens = synthetic_tokens(spec.vocab, 259, 87);
+    let mut previous = GpuSession::new(gpu_model, 512).unwrap();
+    previous.prefill(&tokens[..129]).unwrap();
+    previous.set_compute_logits(false);
+    previous.set_capture_hidden(true);
+    let mut on_gpu = previous.recreate(spec.max_context).unwrap();
+    assert_eq!(on_gpu.position(), 0);
+    let mut on_cpu = Session::new(model, spec.max_context).unwrap();
     let label = "adaptive prefill";
     prefill_and_check(
         &gpu,

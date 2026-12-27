@@ -1158,7 +1158,7 @@ pub struct GpuSession {
     seconds: f64,
     recording: Recording,
     scratch: Scratch,
-    /// 第一次批量 prefill 时建立。
+    /// 默认第一次批量 prefill 时建立。已使用批量预填充的会话扩容时可提前分配。
     prefill: Option<Prefill>,
     /// 其他输入与输出组合的一个 token 的前向（第一次用到时录制）。
     variants: HashMap<Io, Recording>,
@@ -1173,6 +1173,28 @@ pub struct GpuSession {
 impl GpuSession {
     /// 最多 `max_context` 个位置（不超过模型的 max_context）。
     pub fn new(model: Arc<GpuModel>, max_context: usize) -> Result<Self> {
+        Self::allocate(model, max_context, false)
+    }
+
+    /// 释放旧会话，再用相同权重建立空会话。不保留 KV、输出或读回设置。
+    /// 从小批量会话切到大工作区时，先分配预填充缓冲，避免逐层 KV 分配后
+    /// 大块注意力缓冲访问变慢。显存不足时仍可按需分配，允许只做解码。
+    pub fn recreate(self, max_context: usize) -> Result<Self> {
+        let model = Arc::clone(&self.model);
+        let reserve = self.prefill.is_some()
+            && max_context > self.capacity
+            && max_context <= MAX_CONTEXT
+            && max_context <= model.config.max_context
+            && max_context >= PREFILL_BATCH
+            && prefill_batch(max_context, model.config.q_dim()) < PREFILL_BATCH;
+        drop(self);
+        if reserve && let Ok(session) = Self::allocate(Arc::clone(&model), max_context, true) {
+            return Ok(session);
+        }
+        Self::new(model, max_context)
+    }
+
+    fn allocate(model: Arc<GpuModel>, max_context: usize, reserve: bool) -> Result<Self> {
         let config = &model.config;
         if max_context == 0 || max_context > config.max_context || max_context > MAX_CONTEXT {
             return Err(Error(format!(
@@ -1182,6 +1204,12 @@ impl GpuSession {
         }
         let vocab = config.vocab_size;
         let hidden_size = config.hidden_size;
+        let prefill = if reserve {
+            let rows = prefill_batch(max_context, config.q_dim());
+            Some(Prefill::new(&model, max_context, rows)?)
+        } else {
+            None
+        };
         let scratch = Scratch::new(&model, max_context)?;
         let recording = scratch.record(&model, &|_| true, DEFAULT_IO)?;
         Ok(Self {
@@ -1193,7 +1221,7 @@ impl GpuSession {
             seconds: 0.0,
             recording,
             scratch,
-            prefill: None,
+            prefill,
             variants: HashMap::new(),
             finishers: HashMap::new(),
             compute_logits: true,

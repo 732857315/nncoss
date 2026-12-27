@@ -57,6 +57,7 @@ pub(crate) struct Device {
     queue: vk::Queue,
     family: u32,
     timestamp_period: f32,
+    max_storage_buffer_range: u32,
     timestamp_valid_bits: u32,
     pipeline_cache: vk::PipelineCache,
     transfer: Mutex<Transfer>,
@@ -803,6 +804,7 @@ impl Gpu {
                     queue,
                     family,
                     timestamp_period,
+                    max_storage_buffer_range: properties.limits.max_storage_buffer_range,
                     timestamp_valid_bits,
                     pipeline_cache,
                     transfer: Mutex::new(Transfer {
@@ -927,6 +929,10 @@ impl Gpu {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(crate) fn max_storage_buffer_range(&self) -> usize {
+        self.device.max_storage_buffer_range as usize
     }
 
     fn allocate(&self, bytes: usize, placement: Placement) -> Result<Buffer> {

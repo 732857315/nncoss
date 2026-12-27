@@ -569,7 +569,7 @@ fn adaptive_prefill_survives_profiling_and_embedding_reuse() {
         heads: 16,
         kv_heads: 2,
         head_dim: 128,
-        max_context: 4096,
+        max_context: 8192,
         ..BASE
     };
     let model = Arc::new(spec.model(SyntheticWeights::Int8 {
@@ -582,7 +582,7 @@ fn adaptive_prefill_survives_profiling_and_embedding_reuse() {
     previous.prefill(&tokens[..129]).unwrap();
     previous.set_compute_logits(false);
     previous.set_capture_hidden(true);
-    let mut on_gpu = previous.recreate(spec.max_context).unwrap();
+    let mut on_gpu = previous.recreate(4096).unwrap();
     assert_eq!(on_gpu.position(), 0);
     let mut on_cpu = Session::new(model, spec.max_context).unwrap();
     let label = "adaptive prefill";
@@ -625,6 +625,29 @@ fn adaptive_prefill_survives_profiling_and_embedding_reuse() {
         &mut on_gpu,
         &tokens[..129],
     );
+
+    // 再扩到 32 段，批量降到 64 行。两次用不同的输入，避免陈旧 KV 蒙混过关。
+    let mut on_gpu = on_gpu.recreate(spec.max_context).unwrap();
+    for start in [0, 128] {
+        on_cpu.reset();
+        on_gpu.reset();
+        prefill_and_check(
+            &gpu,
+            label,
+            "64+64+2",
+            &mut on_cpu,
+            &mut on_gpu,
+            &tokens[start..start + 130],
+        );
+        decode_and_check(
+            &gpu,
+            label,
+            "8k tail",
+            &mut on_cpu,
+            &mut on_gpu,
+            &tokens[start + 130..start + 131],
+        );
+    }
 }
 
 /// 4096 容量长上下文 Exact prefill 逐位对拍：覆盖 256 注意力段边界（255/256/257/512/768/1024）、

@@ -634,10 +634,10 @@ impl<Q: Quantizer> Prologue for Quantize<Q> {
 /// 每个输出维度再按同样的顺序 value = value × old + u × new，最后除以权重之和。
 pub(crate) struct Merge<Q>(PhantomData<Q>);
 
-/// 每个头每段的 (old, new) 与权重之和：[头][段] 两个 f32，之后是每个头的权重之和。
-type Factors = SharedF32<8, 1056>;
-/// Factors 中每个头最多的段数（上下文 ≤ 16 × 256）。
-const MAX_CHUNKS: u32 = 16;
+/// 每段最多 32 个头。第 0 段无需合并，用其槽位存各头的权重和。
+/// 段 1..32 的 new 放在 Factors，old 按位借用量化前空闲的 Codes。
+type Factors = SharedF32<8, 1024>;
+const HEAD_STRIDE: u32 = 32;
 
 impl<Q: Quantizer> Prologue for Merge<Q> {
     #[inline(always)]
@@ -663,11 +663,11 @@ impl<Q: Quantizer> Prologue for Merge<Q> {
                 let new = attention_weight(partial_max - maximum);
                 state_max = maximum;
                 state_total = state_total * old + partials.get(slot + 1) * new;
-                factors.set((local * MAX_CHUNKS + chunk) * 2, old);
-                factors.set((local * MAX_CHUNKS + chunk) * 2 + 1, new);
+                Codes {}.set(chunk * HEAD_STRIDE + local, to_bits(old));
+                factors.set(chunk * HEAD_STRIDE + local, new);
                 chunk += 1;
             }
-            factors.set(heads * MAX_CHUNKS * 2 + local, state_total);
+            factors.set(local, state_total);
         }
         barrier();
         let mut index = local;
@@ -676,17 +676,15 @@ impl<Q: Quantizer> Prologue for Merge<Q> {
             let mut value = partials.get(head * width + 2 + d);
             let mut chunk = 1u32;
             while chunk < used {
-                let old = factors.get((head * MAX_CHUNKS + chunk) * 2);
-                let new = factors.get((head * MAX_CHUNKS + chunk) * 2 + 1);
+                let old = from_bits(Codes {}.get(chunk * HEAD_STRIDE + head));
+                let new = factors.get(chunk * HEAD_STRIDE + head);
                 value = value * old + partials.get((chunk * heads + head) * width + 2 + d) * new;
                 chunk += 1;
             }
-            staging.set(
-                padded(index),
-                value / factors.get(heads * MAX_CHUNKS * 2 + head),
-            );
+            staging.set(padded(index), value / factors.get(head));
             index += MATVEC;
         }
+        // 所有线程都读完 old 后，量化器才能覆盖 Codes。
         barrier();
         Q::quantize(Staged, n, params.get(2) << shift, shift);
     }

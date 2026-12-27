@@ -19,7 +19,7 @@
 //! - f32 模型：投影矩阵为 f32，f32 KV Cache；hidden、q_dim、intermediate 是 16 的倍数，hidden ≤ 8192。
 //! - 嵌入为 bf16、f32、INT8 或 Q4（INT8、Q4 只用于同类模型）；LM Head 为 bf16、f32、INT8 或 Q4；f32 表的列数
 //!   是 16 的倍数。
-//! - head_dim 为 16 的倍数、2 的幂且不超过 256；上下文不超过 16 × 256 个位置。
+//! - head_dim 为 16 的倍数、2 的幂且不超过 256；上下文不超过 32 × 256 个位置。
 
 use nncoss_core::dense::{
     ATTENTION_CHUNK, Config, DenseModelView, Q4Tensor, Tensor, TensorView, default_kv_precision,
@@ -1099,8 +1099,8 @@ struct Io {
 }
 
 /// [`GpuSession`] 最多的位置数：o_proj 合并各段注意力时，每个头的系数放在共享内存里，最多
-/// 16 段。
-pub const MAX_CONTEXT: usize = 16 * ATTENTION_CHUNK;
+/// 32 段。
+pub const MAX_CONTEXT: usize = 32 * ATTENTION_CHUNK;
 
 /// 位置少于这个数时 prefill 逐个按 decode 处理：批量 prefill 的 GEMM 每组 16 个 token，位置很少
 /// 时组数太少，GPU 大部分空闲。555X 上 Q4 与 INT8 的 Qwen3-0.6B 批量 prefill 至少约 0.18 s，
@@ -1587,10 +1587,31 @@ impl<'a> MatvecCall<'a> {
     }
 }
 
-/// f16 的 K 按 8 个维度一组、组内位置连续存放。容量上限 4096，高位可标记布局。
+/// f16 的 K 按 8 个维度一组、组内位置连续存放。容量上限 8192，高位可标记布局。
 /// RoPE 写缓存、单步解码与批量注意力必须使用同一个标记。
 fn cache_capacity(kind: Kind, capacity: usize) -> u32 {
     capacity as u32 | (u32::from(kind != Kind::Dense) << 31)
+}
+
+// 注意力缓冲区整块绑定。校验后才能分配，且其中的 u32 字偏移都能放进内核参数。
+fn attention_bytes(name: &str, dimensions: &[usize], limit: usize) -> Result<usize> {
+    dimensions
+        .iter()
+        .try_fold(size_of::<u32>(), |size, &dim| size.checked_mul(dim))
+        .filter(|&bytes| bytes <= limit)
+        .ok_or_else(|| unsupported(format!("{name} 超过设备存储缓冲区上限 {limit} 字节")))
+}
+
+#[test]
+fn attention_buffers_respect_storage_range_and_checked_products() {
+    let limit = 128 * 1024 * 1024;
+    assert_eq!(
+        attention_bytes("KV", &[2, 16, 8192, 128], limit).unwrap(),
+        limit
+    );
+    assert!(attention_bytes("KV", &[2, 17, 8192, 128], limit).is_err());
+    assert!(attention_bytes("partials", &[128, 32, 64, 130], limit).is_err());
+    assert!(attention_bytes("partials", &[usize::MAX, 2], usize::MAX).is_err());
 }
 
 impl Scratch {
@@ -1617,18 +1638,21 @@ impl Scratch {
             Kind::Int8 | Kind::Q4 => half,
             Kind::Dense => head_dim,
         };
-        let v_offset = kv_heads * capacity * row_words;
+        let limit = gpu.max_storage_buffer_range();
+        let kv_bytes = attention_bytes("KV", &[2, kv_heads, capacity, row_words], limit)?;
+        let v_offset = kv_bytes / (2 * size_of::<u32>());
+        let partial_bytes = attention_bytes("partials", &[chunks, heads, head_dim + 2], limit)?;
         let head_width = hidden.next_multiple_of(model.block.max(1));
         let mut zero_sizes = Vec::with_capacity(config.layer_count + 10);
         for _ in 0..config.layer_count {
-            zero_sizes.push(2 * v_offset * 4);
+            zero_sizes.push(kv_bytes);
         }
         zero_sizes.extend_from_slice(&[
             hidden * 4,
             hidden * 4,
             (q_dim + 2 * kv_dim) * 4,
             inner * 4,
-            chunks * heads * (head_dim + 2) * 4,
+            partial_bytes,
             q_dim * 4,
             config.vocab_size * 4,
             head_width * 4,
@@ -2218,11 +2242,14 @@ type Dispatch<'a> = dyn FnMut(Stage, &Pipeline, &[&Buffer], [u32; 3]) -> Result<
 pub const PREFILL_BATCH: usize = 256;
 
 // 每个查询位置为每个 256 位置段保留一个 q_dim 长的 f32 向量，另有每头的两个统计量。
-// 向量部分超过 16 MiB 时将批量减半，缩小注意力写入、合并和输出投影的工作集。
+// 向量部分超过 16 MiB 时将批量减半。超过 16 段时可进一步降至 64 行。
 fn prefill_batch(capacity: usize, q_dim: usize) -> usize {
     let chunks = capacity.div_ceil(ATTENTION_CHUNK);
     let budget = 16 * 1024 * 1024 / size_of::<f32>();
-    let limit = if chunks * q_dim > budget / PREFILL_BATCH {
+    let values = chunks.saturating_mul(q_dim);
+    let limit = if chunks > 16 && values > 2 * budget / PREFILL_BATCH {
+        PREFILL_BATCH / 4
+    } else if values > budget / PREFILL_BATCH {
         PREFILL_BATCH / 2
     } else {
         PREFILL_BATCH
@@ -2237,6 +2264,9 @@ fn prefill_batch_tracks_attention_workspace() {
     assert_eq!(prefill_batch(2049, 2048), 128);
     assert_eq!(prefill_batch(4096, 2048), 128);
     assert_eq!(prefill_batch(4096, 1024), 256);
+    assert_eq!(prefill_batch(4097, 2048), 64);
+    assert_eq!(prefill_batch(8192, 2048), 64);
+    assert_eq!(prefill_batch(8192, 1024), 128);
 }
 
 /// 批量 prefill 的显存与按批大小录制的命令。
@@ -2286,12 +2316,17 @@ impl Prefill {
         } else {
             16
         };
+        let partial_bytes = attention_bytes(
+            "prefill partials",
+            &[batch, chunks, heads, head_dim + 2],
+            gpu.max_storage_buffer_range(),
+        )?;
         let mut z = gpu
             .zeroed_many(&[
                 (batch * hidden + 1) * 4,
                 (batch * (q_dim + 2 * kv_dim) + 1) * 4,
                 (batch * 2 * inner + 1) * 4,
-                batch * chunks * heads * (head_dim + 2) * 4,
+                partial_bytes,
                 batch * width * 4,
                 batch * (width / 32) * 4,
                 batch * (width / 32) * 4,
@@ -2942,5 +2977,168 @@ impl Prefill {
             Ok(())
         })?;
         Ok((recording, params))
+    }
+}
+
+#[cfg(test)]
+mod context_limit {
+    use super::*;
+    use crate::{Preference, floats};
+    use nncoss_core::{Weight, math::exp, q4::linear};
+    use nncoss_llm::synthetic::{SyntheticEmbeddings, SyntheticSpec, SyntheticWeights};
+
+    const HEADS: usize = 32;
+    const DIM: usize = 64;
+    const HIDDEN: usize = 64;
+    const WIDTH: usize = HEADS * DIM;
+
+    // 每个头的峰值变化顺序不同，末段也贡献非零项。未使用的段填 NaN 以暴露多读。
+    // 差值始终在 [-4, 0]，不经过 attention_weight 的 -41 截断分支。
+    fn reference(count: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut partials = vec![f32::NAN; 32 * HEADS * (DIM + 2)];
+        let mut merged = vec![0.0; WIDTH];
+        for (head, out) in merged.chunks_exact_mut(DIM).enumerate() {
+            let (mut maximum, mut total) = (f32::NEG_INFINITY, 0.0);
+            for chunk in 0..count.div_ceil(ATTENTION_CHUNK) {
+                let n = (count - chunk * ATTENTION_CHUNK).min(ATTENTION_CHUNK);
+                let base = (chunk * HEADS + head) * (DIM + 2);
+                let p = &mut partials[base..base + DIM + 2];
+                p[0] = ((chunk * (head + 3) + head * 7) % 33) as f32 / 8.0;
+                p[1] = 1.0 + (n - 1) as f32 * (1 + head % 7) as f32 / 8.0;
+                let peak = maximum.max(p[0]);
+                let old = if chunk == 0 { 0.0 } else { exp(maximum - peak) };
+                let new = exp(p[0] - peak);
+                maximum = peak;
+                total = total * old + p[1] * new;
+                for (d, x) in out.iter_mut().enumerate() {
+                    let code = (head * 13 + d * 17 + chunk * (d + 5)) % 127;
+                    p[2 + d] = (code as f32 - 63.0) * p[1] / 64.0;
+                    *x = *x * old + p[2 + d] * new;
+                }
+            }
+            for x in out {
+                *x /= total;
+            }
+        }
+        (partials, merged)
+    }
+
+    #[test]
+    fn context_8192_output_matches_cpu() -> Result<()> {
+        assert_eq!((MAX_CONTEXT, ATTENTION_CHUNK), (8192, 256));
+        let required = std::env::var_os("NNCOSS_GPU_REQUIRED").is_some_and(|v| v == "1");
+        let mut gpu = match Gpu::new(Preference::Discrete) {
+            Ok(gpu) if gpu.bit_exact() => gpu,
+            Ok(_) if required => panic!("需要支持逐位一致的 Vulkan 设备"),
+            Err(e) if required => return Err(e),
+            _ => {
+                eprintln!("跳过长上下文对拍，缺少支持逐位一致的 Vulkan 设备");
+                return Ok(());
+            }
+        };
+        gpu.set_integer_dot(false);
+        check_projection(&gpu, true)?;
+        if gpu.set_integer_dot(true) {
+            check_projection(&gpu, false)?;
+        }
+        Ok(())
+    }
+
+    fn check_projection(gpu: &Gpu, include_dense: bool) -> Result<()> {
+        let spec = SyntheticSpec {
+            vocab: 64,
+            hidden: HIDDEN,
+            intermediate: 128,
+            layers: 1,
+            heads: HEADS,
+            kv_heads: 2,
+            head_dim: DIM,
+            max_context: 8193,
+            tied: true,
+            qkv_bias: false,
+            qk_norm: true,
+            rope_mode: RopeMode::HalfSplit,
+            rope_theta: 10000.0,
+            seed: 0x8192,
+        };
+        // 与 SyntheticSpec::model 使用同一初始矩阵及编码器，避免从量化值二次量化。
+        let raw = spec.model(SyntheticWeights::F32).layer(0).o.to_f32();
+        let int8 = |block| SyntheticWeights::Int8 {
+            block,
+            embeddings: SyntheticEmbeddings::Int8,
+        };
+        for kind in [
+            int8(32),
+            int8(64),
+            SyntheticWeights::Q4,
+            SyntheticWeights::F32,
+        ] {
+            if !include_dense && kind == SyntheticWeights::F32 {
+                continue;
+            }
+            let weight = match kind {
+                SyntheticWeights::Int8 { block, .. } => {
+                    Weight::quantize_q8(&raw, HIDDEN, WIDTH, block).unwrap()
+                }
+                SyntheticWeights::Q4 => Weight::quantize_q4(&raw, HIDDEN, WIDTH).unwrap(),
+                SyntheticWeights::F32 => Weight::F32(raw.clone()),
+            };
+            let model = Arc::new(GpuModel::new(gpu, &spec.model(kind))?);
+            assert!(GpuSession::new(model.clone(), 8193).is_err());
+            let mut session = GpuSession::new(model.clone(), 8192)?;
+            let s = &mut session.scratch;
+            assert_eq!(s.chunks, 32);
+            // 每次恢复相同的残差。跳过 QKV、注意力、MLP 和 LM Head，只测合并与 o_proj。
+            let residual = [0.125_f32; HIDDEN];
+            s.input_host.write(0, bytes_of(&residual));
+            let output = s.record(
+                &model,
+                &|stage| matches!(stage, Stage::Embed | Stage::Output),
+                Io {
+                    embedded: true,
+                    logits: false,
+                    hidden: false,
+                },
+            )?;
+            let mut source = gpu.host_buffer(s.partials.bytes())?;
+            let copy = gpu.record(1, |rec| {
+                rec.copy(&source, &s.partials, source.bytes());
+                Ok(())
+            })?;
+            for count in [4096, 4097, 7936, 7937, 8192] {
+                let (partials, merged) = reference(count);
+                assert_eq!(source.bytes(), bytes_of(&partials).len());
+                source.write(0, bytes_of(&partials));
+                gpu.run(&copy)?;
+                s.step.write(0, bytes_of(&[(count - 1) as u32, 0]));
+                gpu.run(&output)?;
+                if kind == SyntheticWeights::F32 {
+                    let dense = floats(&gpu.download(&s.merged)?);
+                    assert_eq!(dense.len(), WIDTH);
+                    for (i, x) in dense.iter().enumerate() {
+                        assert_eq!(x.to_bits(), merged[i].to_bits(), "merge n={count} i={i}");
+                    }
+                }
+                let actual = floats(&gpu.download(&s.state)?);
+                let projected = linear(&weight, HIDDEN, WIDTH, &merged, None);
+                assert_eq!(actual.len(), HIDDEN);
+                for row in 0..HIDDEN {
+                    let expected = residual[row] + projected[row];
+                    assert!(expected.is_finite());
+                    assert_eq!(
+                        actual[row].to_bits(),
+                        expected.to_bits(),
+                        "{kind:?} n={count} row={row}"
+                    );
+                }
+            }
+            // KV 初始为零。单独走一次真实末位置前向，下一步必须在提交前被拒绝。
+            session.position = 8191;
+            session.decode(3)?;
+            assert!(session.last_logits()?.iter().all(|v| v.is_finite()));
+            assert!(session.decode(3).is_err());
+            assert_eq!(session.position(), 8192);
+        }
+        Ok(())
     }
 }

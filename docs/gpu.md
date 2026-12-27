@@ -426,6 +426,7 @@ Windows 实测（12-19，[#29](https://github.com/732857315/nncoss/issues/29)，
 - INT8 模型：投影矩阵为 INT8（块长 32 或 64），f16 KV Cache；hidden 与 q_dim ≤ 2048，补齐后的 intermediate ≤ 6144，`head_dim` 为块长的整数倍，Q 头不超过 32 个。
 - Q4 模型：全部矩阵为 Q4，f16 KV Cache；hidden 与 q_dim ≤ 2048，intermediate ≤ 6144，Q 头不超过 32 个。
 - f32 模型：f32 KV Cache；hidden、q_dim、intermediate 是 16 的倍数，hidden ≤ 8192。
-- 嵌入为 bf16、f32、INT8 或 Q4（INT8、Q4 只用于同类模型），LM Head 为 bf16、f32、INT8 或 Q4，f32 表的列数是 16 的倍数；head_dim 为 16 的倍数、2 的幂且不超过 256；上下文 ≤ 4096（`nncoss_gpu::MAX_CONTEXT`）。
+- 嵌入为 bf16、f32、INT8 或 Q4（INT8、Q4 只用于同类模型），LM Head 为 bf16、f32、INT8 或 Q4，f32 表的列数是 16 的倍数。head_dim 为 16 的倍数、2 的幂且不超过 256。
+- 稠密解码会话最多容纳 8192 个位置（`nncoss_gpu::MAX_CONTEXT`），输入和后续解码共用这一容量。实际可用长度还受模型上限、设备单个存储缓冲区上限和可用显存约束。聊天默认值仍为 4096。通用 `nn_attention` 的掩码范围限制另见上表。
 
 采样（目前由调用方按 logits 采样）与投机解码尚未在 GPU 上实现。

@@ -4,7 +4,7 @@
     "crates/nncoss-gpu-kernels/src/gpu.rs": "150d02a6de3fa2fd510c2c4d6a972944061e27bf8af8af8b2c9851db733a2748",
     "crates/nncoss-gpu-kernels/src/kquant.rs": "5f5204efee686c7c5cf8eee6bb029e6684655ef187b53609a633b729be1e44fb",
     "crates/nncoss-gpu-kernels/src/lib.rs": "bbe2c637bfc9db8b731a5838a1c84471f5743166c07f8c4cebac849435b0db70",
-    "crates/nncoss-gpu-kernels/src/llm.rs": "53bdac3391974d1c3bbe15f592695ccb65becedc7de737f38e8fb5f5f9e30047",
+    "crates/nncoss-gpu-kernels/src/llm.rs": "2a23aaf8585d32cbb751bdd0ea1185054bc8142396690664ecf6f2da800fc547",
     "crates/nncoss-gpu-kernels/src/math.rs": "bc1dfa9cf1e6441689452261193bc1274e6bed3854dbe03834eef2abcc89b077",
     "crates/nncoss-gpu-kernels/src/nn.rs": "20fc9ba401e6b575ef787660176e06cf7ae74f1abff2d22b34a802df015ce68c",
     "crates/nncoss-gpu-kernels/src/prefill.rs": "0be478c1dde11d285e2bf12fbbb87b2b6e5adc077ac9e4378664c1451e91777e",
@@ -48,10 +48,10 @@
     "crates/nncoss-gpu/kernels/matvec_loaded32.spv": "ca03eb95efab60083beb61eecb1898f126bd48911df99448260713c4faf393f7",
     "crates/nncoss-gpu/kernels/matvec_loaded32_dot.spv": "bf7baeaa21637e6d0b1241ba27766ced2dfb69df4393332362a8d535a4e7fd29",
     "crates/nncoss-gpu/kernels/matvec_loaded_dot.spv": "aa74a8ddca3470f3426e622eb18653e709272499eaca96283fe2947cb0f0dccd",
-    "crates/nncoss-gpu/kernels/matvec_merge_add.spv": "0d801d05e8ef20d265f787fd817c6c8ac0c120299697e792607f71d593821aeb",
-    "crates/nncoss-gpu/kernels/matvec_merge_add32.spv": "1cd1bffb0850c0ad9cf59c6a06e3aa3e930c92f0f7f199ca561a0ef2c15ba827",
-    "crates/nncoss-gpu/kernels/matvec_merge_add32_dot.spv": "7d980adfd186527d064f46432f5b7621a24faa7d1ab8444c5a1ab6ca1740c659",
-    "crates/nncoss-gpu/kernels/matvec_merge_add_dot.spv": "d9a53b0b93682e9b213f920de89d32e0b5eca861c400640cdfb96a1b37f6f430",
+    "crates/nncoss-gpu/kernels/matvec_merge_add.spv": "34dc67a28e2509c57955155af1feeb01c51749c2cdf4bbf61f7396e7e3cad9c2",
+    "crates/nncoss-gpu/kernels/matvec_merge_add32.spv": "b368028a7f09cd108b8288d758b25b65c9b01799bf0db7949ea46293fe1ced8d",
+    "crates/nncoss-gpu/kernels/matvec_merge_add32_dot.spv": "1b1a19dce1fc253cadd9bb4c6a601e00e9e7a9241b3b3747e32ea4383aa5ce4e",
+    "crates/nncoss-gpu/kernels/matvec_merge_add_dot.spv": "f9e91836903fc8e96274b2c688a6d56f83b56860135cb214d7cae4b62ce653d3",
     "crates/nncoss-gpu/kernels/matvec_norm.spv": "163db2c512aa9a373663ca8124747c512974e5abd61734a21559b9fd98b2f3ac",
     "crates/nncoss-gpu/kernels/matvec_norm32.spv": "fa7b71747da8c746dc761ae06ac261a9d8795bd2aa59c03539e867732a976ffa",
     "crates/nncoss-gpu/kernels/matvec_norm32_dot.spv": "cf38fc123f9424c18c9bbd75d194ae2553a25e321eef077bc56f35c55ec2e196",
@@ -62,8 +62,8 @@
     "crates/nncoss-gpu/kernels/matvec_norm_swiglu_dot.spv": "ea15fa05316ce48a52dc90e3395c1997c21cd7cf2b141cad6ab2cd523f4ca538",
     "crates/nncoss-gpu/kernels/matvec_q4_loaded.spv": "6d092fca9d7908c3133deca10964bc0038705245fbda287923b7e21066a1b595",
     "crates/nncoss-gpu/kernels/matvec_q4_loaded_dot.spv": "eb46ae251ad43081f78d3f123c8ecfa93df1dc017b4e3642a8ecb1d768ca9c07",
-    "crates/nncoss-gpu/kernels/matvec_q4_merge_add.spv": "f12fe39cb20f15806fb6da95a736bb0f62f53ed65b1d8533d0e53d081e51798b",
-    "crates/nncoss-gpu/kernels/matvec_q4_merge_add_dot.spv": "a7268c3741673d19cba893bc485419cec6bb92f35f0658c8209684a4f51c3d5a",
+    "crates/nncoss-gpu/kernels/matvec_q4_merge_add.spv": "2f4f0252ffb480de0eff602ba22f6783ca109ded6f45263a8b5356c7fd201d3d",
+    "crates/nncoss-gpu/kernels/matvec_q4_merge_add_dot.spv": "decd684d43e708dc223cf1c0e9131ee93663b3b04d4f4e0dc0596e2bf78860ad",
     "crates/nncoss-gpu/kernels/matvec_q4_norm.spv": "5f1eeb322b0f83ef77a15fcec6fd538acc8330baeac57baa5f3413bbedf2e943",
     "crates/nncoss-gpu/kernels/matvec_q4_norm_dot.spv": "0d0d71a78624d4b96e381014be27c4e523b4b9e1087cf43e570eff5f58f0102d",
     "crates/nncoss-gpu/kernels/matvec_q4_norm_swiglu.spv": "6a4f3f384b2afdaadcce91243dd3b0bce0eabe11afa132dae030352da04fccdb",
@@ -649,5 +649,5 @@
       64
     ]
   ],
-  "llvm": "LLVM version 23.1.6 + Debian LLVM version 23.1.9 (attention*, qk_rope_cache*, norm_rows, swiglu_rows, finish_rows, quantize_rows_q8, gemm32*, gemm64*, matvec_norm*, matvec_quantize_add*, matvec_merge_add*, matvec_loaded*)"
+  "llvm": "LLVM version 23.1.6 + Debian LLVM version 23.1.9 (attention*, qk_rope_cache*, norm_rows, swiglu_rows, finish_rows, quantize_rows_q8, gemm32*, gemm64*, matvec_norm*, matvec_quantize_add*, matvec_merge_add*, matvec_loaded*, matvec_q4_merge_add*)"
 }

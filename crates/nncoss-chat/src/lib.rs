@@ -52,7 +52,7 @@ pub const DEFAULT_INT8_MODEL: &str = "model/Qwen3-0.6B/qwen3-0.6b-ncnn-int8.nnco
 pub const DEFAULT_F32_MODEL: &str = "model/Qwen3-0.6B-f32.nncoss";
 /// 不思考时 assistant 回合的开头（Qwen3 模板 enable_thinking=False 的写法）。
 pub const NO_THINKING: &str = "<think>\n\n</think>\n\n";
-/// GPU 上一个对话默认的最大位置数（GPU 目前最多 4096）。
+/// GPU 对话默认保留的最大位置数，显式指定时仍受模型和 GPU 会话上限约束。
 pub const DEFAULT_GPU_CONTEXT: usize = 4096;
 
 /// 在哪里运行。

@@ -47,6 +47,9 @@ struct PipelineKey {
     rounding: Option<i32>,
 }
 
+// 管线本身强持有 Device。缓存由 Gpu 及仍可执行的命令持有，避免 Device 经缓存持有自己。
+type SharedPipelines = Arc<Mutex<HashMap<PipelineKey, Arc<Pipeline>>>>;
+
 pub(crate) struct Device {
     instance: &'static ash::Instance,
     physical: vk::PhysicalDevice,
@@ -57,7 +60,6 @@ pub(crate) struct Device {
     timestamp_valid_bits: u32,
     pipeline_cache: vk::PipelineCache,
     transfer: Mutex<Transfer>,
-    pipelines: Mutex<HashMap<PipelineKey, Arc<Pipeline>>>,
     /// vkQueueSubmit 要求同一个队列的提交互斥（多个线程共用一块 GPU 时）。
     submit: Mutex<()>,
 }
@@ -87,9 +89,6 @@ impl Drop for Device {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
-            if let Ok(mut map) = self.pipelines.lock() {
-                map.clear();
-            }
             if let Ok(transfer) = self.transfer.lock() {
                 self.device.destroy_fence(transfer.fence, None);
                 self.device.destroy_command_pool(transfer.pool, None);
@@ -176,6 +175,7 @@ unsafe fn create_instance() -> std::result::Result<Vulkan, String> {
 #[derive(Clone)]
 pub struct Gpu {
     device: Arc<Device>,
+    pipelines: SharedPipelines,
     name: String,
     /// 设备会把乘与加合并成一次舍入的乘加：创建管线前给内核加上 NoContraction。
     exact: bool,
@@ -395,6 +395,7 @@ impl Flight {
 /// 复用的临时计算批次资源：避免 `Context::flush` 每次提交都反复创建销毁命令池、描述符池与栅栏。
 pub(crate) struct TransientBatch {
     device: Arc<Device>,
+    _pipelines: SharedPipelines,
     pool: vk::CommandPool,
     command: vk::CommandBuffer,
     descriptors: vk::DescriptorPool,
@@ -418,6 +419,7 @@ impl Drop for TransientBatch {
 /// 录制好的一串命令，可以反复提交。引用的缓冲区与管线必须比它活得久。
 pub struct Recording {
     device: Arc<Device>,
+    _pipelines: SharedPipelines,
     pool: vk::CommandPool,
     command: vk::CommandBuffer,
     descriptors: vk::DescriptorPool,
@@ -808,9 +810,9 @@ impl Gpu {
                         command: transfer_command,
                         fence: transfer_fence,
                     }),
-                    pipelines: Mutex::new(HashMap::new()),
                     submit: Mutex::new(()),
                 }),
+                pipelines: Arc::new(Mutex::new(HashMap::new())),
                 name,
                 exact: false,
                 rounding: None,
@@ -1190,7 +1192,6 @@ impl Gpu {
             rounding: self.rounding,
         };
         if let Some(pipeline) = self
-            .device
             .pipelines
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1199,11 +1200,7 @@ impl Gpu {
             return Ok(Arc::clone(pipeline));
         }
         let pipeline = Arc::new(self.pipeline(kernel)?);
-        let mut cache = self
-            .device
-            .pipelines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         Ok(Arc::clone(cache.entry(key).or_insert(pipeline)))
     }
 
@@ -1324,6 +1321,7 @@ impl Gpu {
             };
             let mut recording = Recording {
                 device: self.device.clone(),
+                _pipelines: self.pipelines.clone(),
                 pool,
                 command: vk::CommandBuffer::null(),
                 descriptors,
@@ -1444,6 +1442,7 @@ impl Gpu {
                 };
                 *slot = Some(TransientBatch {
                     device: self.device.clone(),
+                    _pipelines: self.pipelines.clone(),
                     pool,
                     command,
                     descriptors,
@@ -1710,6 +1709,42 @@ pub fn words(bytes: &[u8]) -> Vec<u32> {
 #[cfg(test)]
 mod flight_tests {
     use super::*;
+
+    #[test]
+    fn cached_pipelines_live_through_recordings_and_release_the_device() {
+        let gpu = match Gpu::new(Preference::Discrete) {
+            Ok(gpu) => gpu,
+            Err(e) if std::env::var_os("NNCOSS_GPU_REQUIRED").is_some_and(|v| v == "1") => {
+                panic!("没有可用的 Vulkan 设备：{e}")
+            }
+            Err(_) => return,
+        };
+        let device = Arc::downgrade(&gpu.device);
+        let clone = gpu.clone();
+        let pipeline = gpu.cached_pipeline(crate::PROBE_MATH).unwrap();
+        let weak = Arc::downgrade(&pipeline);
+        drop(pipeline);
+        drop(gpu);
+        let pipeline = clone.cached_pipeline(crate::PROBE_MATH).unwrap();
+        assert!(Arc::ptr_eq(&weak.upgrade().unwrap(), &pipeline));
+        let x = clone.upload(bytes_of(&[1.0f32])).unwrap();
+        let y = clone.upload(bytes_of(&[2.0f32])).unwrap();
+        let output = clone.buffer(12 * 4).unwrap();
+        let n = clone.upload(bytes_of(&[1u32])).unwrap();
+        let recording = clone
+            .record(1, |r| {
+                r.dispatch(&pipeline, &[&x, &y, &output, &n], [1, 1, 1])
+            })
+            .unwrap();
+        drop(pipeline);
+        clone.run(&recording).unwrap();
+        drop(clone);
+        assert!(weak.upgrade().is_some());
+        drop(recording);
+        assert!(weak.upgrade().is_none());
+        drop((x, y, output, n));
+        assert!(device.upgrade().is_none());
+    }
 
     #[test]
     fn failed_submit_does_not_wait_for_an_unsignaled_fence() {

@@ -1,4 +1,4 @@
-//! 在 GPU 上运行对话模型包（.nncoss）：prefill 与贪心 decode 的速度，可选与 CPU 逐位对拍。
+//! 在 GPU 上运行稠密对话模型（.nncoss 或 GGUF），测 prefill 与贪心 decode，可选与 CPU 逐位对拍。
 //!
 //! 用法：cargo run --release -p nncoss-gpu --example llm -- --model PATH
 //!       [--tokens FILE | --prompt N] [--decode N] [--iterations N] [--compare] [--profile] [--integrated]
@@ -134,7 +134,10 @@ impl Comparison {
 fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let source = nncoss_nn::Source::open(std::path::Path::new(&options.model))?;
-    let model = Arc::new(nncoss_llm::load_decoder(&source, None)?);
+    let model = nncoss_llm::load_any_decoder(&source, None)?
+        .model()
+        .cloned()
+        .ok_or("此基准仅支持稠密 GPU 解码器，模块化模型请使用 nncoss bench llm")?;
     let load = started.elapsed().as_secs_f64();
     let mut gpu = Gpu::with_precision(options.preference, options.precision)?;
     if let Some(dot) = options.dot
@@ -143,7 +146,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         return Err("设备不支持整数点积".into());
     }
     let started = Instant::now();
-    let gpu_model = std::sync::Arc::new(GpuModel::new(&gpu, &model)?);
+    let gpu_model = Arc::new(GpuModel::new(&gpu, &model)?);
     let upload = started.elapsed().as_secs_f64();
     println!(
         "GPU：{}，与 CPU 逐位相同：{}（NoContraction：{}，修正除法与开方：{}，整数点积：{}）",
@@ -236,6 +239,9 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                  其中贪心 token 不同 {} 次，最大相对误差 {:.2e}",
                 options.decode, comparison.mismatches, comparison.tokens, comparison.error
             );
+            if options.precision == Precision::Exact && comparison.mismatches > 0 {
+                return Err("Exact 模式下 GPU 与 CPU 的 logits 不一致".into());
+            }
         }
         if iteration > 0 {
             prefill_rates.push(options.prompt.len() as f64 / prefill);

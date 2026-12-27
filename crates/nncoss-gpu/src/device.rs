@@ -334,6 +334,64 @@ impl Pipeline {
     }
 }
 
+/// 栅栏已重置并不等于命令已提交。只有提交成功后才有需要等待的工作。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Flight {
+    #[default]
+    Idle,
+    Fence,
+    /// 合并提交的第一条命令没有自己的完成栅栏。正常路径中由第二条命令同步完成，
+    /// 仅在等待失败后重试或析构时，才需要通过队列等待，避免借用另一条命令的栅栏。
+    Paired,
+}
+
+impl Flight {
+    fn submit(
+        &mut self,
+        first: Option<&mut Self>,
+        submit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if *self != Self::Idle || first.as_deref().is_some_and(|s| *s != Self::Idle) {
+            return Err(Error("命令仍在执行，请先等待上次提交完成".into()));
+        }
+        submit()?;
+        *self = Self::Fence;
+        if let Some(first) = first {
+            *first = Self::Paired;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        first: Option<&mut Self>,
+        wait: impl FnOnce(Self) -> Result<()>,
+    ) -> Result<()> {
+        if *self != Self::Idle {
+            wait(*self)?;
+            *self = Self::Idle;
+            if let Some(first) = first {
+                *first = Self::Idle;
+            }
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self, device: &Device, fence: vk::Fence, first: Option<&mut Self>) -> Result<()> {
+        self.finish(first, |flight| unsafe {
+            match flight {
+                Self::Idle => unreachable!(),
+                Self::Fence => device.device.wait_for_fences(&[fence], true, u64::MAX),
+                Self::Paired => {
+                    let _guard = device.submit.lock().unwrap_or_else(|p| p.into_inner());
+                    device.device.queue_wait_idle(device.queue)
+                }
+            }
+            .map_err(|e| error("等待 GPU 命令", e))
+        })
+    }
+}
+
 /// 复用的临时计算批次资源：避免 `Context::flush` 每次提交都反复创建销毁命令池、描述符池与栅栏。
 pub(crate) struct TransientBatch {
     device: Arc<Device>,
@@ -342,13 +400,14 @@ pub(crate) struct TransientBatch {
     descriptors: vk::DescriptorPool,
     capacity: usize,
     fence: vk::Fence,
+    flight: Flight,
 }
 
 impl Drop for TransientBatch {
     fn drop(&mut self) {
+        let _ = self.flight.wait(&self.device, self.fence, None);
         unsafe {
             let device = &self.device.device;
-            let _ = device.wait_for_fences(&[self.fence], true, u64::MAX);
             device.destroy_fence(self.fence, None);
             device.destroy_descriptor_pool(self.descriptors, None);
             device.destroy_command_pool(self.pool, None);
@@ -363,14 +422,17 @@ pub struct Recording {
     command: vk::CommandBuffer,
     descriptors: vk::DescriptorPool,
     fence: vk::Fence,
+    /// 录制时没有使用 SIMULTANEOUS_USE。对同一命令的重置、提交和等待须互斥。
+    flight: Mutex<Flight>,
     dispatches: usize,
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
+        let flight = self.flight.get_mut().unwrap_or_else(|p| p.into_inner());
+        let _ = flight.wait(&self.device, self.fence, None);
         unsafe {
             let device = &self.device.device;
-            let _ = device.wait_for_fences(&[self.fence], true, u64::MAX);
             device.destroy_fence(self.fence, None);
             device.destroy_descriptor_pool(self.descriptors, None);
             device.destroy_command_pool(self.pool, None);
@@ -379,6 +441,10 @@ impl Drop for Recording {
 }
 
 impl Recording {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Flight> {
+        self.flight.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// 录制的调度次数。
     pub fn dispatches(&self) -> usize {
         self.dispatches
@@ -1262,6 +1328,7 @@ impl Gpu {
                 command: vk::CommandBuffer::null(),
                 descriptors,
                 fence,
+                flight: Mutex::new(Flight::Idle),
                 dispatches: 0,
             };
             recording.command = device
@@ -1382,6 +1449,7 @@ impl Gpu {
                     descriptors,
                     capacity: wanted,
                     fence,
+                    flight: Flight::Idle,
                 });
             }
             let batch = slot.as_mut().expect("TransientBatch 已初始化");
@@ -1486,25 +1554,17 @@ impl Gpu {
             }
             let record_ms = t_rec.elapsed().as_secs_f64() * 1e3;
             let t_sub = Instant::now();
-            if let Err(e) = device.reset_fences(&[batch.fence]) {
-                if let Some(qp) = query_pool {
-                    device.destroy_query_pool(qp, None);
-                }
-                return Err(error("重置复用栅栏", e));
-            }
-            if let Err(e) = self.device.submit(&[batch.command], batch.fence) {
-                if let Some(qp) = query_pool {
-                    device.destroy_query_pool(qp, None);
-                }
+            let result = batch
+                .flight
+                .submit(None, || self.submit_commands(&[batch.command], batch.fence))
+                .and_then(|()| batch.flight.wait(&self.device, batch.fence, None));
+            if let Err(e) = result {
+                // 等待失败时先由批次的析构重试，再释放本次查询使用的资源。
                 *slot = None;
-                return Err(error("提交复用命令", e));
-            }
-            if let Err(e) = device.wait_for_fences(&[batch.fence], true, u64::MAX) {
                 if let Some(qp) = query_pool {
                     device.destroy_query_pool(qp, None);
                 }
-                *slot = None;
-                return Err(error("等待复用栅栏", e));
+                return Err(e);
             }
             let submit_wait_ms = t_sub.elapsed().as_secs_f64() * 1e3;
             let timestamps_ms = if let Some(qp) = query_pool {
@@ -1539,7 +1599,19 @@ impl Gpu {
 
     /// 非阻塞提交录制好的命令缓冲，供调用方在 GPU 执行期间并行推进 CPU 计算，随后调用 [`Gpu::wait`]。
     pub fn submit_async(&self, recording: &Recording) -> Result<()> {
-        self.submit_commands(&[recording.command], recording.fence)
+        self.lock_recording(recording)?.submit(None, || {
+            self.submit_commands(&[recording.command], recording.fence)
+        })
+    }
+
+    fn lock_recording<'a>(
+        &self,
+        recording: &'a Recording,
+    ) -> Result<std::sync::MutexGuard<'a, Flight>> {
+        if !Arc::ptr_eq(&self.device, &recording.device) {
+            return Err(Error("录制命令属于另一台设备".into()));
+        }
+        Ok(recording.lock())
     }
 
     fn submit_commands(&self, commands: &[vk::CommandBuffer], fence: vk::Fence) -> Result<()> {
@@ -1557,25 +1629,37 @@ impl Gpu {
     /// 同一会话的两个已录制命令按顺序在一个队列提交中执行。第一段末尾的
     /// `release` 已包含计算和传输屏障，第二段可直接使用其输出；一次栅栏等待覆盖两段。
     pub(crate) fn run_pair(&self, first: &Recording, last: &Recording) -> Result<()> {
-        self.submit_commands(&[first.command, last.command], last.fence)?;
-        self.wait(last)
+        // 按固定地址顺序取得两把锁，直至等待结束，避免反向提交死锁及另一线程复用第一段。
+        let (mut first_flight, mut last_flight) = match std::ptr::from_ref(first)
+            .cmp(&std::ptr::from_ref(last))
+        {
+            std::cmp::Ordering::Less => (self.lock_recording(first)?, self.lock_recording(last)?),
+            std::cmp::Ordering::Greater => {
+                let b = self.lock_recording(last)?;
+                (self.lock_recording(first)?, b)
+            }
+            std::cmp::Ordering::Equal => return Err(Error("不能重复提交同一条命令".into())),
+        };
+        last_flight.submit(Some(&mut first_flight), || {
+            self.submit_commands(&[first.command, last.command], last.fence)
+        })?;
+        last_flight.wait(&self.device, last.fence, Some(&mut first_flight))
     }
 
     /// 等待先前经 [`Gpu::submit_async`] 提交的命令缓冲执行完毕。
     pub fn wait(&self, recording: &Recording) -> Result<()> {
-        unsafe {
-            self.device
-                .device
-                .wait_for_fences(&[recording.fence], true, u64::MAX)
-                .map_err(|e| error("等待栅栏", e))
-        }
+        self.lock_recording(recording)?
+            .wait(&self.device, recording.fence, None)
     }
 
     /// 提交录制好的命令并等它完成，返回从提交到完成的秒数。
     pub fn run(&self, recording: &Recording) -> Result<f64> {
         let started = Instant::now();
-        self.submit_async(recording)?;
-        self.wait(recording)?;
+        let mut flight = self.lock_recording(recording)?;
+        flight.submit(None, || {
+            self.submit_commands(&[recording.command], recording.fence)
+        })?;
+        flight.wait(&self.device, recording.fence, None)?;
         Ok(started.elapsed().as_secs_f64())
     }
 
@@ -1621,4 +1705,73 @@ pub fn words(bytes: &[u8]) -> Vec<u32> {
         .iter()
         .map(|chunk| u32::from_le_bytes(*chunk))
         .collect()
+}
+
+#[cfg(test)]
+mod flight_tests {
+    use super::*;
+
+    #[test]
+    fn failed_submit_does_not_wait_for_an_unsignaled_fence() {
+        let mut first = Flight::Idle;
+        let mut last = Flight::Idle;
+        let fail = || Err(Error("重置后提交失败".into()));
+        assert!(last.submit(None, fail).is_err());
+        assert!(last.submit(Some(&mut first), fail).is_err());
+        for flight in [&mut first, &mut last] {
+            flight
+                .finish(None, |_| panic!("提交失败时不应等待"))
+                .unwrap();
+            // 出错后仍可提交，成功且尚未等待时禁止再次重置。
+            flight.submit(None, || Ok(())).unwrap();
+            assert!(flight.submit(None, || panic!("重复重置")).is_err());
+            flight.finish(None, |_| Ok(())).unwrap();
+            assert_eq!(*flight, Flight::Idle);
+        }
+    }
+
+    #[test]
+    fn paired_commands_share_completion_and_preserve_failed_wait() {
+        let mut first = Flight::Idle;
+        let mut last = Flight::Idle;
+        last.submit(Some(&mut first), || Ok(())).unwrap();
+        assert!(
+            last.finish(Some(&mut first), |_| Err(Error("等待失败".into())))
+                .is_err()
+        );
+        assert_eq!(first, Flight::Paired);
+        assert_eq!(last, Flight::Fence);
+        assert!(first.submit(None, || panic!("第一段仍在执行")).is_err());
+        last.finish(Some(&mut first), |flight| {
+            assert_eq!(flight, Flight::Fence);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((first, last), (Flight::Idle, Flight::Idle));
+    }
+
+    #[test]
+    fn recordings_exclude_resubmission_and_lock_in_both_orders() {
+        let gpu = match Gpu::new(Preference::Discrete) {
+            Ok(gpu) => gpu,
+            Err(e) if std::env::var_os("NNCOSS_GPU_REQUIRED").is_some_and(|v| v == "1") => {
+                panic!("没有可用的 Vulkan 设备：{e}");
+            }
+            Err(_) => return,
+        };
+        let first = gpu.record(1, |_| Ok(())).unwrap();
+        let last = gpu.record(1, |_| Ok(())).unwrap();
+        assert!(gpu.run_pair(&first, &first).is_err());
+        gpu.submit_async(&first).unwrap();
+        assert!(gpu.submit_async(&first).is_err());
+        assert!(gpu.run_pair(&first, &last).is_err());
+        assert!(gpu.run_pair(&last, &first).is_err());
+        gpu.wait(&first).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| gpu.run_pair(&first, &last).unwrap());
+            gpu.run_pair(&last, &first).unwrap();
+        });
+        gpu.run(&first).unwrap();
+        gpu.run(&last).unwrap();
+    }
 }

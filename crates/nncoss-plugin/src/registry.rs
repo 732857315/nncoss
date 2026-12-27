@@ -362,17 +362,13 @@ impl PluginRegistry {
 
     /// 按需解析并绑定自定义算子（先查已注册内存表，未命中再从已启用外部插件惰性加载）。
     pub fn resolve_op(&self, op_name: &str) -> Result<bool, String> {
-        if self.ops.list().iter().any(|s| s.name == op_name) {
+        let registered = self.ops.contains(op_name);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !registered && let Some(op) = self.store.load_op(op_name)? {
+            self.ops.register(op)?;
             return Ok(true);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if let Some(op) = self.store.load_op(op_name)? {
-                self.ops.register(op)?;
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(registered)
     }
 }
 

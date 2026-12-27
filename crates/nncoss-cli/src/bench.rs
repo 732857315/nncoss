@@ -256,14 +256,26 @@ fn run_llm(raw: Vec<String>) -> Result<(), String> {
     {
         return Err(format!("--prompt-ids 的 ID {id} 超出词表范围 0..{vocab}"));
     }
-    let max_ctx = decoder.config().max_context;
+    // 稠密 Vulkan 会话会把容量截到内核上限。模块化模型及混合会话没有这个限制。
+    let model_limit = decoder.config().max_context;
+    let max_ctx = if dev_opts.kind == DeviceKind::Gpu && decoder.modular().is_none() {
+        model_limit.min(nncoss_llm::gpu_context_limit())
+    } else {
+        model_limit
+    };
     let threads = nncoss_core::pool::threads();
     let approx =
         dev_opts.precision == GpuPrecision::Approximate && dev_opts.kind == DeviceKind::Cpu;
 
     let mut results = Vec::new();
     for &pt in &prompts {
-        if pt.checked_add(gen_len).is_none_or(|n| n > max_ctx) {
+        // prefill 已给出首个 token 的 logits，仅后续解码占用额外位置。
+        let Some(positions) = pt.checked_add(gen_len - 1).filter(|&n| n <= max_ctx) else {
+            let reason = if max_ctx < model_limit {
+                format!("超过稠密 GPU 会话上限 {max_ctx}（模型上限 {model_limit}）")
+            } else {
+                format!("超过模型 max_context={model_limit}")
+            };
             results.push(json!({
                 "kind": "llm",
                 "model": model_name,
@@ -273,10 +285,10 @@ fn run_llm(raw: Vec<String>) -> Result<(), String> {
                 "threads": threads,
                 "prompt_tokens": pt,
                 "gen_tokens": gen_len,
-                "skipped": format!("超过模型 max_context={max_ctx}"),
+                "skipped": reason,
             }));
             continue;
-        }
+        };
         let custom_prompt = prompt_ids.is_some();
         let prompt = prompt_ids.take().unwrap_or_else(|| {
             (0..pt)
@@ -303,7 +315,7 @@ fn run_llm(raw: Vec<String>) -> Result<(), String> {
         for r in 0..iterations {
             let generated =
                 nncoss_core::pool::with_cpu_approximate(approx, || -> Result<_, String> {
-                    let mut session = decoder.session_strict(&device, pt + gen_len)?;
+                    let mut session = decoder.session_strict(&device, positions)?;
                     let t0 = Instant::now();
                     session.prefill(&prompt)?;
                     // 用同一时钟测量两个边界。TTFT 还包括读取 logits 和贪心选出首 token。

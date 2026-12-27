@@ -42,6 +42,16 @@ def run(exe, tmp):
         prompts.append(row["prompt_hash"])
     check(prompts[0] != prompts[1], prompts)
     check(replay("--prompt-tokens", "4").returncode != 0, "ambiguous prompt")
+    # Tiny packages have 128 positions. The first output needs no extra KV slot.
+    for gen in (1, 4):
+        limit = 128 - (gen - 1)
+        out = cli(models[0], "--prompt-tokens", f"{limit + 1},{limit},8", "--gen", str(gen),
+                  "--rounds", "1", "--warmup", "0")
+        out.check_returncode()
+        skipped, full, short = json.loads(out.stdout)["results"]
+        check("128" in skipped["skipped"] and "tokens_hash" not in skipped, skipped)
+        check(full["prompt_tokens"] == limit and full["decode_tokens"] == gen - 1, full)
+        check(short["prompt_tokens"] == 8 and short["tokens_hash"], short)
     for model in models:
         for gen in (1, 8):
             out = cli(model, "--prompt-tokens", "8,16", "--gen", str(gen),

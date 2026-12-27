@@ -611,7 +611,7 @@ struct Int8Pipelines {
     finish_rows: Arc<Pipeline>,
     gemm: Arc<Pipeline>,
     gemm_add: Arc<Pipeline>,
-    /// 支持整数点积指令时启用 4×4 寄存器分块 32-token prefill GEMM。
+    /// 支持整数点积指令时启用 2×8 寄存器分块 32-token prefill GEMM。
     gemm32_tile: Option<Arc<Pipeline>>,
     gemm32_tile_add: Option<Arc<Pipeline>>,
 }

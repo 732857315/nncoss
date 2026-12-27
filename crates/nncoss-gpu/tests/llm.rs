@@ -812,7 +812,7 @@ fn int8_prefill_blocks_and_unaligned_tail_batches_match_the_cpu() {
     for (weights, label, salt) in variants {
         check_int8_unaligned_batches(&gpu, spec, weights, label, salt);
     }
-    // 强制启用整数点积路径（覆盖 GEMM32/64_DOT32 的 4×4 寄存器分块 32-token 尾批）。
+    // 强制启用整数点积路径（覆盖 GEMM32/64_DOT32 的 2×8 寄存器分块 32-token 尾批）。
     if gpu.set_integer_dot(true) {
         for (weights, label, salt) in variants {
             let dot_label = format!("{label}+dot");

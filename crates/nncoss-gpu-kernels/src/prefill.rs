@@ -718,15 +718,14 @@ pub extern "C" fn gemm32_add_dot() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 4×4 寄存器分块 32-token INT8 Prefill GEMM（每组 128 线程 = 16 行组 × 8 token 组，4× 更少 SMEM 读取）
+// 32-token INT8 预填充，128 个线程共同计算 64 行 × 32 个 token。
 
 const TOKENS32: u32 = 32;
-const TILE32_STRIDE: u32 = 17; // 步长 17（奇数）消除跨 half-warp bank 冲突
-type TilePacked32 = SharedU32<9, 544>; // 32 tokens * 17 u32 (~2.1 KB)
-type TileScales32 = SharedF32<10, 32>; // 32 tokens (128 B)
+type TilePacked32 = SharedU32<9, 512>; // 每个 token 占 8 或 16 个紧排的 u32
+type TileScales32 = SharedF32<10, 32>;
 
-/// 64 行 × 32 token、每线程 4 行 × 4 token 寄存器分块的整数点积 GEMM（0-ULP 逐位一致）。
-/// 仅需 ~2.2 KB 共享内存与 32 个累加器寄存器，保持满占用且激活 SMEM 读取量降为 `gemm_dot` 的 1/4。
+/// 每线程计算相隔 32 的两行和相同的 8 个 token。相邻 32 个线程读取连续的权重，
+/// 共享相同激活。仍由整个工作组同步，不依赖子组宽度。
 #[inline(always)]
 fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
     const SIGN: u32 = 0x8080_8080;
@@ -746,24 +745,17 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
     } else {
         (group_id(0), group_id(1))
     };
-    let r_base = local & 15;
-    let t_quad = local >> 4;
+    let r_base = local & 31;
+    let s_base = (local >> 5) * 8;
     let block_first_token = token_group * TOKENS32;
     let last_token = tokens - 1;
     let block_length = VECTORS * 16;
     let words = VECTORS * 4;
 
-    // 4 行 × 4 token 累加器（共 16 个 f32，与 gemm_dot 寄存器占用相同）
     let (mut t00, mut t01, mut t02, mut t03) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut t04, mut t05, mut t06, mut t07) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let (mut t10, mut t11, mut t12, mut t13) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut t20, mut t21, mut t22, mut t23) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut t30, mut t31, mut t32, mut t33) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-
-    let s_base = t_quad * 4;
-    let a_row0 = s_base * TILE32_STRIDE;
-    let a_row1 = a_row0 + TILE32_STRIDE;
-    let a_row2 = a_row1 + TILE32_STRIDE;
-    let a_row3 = a_row2 + TILE32_STRIDE;
+    let (mut t14, mut t15, mut t16, mut t17) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
 
     let mut block = 0u32;
     while block < blocks {
@@ -781,7 +773,7 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
                     | (packed_code(from_bits(values.get(at + 2))) << 16)
                     | (packed_code(from_bits(values.get(at + 3))) << 24)
             };
-            tile_a.set(i * TILE32_STRIDE + word, value);
+            tile_a.set(index, value);
             index += 128;
         }
         if local < TOKENS32 {
@@ -791,120 +783,130 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
         barrier();
 
         let (mut d00, mut d01, mut d02, mut d03) = (0i32, 0i32, 0i32, 0i32);
+        let (mut d04, mut d05, mut d06, mut d07) = (0i32, 0i32, 0i32, 0i32);
         let (mut d10, mut d11, mut d12, mut d13) = (0i32, 0i32, 0i32, 0i32);
-        let (mut d20, mut d21, mut d22, mut d23) = (0i32, 0i32, 0i32, 0i32);
-        let (mut d30, mut d31, mut d32, mut d33) = (0i32, 0i32, 0i32, 0i32);
+        let (mut d14, mut d15, mut d16, mut d17) = (0i32, 0i32, 0i32, 0i32);
 
         let mut part = 0u32;
         while part < VECTORS {
-            let p4 = part * 4;
-            let (a00, a01, a02, a03) = (
-                tile_a.get(a_row0 + p4),
-                tile_a.get(a_row0 + p4 + 1),
-                tile_a.get(a_row0 + p4 + 2),
-                tile_a.get(a_row0 + p4 + 3),
+            let u0 = ((group * blocks + block) * VECTORS + part) * 64 + r_base;
+            let u1 = u0 + 32;
+            let (w00, w01, w02, w03) = (
+                weights.get::<0>(u0) ^ SIGN,
+                weights.get::<1>(u0) ^ SIGN,
+                weights.get::<2>(u0) ^ SIGN,
+                weights.get::<3>(u0) ^ SIGN,
             );
-            let (a10, a11, a12, a13) = (
-                tile_a.get(a_row1 + p4),
-                tile_a.get(a_row1 + p4 + 1),
-                tile_a.get(a_row1 + p4 + 2),
-                tile_a.get(a_row1 + p4 + 3),
-            );
-            let (a20, a21, a22, a23) = (
-                tile_a.get(a_row2 + p4),
-                tile_a.get(a_row2 + p4 + 1),
-                tile_a.get(a_row2 + p4 + 2),
-                tile_a.get(a_row2 + p4 + 3),
-            );
-            let (a30, a31, a32, a33) = (
-                tile_a.get(a_row3 + p4),
-                tile_a.get(a_row3 + p4 + 1),
-                tile_a.get(a_row3 + p4 + 2),
-                tile_a.get(a_row3 + p4 + 3),
-            );
-
-            let base_unit = ((group * blocks + block) * VECTORS + part) * 64 + r_base;
-
-            let (w0, w1, w2, w3) = (
-                weights.get::<0>(base_unit) ^ SIGN,
-                weights.get::<1>(base_unit) ^ SIGN,
-                weights.get::<2>(base_unit) ^ SIGN,
-                weights.get::<3>(base_unit) ^ SIGN,
-            );
-            d00 += dot4_i8(w0, a00) + dot4_i8(w1, a01) + dot4_i8(w2, a02) + dot4_i8(w3, a03);
-            d01 += dot4_i8(w0, a10) + dot4_i8(w1, a11) + dot4_i8(w2, a12) + dot4_i8(w3, a13);
-            d02 += dot4_i8(w0, a20) + dot4_i8(w1, a21) + dot4_i8(w2, a22) + dot4_i8(w3, a23);
-            d03 += dot4_i8(w0, a30) + dot4_i8(w1, a31) + dot4_i8(w2, a32) + dot4_i8(w3, a33);
-
-            let u1 = base_unit + 16;
-            let (w0, w1, w2, w3) = (
+            let (w10, w11, w12, w13) = (
                 weights.get::<0>(u1) ^ SIGN,
                 weights.get::<1>(u1) ^ SIGN,
                 weights.get::<2>(u1) ^ SIGN,
                 weights.get::<3>(u1) ^ SIGN,
             );
-            d10 += dot4_i8(w0, a00) + dot4_i8(w1, a01) + dot4_i8(w2, a02) + dot4_i8(w3, a03);
-            d11 += dot4_i8(w0, a10) + dot4_i8(w1, a11) + dot4_i8(w2, a12) + dot4_i8(w3, a13);
-            d12 += dot4_i8(w0, a20) + dot4_i8(w1, a21) + dot4_i8(w2, a22) + dot4_i8(w3, a23);
-            d13 += dot4_i8(w0, a30) + dot4_i8(w1, a31) + dot4_i8(w2, a32) + dot4_i8(w3, a33);
 
-            let u2 = base_unit + 32;
-            let (w0, w1, w2, w3) = (
-                weights.get::<0>(u2) ^ SIGN,
-                weights.get::<1>(u2) ^ SIGN,
-                weights.get::<2>(u2) ^ SIGN,
-                weights.get::<3>(u2) ^ SIGN,
+            // 顺次消费每组 4 个打包字，缩短各激活的存活时间。
+            let at = s_base * words + part * 4;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
             );
-            d20 += dot4_i8(w0, a00) + dot4_i8(w1, a01) + dot4_i8(w2, a02) + dot4_i8(w3, a03);
-            d21 += dot4_i8(w0, a10) + dot4_i8(w1, a11) + dot4_i8(w2, a12) + dot4_i8(w3, a13);
-            d22 += dot4_i8(w0, a20) + dot4_i8(w1, a21) + dot4_i8(w2, a22) + dot4_i8(w3, a23);
-            d23 += dot4_i8(w0, a30) + dot4_i8(w1, a31) + dot4_i8(w2, a32) + dot4_i8(w3, a33);
-
-            let u3 = base_unit + 48;
-            let (w0, w1, w2, w3) = (
-                weights.get::<0>(u3) ^ SIGN,
-                weights.get::<1>(u3) ^ SIGN,
-                weights.get::<2>(u3) ^ SIGN,
-                weights.get::<3>(u3) ^ SIGN,
+            d00 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d10 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            let at = (s_base + 1) * words + part * 4;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
             );
-            d30 += dot4_i8(w0, a00) + dot4_i8(w1, a01) + dot4_i8(w2, a02) + dot4_i8(w3, a03);
-            d31 += dot4_i8(w0, a10) + dot4_i8(w1, a11) + dot4_i8(w2, a12) + dot4_i8(w3, a13);
-            d32 += dot4_i8(w0, a20) + dot4_i8(w1, a21) + dot4_i8(w2, a22) + dot4_i8(w3, a23);
-            d33 += dot4_i8(w0, a30) + dot4_i8(w1, a31) + dot4_i8(w2, a32) + dot4_i8(w3, a33);
-
+            d01 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d11 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            let at = (s_base + 2) * words + part * 4;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
+            );
+            d02 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d12 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            let at = (s_base + 3) * words + part * 4;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
+            );
+            d03 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d13 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            let at = (s_base + 4) * words + part * 4;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
+            );
+            d04 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d14 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            let at = (s_base + 5) * words + part * 4;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
+            );
+            d05 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d15 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            let at = (s_base + 6) * words + part * 4;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
+            );
+            d06 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d16 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            let at = (s_base + 7) * words + part * 4;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
+            );
+            d07 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d17 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
             part += 1;
         }
 
-        let (s0, s1, s2, s3) = (
-            tile_scales.get(s_base),
-            tile_scales.get(s_base + 1),
-            tile_scales.get(s_base + 2),
-            tile_scales.get(s_base + 3),
-        );
         let desc_base = (group * blocks + block) * 64 + r_base;
         let desc0 = descales.get(desc_base);
-        t00 += d00 as f32 * (desc0 * s0);
-        t01 += d01 as f32 * (desc0 * s1);
-        t02 += d02 as f32 * (desc0 * s2);
-        t03 += d03 as f32 * (desc0 * s3);
-
-        let desc1 = descales.get(desc_base + 16);
-        t10 += d10 as f32 * (desc1 * s0);
-        t11 += d11 as f32 * (desc1 * s1);
-        t12 += d12 as f32 * (desc1 * s2);
-        t13 += d13 as f32 * (desc1 * s3);
-
-        let desc2 = descales.get(desc_base + 32);
-        t20 += d20 as f32 * (desc2 * s0);
-        t21 += d21 as f32 * (desc2 * s1);
-        t22 += d22 as f32 * (desc2 * s2);
-        t23 += d23 as f32 * (desc2 * s3);
-
-        let desc3 = descales.get(desc_base + 48);
-        t30 += d30 as f32 * (desc3 * s0);
-        t31 += d31 as f32 * (desc3 * s1);
-        t32 += d32 as f32 * (desc3 * s2);
-        t33 += d33 as f32 * (desc3 * s3);
+        let desc1 = descales.get(desc_base + 32);
+        let s = tile_scales.get(s_base);
+        t00 += d00 as f32 * (desc0 * s);
+        t10 += d10 as f32 * (desc1 * s);
+        let s = tile_scales.get(s_base + 1);
+        t01 += d01 as f32 * (desc0 * s);
+        t11 += d11 as f32 * (desc1 * s);
+        let s = tile_scales.get(s_base + 2);
+        t02 += d02 as f32 * (desc0 * s);
+        t12 += d12 as f32 * (desc1 * s);
+        let s = tile_scales.get(s_base + 3);
+        t03 += d03 as f32 * (desc0 * s);
+        t13 += d13 as f32 * (desc1 * s);
+        let s = tile_scales.get(s_base + 4);
+        t04 += d04 as f32 * (desc0 * s);
+        t14 += d14 as f32 * (desc1 * s);
+        let s = tile_scales.get(s_base + 5);
+        t05 += d05 as f32 * (desc0 * s);
+        t15 += d15 as f32 * (desc1 * s);
+        let s = tile_scales.get(s_base + 6);
+        t06 += d06 as f32 * (desc0 * s);
+        t16 += d16 as f32 * (desc1 * s);
+        let s = tile_scales.get(s_base + 7);
+        t07 += d07 as f32 * (desc0 * s);
+        t17 += d17 as f32 * (desc1 * s);
 
         barrier();
         block += 1;
@@ -912,53 +914,46 @@ fn gemm_dot_32<const VECTORS: u32, const MODE: u32>() {
 
     let first_tok = block_first_token + s_base;
     let r0 = group * 64 + r_base;
+    let r1 = r0 + 32;
     let out0 = Output::new(r0, rows, first_tok, tokens, stride, bias);
     out0.store::<MODE>(0, t00);
     out0.store::<MODE>(1, t01);
     out0.store::<MODE>(2, t02);
     out0.store::<MODE>(3, t03);
-
-    let r1 = r0 + 16;
+    out0.store::<MODE>(4, t04);
+    out0.store::<MODE>(5, t05);
+    out0.store::<MODE>(6, t06);
+    out0.store::<MODE>(7, t07);
     let out1 = Output::new(r1, rows, first_tok, tokens, stride, bias);
     out1.store::<MODE>(0, t10);
     out1.store::<MODE>(1, t11);
     out1.store::<MODE>(2, t12);
     out1.store::<MODE>(3, t13);
-
-    let r2 = r0 + 32;
-    let out2 = Output::new(r2, rows, first_tok, tokens, stride, bias);
-    out2.store::<MODE>(0, t20);
-    out2.store::<MODE>(1, t21);
-    out2.store::<MODE>(2, t22);
-    out2.store::<MODE>(3, t23);
-
-    let r3 = r0 + 48;
-    let out3 = Output::new(r3, rows, first_tok, tokens, stride, bias);
-    out3.store::<MODE>(0, t30);
-    out3.store::<MODE>(1, t31);
-    out3.store::<MODE>(2, t32);
-    out3.store::<MODE>(3, t33);
+    out1.store::<MODE>(4, t14);
+    out1.store::<MODE>(5, t15);
+    out1.store::<MODE>(6, t16);
+    out1.store::<MODE>(7, t17);
 }
 
-/// 4×4 寄存器分块 32-token `gemm64_dot`。
+/// 2×8 寄存器分块 32-token `gemm64_dot`。
 #[unsafe(no_mangle)]
 pub extern "C" fn gemm64_dot32() {
     gemm_dot_32::<4, 0>();
 }
 
-/// 4×4 寄存器分块 32-token `gemm64_add_dot`。
+/// 2×8 寄存器分块 32-token `gemm64_add_dot`。
 #[unsafe(no_mangle)]
 pub extern "C" fn gemm64_add_dot32() {
     gemm_dot_32::<4, 1>();
 }
 
-/// 4×4 寄存器分块 32-token `gemm32_dot`。
+/// 2×8 寄存器分块 32-token `gemm32_dot`。
 #[unsafe(no_mangle)]
 pub extern "C" fn gemm32_dot32() {
     gemm_dot_32::<2, 0>();
 }
 
-/// 4×4 寄存器分块 32-token `gemm32_add_dot`。
+/// 2×8 寄存器分块 32-token `gemm32_add_dot`。
 #[unsafe(no_mangle)]
 pub extern "C" fn gemm32_add_dot32() {
     gemm_dot_32::<2, 1>();

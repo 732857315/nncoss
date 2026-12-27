@@ -2,7 +2,50 @@
 
 长期性能目标、跨平台矩阵与第二阶段自我迭代数据规范见[长期性能目标](performance-goals.md)与 [bench/README.md](../bench/README.md)。
 
-在同一台机器上、用同一份权重，比较 nncoss 与 llama.cpp、ncnn_llm、ncnn-MoE-Runtime 的 prefill 与 decode 速度。结果只代表这台机器和这几个模型，不构成性能承诺。方法与历次结果的来龙去脉见[决策记录](decisions.md)，模型来源与校验值见[模型说明](models.md)。每次运行的结果与各框架基准程序的原始输出发布在 Hugging Face 数据集 [w732857315/nncoss](https://huggingface.co/datasets/w732857315/nncoss)。编译器、链接器与代码位置的影响见[编译器与工具链](#编译器与工具链)一节。
+在同一台机器上、用同一份权重，比较 nncoss 与 llama.cpp、ncnn_llm、ncnn-MoE-Runtime 的 prefill 与 decode 速度。结果只代表这台机器和这几个模型，不构成性能承诺。方法与历次结果的来龙去脉见[决策记录](decisions.md)，模型来源与校验值见[模型说明](models.md)。本轮结果保存在仓库的 `bench/results/` 下。历史数据另见 Hugging Face 数据集 [w732857315/nncoss](https://huggingface.co/datasets/w732857315/nncoss)。编译器、链接器与代码位置的影响见[编译器与工具链](#编译器与工具链)一节。
+
+## 2026-12-27 Windows 稠密推理复测
+
+**仍未达到全面领先目标。** 在 i7-13700H 与 RTX 4060 Laptop 上用同一份 Qwen3-0.6B Q8_0 GGUF 对比 [7e8604a 的基线](../bench/results/windows-x86_64/20261227-b69841e/baseline.json) 和 [b69841e 的结果](../bench/results/windows-x86_64/20261227-b69841e/llm.json)。两版均为 Exact、6 线程、批量 1，预热 1 轮，正式 3 轮，生成 64 个 token，解码计 63 步。表内为中位数，箭头从基线指向新版本。各长度的基线与新版、CPU 与 GPU 输出 token 哈希一致。
+
+| 设备 | 输入 token | 首 token 延迟（ms） | 预填充（tok/s） | 解码（tok/s） |
+|---|---:|---:|---:|---:|
+| CPU | 24 | 67.2 → 41.5 | 358.0 → 578.5 | 52.7 → 55.1 |
+| CPU | 256 | 726.4 → 420.6 | 352.5 → 608.7 | 47.6 → 53.0 |
+| CPU | 1024 | 3268.6 → 2182.7 | 313.3 → 469.1 | 41.6 → 45.8 |
+| CPU | 4096 | 21909.7 → 18396.1 | 187.0 → 222.7 | 26.9 → 29.6 |
+| Vulkan | 24 | 15.3 → 14.8 | 1585.0 → 1621.4 | 247.8 → 256.1 |
+| Vulkan | 256 | 35.5 → 35.2 | 7241.6 → 7271.6 | 226.2 → 237.6 |
+| Vulkan | 1024 | 196.4 → 200.0 | 5215.7 → 5119.9 | 213.1 → 222.0 |
+
+单独用 `--gen 2` 测首步解码，预热后取 5 轮中位数。输入 1024 个 token 时，CPU 首步从 89.19 ms 降至 20.85 ms。较大的预填充分块也占用更多内存。上表 CPU 进程峰值 RSS 在 1024 个输入时从 798.7 升至 825.0 MiB。Vulkan 进程峰值 RSS 从 1614.6 降至 1517.6 MiB，显存须另计。早期 [14 线程记录](../bench/results/windows-x86_64/20261227-b69841e/diagnostic-14t.json) 含长上下文严重降速，未确认具体原因，单列保留。
+
+[llama-server 同输入对照](../bench/results/windows-x86_64/20261227-b69841e/llama-server.json) 用 b13550 的本地 `/completion`，输入为相同 ID，关闭提示缓存，检查每轮缓存命中数为零。取服务端内部计时，与下方 llama-bench 分开。输入 256 时，CPU 预填充和解码分别为 293.6 和 46.4 tok/s，Vulkan 为 14238.0 和 247.9 tok/s。nncoss 的 Vulkan 吞吐分别为其 0.51 倍和 0.96 倍。不同引擎的贪心输出在 CPU 输入 256 和 GPU 输入 24 时出现差异，未验证跨引擎逐位等价。nncoss 自身的 Q8_0 和 ncnn INT8 在输入 256 时均完成首个输出与之后 63 步的全部 logits 逐位对拍，CPU 与 Vulkan 零差异。
+
+### 交替顺序横评
+
+使用 [b69841e 构建和模型校验值](../bench/results/windows-x86_64/20261227-b69841e/env.json)。每轮分别启动各引擎，交替使用正序与逆序。与连续多次使用同一进程的上表分开看。llama-bench 只设置 `-ngl 0` 时，预填充达到 [2221.1 tok/s](../bench/results/windows-x86_64/20261227-b69841e/llama-auto.json)，当时未明确禁用自动设备选择与算子卸载，不能据此确定纯 CPU 速度。纯 CPU 行另加 `-dev none -nopo 1 -nkvo 1`，Vulkan 行显式指定 RTX 4060 Laptop。两组运行条件和耗时均保留。
+
+输入 256、生成 64 时的[三轮交替测量](../bench/results/windows-x86_64/20261227-b69841e/compare.json)。倍率为 nncoss 吞吐除以对照吞吐，大于 1 代表该项测得的吞吐较高。llama-bench 使用相同长度的自生成提示，列纯预填充。其余两项重放相同 ID，第一列速度按输入长度除以首 token 延迟计算，包含各自的前处理或采样开销。ncnn_llm 的解码还包含解词和回调。
+
+| 对照与权重 | 设备 | 预填充倍率 | 解码倍率 |
+|---|---|---:|---:|
+| llama-bench Q8_0 | CPU | 3.03 | 0.97 |
+| llama-bench Q8_0 | Vulkan | 0.40 | 0.78 |
+| ncnn-MoE-Runtime Q8_0 | CPU | 8.15 | 6.31 |
+| ncnn-MoE-Runtime Q8_0 | nncoss Vulkan 对混合后端 | 1.66 | 1.07 |
+| ncnn_llm INT8 | CPU | 2.88 | 1.76 |
+| ncnn_llm INT8 | Vulkan | 40.85 | 10.23 |
+
+同一构建在 CPU 上连续测多个长度时，256 个输入的 Q8_0 预填充为 608.7 tok/s。交替横评时每轮独立启动，测得 1016.0 tok/s。未控制后台负载、核心调度和频率，不跨这两组样本计算加速比。
+
+复跑时复制[配置模板](../bench/results/windows-x86_64/20261227-b69841e/config.template.json)到 `tmp/`，将程序、工作目录、模型与 ID 文件改为本机路径。Q8_0 的第 i 个 ID 为 `(37*i+17) % (151936-16) + 16`，i 从 0 起。ncnn INT8 用该版 benchllm 的 `build_prompt_of_tokens` 与配套分词器生成提示，关闭 BOS/EOS，输入哈希为 `d83fdb12ed784a67`。不同机器须重选 Vulkan 设备。运行 `python tools/bench_compare.py --config tmp/config.template.json --out tmp/compare.json`。
+
+### 回退与瓶颈
+
+- Q4 的 CPU 预填充在 24、256、1024 个输入时分别下降 9.4%、7.6%、12.2%。[交替复测](../bench/results/windows-x86_64/20261227-b69841e/q4-recheck.json)在 256 个输入时四轮中位数从 356.1 降至 353.2 tok/s，解码从 95.0 降至 93.1 tok/s。回退幅度不稳定，尚未查明原因。
+- [Vulkan 分段测量](../bench/results/windows-x86_64/20261227-b69841e/vulkan.json)中，相同 256 个输入的新会话和复用会话分别耗时 42.01、37.75 ms，均不计会话构造，复用与新建的输出逐位一致。CLI 的解码器会回收并复用空闲会话。每批 256 个 token 从位置 0 移至 768，单独提交的注意力阶段由 6.13 增至 35.17 ms，gate/up 和 down 各约 8 ms。各阶段单独提交会增加同步开销，不能相加代替端到端计时。后续优先复测长上下文注意力和批量投影。
+- 稠密 Vulkan 会话最多容纳 4096 个位置。4096 个输入仅测首 token，预填充从 1434.0 升至 1552.6 tok/s。4096 个输入再生成 64 个 token 的 GPU 项未完成，不计为领先。CLI 后续修复按 `输入数 + 生成数 - 1` 检查可用位置，超限项标为 `skipped` 并继续执行其余长度。
 
 ## 重放相同的输入
 

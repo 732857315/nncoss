@@ -1,0 +1,211 @@
+{
+  "title": "Qwen3-0.6B · Windows x86-64 · CPU / RTX 4060 Laptop",
+  "rounds": 3,
+  "metadata": {
+    "platform": "windows-x86_64",
+    "cpu": "Intel Core i7-13700H (14C/20T, AVX2)",
+    "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU (8GB, Vulkan 1.4)",
+    "ram_gb": 16,
+    "schema_version": 2,
+    "nncoss_base_commit": "7e8604a",
+    "notes": "6 threads, batch 1, p256, gen64 including first token. Shared GGUF for Q8_0. llama-bench uses its own IDs, -dev none -nopo 1 -nkvo 1 on CPU. MoE GPU is hybrid. INT8 uses benchllm prompt IDs."
+  },
+  "frameworks": {
+    "nncoss": {
+      "repo": "https://github.com/732857315/nncoss",
+      "commit": "b69841e460e109d5ca8673d6eba780e27965a8cd",
+      "build_flags": "Rust release opt=3, ThinLTO, CGU=16, Exact",
+      "exe": "nncoss.exe",
+      "runner": "nncoss",
+      "status": "ok"
+    },
+    "llama.cpp": {
+      "repo": "https://github.com/ggml-org/llama.cpp",
+      "commit": "b13550 (60623daf32)",
+      "build_flags": "official Win x64 Vulkan+CPU release (b13550)",
+      "exe": "llama-bench.exe",
+      "runner": "llama.cpp",
+      "status": "ok"
+    },
+    "ncnn-MoE-Runtime": {
+      "repo": "https://github.com/crafcat7/ncnn-MoE-Runtime",
+      "commit": "00991959a2",
+      "build_flags": "MSVC 19.44 Ninja Release (CPU+Vulkan CooperativeMatrix)",
+      "exe": "ncnn_moe_worker.exe",
+      "runner": "ncnn-MoE-Runtime",
+      "status": "ok",
+      "reason": ""
+    },
+    "ncnn_llm": {
+      "repo": "https://github.com/futz12/ncnn_llm",
+      "commit": "0538ae8b9e",
+      "build_flags": "MSVC Release, NCNN_VULKAN=ON",
+      "exe": "benchllm.exe",
+      "args_template": [
+        "1",
+        "{threads}",
+        "0",
+        "-1",
+        "0",
+        "{prompt}",
+        "{gen}"
+      ],
+      "runner": "ncnn_llm",
+      "status": "ok",
+      "reason": ""
+    }
+  },
+  "tasks": [
+    {
+      "label": "Qwen3-0.6B Q8_0 | RTX 4060 Vulkan p=256 gen=64 (decode=63)",
+      "candidates": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "device": "gpu",
+          "prompt_tokens": 256,
+          "gen_tokens": 64,
+          "model_path": "Qwen3-0.6B-Q8_0.gguf",
+          "threads": 6,
+          "prompt_ids_path": "q8-p256.txt"
+        },
+        {
+          "id": "llama_cpp_vulkan",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "device": "gpu",
+          "threads": 6,
+          "prompt_tokens": 256,
+          "gen_tokens": 64,
+          "model_path": "Qwen3-0.6B-Q8_0.gguf",
+          "extra_args": [
+            "-dev",
+            "Vulkan1"
+          ]
+        },
+        {
+          "id": "moe_hybrid",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "device": "gpu",
+          "threads": 6,
+          "prompt_tokens": 256,
+          "gen_tokens": 64,
+          "model_path": "Qwen3-0.6B-Q8_0.gguf",
+          "extra_args": [
+            "--device",
+            "2"
+          ],
+          "prompt_ids_path": "q8-p256.txt"
+        }
+      ]
+    },
+    {
+      "label": "Qwen3-0.6B Q8_0 | CPU t=6 p=256 gen=64 (decode=63)",
+      "candidates": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "device": "cpu",
+          "threads": 6,
+          "prompt_tokens": 256,
+          "gen_tokens": 64,
+          "model_path": "Qwen3-0.6B-Q8_0.gguf",
+          "prompt_ids_path": "q8-p256.txt"
+        },
+        {
+          "id": "llama_cpp_cpu",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "device": "cpu",
+          "threads": 6,
+          "prompt_tokens": 256,
+          "gen_tokens": 64,
+          "model_path": "Qwen3-0.6B-Q8_0.gguf",
+          "extra_args": [
+            "-dev",
+            "none",
+            "-nopo",
+            "1",
+            "-nkvo",
+            "1"
+          ]
+        },
+        {
+          "id": "moe_cpu",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "device": "cpu",
+          "threads": 6,
+          "prompt_tokens": 256,
+          "gen_tokens": 64,
+          "model_path": "Qwen3-0.6B-Q8_0.gguf",
+          "prompt_ids_path": "q8-p256.txt"
+        }
+      ]
+    },
+    {
+      "label": "Qwen3-0.6B ncnn INT8 | CPU t=6 p=256 gen=64 (decode=63)",
+      "candidates": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "device": "cpu",
+          "threads": 6,
+          "prompt_tokens": 256,
+          "gen_tokens": 64,
+          "model_path": "qwen3-0.6b-ncnn-int8.nncoss",
+          "prompt_ids_path": "ncnn-p256.txt"
+        },
+        {
+          "id": "ncnn_llm_cpu",
+          "framework": "ncnn_llm",
+          "precision": "int8",
+          "device": "cpu",
+          "threads": 6,
+          "prompt_tokens": 256,
+          "gen_tokens": 64,
+          "model_path": "qwen3_0.6b_int8"
+        }
+      ]
+    },
+    {
+      "label": "Qwen3-0.6B ncnn INT8 | RTX 4060 Vulkan t=6 p=256 gen=64 (decode=63)",
+      "candidates": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "device": "gpu",
+          "threads": 6,
+          "prompt_tokens": 256,
+          "gen_tokens": 64,
+          "model_path": "qwen3-0.6b-ncnn-int8.nncoss",
+          "prompt_ids_path": "ncnn-p256.txt"
+        },
+        {
+          "id": "ncnn_llm_vulkan",
+          "framework": "ncnn_llm",
+          "precision": "int8",
+          "device": "gpu",
+          "threads": 6,
+          "prompt_tokens": 256,
+          "gen_tokens": 64,
+          "model_path": "qwen3_0.6b_int8",
+          "args_template": [
+            "1",
+            "{threads}",
+            "0",
+            "2",
+            "0",
+            "{prompt}",
+            "{gen}"
+          ]
+        }
+      ]
+    }
+  ]
+}

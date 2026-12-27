@@ -167,6 +167,9 @@ mod native {
     const MAX_THREADS: usize = 64;
     const DEFAULT_THREADS: usize = 16;
     const SPIN_BEFORE_SLEEP: Duration = Duration::from_micros(1500);
+    // 短任务之间仍然忙等。长时间没有进展时给被抢占的工作线程运行机会，
+    // 避免其余核心都在等同一个尚未退出本轮的线程。
+    const SPINS_BEFORE_YIELD: u32 = 512;
 
     type Body<'a> = dyn Fn(usize) + Sync + 'a;
 
@@ -381,8 +384,13 @@ mod native {
         fn drop(&mut self) {
             self.0.state.fetch_add(1, Ordering::SeqCst);
             if self.0.active.load(Ordering::SeqCst) != 0 {
+                let mut spins = 0_u32;
                 while self.0.active.load(Ordering::Acquire) != 0 {
                     std::hint::spin_loop();
+                    spins = spins.wrapping_add(1);
+                    if spins.is_multiple_of(SPINS_BEFORE_YIELD) {
+                        std::thread::yield_now();
+                    }
                 }
             }
         }
@@ -402,12 +410,15 @@ mod native {
             }
             std::hint::spin_loop();
             spins = spins.wrapping_add(1);
-            if !spins.is_multiple_of(512) {
+            if !spins.is_multiple_of(SPINS_BEFORE_YIELD) {
                 continue;
             }
             let now = Instant::now();
             let since = *started.get_or_insert(now);
             if now.duration_since(since) < SPIN_BEFORE_SLEEP {
+                if shared.active.load(Ordering::Relaxed) != 0 {
+                    std::thread::yield_now();
+                }
                 continue;
             }
             let mut guard = shared

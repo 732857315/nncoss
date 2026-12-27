@@ -435,7 +435,14 @@ impl KvCache {
             head_dim: usize,
             maximum: usize,
         ) -> Result<()> {
-            cache.reserve(positions.end, heads, head_dim, maximum)?;
+            // 给预填充后的生成留出余量，避免首步 decode 立即搬移所有头。
+            // 单步生成仍沿用几何扩容，已分配的空间足够时不主动扩容。
+            let minimum = if positions.len() > 1 && positions.end > cache.capacity {
+                positions.end.saturating_add(16).min(maximum)
+            } else {
+                positions.end
+            };
+            cache.reserve(minimum, heads, head_dim, maximum)?;
             let width = heads * head_dim;
             for (pos, (k, v)) in
                 positions.zip(keys.chunks_exact(width).zip(values.chunks_exact(width)))
@@ -695,9 +702,9 @@ mod tests {
                 single.finish_token();
             }
             batch.write(0, 0, &keys[..76], &values[..76], 64).unwrap();
-            assert_eq!(batch.capacity(0), 19);
+            assert_eq!(batch.capacity(0), 35);
             batch.write(0, 19, &keys[76..], &values[76..], 64).unwrap();
-            assert_eq!(batch.capacity(0), 41);
+            assert_eq!(batch.capacity(0), 64);
             for pos in 0..41 {
                 for head in 0..2 {
                     for value in [false, true] {
@@ -706,6 +713,28 @@ mod tests {
                             single.entry(0, pos, head, value)
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_after_prefill_reuses_storage_and_stays_within_context() {
+        for precision in [KvPrecision::F32, KvPrecision::F16, KvPrecision::I8] {
+            let mut cache = KvCache::new(1, 2, 64, precision);
+            let k = vec![0.5; 256 * 128];
+            let v = vec![-0.75; 256 * 128];
+            cache.write(0, 0, &k, &v, 259).unwrap();
+            let capacity = cache.capacity(0);
+            assert_eq!(capacity, 259);
+            cache.write(0, 256, &k[..128], &v[..128], 259).unwrap();
+            assert_eq!(cache.capacity(0), capacity);
+            for head in 0..2 {
+                for values in [false, true] {
+                    assert_eq!(
+                        cache.entry(0, 255, head, values),
+                        cache.entry(0, 256, head, values)
+                    );
                 }
             }
         }

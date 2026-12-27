@@ -318,6 +318,7 @@ impl Q8Matrix {
     /// 仅当 has_avx_vnni() 为真且激活已按相同块长量化时调用。
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
+    #[inline(never)]
     unsafe fn group_vnni<const TOKENS: usize, const CHAINS: usize>(
         &self,
         activations: &[Activation],
@@ -359,13 +360,14 @@ impl Q8Matrix {
                             let input = _mm256_set1_epi32(
                                 codes[token].add(step * STEP).cast::<i32>().read_unaligned(),
                             );
-                            // 强制 VEX 编码，不能依赖 AVX-512VL。
+                            // 强制 VEX 编码，不依赖 AVX-512VL。保留指令的副作用，
+                            // 避免在仅支持 AVX2 的设备上越过运行时能力检查。
                             std::arch::asm!(
                                 "{{vex}} vpdpbusd {sum}, {w}, {a}",
                                 sum = inout(ymm_reg) chain[token],
                                 w = in(ymm_reg) weights,
                                 a = in(ymm_reg) input,
-                                options(pure, nomem, nostack, preserves_flags),
+                                options(nomem, nostack, preserves_flags),
                             );
                         }
                     }

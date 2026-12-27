@@ -130,6 +130,13 @@ const DRAFT_MIN_NGRAM: usize = 2;
 /// 以嵌入向量输入的位置在 token 历史中的占位值（不会与真实 token 相同，推测解码也不会选中它）。
 const EMBEDDING_POSITION: u32 = u32::MAX;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputRows {
+    CacheOnly,
+    Last,
+    All,
+}
+
 /// 一次前向的输入：token（查嵌入表）或直接给出的嵌入向量（每个位置 hidden_size 个值）。
 #[derive(Clone, Copy)]
 enum Input<'a> {
@@ -390,8 +397,26 @@ impl Session {
         }
         self.validate_tokens(tokens)?;
         let start = self.cache.len();
-        for block in tokens.chunks(self.prefill_block()) {
-            if let Err(error) = self.forward(Input::Tokens(block), false) {
+        self.prefill_blocks(
+            start,
+            tokens.chunks(self.prefill_block()).map(Input::Tokens),
+        )
+    }
+
+    fn prefill_blocks<'a>(
+        &mut self,
+        start: usize,
+        blocks: impl ExactSizeIterator<Item = Input<'a>>,
+    ) -> Result<()> {
+        let last = blocks.len() - 1;
+        for (index, block) in blocks.enumerate() {
+            // 中间批只追加 KV 和历史，末批成功前保留调用者可见的旧隐藏态与 logits。
+            let output = if index == last {
+                OutputRows::Last
+            } else {
+                OutputRows::CacheOnly
+            };
+            if let Err(error) = self.forward(block, output) {
                 self.rewind_to(start);
                 return Err(error);
             }
@@ -402,7 +427,7 @@ impl Session {
 
     pub fn decode(&mut self, token: u32) -> Result<()> {
         self.validate_tokens(&[token])?;
-        self.forward(Input::Tokens(&[token]), false)?;
+        self.forward(Input::Tokens(&[token]), OutputRows::Last)?;
         self.commit_hidden(true);
         Ok(())
     }
@@ -414,14 +439,12 @@ impl Session {
         let hidden = self.model.config.hidden_size;
         self.validate_embeddings(embeddings)?;
         let start = self.cache.len();
-        for block in embeddings.chunks(self.prefill_block() * hidden) {
-            if let Err(error) = self.forward(Input::Embeddings(block), false) {
-                self.rewind_to(start);
-                return Err(error);
-            }
-        }
-        self.commit_hidden(false);
-        Ok(())
+        self.prefill_blocks(
+            start,
+            embeddings
+                .chunks(self.prefill_block() * hidden)
+                .map(Input::Embeddings),
+        )
     }
 
     /// 以一个嵌入向量（hidden_size 个值）为输入解码一个位置，见 [`Session::prefill_embeddings`]。
@@ -430,7 +453,7 @@ impl Session {
             return Err(Error::InvalidArgument("嵌入向量的长度必须等于 hidden_size"));
         }
         self.validate_embeddings(embedding)?;
-        self.forward(Input::Embeddings(embedding), false)?;
+        self.forward(Input::Embeddings(embedding), OutputRows::Last)?;
         self.commit_hidden(true);
         Ok(())
     }
@@ -534,7 +557,7 @@ impl Session {
 
     fn verify(&mut self, token: u32, draft: u32) -> Result<()> {
         self.validate_tokens(&[token, draft])?;
-        self.forward(Input::Tokens(&[token, draft]), true)?;
+        self.forward(Input::Tokens(&[token, draft]), OutputRows::All)?;
         let vocab = self.model.config.vocab_size;
         let hidden = self.model.config.hidden_size;
         let Scratch {
@@ -675,7 +698,8 @@ impl Session {
         self.has_logits = true;
     }
 
-    fn forward(&mut self, input: Input<'_>, every: bool) -> Result<()> {
+    fn forward(&mut self, input: Input<'_>, output: OutputRows) -> Result<()> {
+        let every = output == OutputRows::All;
         #[cfg(test)]
         let fail_at_position = self.fail_at_position;
         let Self {
@@ -733,11 +757,9 @@ impl Session {
         for (layer_index, layer) in model.layers.iter().enumerate() {
             // 最后一层仍需写入全部位置的 K/V。之后每一行只影响自己的输出，
             // 普通 prefill 仅消费末行；推测解码验证则需要保留两行。
-            let first_output = if !every && layer_index + 1 == model.layers.len() {
-                count - 1
-            } else {
-                0
-            };
+            let last_layer = layer_index + 1 == model.layers.len();
+            let cache_only = last_layer && output == OutputRows::CacheOnly;
+            let first_output = if !every && last_layer { count - 1 } else { 0 };
             let state_range = first_output * hidden..count * hidden;
             // 输出投影全为零的子层对残差没有贡献，跳过它与结果逐位相同（见 LayerWeights::refresh_skips）。
             if !layer.attn_skipped {
@@ -902,6 +924,9 @@ impl Session {
                 {
                     return Err(Error::Allocation);
                 }
+                if cache_only {
+                    break;
+                }
                 let queries = &scratch.query[first_output * q_dim..count * q_dim];
                 let start = start + first_output;
                 let count = count - first_output;
@@ -936,7 +961,7 @@ impl Session {
                     add_assign,
                 );
             }
-            if !layer.mlp_skipped {
+            if !layer.mlp_skipped && !cache_only {
                 let count = count - first_output;
                 normalize(
                     &scratch.state[state_range.clone()],
@@ -1058,6 +1083,9 @@ impl Session {
         match input {
             Input::Tokens(tokens) => history.extend_from_slice(tokens),
             Input::Embeddings(_) => history.resize(history.len() + count, EMBEDDING_POSITION),
+        }
+        if output == OutputRows::CacheOnly {
+            return Ok(());
         }
         let first = if every { 0 } else { count - 1 };
         scratch.hidden.resize((count - first).max(1) * hidden, 0.0);
@@ -1970,16 +1998,41 @@ mod tests {
     }
 
     #[test]
+    fn failed_int8_prefill_keeps_previous_hidden_state_and_logits() {
+        let model = Arc::new(
+            TinySpec {
+                max_context: 320,
+                ..LONG
+            }
+            .int8_model(),
+        );
+        let mut session = Session::new(model, 0).unwrap();
+        session.fail_at_position = Some(259);
+        assert_eq!(session.prefill(&[1; 270]), Err(Error::Allocation));
+        assert_eq!(session.hidden_state().unwrap_err(), Error::NoLogits);
+        assert_eq!(session.position(), 0);
+        session.prefill(&[4, 5]).unwrap();
+        let hidden = bits(session.hidden_state().unwrap());
+        let logits = bits(session.last_logits().unwrap());
+        assert_eq!(session.prefill(&[1; 270]), Err(Error::Allocation));
+        assert_eq!(session.position(), 2);
+        assert_eq!(bits(session.hidden_state().unwrap()), hidden);
+        assert_eq!(bits(session.last_logits().unwrap()), logits);
+    }
+
+    #[test]
     fn failure_in_a_later_prefill_block_rolls_back_the_whole_call() {
         let model = Arc::new(LONG.model());
         let tokens: Vec<u32> = (0..50).map(|index| index % 23).collect();
         let mut session = Session::new(model.clone(), 0).unwrap();
         session.prefill(&[1, 2]).unwrap();
         let before = session.last_logits().unwrap().to_vec();
+        let hidden_before = bits(session.hidden_state().unwrap());
         session.fail_at_position = Some(2 + PREFILL_BLOCK + 3);
         assert_eq!(session.prefill(&tokens), Err(Error::Allocation));
         assert_eq!(session.position(), 2);
         assert_eq!(session.last_logits().unwrap(), &before[..]);
+        assert_eq!(bits(session.hidden_state().unwrap()), hidden_before);
         session.fail_at_position = None;
         session.prefill(&tokens).unwrap();
         let mut expected = Session::new(model, 0).unwrap();

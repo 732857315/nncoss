@@ -347,10 +347,19 @@ impl Decoder {
         capacity: usize,
     ) -> Option<Box<nncoss_gpu::GpuSession>> {
         let mut idle = idle.lock().unwrap_or_else(|error| error.into_inner());
-        let index = (0..idle.len())
+        let best = (0..idle.len())
             .filter(|&index| idle[index].0 == device_id && idle[index].1.capacity() >= capacity)
-            .min_by_key(|&index| idle[index].1.capacity())?;
+            .min_by_key(|&index| idle[index].1.capacity());
+        let Some(index) = best else {
+            // 同卡的空闲会话都太小。先回收旧 KV 和工作区，再为更长的上下文分配显存。
+            // 销毁录制的命令可能等待 GPU 栅栏，不能占着会话池的锁。
+            let retired: Vec<_> = idle.extract_if(.., |(id, _)| *id == device_id).collect();
+            drop(idle);
+            drop(retired);
+            return None;
+        };
         let mut session = idle.swap_remove(index).1;
+        drop(idle);
         session.reset();
         session.set_compute_logits(true);
         session.set_capture_hidden(false);
@@ -379,6 +388,51 @@ pub fn gpu_context_limit() -> usize {
     {
         0
     }
+}
+
+#[cfg(all(test, nncoss_gpu))]
+#[test]
+fn idle_gpu_sessions_are_reclaimed_only_on_a_miss_for_their_device() {
+    use crate::test_utils::TinySpec;
+    let gpu = match nncoss_gpu::Gpu::new(nncoss_gpu::Preference::Discrete) {
+        Ok(gpu) => gpu,
+        Err(error) => {
+            assert!(
+                std::env::var_os("NNCOSS_GPU_REQUIRED").is_none(),
+                "要求 GPU：{error}"
+            );
+            return;
+        }
+    };
+    let model = TinySpec {
+        vocab: 16,
+        hidden: 32,
+        intermediate: 64,
+        head_dim: 16,
+        max_context: 1024,
+        ..TinySpec::BASE
+    }
+    .model();
+    let weights = Arc::new(nncoss_gpu::GpuModel::new(&gpu, &model).unwrap());
+    let session =
+        |capacity| Box::new(nncoss_gpu::GpuSession::new(weights.clone(), capacity).unwrap());
+    let id = gpu.device_id();
+    let idle = Mutex::new(vec![(id, session(512)), (id, session(256))]);
+    let small = Decoder::take_idle(&idle, id, 128).unwrap();
+    assert_eq!(small.capacity(), 256);
+    idle.lock().unwrap().push((id, small));
+    assert!(Decoder::take_idle(&idle, id, 1024).is_none());
+    assert!(idle.lock().unwrap().is_empty());
+
+    // 只模拟另一设备的池键，不将它的命令提交到本设备。
+    let other = id.wrapping_add(1);
+    let idle = Mutex::new(vec![(id, session(256)), (other, session(1024))]);
+    assert!(Decoder::take_idle(&idle, id, 512).is_none());
+    assert_eq!(idle.lock().unwrap().len(), 1);
+    assert_eq!(
+        Decoder::take_idle(&idle, other, 512).unwrap().capacity(),
+        1024
+    );
 }
 
 /// 统一的解码会话（CPU 稠密 / GPU 稠密 / 通用模块化）。
@@ -425,7 +479,9 @@ impl Drop for GpuSession {
             let smallest = (0..idle.len())
                 .min_by_key(|&index| idle[index].1.capacity())
                 .expect("不为空");
-            idle.swap_remove(smallest);
+            let retired = idle.swap_remove(smallest);
+            drop(idle);
+            drop(retired);
         }
     }
 }

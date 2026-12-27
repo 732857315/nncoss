@@ -244,6 +244,10 @@ def run_ncnn_llm(cfg: dict, spec: dict, _round_idx: int) -> dict:
     if proc.returncode != 0:
         raise RuntimeError(f"ncnn_llm failed: {proc.stderr[-600:]}\n{proc.stdout[-400:]}")
     txt = proc.stdout + "\n" + proc.stderr
+    # benchllm prints the requested device before the decoder loads its layers.
+    # The loader can subsequently disable Vulkan for block-quantized Gemm.
+    if spec["device"] == "gpu" and re.search(r"\bSwitching\s+decoder\s+to\s+CPU\b", txt, re.I):
+        raise ValueError("ncnn_llm switched the decoder to CPU after Vulkan was requested")
 
     # SUMMARY repeats the requested lengths even if tokenization or EOS
     # changed the actual counts. Check the measured pass(es) first.

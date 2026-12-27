@@ -48,6 +48,22 @@ class BenchCompareTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.parse(bench.run_ncnn_llm, bad)
 
+    def test_ncnn_rejects_decoder_fallback_despite_vulkan_header(self):
+        report = (
+            "Threads = 1, PP = 24, TG = 7, Loop = 1, Vulkan = on\n"
+            '  prompt: "example..." (24 tokens, exact)\n'
+            "  pass 1: pp = 200.00 ms   tg = 350.00 ms (7/7 tok, 50.00 ms/tok)\n"
+            "  SUMMARY pp24: (120 tokens/s)\n  SUMMARY tg7: (20 tokens/s)"
+        )
+        self.assertEqual(self.parse(bench.run_ncnn_llm, report, device="gpu")["decode_tps"], 20)
+        notice = "[ncnn_llm_gpt] Notice: decoder contains layers not supported by Vulkan. Switching decoder to CPU."
+        spec = dict(prompt_tokens=24, gen_tokens=8, model_path=__file__, device="gpu")
+        for stdout, stderr in ((notice, report), (report, notice)):
+            proc = subprocess.CompletedProcess([], 0, stdout, stderr)
+            with patch.object(bench, "run_with_vram", return_value=(proc, None, 0)):
+                with self.assertRaisesRegex(ValueError, "decoder to CPU"):
+                    bench.run_ncnn_llm({"exe": "mock"}, spec, 0)
+
     def test_moe_hash_uses_only_complete_measured_stream(self):
         def run(ids, request="run", done_request="run"):
             events = [dict(e="ready", resources=dict(backend="cpu"),

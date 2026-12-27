@@ -48,6 +48,34 @@ class BenchCompareTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.parse(bench.run_ncnn_llm, bad)
 
+    def test_moe_hash_uses_only_complete_measured_stream(self):
+        def run(ids, request="run", done_request="run"):
+            events = [dict(e="ready", resources=dict(backend="cpu"),
+                           hardware=dict(cpu_threads=1), model=dict(vocabulary_size=100))]
+            for session, tokens in (("warm", [5, 6, 7]), ("run", ids)):
+                events.append(dict(e="session_created", session_id=session))
+                events.extend(dict(e="t", request_id=request if session == "run" else session, id=token)
+                              for token in tokens)
+                events.append(dict(e="done", ok=True, stop="max_tokens", tokens=3, session_id=session,
+                                   request_id=done_request if session == "run" else session,
+                                   timing=dict(input_tokens=4, output_tokens=3, prompt_tps=40, gen_tps=20)))
+            with patch.object(bench.subprocess, "Popen") as spawn:
+                worker = spawn.return_value
+                worker.stdin = io.StringIO()
+                worker.stdout = io.StringIO("".join(json.dumps(ev) + "\n" for ev in events))
+                worker.returncode = worker.poll.return_value = 0
+                return bench.run_ncnn_moe(dict(exe="worker"),
+                                          dict(device="cpu", model_path="model", prompt_tokens=4, gen_tokens=3), 0)
+
+        self.assertEqual(run([0, 3, 99])["greedy_hash"], bench.prompt_hash([0, 3, 99]))
+        for ids in ([0, 3], [0, 3, 99, 10], [0, True, 2], [0, -1, 2], [0, 100, 2]):
+            with self.subTest(ids=ids), self.assertRaises(ValueError):
+                run(ids)
+        with self.assertRaises(ValueError):
+            run([0, 3, 99], request="warm")
+        with self.assertRaises(ValueError):
+            run([0, 3, 99], done_request="warm")
+
     def test_moe_measured_counts(self):
         timing = dict(input_tokens=24, output_tokens=8, prompt_tps=120, gen_tps=20)
         done = dict(ok=True, stop="max_tokens", tokens=8, timing=timing)

@@ -359,14 +359,24 @@ def run_ncnn_moe(cfg: dict, spec: dict, _round_idx: int) -> dict:
         proc.stdin.write(json.dumps(req) + "\n")
         proc.stdin.flush()
 
-    def receive(event, session=None):
+    def receive(event, session=None, token_ids=None):
         for line in proc.stdout:
             if not line.lstrip().startswith("{"):
                 continue
             ev = json.loads(line)
             if ev.get("e") in ("error", "context_overflow"):
                 raise RuntimeError(f"ncnn_moe_worker: {line[:300]}")
+            if ev.get("e") == "t":
+                # Text events carry the generation request ID, not necessarily a session ID.
+                if token_ids is None or ev.get("request_id") != session or ev.get("session_id", session) != session:
+                    raise ValueError("unexpected ncnn_moe_worker token stream")
+                token = ev.get("id")
+                if type(token) is not int or not 0 <= token < vocab or len(token_ids) >= count:
+                    raise ValueError(f"invalid ncnn_moe_worker token: {token!r}")
+                token_ids.append(token)
             if ev.get("e") == event:
+                if token_ids is not None and ev.get("request_id") != session:
+                    raise ValueError("unexpected ncnn_moe_worker generation request")
                 if session is not None and ev.get("session_id") != session:
                     raise ValueError(f"unexpected {event} session: {ev.get('session_id')!r}")
                 return ev
@@ -384,9 +394,12 @@ def run_ncnn_moe(cfg: dict, spec: dict, _round_idx: int) -> dict:
         for session, count in (("warm", min(16, n_tok)), ("run", n_tok)):
             send(op="create_session", session_id=session)
             receive("session_created", session)
-            send(op="generate", session_id=session, prompt_tokens=prompt_ids,
+            generated = []
+            send(op="generate", session_id=session, request_id=session, prompt_tokens=prompt_ids,
                  stop_tokens=[], max_new_tokens=count, temperature=0.0)
-            timing = moe_timing(receive("done", session), p_tok, count - 1)
+            timing = moe_timing(receive("done", session, generated), p_tok, count - 1)
+            if len(generated) != count:
+                raise ValueError(f"ncnn_moe_worker emitted {len(generated)} token IDs, expected {count}")
         send(op="shutdown")
         proc.wait(timeout=30)
         if proc.returncode:
@@ -411,7 +424,7 @@ def run_ncnn_moe(cfg: dict, spec: dict, _round_idx: int) -> dict:
         "prompt_hash": prompt_hash(prompt_ids),
         "peak_rss_mb": None,
         "peak_vram_mb": peak_vram,
-        "greedy_hash": None,
+        "greedy_hash": prompt_hash(generated),
     }
 
 

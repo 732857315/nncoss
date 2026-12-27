@@ -29,6 +29,17 @@
 
 [默认微批量](../bench/results/windows-x86_64/20261227-6e1ec0c/llama-warm.json)和[调整微批量](../bench/results/windows-x86_64/20261227-6e1ec0c/llama-matched.json)使用相同的模型和采样参数。256 组的默认上限被运行时截到 320，实际输入只需一批。对 1024 和 4032，分别把 llama.cpp 的 `n_ubatch` 从 512 调至 256 和 128，日志中的 Vulkan 计算缓冲区从 300.75 MiB 降至 150.38 和 75.19 MiB。本机对工作区大小敏感，不能只用默认值判定领先。较早的 HTTP 服务端数据使用不同的计时边界，分表保留。
 
+### ncnn-MoE-Runtime 输出复核
+
+在相同的 Q8_0 模型和 256 个输入 ID 上，逐个收集工作进程返回的 64 个生成 ID。CPU 和混合后端各预热一轮、测三轮，输出哈希均为 `0b51510c7a68c8ab`，与 nncoss `6e1ec0c` 对齐。[原始 ID、计时和哈希](../bench/results/windows-x86_64/20261227-6e1ec0c/moe-tokens.json)来自独立顺序测试。提示吞吐包含选出首 token 的时间，解码计 63 步。
+
+| 设备 | nncoss 提示 / 解码 tok/s | ncnn-MoE-Runtime 提示 / 解码 tok/s |
+|---|---:|---:|
+| CPU | 954.5 / 53.4 | 158.8 / 8.2 |
+| nncoss Vulkan 与对方的混合后端 | 8784.0 / 235.5 | 1523.0 / 124.6 |
+
+混合后端首 token 延迟的变异系数约为 30%。这里的结论只覆盖这一组参数。横评工具现会对工作进程逐次校验生成请求、ID 范围和数量，单独保存正式轮的输出哈希。ncnn_llm 的命令行只回传文本，尚缺完整的输出 ID 对照。
+
 ### 中文长提示对照
 
 另用[4032 个输入 ID](../bench/results/windows-x86_64/20261227-6e1ec0c/inspection-ids.csv)重放一份合成的中文质检日报，要求模型从中挑选车间并计算次品率。只测这一长度，内部批量均为 128。[三轮原始记录](../bench/results/windows-x86_64/20261227-6e1ec0c/inspection.json)中，nncoss `6e1ec0c` 预填充和解码中位数分别为 2955.4、164.2 tok/s，llama.cpp b13550 分别为 4225.9、23.3 tok/s。两个引擎从第 11 个生成 token 开始不同（114116 和 109363），这组只用于诊断，不能据此判定通过验收。

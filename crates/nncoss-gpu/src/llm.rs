@@ -1403,6 +1403,23 @@ impl GpuSession {
         })
     }
 
+    // 性能分析可以显式请求完整的 256 行。即使为此扩容，普通推理仍使用原来的分块。
+    fn prepare_prefill(&mut self, minimum: usize) -> Result<usize> {
+        let limit = prefill_batch(self.capacity, self.model.config.q_dim());
+        let needed = limit.max(minimum);
+        if self.prefill.as_ref().is_none_or(|p| p.rows < needed) {
+            // 探测不同批大小最多扩容一次。先回收旧命令和工作区，避免同时占用两份显存。
+            let rows = if minimum > limit {
+                PREFILL_BATCH.min(self.capacity)
+            } else {
+                limit
+            };
+            self.prefill = None;
+            self.prefill = Some(Prefill::new(&self.model, self.capacity, rows)?);
+        }
+        Ok(limit)
+    }
+
     /// 按批 prefill `count` 个位置：`fill(prefill, 第一个, 个数)` 把 token 或嵌入直接写到
     /// 常驻映射缓冲区。最后一批与 LM Head 一并提交，只等一次栅栏。
     fn run_prefill(
@@ -1411,9 +1428,7 @@ impl GpuSession {
         embedded: bool,
         mut fill: impl FnMut(&mut Prefill, usize, usize),
     ) -> Result<()> {
-        if self.prefill.is_none() {
-            self.prefill = Some(Prefill::new(&self.model, self.capacity)?);
-        }
+        let limit = self.prepare_prefill(0)?;
         let started = std::time::Instant::now();
         let io = self.io(false);
         if (io.logits || io.hidden) && !self.finishers.contains_key(&io) {
@@ -1425,8 +1440,8 @@ impl GpuSession {
         self.has_logits = false;
         self.has_hidden = false;
         let prefill = self.prefill.as_mut().expect("刚建立");
-        for first in (0..count).step_by(PREFILL_BATCH) {
-            let batch = PREFILL_BATCH.min(count - first);
+        for first in (0..count).step_by(limit) {
+            let batch = limit.min(count - first);
             prefill.step.write(0, bytes_of(&[self.position as u32]));
             fill(prefill, first, batch);
             let recording = prefill.recording(&self.model, &self.scratch, batch, embedded)?;
@@ -1480,9 +1495,7 @@ impl GpuSession {
             return Err(Error("profile_prefill：token 太多".into()));
         }
         self.validate_prompt(tokens)?;
-        if self.prefill.is_none() {
-            self.prefill = Some(Prefill::new(&self.model, self.capacity)?);
-        }
+        self.prepare_prefill(tokens.len())?;
         let prefill = self.prefill.as_mut().expect("刚建立");
         let mut step = vec![self.position as u32];
         step.extend_from_slice(tokens);
@@ -2215,11 +2228,37 @@ const DEFAULT_IO: Io = Io {
 /// 录制时的一次调度（按阶段筛选）。
 type Dispatch<'a> = dyn FnMut(Stage, &Pipeline, &[&Buffer], [u32; 3]) -> Result<()> + 'a;
 
-/// 批量 prefill 一次处理的 token 数。
+/// 批量 prefill 一次处理的最大 token 数。
 pub const PREFILL_BATCH: usize = 256;
+
+// 每个查询位置为每个 256 位置段保留一个 q_dim 长的 f32 向量，另有每头的两个统计量。
+// 向量部分超过 16 MiB 时将批量减半，缩小注意力写入、合并和输出投影的工作集。
+fn prefill_batch(capacity: usize, q_dim: usize) -> usize {
+    let chunks = capacity.div_ceil(ATTENTION_CHUNK);
+    let budget = 16 * 1024 * 1024 / size_of::<f32>();
+    let limit = if chunks * q_dim > budget / PREFILL_BATCH {
+        PREFILL_BATCH / 2
+    } else {
+        PREFILL_BATCH
+    };
+    limit.min(capacity)
+}
+
+#[test]
+fn prefill_batch_tracks_attention_workspace() {
+    assert_eq!(prefill_batch(17, 2048), 17);
+    assert_eq!(prefill_batch(2048, 2048), 256);
+    assert_eq!(prefill_batch(2049, 2048), 128);
+    assert_eq!(prefill_batch(4096, 2048), 128);
+    assert_eq!(prefill_batch(4096, 1024), 256);
+}
 
 /// 批量 prefill 的显存与按批大小录制的命令。
 struct Prefill {
+    /// 按（批大小, 是否以嵌入为输入）录制的命令。声明在工作区之前，先等待命令结束再释放缓冲区。
+    /// 最后一批把最后一个位置的 state 复制到 decode 的 state，再由会话算 LM Head 与隐藏状态。
+    batches: HashMap<(usize, bool), (Recording, Vec<Buffer>)>,
+    rows: usize,
     state: Buffer,
     qkv: Buffer,
     gate_up: Buffer,
@@ -2232,16 +2271,13 @@ struct Prefill {
     step: Buffer,
     /// 以嵌入为输入时这一批的输入（每个位置 hidden 个 f32）。
     input: Buffer,
-    /// 按（批大小, 是否以嵌入为输入）录制的命令。最后一批会把最后一个位置的 state 复制到 decode
-    /// 的 state，再由 [`GpuSession`] 算 LM Head 与隐藏状态。
-    batches: HashMap<(usize, bool), (Recording, Vec<Buffer>)>,
 }
 
 impl Prefill {
-    fn new(model: &GpuModel, capacity: usize) -> Result<Self> {
+    fn new(model: &GpuModel, capacity: usize, batch: usize) -> Result<Self> {
+        debug_assert!((1..=PREFILL_BATCH.min(capacity)).contains(&batch));
         let config = &model.config;
         let gpu = &model.gpu;
-        let batch = PREFILL_BATCH.min(capacity);
         let (hidden, inner, heads) = (
             config.hidden_size,
             config.intermediate_size,
@@ -2277,6 +2313,7 @@ impl Prefill {
             ])?
             .into_iter();
         Ok(Self {
+            rows: batch,
             state: z.next().expect("state"),
             qkv: z.next().expect("qkv"),
             gate_up: z.next().expect("gate_up"),
@@ -2302,7 +2339,8 @@ impl Prefill {
         let key = (tokens, embedded);
         if !self.batches.contains_key(&key) {
             if self.batches.len() >= 8 {
-                self.batches.retain(|&(size, _), _| size == PREFILL_BATCH);
+                let full = prefill_batch(scratch.capacity, model.config.q_dim());
+                self.batches.retain(|&(size, _), _| size == full);
             }
             let batch = self.record(model, scratch, tokens, &|_| true, embedded)?;
             self.batches.insert(key, batch);

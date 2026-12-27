@@ -558,6 +558,70 @@ fn decode_and_check(
     }
 }
 
+#[test]
+fn adaptive_prefill_survives_profiling_and_embedding_reuse() {
+    let Some(gpu) = gpu() else { return };
+    let spec = SyntheticSpec {
+        vocab: 64,
+        hidden: 128,
+        intermediate: 256,
+        layers: 1,
+        heads: 16,
+        kv_heads: 2,
+        head_dim: 128,
+        max_context: 4096,
+        ..BASE
+    };
+    let model = Arc::new(spec.model(SyntheticWeights::Int8 {
+        block: 32,
+        embeddings: SyntheticEmbeddings::Bf16,
+    }));
+    let gpu_model = Arc::new(GpuModel::new(&gpu, &model).unwrap());
+    let mut on_gpu = GpuSession::new(gpu_model, spec.max_context).unwrap();
+    let mut on_cpu = Session::new(model, spec.max_context).unwrap();
+    let tokens = synthetic_tokens(spec.vocab, 259, 87);
+    let label = "adaptive prefill";
+    prefill_and_check(
+        &gpu,
+        label,
+        "128+128+1",
+        &mut on_cpu,
+        &mut on_gpu,
+        &tokens[..257],
+    );
+    decode_and_check(
+        &gpu,
+        label,
+        "tail",
+        &mut on_cpu,
+        &mut on_gpu,
+        &tokens[257..],
+    );
+
+    // 先分配 128 行，再为指定的 256 行分析扩容，最后重用会话处理嵌入和非零起点。
+    on_gpu.reset();
+    on_cpu.reset();
+    on_gpu.profile_prefill(&tokens[..129], 1).unwrap();
+    on_gpu.reset();
+    on_gpu.profile_prefill(&tokens[..256], 1).unwrap();
+    on_gpu.reset();
+    let rows: Vec<f32> = (0..129 * spec.hidden)
+        .map(|i| (i % 127) as f32 / 64.0 - 1.0)
+        .collect();
+    on_cpu.prefill_embeddings(&rows).unwrap();
+    on_gpu.prefill_embeddings(&rows).unwrap();
+    assert_eq!(on_gpu.position(), 129);
+    check_step(&gpu, label, "embedding", &on_cpu, &mut on_gpu, true);
+    prefill_and_check(
+        &gpu,
+        label,
+        "reuse",
+        &mut on_cpu,
+        &mut on_gpu,
+        &tokens[..129],
+    );
+}
+
 /// 4096 容量长上下文 Exact prefill 逐位对拍：覆盖 256 注意力段边界（255/256/257/512/768/1024）、
 /// 非零起始、跨多批超过 1024 个位置，以及 reset 后用不同输入复用同一 4096 容量会话。
 #[test]

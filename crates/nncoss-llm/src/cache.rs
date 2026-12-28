@@ -404,6 +404,7 @@ impl KvCache {
         self.len
     }
 
+    /// 以 token 为行写入一整批 K/V。写入前只扩容一次，避免逐行增长时反复搬移旧的头。
     pub fn write(
         &mut self,
         layer: usize,
@@ -413,28 +414,73 @@ impl KvCache {
         maximum: usize,
     ) -> Result<()> {
         let kv_dim = self.heads * self.head_dim;
-        if keys.len() != kv_dim || values.len() != kv_dim {
+        if kv_dim == 0
+            || keys.is_empty()
+            || !keys.len().is_multiple_of(kv_dim)
+            || values.len() != keys.len()
+        {
             return Err(Error::InvalidArgument("K/V 维度不一致"));
         }
-        if position >= maximum {
+        let count = keys.len() / kv_dim;
+        if count > maximum.saturating_sub(position) {
             return Err(Error::InvalidArgument("KV Cache 位置超出上限"));
         }
         let (heads, head_dim) = (self.heads, self.head_dim);
-        match &mut self.layers {
-            Layers::F32(layers) => {
-                layers[layer].reserve(position + 1, heads, head_dim, maximum)?;
-                layers[layer].write(position, keys, values, head_dim);
+        fn store<T: KvValue>(
+            cache: &mut LayerCache<T>,
+            positions: std::ops::Range<usize>,
+            keys: &[f32],
+            values: &[f32],
+            heads: usize,
+            head_dim: usize,
+            maximum: usize,
+        ) -> Result<()> {
+            // 给预填充后的生成留出余量，避免首步 decode 立即搬移所有头。
+            // 单步生成仍沿用几何扩容，已分配的空间足够时不主动扩容。
+            let minimum = if positions.len() > 1 && positions.end > cache.capacity {
+                positions.end.saturating_add(16).min(maximum)
+            } else {
+                positions.end
+            };
+            cache.reserve(minimum, heads, head_dim, maximum)?;
+            let width = heads * head_dim;
+            for (pos, (k, v)) in
+                positions.zip(keys.chunks_exact(width).zip(values.chunks_exact(width)))
+            {
+                cache.write(pos, k, v, head_dim);
             }
-            Layers::F16(layers) => {
-                layers[layer].reserve(position + 1, heads, head_dim, maximum)?;
-                layers[layer].write(position, keys, values, head_dim);
-            }
-            Layers::I8(layers) => {
-                layers[layer].reserve(position + 1, heads, head_dim, maximum)?;
-                layers[layer].write(position, keys, values, head_dim);
-            }
+            Ok(())
         }
-        Ok(())
+        let range = position..position + count;
+        match &mut self.layers {
+            Layers::F32(layers) => store(
+                &mut layers[layer],
+                range,
+                keys,
+                values,
+                heads,
+                head_dim,
+                maximum,
+            ),
+            Layers::F16(layers) => store(
+                &mut layers[layer],
+                range,
+                keys,
+                values,
+                heads,
+                head_dim,
+                maximum,
+            ),
+            Layers::I8(layers) => store(
+                &mut layers[layer],
+                range,
+                keys,
+                values,
+                heads,
+                head_dim,
+                maximum,
+            ),
+        }
     }
 
     pub fn layer(&self, layer: usize) -> KvLayer<'_> {
@@ -638,7 +684,60 @@ mod tests {
         assert!(cache.append(0, &[1.0; 4], &[1.0; 3], 8).is_err());
         assert!(cache.append(0, &[1.0; 2], &[1.0; 2], 8).is_err());
         assert!(cache.write(0, 8, &[1.0; 4], &[1.0; 4], 8).is_err());
+        assert!(cache.write(0, 7, &[1.0; 8], &[1.0; 8], 8).is_err());
+        assert!(cache.write(0, usize::MAX, &[1.0; 4], &[1.0; 4], 8).is_err());
+        assert!(cache.write(0, 0, &[], &[], 8).is_err());
         assert_eq!(cache.capacity(0), 0);
+    }
+
+    #[test]
+    fn batched_write_reserves_once_and_preserves_heads_and_scales() {
+        for precision in [KvPrecision::F32, KvPrecision::F16, KvPrecision::I8] {
+            let mut batch = KvCache::new(1, 2, 2, precision);
+            let mut single = KvCache::new(1, 2, 2, precision);
+            let keys: Vec<_> = (0..41 * 4).map(|i| i as f32 * 0.1 - 4.0).collect();
+            let values: Vec<_> = keys.iter().rev().copied().collect();
+            for (k, v) in keys.chunks_exact(4).zip(values.chunks_exact(4)) {
+                single.append(0, k, v, 64).unwrap();
+                single.finish_token();
+            }
+            batch.write(0, 0, &keys[..76], &values[..76], 64).unwrap();
+            assert_eq!(batch.capacity(0), 35);
+            batch.write(0, 19, &keys[76..], &values[76..], 64).unwrap();
+            assert_eq!(batch.capacity(0), 64);
+            for pos in 0..41 {
+                for head in 0..2 {
+                    for value in [false, true] {
+                        assert_eq!(
+                            batch.entry(0, pos, head, value),
+                            single.entry(0, pos, head, value)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_after_prefill_reuses_storage_and_stays_within_context() {
+        for precision in [KvPrecision::F32, KvPrecision::F16, KvPrecision::I8] {
+            let mut cache = KvCache::new(1, 2, 64, precision);
+            let k = vec![0.5; 256 * 128];
+            let v = vec![-0.75; 256 * 128];
+            cache.write(0, 0, &k, &v, 259).unwrap();
+            let capacity = cache.capacity(0);
+            assert_eq!(capacity, 259);
+            cache.write(0, 256, &k[..128], &v[..128], 259).unwrap();
+            assert_eq!(cache.capacity(0), capacity);
+            for head in 0..2 {
+                for values in [false, true] {
+                    assert_eq!(
+                        cache.entry(0, 255, head, values),
+                        cache.entry(0, 256, head, values)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

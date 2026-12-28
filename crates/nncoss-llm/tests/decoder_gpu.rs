@@ -104,6 +104,17 @@ fn gpu_sessions_are_reused_from_a_clean_state() {
     drop((second, third, fourth));
     let largest = decoder.session_strict(&device, 400).unwrap();
     assert_eq!(largest.capacity(), 512);
+    drop(largest);
+
+    // 扩到 1024 时旧会话都过小。下一次短请求应复用刚扩容的会话。
+    let mut longer = decoder.session_strict(&device, 800).unwrap();
+    assert_eq!(longer.capacity(), 1024);
+    compare_logits(&expected, &greedy(&mut longer, &prompt, 6), exact);
+    drop(longer);
+    let mut shorter = decoder.session_strict(&device, 64).unwrap();
+    assert_eq!(shorter.capacity(), 1024);
+    assert_eq!(shorter.position(), 0);
+    compare_logits(&expected, &greedy(&mut shorter, &prompt, 6), exact);
 }
 
 #[test]

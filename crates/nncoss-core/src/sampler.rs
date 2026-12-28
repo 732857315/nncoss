@@ -42,7 +42,6 @@ impl Sampler {
 
     pub fn sample(&mut self, logits: &[f32]) -> Result<u32> {
         if self.config.temperature == 0.0 {
-            check(logits)?;
             return greedy(logits);
         }
         let mut candidates = self.candidates(logits)?;
@@ -55,7 +54,6 @@ impl Sampler {
     /// 推测解码的草稿校验采样：保持与直接采样完全相同的目标分布。
     pub fn sample_with_draft(&mut self, logits: &[f32], draft: u32) -> Result<(bool, u32)> {
         if self.config.temperature == 0.0 {
-            check(logits)?;
             let token = greedy(logits)?;
             return Ok((token == draft, token));
         }
@@ -170,14 +168,61 @@ fn select_top(logits: &[f32], count: usize, candidates: &mut Vec<(u32, f32)>) {
     }
 }
 
+/// 和 `max_by(total_cmp)` 一样，同分取最后一个下标，区分正负零和 NaN。
+/// 用于复现历史横评的选词规则。生成接口的贪心采样仍取首个最大值。
+pub fn argmax_total(logits: &[f32]) -> Option<usize> {
+    argmax::<true>(logits).ok()
+}
+
 fn greedy(logits: &[f32]) -> Result<u32> {
+    u32::try_from(argmax::<false>(logits)?).map_err(|_| Error::InvalidArgument("词表超过 u32 范围"))
+}
+
+// 与 f32::total_cmp 相同的有符号整数排序键，支持向量化比较。
+#[inline]
+fn total_key(value: f32) -> i32 {
+    let bits = value.to_bits() as i32;
+    bits ^ (((bits >> 31) as u32 >> 1) as i32)
+}
+
+fn argmax<const TOTAL: bool>(logits: &[f32]) -> Result<usize> {
+    const BLOCK: usize = 32;
+    if logits.is_empty() {
+        return Err(Error::InvalidArgument("logits 不能为空"));
+    }
+    // 整块并行检查，只有可能更新最大值或含非有限值的块才逐项定位。
+    // 使用位或归约，不让逐项提前退出阻止 LLVM 向量化。
     let mut best = 0;
-    for index in 1..logits.len() {
-        if logits[index] > logits[best] {
-            best = index;
+    for (block, values) in logits.chunks(BLOCK).enumerate() {
+        let max = logits[best];
+        if let Ok(full) = <&[f32; BLOCK]>::try_from(values) {
+            let mut inspect = false;
+            for &x in full {
+                inspect |= if TOTAL {
+                    total_key(x) >= total_key(max)
+                } else {
+                    (x > max) | !x.is_finite()
+                };
+            }
+            if !inspect {
+                continue;
+            }
+        }
+        for (offset, &x) in values.iter().enumerate() {
+            if !TOTAL && !x.is_finite() {
+                return Err(Error::NonFiniteLogit);
+            }
+            let update = if TOTAL {
+                total_key(x) >= total_key(logits[best])
+            } else {
+                x > logits[best]
+            };
+            if update {
+                best = block * BLOCK + offset;
+            }
         }
     }
-    u32::try_from(best).map_err(|_| Error::InvalidArgument("词表超过 u32 范围"))
+    Ok(best)
 }
 
 #[derive(Debug)]
@@ -207,6 +252,54 @@ impl SplitMix64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipped_argmax_blocks_still_reject_non_finite_values() {
+        for index in [0, 31, 32, 33, 63, 64] {
+            for value in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+                let mut xs = [0.0; 65];
+                xs[0] = 100.0;
+                xs[index] = value;
+                assert!(matches!(greedy(&xs), Err(Error::NonFiniteLogit)));
+            }
+        }
+    }
+
+    #[test]
+    fn block_argmax_matches_scalar_order_and_validation() {
+        let mut rng = SplitMix64::new(731);
+        for n in [0, 1, 3, 31, 32, 33, 63, 64, 65, 129, 4097] {
+            let mut xs: Vec<_> = (0..n)
+                .map(|_| (rng.next_u64() % 19) as f32 - 12.0)
+                .collect();
+            let expected = xs
+                .iter()
+                .copied()
+                .reduce(f32::max)
+                .and_then(|max| xs.iter().position(|&x| x == max));
+            assert_eq!(greedy(&xs).ok().map(|i| i as usize), expected);
+            for value in [
+                0.0,
+                -0.0,
+                f32::NAN,
+                -f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            ] {
+                if n > 0 {
+                    xs[n - 1] = value;
+                }
+                let last = (0..n).max_by(|&a, &b| xs[a].total_cmp(&xs[b]));
+                assert_eq!(argmax_total(&xs), last);
+                if n > 0 && !value.is_finite() {
+                    assert!(matches!(greedy(&xs), Err(Error::NonFiniteLogit)));
+                }
+            }
+        }
+        assert_eq!(greedy(&[-0.0, 0.0, -0.0]).unwrap(), 0);
+        assert_eq!(argmax_total(&[-0.0, 0.0, -0.0]), Some(1));
+        assert_eq!(argmax_total(&[1.0; 96]), Some(95));
+    }
 
     #[test]
     fn greedy_and_top_k_are_deterministic() {

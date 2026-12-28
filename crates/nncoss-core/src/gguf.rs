@@ -617,11 +617,19 @@ impl GgufMatrix {
     }
 }
 
-/// 将 GGUF `Q8_0`（块长 32，f16 scale + 32 i8）无损转换为 [`Q8Matrix`]（块长 32，f32 scale + 32 i8）。
+/// 将 GGUF `Q8_0`（块长 32，f16 scale + 32 i8）无损转换为 [`Q8Matrix`]。
+/// 支持 AVX-VNNI 和 F16C 时原样保留 f16 系数，其它平台加载时展开为 f32。
 /// 若遇非标准 `-128` 量化码或非有限缩放系数，返回 `None` 以回退 `Weight::Gguf` 精确路径。
 fn try_q8_0_to_q8_matrix(matrix: &GgufMatrix) -> Option<Q8Matrix> {
     if matrix.ty != GgmlType::Q8_0 || !matrix.columns.is_multiple_of(32) {
         return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if matrix.columns != 0
+        && crate::q8::has_avx_vnni()
+        && std::arch::is_x86_feature_detected!("f16c")
+    {
+        return Q8Matrix::from_gguf_q8_0(matrix.rows, matrix.columns, &matrix.bytes);
     }
     let blocks_per_row = matrix.columns / 32;
     let total_bytes = q8_matrix_bytes(matrix.rows, matrix.columns, 32)?;

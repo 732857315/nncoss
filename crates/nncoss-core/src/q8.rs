@@ -1,6 +1,6 @@
 //! INT8 分块权重：每行按 32 或 64 个元素分块，每块一个 f32 还原系数，元素为 [-127, 127] 的 int8，
 //! 还原值 = 码 × 还原系数。64 元素一块与 ncnn 的 weight block quant（8 bit、block_size 64）相同，
-//! 32 元素一块与 GGUF 的 Q8_0 相同（Q8_0 的 f16 系数无损展开成 f32）。
+//! 32 元素一块与 GGUF 的 Q8_0 相同（Q8_0 的 f16 系数可在加载或计算时无损展开成 f32）。
 //! 激活按同样的块长量化为 int8（absmax / 127，四舍五入远离零），与 ncnn 和 llama.cpp 的做法一致。
 
 use std::ops::Range;
@@ -14,6 +14,22 @@ const SCALE_BYTES: usize = 4;
 const MIN_PEAK: f32 = 1.0e-30;
 #[cfg(target_arch = "x86_64")]
 const PREFETCH_BYTES: usize = 4096;
+
+// Rust 1.88 尚无稳定的 avxvnni 检测宏或 _mm256_dpbusd_avx_epi32。
+// 先检测 AVX2（含 OS 对 YMM 的支持），再检查 CPUID.7.1:EAX[4]。
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn has_avx_vnni() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        use std::arch::x86_64::__cpuid_count;
+        #[allow(unused_unsafe)] // Rust 1.88 中 __cpuid_count 是 unsafe。
+        unsafe {
+            std::arch::is_x86_feature_detected!("avx2")
+                && __cpuid_count(7, 0).eax >= 1
+                && __cpuid_count(7, 1).eax & (1 << 4) != 0
+        }
+    })
+}
 
 pub const fn supported_block(block: usize) -> bool {
     block == 32 || block == 64
@@ -36,6 +52,14 @@ pub fn matrix_bytes(rows: usize, columns: usize, block: usize) -> Option<usize> 
 const PANEL_ROWS: usize = 8;
 const STEP: usize = 4;
 
+/// 仅保留 GGUF 原始的 f16 位模式。原生 INT8 模型的 f32 系数始终按 f32 存储。
+#[derive(Debug, Clone)]
+enum PanelScales {
+    F32(Vec<f32>),
+    #[cfg(target_arch = "x86_64")]
+    F16(Vec<u16>),
+}
+
 #[derive(Debug, Clone)]
 pub struct Q8Matrix {
     pub rows: usize,
@@ -47,7 +71,99 @@ pub struct Q8Matrix {
     /// groups × (width / 4) 步，每步 32 字节；补齐的行与列为零。
     panels: Vec<i8>,
     /// groups × blocks × 8 个还原系数；补齐的行为零。
-    descales: Vec<f32>,
+    descales: PanelScales,
+}
+
+// 从同一个点积循环生成两个内核。把系数读取直接展开到对应的 target_feature
+// 函数中，避免每块分支或从 AVX2 内核跨指令集调用 F16C 转换函数。
+#[cfg(target_arch = "x86_64")]
+macro_rules! vnni_kernel {
+    ($name:ident, $features:literal, $kind:ident, $ptr:ident => $load:expr) => {
+        /// AVX-VNNI 的 VPDPBUSD 计算无符号权重与有符号激活的整数点积。
+        /// 每步只对 8 行共享的权重翻转一次符号位，把 w 映射到 w + 128。
+        /// 从每块 -128 × sum(a) 起累加，得到原始整数点积，再按标量次序缩放。
+        /// 最长 64 元素块的中间值绝对值 ≤ 64 × 127 × (255 + 128) < 2^31。
+        ///
+        /// # Safety
+        /// 调用前须检测 AVX-VNNI、核对激活校正表；紧凑面板还须检测 F16C。
+        #[target_feature(enable = $features)]
+        #[inline(never)]
+        unsafe fn $name<const TOKENS: usize, const CHAINS: usize>(
+            &self,
+            activations: &[Activation],
+            group: usize,
+            lanes: &mut [[f32; PANEL_ROWS]; 8],
+        ) {
+            use std::arch::x86_64::*;
+
+            const { assert!(matches!(CHAINS, 1 | 2 | 4)) }
+            let per_block = self.block / STEP;
+            let panel = unsafe { self.panels.as_ptr().add(group * self.width * PANEL_ROWS) };
+            let PanelScales::$kind(values) = &self.descales else {
+                unreachable!("incorrect VNNI scale layout")
+            };
+            let descales = unsafe { values.as_ptr().add(group * self.blocks * PANEL_ROWS) };
+            let codes: [*const i8; TOKENS] =
+                std::array::from_fn(|token| activations[token].int8.chunks.as_ptr().cast());
+            let corrections: [*const i32; TOKENS] =
+                std::array::from_fn(|token| activations[token].int8.corrections.as_ptr());
+            let scales: [*const f32; TOKENS] =
+                std::array::from_fn(|token| activations[token].int8.descales.as_ptr());
+            for index in 0..self.blocks {
+                // 单 token 用四条独立整数链，双 token 各用两条，避免连续点积串行。
+                // 每块有 8 或 16 步，恰好能整分。
+                let mut sums = [[_mm256_setzero_si256(); TOKENS]; CHAINS];
+                sums[0] = std::array::from_fn(|token| unsafe {
+                    _mm256_set1_epi32(*corrections[token].add(index))
+                });
+                for start in (index * per_block..(index + 1) * per_block).step_by(CHAINS) {
+                    for (offset, chain) in sums.iter_mut().enumerate() {
+                        let step = start + offset;
+                        unsafe {
+                            let source = panel.add(step * PANEL_ROWS * STEP);
+                            if TOKENS == 1 && offset % 2 == 0 {
+                                _mm_prefetch::<_MM_HINT_T0>(source.wrapping_add(PREFETCH_BYTES).cast());
+                            }
+                            let weights = _mm256_xor_si256(
+                                _mm256_loadu_si256(source.cast()),
+                                _mm256_set1_epi8(i8::MIN),
+                            );
+                            for token in 0..TOKENS {
+                                let input = _mm256_set1_epi32(
+                                    codes[token].add(step * STEP).cast::<i32>().read_unaligned(),
+                                );
+                                // 强制 VEX 编码，不依赖 AVX-512VL。保留指令的副作用，
+                                // 避免在仅支持 AVX2 的设备上越过运行时能力检查。
+                                std::arch::asm!(
+                                    "{{vex}} vpdpbusd {sum}, {w}, {a}",
+                                    sum = inout(ymm_reg) chain[token],
+                                    w = in(ymm_reg) weights,
+                                    a = in(ymm_reg) input,
+                                    options(nomem, nostack, preserves_flags),
+                                );
+                            }
+                        }
+                    }
+                }
+                let $ptr = unsafe { descales.add(index * PANEL_ROWS) };
+                let row_scales = $load;
+                for token in 0..TOKENS {
+                    unsafe {
+                        let mut dot = sums[0][token];
+                        for chain in &sums[1..] {
+                            dot = _mm256_add_epi32(dot, chain[token]);
+                        }
+                        let scale =
+                            _mm256_mul_ps(row_scales, _mm256_set1_ps(*scales[token].add(index)));
+                        let current = _mm256_loadu_ps(lanes[token].as_ptr());
+                        let updated =
+                            _mm256_add_ps(current, _mm256_mul_ps(_mm256_cvtepi32_ps(dot), scale));
+                        _mm256_storeu_ps(lanes[token].as_mut_ptr(), updated);
+                    }
+                }
+            }
+        }
+    };
 }
 
 impl Q8Matrix {
@@ -114,7 +230,62 @@ impl Q8Matrix {
             blocks,
             width,
             panels,
-            descales,
+            descales: PanelScales::F32(descales),
+        })
+    }
+
+    /// GGUF Q8_0 的 34 字节块直接重排至 8 行面板，省去中间行主序副本。
+    /// 仅原样复制有限系数，-128 码仍交回 GGUF 回退路径，补齐行保持全零。
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn from_gguf_q8_0(rows: usize, columns: usize, bytes: &[u8]) -> Option<Self> {
+        if !has_avx_vnni()
+            || !std::arch::is_x86_feature_detected!("f16c")
+            || !columns.is_multiple_of(CHUNK)
+            || columns == 0
+        {
+            return None;
+        }
+        let blocks = columns / CHUNK;
+        let row_bytes = blocks.checked_mul(CHUNK + 2)?;
+        if bytes.len() != rows.checked_mul(row_bytes)? {
+            return None;
+        }
+        let padded_rows = rows.checked_next_multiple_of(PANEL_ROWS)?;
+        let mut panels = Vec::new();
+        panels
+            .try_reserve_exact(padded_rows.checked_mul(columns)?)
+            .ok()?;
+        panels.resize(padded_rows * columns, 0_i8);
+        let mut descales = Vec::new();
+        descales
+            .try_reserve_exact(padded_rows.checked_mul(blocks)?)
+            .ok()?;
+        descales.resize(padded_rows * blocks, 0_u16);
+        for (row, src) in bytes.chunks_exact(row_bytes).enumerate() {
+            let (group, lane) = (row / PANEL_ROWS, row % PANEL_ROWS);
+            for (index, block) in src.chunks_exact(CHUNK + 2).enumerate() {
+                let bits = u16::from_le_bytes([block[0], block[1]]);
+                if bits & 0x7c00 == 0x7c00 || block[2..].contains(&0x80) {
+                    return None;
+                }
+                let panel_block = (group * blocks + index) * PANEL_ROWS;
+                descales[panel_block + lane] = bits;
+                for (step, codes) in block[2..].chunks_exact(STEP).enumerate() {
+                    let dst = panel_block * CHUNK + (step * PANEL_ROWS + lane) * STEP;
+                    for slot in 0..STEP {
+                        panels[dst + slot] = codes[slot] as i8;
+                    }
+                }
+            }
+        }
+        Some(Self {
+            rows,
+            columns,
+            block: CHUNK,
+            blocks,
+            width: columns,
+            panels,
+            descales: PanelScales::F16(descales),
         })
     }
 
@@ -143,7 +314,12 @@ impl Q8Matrix {
     }
 
     pub fn descale(&self, row: usize, block: usize) -> f32 {
-        self.descales[((row / PANEL_ROWS) * self.blocks + block) * PANEL_ROWS + row % PANEL_ROWS]
+        let index = ((row / PANEL_ROWS) * self.blocks + block) * PANEL_ROWS + row % PANEL_ROWS;
+        match &self.descales {
+            PanelScales::F32(scales) => scales[index],
+            #[cfg(target_arch = "x86_64")]
+            PanelScales::F16(scales) => crate::math::f16_to_f32(scales[index]),
+        }
     }
 
     /// 第 `row` 行第 `step` 步的 4 个码。
@@ -191,8 +367,23 @@ impl Q8Matrix {
         }
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
-            unsafe { self.compute_rows_avx2(activations, rows, bias, output, stride) };
-            return;
+            let vnni = has_avx_vnni()
+                && activations
+                    .iter()
+                    .all(|a| a.int8.corrections.len() >= self.blocks);
+            // 紧凑面板只能进入 F16C + VNNI 内核。缺少校正表时仍可走标量参考。
+            let ready = match self.descales {
+                PanelScales::F16(_) => vnni && std::arch::is_x86_feature_detected!("f16c"),
+                PanelScales::F32(_) => {
+                    vnni || activations
+                        .iter()
+                        .all(|a| a.int8.magnitudes.len() * CHUNK >= self.width)
+                }
+            };
+            if ready {
+                unsafe { self.compute_rows_avx2(activations, rows, bias, output, stride, vnni) };
+                return;
+            }
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
@@ -238,6 +429,7 @@ impl Q8Matrix {
         bias: Option<&[f32]>,
         output: *mut f32,
         stride: usize,
+        vnni: bool,
     ) {
         // 按 L2 面板条带外分块、每组最多 8 个 token 复用同一条带权重：
         // totals 留在栈上，内层 step 循环只需 8 个 sums 寄存器，无溢出且权重复用翻倍。
@@ -245,17 +437,38 @@ impl Q8Matrix {
         let last_group = rows.end.div_ceil(PANEL_ROWS);
         let panel_bytes = self.width * PANEL_ROWS;
         let strip_groups = (131_072 / panel_bytes.max(1)).clamp(8, 64);
+        let compact = matches!(self.descales, PanelScales::F16(_));
         let mut group_begin = first_group;
         while group_begin < last_group {
             let group_end = (group_begin + strip_groups).min(last_group);
             let mut first = 0;
             while first < activations.len() {
-                let width = (activations.len() - first).min(8);
+                // VNNI 只保留修正项。尾批拆为 4、2、1，不能进入需要绝对值的 AVX2 核。
+                let remaining = activations.len() - first;
+                let width = if vnni {
+                    match remaining {
+                        1 => 1,
+                        2..=3 => 2,
+                        4..=7 => 4,
+                        _ => 8,
+                    }
+                } else {
+                    remaining.min(8)
+                };
                 let tile = &activations[first..first + width];
                 for group in group_begin..group_end {
                     let mut lanes = [[0.0_f32; PANEL_ROWS]; 8];
                     unsafe {
                         match width {
+                            8 if compact => self.group_vnni_f16::<8, 1>(tile, group, &mut lanes),
+                            4 if compact => self.group_vnni_f16::<4, 1>(tile, group, &mut lanes),
+                            2 if compact => self.group_vnni_f16::<2, 2>(tile, group, &mut lanes),
+                            1 if compact => self.group_vnni_f16::<1, 4>(tile, group, &mut lanes),
+                            8 if vnni => self.group_vnni::<8, 1>(tile, group, &mut lanes),
+                            4 if vnni => self.group_vnni::<4, 1>(tile, group, &mut lanes),
+                            2 if vnni => self.group_vnni::<2, 2>(tile, group, &mut lanes),
+                            1 if vnni => self.group_vnni::<1, 4>(tile, group, &mut lanes),
+                            _ if vnni => unreachable!("invalid VNNI tile"),
                             1 => self.group_avx2::<1>(tile, group, &mut lanes),
                             2 => self.group_avx2::<2>(tile, group, &mut lanes),
                             3 => self.group_avx2::<3>(tile, group, &mut lanes),
@@ -287,6 +500,14 @@ impl Q8Matrix {
     }
 
     #[cfg(target_arch = "x86_64")]
+    vnni_kernel!(group_vnni, "avx2", F32, p => unsafe { std::arch::x86_64::_mm256_loadu_ps(p) });
+    #[cfg(target_arch = "x86_64")]
+    vnni_kernel!(group_vnni_f16, "avx2,f16c", F16, p => unsafe {
+        use std::arch::x86_64::{_mm256_cvtph_ps, _mm_loadu_si128};
+        _mm256_cvtph_ps(_mm_loadu_si128(p.cast()))
+    });
+
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
     unsafe fn group_avx2<const TOKENS: usize>(
@@ -300,7 +521,10 @@ impl Q8Matrix {
         let steps = self.width / STEP;
         let per_block = self.block / STEP;
         let panel = unsafe { self.panels.as_ptr().add(group * steps * PANEL_ROWS * STEP) };
-        let descales = unsafe { self.descales.as_ptr().add(group * self.blocks * PANEL_ROWS) };
+        let PanelScales::F32(values) = &self.descales else {
+            unreachable!("AVX2 kernel requires f32 scales")
+        };
+        let descales = unsafe { values.as_ptr().add(group * self.blocks * PANEL_ROWS) };
         let codes: [*const i8; TOKENS] =
             std::array::from_fn(|token| activations[token].int8.chunks.as_ptr().cast());
         let magnitudes: [*const i8; TOKENS] =
@@ -406,7 +630,8 @@ impl Q8Matrix {
         let steps = self.width / STEP;
         let per_block = self.block / STEP;
         let panel = unsafe { self.panels.as_ptr().add(group * steps * PANEL_ROWS * STEP) };
-        let descales = unsafe { self.descales.as_ptr().add(group * self.blocks * PANEL_ROWS) };
+        let PanelScales::F32(scales) = &self.descales;
+        let descales = unsafe { scales.as_ptr().add(group * self.blocks * PANEL_ROWS) };
         let codes: [*const i8; TOKENS] =
             std::array::from_fn(|token| activations[token].int8.chunks.as_ptr().cast());
         let scales: [*const f32; TOKENS] =
@@ -499,6 +724,9 @@ pub struct Activation8 {
     /// 每个码的绝对值（码在 ±127 内，不会溢出）。AVX2 内核直接拿它做 vpmaddubsw 的无符号操作数，
     /// 不必对每一行权重重新算一遍。
     magnitudes: Vec<Chunk>,
+    /// 每块 -128 × sum(a)，由所有行面板共享。
+    #[cfg(target_arch = "x86_64")]
+    corrections: Vec<i32>,
     descales: Vec<f32>,
 }
 
@@ -532,11 +760,19 @@ impl Activation8 {
         let blocks = blocks(input.len(), block);
         let chunks = blocks * block / CHUNK;
         self.block = block;
-        self.chunks.clear();
+        // 完整块会覆盖全部码。只显式清零尾块、零块与非有限块。
         self.chunks.resize(chunks, Chunk([0; CHUNK]));
-        self.magnitudes.clear();
-        self.magnitudes.resize(chunks, Chunk([0; CHUNK]));
-        self.descales.clear();
+        #[cfg(target_arch = "x86_64")]
+        let vnni = has_avx_vnni();
+        #[cfg(not(target_arch = "x86_64"))]
+        let vnni = false;
+        if vnni {
+            #[cfg(target_arch = "x86_64")]
+            self.corrections.resize(blocks, 0);
+            self.magnitudes.clear();
+        } else {
+            self.magnitudes.resize(chunks, Chunk([0; CHUNK]));
+        }
         self.descales.resize(blocks, 0.0);
         let full = input.len() / block;
         #[cfg(target_arch = "x86_64")]
@@ -551,7 +787,11 @@ impl Activation8 {
         if vectorized {
             #[cfg(target_arch = "x86_64")]
             unsafe {
-                self.quantize_blocks_avx2(&input[..full * block]);
+                if vnni {
+                    self.quantize_blocks_avx2::<true>(&input[..full * block]);
+                } else {
+                    self.quantize_blocks_avx2::<false>(&input[..full * block]);
+                }
             }
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             unsafe {
@@ -567,6 +807,20 @@ impl Activation8 {
         }
     }
 
+    fn zero_block(&mut self, index: usize, descale: f32) {
+        let width = self.block / CHUNK;
+        let range = index * width..(index + 1) * width;
+        self.chunks[range.clone()].fill(Chunk([0; CHUNK]));
+        if !self.magnitudes.is_empty() {
+            self.magnitudes[range].fill(Chunk([0; CHUNK]));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(correction) = self.corrections.get_mut(index) {
+            *correction = 0;
+        }
+        self.descales[index] = descale;
+    }
+
     fn quantize_block(&mut self, index: usize, values: &[f32]) {
         let mut peak = 0.0_f32;
         let mut invalid = false;
@@ -576,18 +830,29 @@ impl Activation8 {
         }
         if invalid {
             // 输出随之成为 NaN，与 f32 路径遇到非有限输入时一致。
-            self.descales[index] = f32::NAN;
+            self.zero_block(index, f32::NAN);
             return;
         }
         if peak < MIN_PEAK {
+            self.zero_block(index, 0.0);
             return;
+        }
+        if values.len() < self.block {
+            self.zero_block(index, 0.0);
         }
         let scale = 127.0 / peak;
         let first = index * self.block / CHUNK;
         for (offset, value) in values.iter().enumerate() {
             let code = (value * scale).round().clamp(-127.0, 127.0) as i8;
             self.chunks[first + offset / CHUNK].0[offset % CHUNK] = code;
-            self.magnitudes[first + offset / CHUNK].0[offset % CHUNK] = code.abs();
+            if !self.magnitudes.is_empty() {
+                self.magnitudes[first + offset / CHUNK].0[offset % CHUNK] = code.abs();
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(correction) = self.corrections.get_mut(index) {
+            let codes = &self.chunks[first..first + self.block / CHUNK];
+            *correction = -128 * codes.iter().flat_map(|c| c.0).map(i32::from).sum::<i32>();
         }
         self.descales[index] = peak / 127.0;
     }
@@ -595,7 +860,7 @@ impl Activation8 {
     /// 与 quantize_block 逐位相同：乘法同为 f32，取整用截断加符号修正实现“四舍五入远离零”。
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn quantize_blocks_avx2(&mut self, input: &[f32]) {
+    unsafe fn quantize_blocks_avx2<const VNNI: bool>(&mut self, input: &[f32]) {
         use std::arch::x86_64::*;
 
         let block = self.block;
@@ -620,16 +885,18 @@ impl Activation8 {
                 }
                 let invalid = _mm256_castps_si256(invalid);
                 if _mm256_testz_si256(invalid, invalid) == 0 {
-                    *self.descales.get_unchecked_mut(index) = f32::NAN;
+                    self.zero_block(index, f32::NAN);
                     continue;
                 }
                 let mut stored = [0.0_f32; 8];
                 _mm256_storeu_ps(stored.as_mut_ptr(), peaks);
                 let peak = stored.into_iter().fold(0.0_f32, f32::max);
                 if peak < MIN_PEAK {
+                    self.zero_block(index, 0.0);
                     continue;
                 }
                 let scale = _mm256_set1_ps(127.0 / peak);
+                let mut sums = _mm256_setzero_si256();
                 let first = index * block / CHUNK;
                 for chunk in 0..block / CHUNK {
                     let integers: [__m256i; 4] = std::array::from_fn(|part| {
@@ -651,10 +918,25 @@ impl Activation8 {
                     let high = _mm256_packs_epi32(integers[2], integers[3]);
                     let bytes = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(low, high), natural);
                     _mm256_store_si256(self.chunks.as_mut_ptr().add(first + chunk).cast(), bytes);
-                    _mm256_store_si256(
-                        self.magnitudes.as_mut_ptr().add(first + chunk).cast(),
-                        _mm256_abs_epi8(bytes),
+                    if VNNI {
+                        // 每个 i16 最多累加 4 个 ±127 的量化码，不会饱和。
+                        let pairs = _mm256_maddubs_epi16(_mm256_set1_epi8(1), bytes);
+                        sums = _mm256_add_epi16(sums, pairs);
+                    } else {
+                        _mm256_store_si256(
+                            self.magnitudes.as_mut_ptr().add(first + chunk).cast(),
+                            _mm256_abs_epi8(bytes),
+                        );
+                    }
+                }
+                if VNNI {
+                    let products = _mm256_madd_epi16(sums, _mm256_set1_epi16(-128));
+                    let halves = _mm_add_epi32(
+                        _mm256_castsi256_si128(products),
+                        _mm256_extracti128_si256::<1>(products),
                     );
+                    let pairs = _mm_hadd_epi32(halves, halves);
+                    self.corrections[index] = _mm_cvtsi128_si32(_mm_hadd_epi32(pairs, pairs));
                 }
                 *self.descales.get_unchecked_mut(index) = peak / 127.0;
             }
@@ -683,12 +965,13 @@ impl Activation8 {
                     invalid = v128_or(invalid, f32x4_sub(value, value));
                 }
                 if v128_any_true(invalid) {
-                    *self.descales.get_unchecked_mut(index) = f32::NAN;
+                    self.zero_block(index, f32::NAN);
                     continue;
                 }
                 let p2 = f32x4_pmax(peaks, i32x4_shuffle::<2, 3, 2, 3>(peaks, peaks));
                 let peak = f32x4_extract_lane::<0>(p2).max(f32x4_extract_lane::<1>(p2));
                 if peak < MIN_PEAK {
+                    self.zero_block(index, 0.0);
                     continue;
                 }
                 let scale = f32x4_splat(127.0 / peak);
@@ -783,6 +1066,115 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn compact_q8_0_matches_f32_panels_and_keeps_fallbacks() {
+        if !has_avx_vnni() || !std::arch::is_x86_feature_detected!("f16c") {
+            return;
+        }
+        let (rows, columns) = (19, CHUNK * 3);
+        let mut packed = Vec::new();
+        let mut scales = Vec::new();
+        let mut codes = Vec::new();
+        for block in 0..rows * (columns / CHUNK) {
+            // 正负零、最小次正规数、最大有限值、负系数与普通非整数系数。
+            let bits: u16 = [0, 0x8000, 1, 0x8001, 0x7bff, 0xb803, 0x21cd][block % 7];
+            packed.extend_from_slice(&bits.to_le_bytes());
+            scales.extend_from_slice(&crate::math::f16_to_f32(bits).to_le_bytes());
+            for k in 0..CHUNK {
+                let code = ((block * 17 + k * 91) % 255) as i16 - 127;
+                packed.push(code as u8);
+                codes.push(code as u8);
+            }
+        }
+        scales.extend_from_slice(&codes);
+        let full = Q8Matrix::new(rows, columns, CHUNK, scales).unwrap();
+        let convert = |data| {
+            crate::GgufMatrix::new(crate::GgmlType::Q8_0, rows, columns, data)
+                .unwrap()
+                .into_optimal_weight()
+                .unwrap()
+        };
+        let Weight::Q8(compact) = convert(packed.clone()) else {
+            panic!("valid Q8_0 must hit the Q8 kernel");
+        };
+        assert!(matches!(compact.descales, PanelScales::F16(_)));
+        let (raw_codes, expanded) = compact.row_major();
+        assert_eq!(raw_codes, full.row_major().0);
+        for (i, value) in expanded.into_iter().enumerate() {
+            assert_eq!(value.to_bits(), full.descale(i / 3, i % 3).to_bits());
+        }
+        let activations: Vec<_> = (0..13)
+            .map(|seed| activation(&pseudo_random(columns, 123 + seed), CHUNK))
+            .collect();
+        let bias = pseudo_random(rows, 9);
+        for count in 1..=activations.len() {
+            let mut output = vec![f32::INFINITY; rows * count];
+            unsafe {
+                compact.compute_rows(
+                    &activations[..count],
+                    1..rows,
+                    Some(&bias),
+                    output.as_mut_ptr().add(1),
+                    rows,
+                );
+            }
+            for token in 0..count {
+                assert_eq!(output[token * rows], f32::INFINITY);
+                for row in 1..rows {
+                    assert_eq!(
+                        output[token * rows + row].to_bits(),
+                        full.row_scalar(&activations[token].int8, row, Some(&bias))
+                            .to_bits()
+                    );
+                }
+            }
+        }
+        for value in [0.0, 1.0, -1.0, f32::NAN, f32::INFINITY] {
+            let act = activation(&vec![value; columns], CHUNK);
+            let mut output = vec![0.0; rows];
+            unsafe {
+                compact.compute_rows(
+                    std::slice::from_ref(&act),
+                    0..rows,
+                    None,
+                    output.as_mut_ptr(),
+                    rows,
+                );
+            }
+            for (row, actual) in output.iter().enumerate() {
+                let expected = full.row_scalar(&act.int8, row, None);
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+        // 没有校正表时，紧凑面板不能误入要求 f32 系数的普通 AVX2 内核。
+        let mut fallback = activation(&pseudo_random(columns, 41), CHUNK);
+        fallback.int8.corrections.clear();
+        let mut output = vec![0.0; rows];
+        unsafe {
+            compact.compute_rows(
+                std::slice::from_ref(&fallback),
+                0..rows,
+                None,
+                output.as_mut_ptr(),
+                rows,
+            );
+        }
+        for (row, value) in output.iter().enumerate() {
+            assert_eq!(
+                value.to_bits(),
+                full.row_scalar(&fallback.int8, row, None).to_bits()
+            );
+        }
+        for bad in [0x7c00u16, 0xfc00, 0x7e00] {
+            packed[..2].copy_from_slice(&bad.to_le_bytes());
+            assert!(matches!(convert(packed.clone()), Weight::Gguf(_)));
+        }
+        packed[..2].fill(0);
+        packed[2] = 0x80;
+        assert!(matches!(convert(packed), Weight::Gguf(_)));
+    }
+
+    #[test]
     fn layout_places_descales_before_codes() {
         for block in BLOCKS {
             let mut bytes = Vec::new();
@@ -839,6 +1231,30 @@ mod tests {
     }
 
     #[test]
+    fn reused_activation_zeros_partial_invalid_and_tiny_blocks() {
+        let mut reused = Activation8::default();
+        for (block, previous) in [(32, 64), (64, 32)] {
+            for len in [128, 127, 65, 64, 63, 33, 32, 31, 1, 0] {
+                for x in [0.0, -0.25, f32::NAN, f32::INFINITY] {
+                    reused.quantize(&[1.0; 128], previous);
+                    let values = vec![x; len];
+                    let mut fresh = Activation8::default();
+                    fresh.quantize(&values, block);
+                    reused.quantize(&values, block);
+                    assert_eq!(reused.chunks, fresh.chunks);
+                    assert_eq!(reused.magnitudes, fresh.magnitudes);
+                    #[cfg(target_arch = "x86_64")]
+                    assert_eq!(reused.corrections, fresh.corrections);
+                    assert_eq!(reused.descales.len(), fresh.descales.len());
+                    for (a, b) in reused.descales.iter().zip(&fresh.descales) {
+                        assert_eq!(a.to_bits(), b.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn activation_matches_ncnn_rounding() {
         for block in BLOCKS {
             let mut input = vec![0.0_f32; block];
@@ -874,6 +1290,8 @@ mod tests {
                     chunks: vec![Chunk([0; CHUNK]); count * block / CHUNK],
                     magnitudes: vec![Chunk([0; CHUNK]); count * block / CHUNK],
                     descales: vec![0.0; count],
+                    #[cfg(target_arch = "x86_64")]
+                    corrections: Vec::new(),
                 };
                 for index in 0..count {
                     let end = ((index + 1) * block).min(columns);
@@ -883,6 +1301,22 @@ mod tests {
                     vectorized.chunks, reference.chunks,
                     "block={block} columns={columns}"
                 );
+                #[cfg(target_arch = "x86_64")]
+                if has_avx_vnni() {
+                    assert!(vectorized.magnitudes.is_empty());
+                    let corrections: Vec<_> = reference
+                        .chunks
+                        .chunks_exact(block / CHUNK)
+                        .map(|part| {
+                            let sum: i32 = part.iter().flat_map(|c| c.0).map(i32::from).sum();
+                            -128 * sum
+                        })
+                        .collect();
+                    assert_eq!(vectorized.corrections, corrections);
+                } else {
+                    assert_eq!(vectorized.magnitudes, reference.magnitudes);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
                 assert_eq!(vectorized.magnitudes, reference.magnitudes);
                 assert_eq!(
                     vectorized
@@ -934,6 +1368,90 @@ mod tests {
                     dispatched.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     "block={block} {rows}x{columns}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn signed_int8_panels_match_scalar_with_partial_blocks_and_strided_rows() {
+        // 分别检查 1、2、4、8 个 token 的分派和尾批。非对齐行和步长留空处不得写入。
+        for block in BLOCKS {
+            let (rows, columns, stride) = (21, 3 * block + 5, 25);
+            let mut weights = pseudo_random(rows * columns, 335);
+            weights[..columns].fill(1.0);
+            weights[columns..2 * columns].fill(-1.0);
+            weights[2 * columns..3 * columns].fill(0.0);
+            let matrix =
+                Q8Matrix::new(rows, columns, block, encode(&weights, rows, columns, block))
+                    .unwrap();
+            let bias = pseudo_random(rows, 333);
+            let activations: Vec<_> = (0..12)
+                .map(|token| {
+                    let mut input = pseudo_random(columns, 83 + token);
+                    match token % 4 {
+                        0 => input.fill(-1.0),
+                        1 => input.fill(1.0),
+                        2 => input.fill(0.0),
+                        _ => {}
+                    }
+                    activation(&input, block)
+                })
+                .collect();
+            let check = |acts: &[Activation], output: &[f32]| {
+                for (token, act) in acts.iter().enumerate() {
+                    for row in 0..stride {
+                        let expected = if row < 19 {
+                            matrix.row_scalar(&act.int8, row, Some(&bias))
+                        } else {
+                            f32::INFINITY
+                        };
+                        assert_eq!(
+                            output[token * stride + row].to_bits(),
+                            expected.to_bits(),
+                            "block={block} token={token} row={row}"
+                        );
+                    }
+                }
+            };
+            for count in 1..=activations.len() {
+                let acts = &activations[..count];
+                let mut output = vec![f32::INFINITY; count * stride];
+                for range in [0..2, 2..19] {
+                    unsafe {
+                        matrix.compute_rows(
+                            acts,
+                            range.clone(),
+                            Some(&bias),
+                            output.as_mut_ptr().add(range.start),
+                            stride,
+                        );
+                    }
+                }
+                check(acts, &output);
+            }
+            // 即使当前机器有 VNNI，也从有符号码重建绝对值，强制测试纯 AVX2 点积。
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut plain = activations;
+                for act in &mut plain {
+                    let a = &mut act.int8;
+                    a.corrections.clear();
+                    a.magnitudes = a.chunks.iter().map(|c| Chunk(c.0.map(i8::abs))).collect();
+                }
+                for count in 1..=plain.len() {
+                    let mut output = vec![f32::INFINITY; count * stride];
+                    unsafe {
+                        matrix.compute_rows_avx2(
+                            &plain[..count],
+                            0..19,
+                            Some(&bias),
+                            output.as_mut_ptr(),
+                            stride,
+                            false,
+                        );
+                    }
+                    check(&plain[..count], &output);
+                }
             }
         }
     }

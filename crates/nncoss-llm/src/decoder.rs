@@ -26,7 +26,12 @@ const GPU_CONTEXT_STEP: usize = 256;
 #[cfg(nncoss_gpu)]
 type Idle = Mutex<Vec<(usize, Box<nncoss_gpu::GpuSession>)>>;
 #[cfg(nncoss_gpu)]
-type GpuCacheSlot = Option<(usize, Result<Arc<nncoss_gpu::GpuModel>, String>)>;
+#[derive(Default)]
+struct GpuCache {
+    current: Option<Arc<nncoss_gpu::GpuModel>>,
+    // 其它设备只保留弱引用。活跃或空闲会话仍持有权重时，切回去无需再次上传。
+    previous: std::collections::HashMap<usize, Weak<nncoss_gpu::GpuModel>>,
+}
 #[cfg(nncoss_gpu)]
 type HybridCacheSlot = Option<(usize, Result<Arc<crate::session::HybridDense>, String>)>;
 
@@ -35,7 +40,7 @@ enum Backend {
         /// 常驻主机内存的权重；经 [`Decoder::into_gpu_only`] 仅保留显存副本时为 None。
         model: Option<Arc<Model>>,
         #[cfg(nncoss_gpu)]
-        gpu: Mutex<GpuCacheSlot>,
+        gpu: Mutex<GpuCache>,
         #[cfg(nncoss_gpu)]
         hybrid: Mutex<HybridCacheSlot>,
         #[cfg(nncoss_gpu)]
@@ -70,7 +75,7 @@ impl Decoder {
             backend: Backend::Dense {
                 model: Some(model),
                 #[cfg(nncoss_gpu)]
-                gpu: Mutex::new(None),
+                gpu: Mutex::default(),
                 #[cfg(nncoss_gpu)]
                 hybrid: Mutex::new(None),
                 #[cfg(nncoss_gpu)]
@@ -99,13 +104,15 @@ impl Decoder {
                 nncoss_gpu::GpuModel::new(context.gpu(), &model)
                     .map_err(|error| error.to_string())?,
             );
-            let id = context.gpu().device_id();
             drop(model);
             Ok(Self {
                 config,
                 backend: Backend::Dense {
                     model: None,
-                    gpu: Mutex::new(Some((id, Ok(uploaded)))),
+                    gpu: Mutex::new(GpuCache {
+                        current: Some(uploaded),
+                        ..GpuCache::default()
+                    }),
                     hybrid: Mutex::new(None),
                     idle: Arc::default(),
                 },
@@ -195,22 +202,32 @@ impl Decoder {
         };
         let id = context.gpu().device_id();
         let mut guard = gpu.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some((cached, result)) = guard.as_ref()
-            && *cached == id
+        if let Some(current) = &guard.current
+            && current.gpu().device_id() == id
         {
-            return result.clone();
+            return Ok(Arc::clone(current));
         }
-        let Some(model) = model.as_ref() else {
-            return Err("该解码器仅保留了另一块 GPU 上的权重副本".into());
+        let weights = if let Some(live) = guard.previous.remove(&id).and_then(|w| w.upgrade()) {
+            live
+        } else {
+            let Some(model) = model.as_ref() else {
+                return Err("该解码器仅保留了另一块 GPU 上的权重副本".into());
+            };
+            Arc::new(
+                nncoss_gpu::GpuModel::new(context.gpu(), model.as_ref())
+                    .map_err(|error| error.to_string())?,
+            )
         };
-        let result = nncoss_gpu::GpuModel::new(context.gpu(), model.as_ref())
-            .map(Arc::new)
-            .map_err(|error| error.to_string());
-        // 仅缓存成功结果，避免瞬时显存不足/设备忙导致该设备永久不可用。
-        if result.is_ok() {
-            *guard = Some((id, result.clone()));
+        // 上传失败时保留原缓存。切换成功后，只有最近一台设备的缓存持有强引用。
+        if let Some(old) = guard.current.replace(Arc::clone(&weights)) {
+            guard
+                .previous
+                .insert(old.gpu().device_id(), Arc::downgrade(&old));
         }
-        result
+        guard
+            .previous
+            .retain(|_, weights| weights.strong_count() != 0);
+        Ok(weights)
     }
 
     /// 显存中的协同加速状态（按设备 ID 懒建并缓存，多次会话共享同一份显存行切片）。
@@ -302,6 +319,11 @@ impl Decoder {
                             .min(gpu_context_limit());
                         let device_id = context.gpu().device_id();
                         let session = match Self::take_idle(idle, device_id, capacity) {
+                            Some(session) if session.capacity() < capacity => Box::new(
+                                session
+                                    .recreate(capacity)
+                                    .map_err(|error| error.to_string())?,
+                            ),
                             Some(session) => session,
                             None => Box::new(
                                 nncoss_gpu::GpuSession::new(gpu_model, capacity)
@@ -340,6 +362,7 @@ impl Decoder {
         }
     }
 
+    /// 返回可直接复用的最小会话，或同卡最大的旧会话供调用方释放后重建。
     #[cfg(nncoss_gpu)]
     fn take_idle(
         idle: &Idle,
@@ -347,10 +370,21 @@ impl Decoder {
         capacity: usize,
     ) -> Option<Box<nncoss_gpu::GpuSession>> {
         let mut idle = idle.lock().unwrap_or_else(|error| error.into_inner());
-        let index = (0..idle.len())
+        let best = (0..idle.len())
             .filter(|&index| idle[index].0 == device_id && idle[index].1.capacity() >= capacity)
-            .min_by_key(|&index| idle[index].1.capacity())?;
+            .min_by_key(|&index| idle[index].1.capacity());
+        let Some(index) = best else {
+            // 同卡的空闲会话都太小。先回收旧 KV 和工作区，再为更长的上下文分配显存。
+            // 销毁录制的命令可能等待 GPU 栅栏，不能占着会话池的锁。
+            let retired: Vec<_> = idle.extract_if(.., |(id, _)| *id == device_id).collect();
+            drop(idle);
+            return retired
+                .into_iter()
+                .map(|(_, session)| session)
+                .max_by_key(|s| s.capacity());
+        };
         let mut session = idle.swap_remove(index).1;
+        drop(idle);
         session.reset();
         session.set_compute_logits(true);
         session.set_capture_hidden(false);
@@ -379,6 +413,96 @@ pub fn gpu_context_limit() -> usize {
     {
         0
     }
+}
+
+#[cfg(all(test, nncoss_gpu))]
+#[test]
+fn switching_back_reuses_live_weights_without_pinning_another_device() {
+    use crate::test_utils::TinySpec;
+    use nncoss_nn::device::Context;
+
+    let open = || nncoss_gpu::Gpu::new(nncoss_gpu::Preference::Discrete).map(Context::new);
+    let a = match open() {
+        Ok(context) => context,
+        Err(error) => {
+            assert!(std::env::var_os("NNCOSS_GPU_REQUIRED").is_none(), "{error}");
+            return;
+        }
+    };
+    let b = open().unwrap();
+    assert_ne!(a.gpu().device_id(), b.gpu().device_id());
+    let decoder = Decoder::from(
+        TinySpec {
+            vocab: 16,
+            hidden: 32,
+            intermediate: 64,
+            head_dim: 16,
+            ..TinySpec::BASE
+        }
+        .model(),
+    );
+    let first = decoder.on_gpu(&a).unwrap();
+    let live = Arc::downgrade(&first);
+    let session = nncoss_gpu::GpuSession::new(first, 16).unwrap();
+    let other = Arc::downgrade(&decoder.on_gpu(&b).unwrap());
+    assert!(other.upgrade().is_some());
+    let again = decoder.on_gpu(&a).unwrap();
+    assert!(Arc::ptr_eq(&again, &live.upgrade().unwrap()));
+    assert!(other.upgrade().is_none());
+    drop(again);
+    drop(session);
+    decoder.on_gpu(&b).unwrap();
+    assert!(live.upgrade().is_none());
+}
+
+#[cfg(all(test, nncoss_gpu))]
+#[test]
+fn idle_gpu_sessions_are_reclaimed_only_on_a_miss_for_their_device() {
+    use crate::test_utils::TinySpec;
+    let gpu = match nncoss_gpu::Gpu::new(nncoss_gpu::Preference::Discrete) {
+        Ok(gpu) => gpu,
+        Err(error) => {
+            assert!(
+                std::env::var_os("NNCOSS_GPU_REQUIRED").is_none(),
+                "要求 GPU：{error}"
+            );
+            return;
+        }
+    };
+    let model = TinySpec {
+        vocab: 16,
+        hidden: 32,
+        intermediate: 64,
+        head_dim: 16,
+        max_context: 1024,
+        ..TinySpec::BASE
+    }
+    .model();
+    let weights = Arc::new(nncoss_gpu::GpuModel::new(&gpu, &model).unwrap());
+    let session =
+        |capacity| Box::new(nncoss_gpu::GpuSession::new(weights.clone(), capacity).unwrap());
+    let id = gpu.device_id();
+    let idle = Mutex::new(vec![(id, session(512)), (id, session(256))]);
+    let small = Decoder::take_idle(&idle, id, 128).unwrap();
+    assert_eq!(small.capacity(), 256);
+    idle.lock().unwrap().push((id, small));
+    let old = Decoder::take_idle(&idle, id, 1024).unwrap();
+    assert_eq!(old.capacity(), 512);
+    let larger = old.recreate(1024).unwrap();
+    assert_eq!(larger.capacity(), 1024);
+    assert_eq!(larger.position(), 0);
+    assert!(idle.lock().unwrap().is_empty());
+    assert!(Decoder::take_idle(&idle, id, 1024).is_none());
+
+    // 只模拟另一设备的池键，不将它的命令提交到本设备。
+    let other = id.wrapping_add(1);
+    let idle = Mutex::new(vec![(id, session(256)), (other, session(1024))]);
+    assert_eq!(Decoder::take_idle(&idle, id, 512).unwrap().capacity(), 256);
+    assert_eq!(idle.lock().unwrap().len(), 1);
+    assert_eq!(
+        Decoder::take_idle(&idle, other, 512).unwrap().capacity(),
+        1024
+    );
 }
 
 /// 统一的解码会话（CPU 稠密 / GPU 稠密 / 通用模块化）。
@@ -425,7 +549,9 @@ impl Drop for GpuSession {
             let smallest = (0..idle.len())
                 .min_by_key(|&index| idle[index].1.capacity())
                 .expect("不为空");
-            idle.swap_remove(smallest);
+            let retired = idle.swap_remove(smallest);
+            drop(idle);
+            drop(retired);
         }
     }
 }

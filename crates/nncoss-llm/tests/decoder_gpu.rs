@@ -27,16 +27,28 @@ const SPEC: SyntheticSpec = SyntheticSpec {
 };
 
 fn greedy(session: &mut DecoderSession, prompt: &[u32], steps: usize) -> Vec<Vec<f32>> {
+    greedy_checked(session, prompt, steps, |_, _| {})
+}
+
+fn greedy_checked(
+    session: &mut DecoderSession,
+    prompt: &[u32],
+    steps: usize,
+    check: impl Fn(&DecoderSession, usize),
+) -> Vec<Vec<f32>> {
     session.prefill(prompt).unwrap();
+    check(session, 0);
     let mut all = Vec::new();
-    for _ in 0..steps {
+    for decoded in 1..=steps {
         let logits = session.last_logits().unwrap().to_vec();
         let best = (0..logits.len())
             .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
             .unwrap();
         all.push(logits);
         session.decode(best as u32).unwrap();
+        check(session, decoded);
     }
+    all.push(session.last_logits().unwrap().to_vec());
     all
 }
 
@@ -104,6 +116,17 @@ fn gpu_sessions_are_reused_from_a_clean_state() {
     drop((second, third, fourth));
     let largest = decoder.session_strict(&device, 400).unwrap();
     assert_eq!(largest.capacity(), 512);
+    drop(largest);
+
+    // 扩到 1024 时旧会话都过小。下一次短请求应复用刚扩容的会话。
+    let mut longer = decoder.session_strict(&device, 800).unwrap();
+    assert_eq!(longer.capacity(), 1024);
+    compare_logits(&expected, &greedy(&mut longer, &prompt, 6), exact);
+    drop(longer);
+    let mut shorter = decoder.session_strict(&device, 64).unwrap();
+    assert_eq!(shorter.capacity(), 1024);
+    assert_eq!(shorter.position(), 0);
+    compare_logits(&expected, &greedy(&mut shorter, &prompt, 6), exact);
 }
 
 #[test]
@@ -138,15 +161,20 @@ fn hybrid_session_matches_cpu_bit_for_bit() {
         // CI 用 NNCOSS_HYBRID_SPLIT=0.5 为微型模型开启分片。
         let mut hybrid = decoder.session_strict(&device, 64).unwrap();
         assert!(matches!(&hybrid, DecoderSession::Cpu(session) if session.is_hybrid()));
-        compare_logits(&expected, &greedy(&mut hybrid, &prompt, 4), exact);
-        if std::env::var_os("NNCOSS_GPU_REQUIRED").is_some() {
-            let DecoderSession::Cpu(session) = &hybrid else {
+        let required = std::env::var_os("NNCOSS_GPU_REQUIRED").is_some();
+        let actual = greedy_checked(&mut hybrid, &prompt, 4, |session, decoded| {
+            if !required {
+                return;
+            }
+            let DecoderSession::Cpu(cpu) = session else {
                 unreachable!();
             };
-            // 一次 prefill 和四步 decode 的输出投影均须成功，四步解码逐层收回 up。
-            let (heads, up) = session.hybrid_dispatches();
-            assert_eq!(heads, 5, "输出投影回退 CPU");
-            assert_eq!(up, 4 * SPEC.layers, "MLP 上投影回退 CPU");
-        }
+            // 本提示一次预填充。末层只保留末行，已走一次单行 up。
+            // 之后每次解码都应成功收回每层的 up 和一次输出投影。
+            let (heads, up) = cpu.hybrid_dispatches();
+            assert_eq!(heads, 1 + decoded, "输出投影，步 {decoded}");
+            assert_eq!(up, 1 + decoded * SPEC.layers, "up，步 {decoded}");
+        });
+        compare_logits(&expected, &actual, exact);
     }
 }

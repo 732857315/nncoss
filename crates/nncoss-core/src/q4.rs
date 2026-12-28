@@ -287,13 +287,18 @@ impl Q4Matrix {
     ) {
         assert!(rows.end <= self.rows);
         for activation in activations {
-            assert!(activation.codes.len() >= self.groups);
-            assert!(activation.offsets.len() >= self.groups);
+            assert!(activation.blocks.len() >= self.groups);
             assert!(activation.scales.len() >= self.groups);
         }
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
-            unsafe { self.compute_rows_avx2(activations, rows, bias, output, stride) };
+            unsafe {
+                if crate::q8::has_avx_vnni() {
+                    self.compute_rows_avx2::<true>(activations, rows, bias, output, stride);
+                } else {
+                    self.compute_rows_avx2::<false>(activations, rows, bias, output, stride);
+                }
+            }
             return;
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -336,7 +341,7 @@ impl Q4Matrix {
         let mut lanes = [0.0_f32; LANES];
         for group in 0..self.groups {
             let packed = &nibbles[group * NIBBLE_BYTES..(group + 1) * NIBBLE_BYTES];
-            let inputs = &activation.codes[group].0;
+            let inputs = &activation.blocks[group].codes;
             let weight = group_code(codes[group]) * activation.scales[group];
             for (lane, total) in lanes.iter_mut().enumerate() {
                 let mut sum = 0_i32;
@@ -356,7 +361,8 @@ impl Q4Matrix {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn compute_rows_avx2(
+    #[inline(never)] // 隔离包含 VPDPBUSD 的实例，调用前须检测 AVX-VNNI。
+    unsafe fn compute_rows_avx2<const VNNI: bool>(
         &self,
         activations: &[Activation],
         rows: Range<usize>,
@@ -367,7 +373,7 @@ impl Q4Matrix {
         use std::arch::x86_64::*;
 
         // 单 token decode 一次算 4 行，复用激活载荷并隐藏加法链延迟；
-        // 多 token prefill 按 L2 行条带外分块、每组 4 个 token 复用权重条带，求和顺序逐位不变。
+        // 多 token prefill 按 L2 行条带外分块、每组最多 8 个 token 复用权重条带。
         let row_bytes = self.groups * NIBBLE_BYTES;
         if activations.len() == 1 {
             let activation = &activations[0];
@@ -381,13 +387,13 @@ impl Q4Matrix {
                         nibbles.wrapping_add(PREFETCH_BYTES + line * 64).cast(),
                     );
                 }
-                unsafe { self.row_quad_avx2(activation, base, bias, output.add(offset)) };
+                unsafe { self.row_quad_avx2::<VNNI>(activation, base, bias, output.add(offset)) };
                 offset += 4;
             }
             while offset < count {
                 let row = rows.start + offset;
                 let target = unsafe { output.add(offset) };
-                unsafe { self.row_tile_avx2::<1>(activations, row, bias, target, stride) };
+                unsafe { self.row_tile_avx2::<1, VNNI>(activations, row, bias, target, stride) };
                 offset += 1;
             }
             return;
@@ -416,14 +422,14 @@ impl Q4Matrix {
                     let target = unsafe { output.add(first * stride + offset) };
                     unsafe {
                         match width {
-                            1 => self.row_tile_avx2::<1>(tile, row, bias, target, stride),
-                            2 => self.row_tile_avx2::<2>(tile, row, bias, target, stride),
-                            3 => self.row_tile_avx2::<3>(tile, row, bias, target, stride),
-                            4 => self.row_tile_avx2::<4>(tile, row, bias, target, stride),
-                            5 => self.row_tile_avx2::<5>(tile, row, bias, target, stride),
-                            6 => self.row_tile_avx2::<6>(tile, row, bias, target, stride),
-                            7 => self.row_tile_avx2::<7>(tile, row, bias, target, stride),
-                            _ => self.row_tile_avx2::<8>(tile, row, bias, target, stride),
+                            1 => self.row_tile_avx2::<1, VNNI>(tile, row, bias, target, stride),
+                            2 => self.row_tile_avx2::<2, VNNI>(tile, row, bias, target, stride),
+                            3 => self.row_tile_avx2::<3, VNNI>(tile, row, bias, target, stride),
+                            4 => self.row_tile_avx2::<4, VNNI>(tile, row, bias, target, stride),
+                            5 => self.row_tile_avx2::<5, VNNI>(tile, row, bias, target, stride),
+                            6 => self.row_tile_avx2::<6, VNNI>(tile, row, bias, target, stride),
+                            7 => self.row_tile_avx2::<7, VNNI>(tile, row, bias, target, stride),
+                            _ => self.row_tile_avx2::<8, VNNI>(tile, row, bias, target, stride),
                         }
                     };
                 }
@@ -436,7 +442,7 @@ impl Q4Matrix {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn row_quad_avx2(
+    unsafe fn row_quad_avx2<const VNNI: bool>(
         &self,
         activation: &Activation,
         first_row: usize,
@@ -447,46 +453,55 @@ impl Q4Matrix {
 
         const ROWS: usize = 4;
         let groups = self.groups;
-        let codes: [*const u8; ROWS] =
-            std::array::from_fn(|r| self.row_codes(first_row + r).as_ptr());
-        let nibbles: [*const u8; ROWS] =
-            std::array::from_fn(|r| self.row_nibbles(first_row + r).as_ptr());
-        let inputs = activation.codes.as_ptr().cast::<__m256i>();
-        let offsets = activation.offsets.as_ptr().cast::<__m256i>();
+        // 按组为连续四行各检查一次范围。每个组码对应 16 个半字节对。
+        let first = first_row.checked_mul(groups).expect("validated Q4 rows");
+        let codes = &self.codes()[first..][..ROWS * groups];
+        let packed_groups = self.nibbles().as_chunks::<NIBBLE_BYTES>().0;
+        let nibbles = &packed_groups[first..][..ROWS * groups];
+        let blocks = activation.blocks.as_ptr();
         let scales = activation.scales.as_ptr();
         let mask = _mm256_set1_epi8(0x0f);
         let shifts = _mm256_setr_epi64x(0, 0, 4, 4);
-        let ones = _mm256_set1_epi16(1);
         let mut lanes = [_mm256_setzero_ps(); ROWS];
         for group in 0..groups {
             unsafe {
-                let input = _mm256_load_si256(inputs.add(group));
-                let offset = _mm256_load_si256(offsets.add(group));
+                let block = &*blocks.add(group);
+                let input = _mm256_load_si256(block.codes.as_ptr().cast());
+                let correction = _mm256_load_si256(block.correction.as_ptr().cast());
                 let act_scale = *scales.add(group);
-                for r in 0..ROWS {
+                for (r, lane) in lanes.iter_mut().enumerate() {
+                    // r < ROWS 且 group < groups，上面已核对两个切片的全部 ROWS * groups 项。
+                    let index = r * groups + group;
                     let packed = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                        nibbles[r].add(group * NIBBLE_BYTES).cast::<__m128i>(),
+                        nibbles.as_ptr().add(index).cast::<__m128i>(),
                     ));
                     let quartets = _mm256_and_si256(_mm256_srlv_epi64(packed, shifts), mask);
-                    let pairs = _mm256_sub_epi16(_mm256_maddubs_epi16(quartets, input), offset);
-                    let products = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, ones));
-                    let weight = _mm256_set1_ps(group_code(*codes[r].add(group)) * act_scale);
-                    lanes[r] = _mm256_add_ps(lanes[r], _mm256_mul_ps(products, weight));
+                    let products = dot_quartets::<VNNI>(quartets, input, correction);
+                    let weight = _mm256_set1_ps(group_code(*codes.as_ptr().add(index)) * act_scale);
+                    *lane = _mm256_add_ps(*lane, _mm256_mul_ps(products, weight));
                 }
             }
         }
-        for (r, lane) in lanes.iter().enumerate() {
-            let row = first_row + r;
-            let mut stored = [0.0_f32; LANES];
-            unsafe {
-                _mm256_storeu_ps(stored.as_mut_ptr(), *lane);
-                output.add(r).write(finish_row(
-                    self.row_scale(row),
-                    sum_lanes(stored),
-                    bias,
-                    row,
-                ));
+        // 与 sum_lanes 同序，先合并每行的低高四路，再合并 0+2 和 1+3，最后相加。
+        let mut halves = [_mm_setzero_ps(); ROWS];
+        for (half, lane) in halves.iter_mut().zip(lanes) {
+            *half = _mm_add_ps(
+                _mm256_castps256_ps128(lane),
+                _mm256_extractf128_ps::<1>(lane),
+            );
+        }
+        let pair = |a, b| _mm_add_ps(_mm_movelh_ps(a, b), _mm_movehl_ps(b, a));
+        let sums = _mm_hadd_ps(pair(halves[0], halves[1]), pair(halves[2], halves[3]));
+        // x86-64 为小端，首行不要求 16 字节对齐。无偏置时保留乘积的负零。
+        let row_scales = &self.bytes.as_chunks::<SCALE_BYTES>().0[first_row..][..ROWS];
+        unsafe {
+            let scales = _mm_loadu_ps(row_scales.as_ptr().cast());
+            let mut values = _mm_mul_ps(scales, sums);
+            if let Some(bias) = bias {
+                let addends = &bias[first_row..][..ROWS];
+                values = _mm_add_ps(values, _mm_loadu_ps(addends.as_ptr()));
             }
+            _mm_storeu_ps(output, values);
         }
     }
 
@@ -517,7 +532,7 @@ impl Q4Matrix {
         }
     }
 
-    /// WASM SIMD128 Q4 内核：直接将半字节解成有符号 i8（[-8, 7]），不读取 offsets，
+    /// WASM SIMD128 Q4 内核：直接将半字节解成有符号 i8（[-8, 7]），不需要补偿，
     /// 8 路浮点累加与 sum_lanes 归约顺序与标量／AVX2 逐位一致。
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     #[inline]
@@ -546,7 +561,7 @@ impl Q4Matrix {
         let codes = self.row_codes(row).as_ptr();
         let nibbles = self.row_nibbles(row).as_ptr();
         let inputs: [*const v128; TOKENS] =
-            std::array::from_fn(|token| activations[token].codes.as_ptr().cast());
+            std::array::from_fn(|token| activations[token].blocks.as_ptr().cast());
         let scales: [*const f32; TOKENS] =
             std::array::from_fn(|token| activations[token].scales.as_ptr());
         let mask = u8x16_splat(0x0f);
@@ -593,7 +608,7 @@ impl Q4Matrix {
     #[target_feature(enable = "avx2")]
     #[inline]
     #[allow(clippy::needless_range_loop)]
-    unsafe fn row_tile_avx2<const TOKENS: usize>(
+    unsafe fn row_tile_avx2<const TOKENS: usize, const VNNI: bool>(
         &self,
         activations: &[Activation],
         row: usize,
@@ -606,15 +621,12 @@ impl Q4Matrix {
         let groups = self.groups;
         let codes = self.row_codes(row).as_ptr();
         let nibbles = self.row_nibbles(row).as_ptr();
-        let inputs: [*const __m256i; TOKENS] =
-            std::array::from_fn(|token| activations[token].codes.as_ptr().cast());
-        let offsets: [*const __m256i; TOKENS] =
-            std::array::from_fn(|token| activations[token].offsets.as_ptr().cast());
+        let inputs: [*const ActivationBlock; TOKENS] =
+            std::array::from_fn(|token| activations[token].blocks.as_ptr());
         let scales: [*const f32; TOKENS] =
             std::array::from_fn(|token| activations[token].scales.as_ptr());
         let mask = _mm256_set1_epi8(0x0f);
         let shifts = _mm256_setr_epi64x(0, 0, 4, 4);
-        let ones = _mm256_set1_epi16(1);
         let blocks = groups / LANES;
         let mut lanes = [_mm256_setzero_ps(); TOKENS];
         let mut weights = [[0.0_f32; LANES]; TOKENS];
@@ -650,10 +662,10 @@ impl Q4Matrix {
                     ));
                     let quartets = _mm256_and_si256(_mm256_srlv_epi64(packed, shifts), mask);
                     for token in 0..TOKENS {
-                        let input = _mm256_load_si256(inputs[token].add(group));
-                        let offset = _mm256_load_si256(offsets[token].add(group));
-                        let pairs = _mm256_sub_epi16(_mm256_maddubs_epi16(quartets, input), offset);
-                        let products = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, ones));
+                        let block = &*inputs[token].add(group);
+                        let input = _mm256_load_si256(block.codes.as_ptr().cast());
+                        let correction = _mm256_load_si256(block.correction.as_ptr().cast());
+                        let products = dot_quartets::<VNNI>(quartets, input, correction);
                         lanes[token] = _mm256_add_ps(
                             lanes[token],
                             _mm256_mul_ps(products, _mm256_broadcast_ss(&weights[token][index])),
@@ -677,6 +689,41 @@ impl Q4Matrix {
     }
 }
 
+/// 每 4 个码形成一个 i32 点积。无符号半字节乘有符号激活，再加预先计算的
+/// -8 × sum(a)，恰好等于 sum((w - 8) × a)。每对乘积之和至多 2 × 15 × 127，
+/// AVX2 的 maddubs 不会饱和，两条路径在进入原有浮点累加前就完全相同。
+///
+/// # Safety
+/// VNNI 为 true 时调用方必须已经检测到 AVX-VNNI。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn dot_quartets<const VNNI: bool>(
+    weights: std::arch::x86_64::__m256i,
+    inputs: std::arch::x86_64::__m256i,
+    correction: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let dot = if VNNI {
+        let mut sum = correction;
+        // 与 Q8 同样兼容 Rust 1.88，强制 VEX 编码，不依赖 AVX-512VL。
+        unsafe {
+            std::arch::asm!(
+                "{{vex}} vpdpbusd {sum}, {w}, {a}",
+                sum = inout(ymm_reg) sum,
+                w = in(ymm_reg) weights,
+                a = in(ymm_reg) inputs,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        sum
+    } else {
+        let pairs = _mm256_maddubs_epi16(weights, inputs);
+        _mm256_add_epi32(_mm256_madd_epi16(pairs, _mm256_set1_epi16(1)), correction)
+    };
+    _mm256_cvtepi32_ps(dot)
+}
+
 fn group_code(byte: u8) -> f32 {
     f32::from(byte as i8)
 }
@@ -696,8 +743,7 @@ fn finish_row(scale: f32, sum: f32, bias: Option<&[f32]>, row: usize) -> f32 {
 
 #[derive(Debug, Default)]
 pub struct Activation {
-    codes: Vec<CodeBlock>,
-    offsets: Vec<OffsetBlock>,
+    blocks: Vec<ActivationBlock>,
     scales: Vec<f32>,
     /// INT8 权重使用的 64 元素分块激活，只在有 INT8 矩阵时量化。
     pub int8: Activation8,
@@ -711,13 +757,15 @@ impl AsRef<[Q8KBlock]> for Activation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// x86-64 将同组的 32 个码和 8 个点积补偿相邻放置，内层每个 token 只需
+/// 一个基址。标量和 WASM 直接使用码，仍然每组连续存放 32 字节。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(32))]
-struct CodeBlock([i8; GROUP_SIZE]);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(C, align(32))]
-struct OffsetBlock([i16; NIBBLE_BYTES]);
+struct ActivationBlock {
+    codes: [i8; GROUP_SIZE],
+    #[cfg(target_arch = "x86_64")]
+    correction: [i32; LANES],
+}
 
 impl Activation {
     pub fn quantize(&mut self, input: &[f32]) {
@@ -753,17 +801,13 @@ impl Activation {
     }
 
     fn reset(&mut self, groups: usize) {
-        self.codes.clear();
-        self.codes.resize(groups, CodeBlock([0; GROUP_SIZE]));
-        self.offsets.clear();
-        self.offsets.resize(groups, OffsetBlock([0; NIBBLE_BYTES]));
-        self.scales.clear();
+        // 完整组会写满码和修正项，重复解码时保留已分配的存储。
+        self.blocks.resize(groups, ActivationBlock::default());
         self.scales.resize(groups, 0.0);
     }
 
     fn quantize_group(&mut self, group: usize, values: &[f32]) {
-        let codes = &mut self.codes[group].0;
-        let offsets = &mut self.offsets[group].0;
+        let block = &mut self.blocks[group];
         let mut peak = 0.0_f32;
         let mut invalid = 0_u32;
         for value in values {
@@ -771,15 +815,21 @@ impl Activation {
             invalid |= u32::from(!value.is_finite());
         }
         let Some(inverse) = group_inverse(peak, invalid) else {
+            *block = ActivationBlock::default();
             self.scales[group] = if invalid != 0 { f32::NAN } else { 0.0 };
             return;
         };
+        let codes = &mut block.codes;
+        if values.len() < GROUP_SIZE {
+            codes.fill(0);
+        }
         for (index, value) in values.iter().enumerate() {
             let slot = index / 2 + (index % 2) * NIBBLE_BYTES;
             codes[slot] = (value * inverse).round_ties_even() as i8;
         }
-        for (pair, offset) in offsets.iter_mut().enumerate() {
-            *offset = 8 * (i16::from(codes[pair * 2]) + i16::from(codes[pair * 2 + 1]));
+        #[cfg(target_arch = "x86_64")]
+        for (correction, quartet) in block.correction.iter_mut().zip(codes.chunks_exact(4)) {
+            *correction = -8 * quartet.iter().copied().map(i32::from).sum::<i32>();
         }
         self.scales[group] = peak / 127.0;
     }
@@ -790,8 +840,7 @@ impl Activation {
         use std::arch::x86_64::*;
 
         let groups = input.len() / GROUP_SIZE;
-        assert!(self.codes.len() >= groups);
-        assert!(self.offsets.len() >= groups);
+        assert!(self.blocks.len() >= groups);
         assert!(self.scales.len() >= groups);
         let absolute = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
         let natural = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
@@ -799,7 +848,8 @@ impl Activation {
             0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 14, 1, 3,
             5, 7, 9, 11, 13, 15,
         );
-        let eight = _mm256_set1_epi8(8);
+        let ones = _mm256_set1_epi8(1);
+        let minus_eight = _mm256_set1_epi16(-8);
         for group in 0..groups {
             unsafe {
                 let source = input.as_ptr().add(group * GROUP_SIZE);
@@ -820,11 +870,9 @@ impl Activation {
                 let peak = stored.into_iter().fold(0.0_f32, f32::max);
                 let invalid = _mm256_castps_si256(invalid);
                 let invalid = u32::from(_mm256_testz_si256(invalid, invalid) == 0);
-                let codes = self.codes.as_mut_ptr().add(group);
-                let offsets = self.offsets.as_mut_ptr().add(group);
+                let block = self.blocks.get_unchecked_mut(group);
                 let Some(inverse) = group_inverse(peak, invalid) else {
-                    _mm256_store_si256(codes.cast::<__m256i>(), _mm256_setzero_si256());
-                    _mm256_store_si256(offsets.cast::<__m256i>(), _mm256_setzero_si256());
+                    *block = ActivationBlock::default();
                     *self.scales.get_unchecked_mut(group) =
                         if invalid != 0 { f32::NAN } else { 0.0 };
                     continue;
@@ -835,10 +883,10 @@ impl Activation {
                 let high = _mm256_packs_epi32(rounded[2], rounded[3]);
                 let bytes = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(low, high), natural);
                 let arranged = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(bytes, split), 0xd8);
-                _mm256_store_si256(codes.cast::<__m256i>(), arranged);
+                _mm256_store_si256(block.codes.as_mut_ptr().cast(), arranged);
                 _mm256_store_si256(
-                    offsets.cast::<__m256i>(),
-                    _mm256_maddubs_epi16(eight, arranged),
+                    block.correction.as_mut_ptr().cast(),
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(ones, arranged), minus_eight),
                 );
                 *self.scales.get_unchecked_mut(group) = peak / 127.0;
             }
@@ -850,8 +898,7 @@ impl Activation {
         use std::arch::wasm32::*;
 
         let groups = input.len() / GROUP_SIZE;
-        assert!(self.codes.len() >= groups);
-        assert!(self.offsets.len() >= groups);
+        assert!(self.blocks.len() >= groups);
         assert!(self.scales.len() >= groups);
         let zero = i32x4_splat(0);
         for group in 0..groups {
@@ -868,13 +915,10 @@ impl Activation {
                 let p2 = f32x4_pmax(peaks, i32x4_shuffle::<2, 3, 2, 3>(peaks, peaks));
                 let peak = f32x4_extract_lane::<0>(p2).max(f32x4_extract_lane::<1>(p2));
                 let invalid = u32::from(v128_any_true(invalid));
-                let codes = self.codes.as_mut_ptr().add(group).cast::<v128>();
-                let offsets = self.offsets.as_mut_ptr().add(group).cast::<v128>();
+                let codes = self.blocks.as_mut_ptr().add(group).cast::<v128>();
                 let Some(inverse) = group_inverse(peak, invalid) else {
                     v128_store(codes, zero);
                     v128_store(codes.add(1), zero);
-                    v128_store(offsets, zero);
-                    v128_store(offsets.add(1), zero);
                     *self.scales.get_unchecked_mut(group) =
                         if invalid != 0 { f32::NAN } else { 0.0 };
                     continue;
@@ -899,11 +943,6 @@ impl Activation {
                 );
                 v128_store(codes, evens);
                 v128_store(codes.add(1), odds);
-                v128_store(offsets, i16x8_shl(i16x8_extadd_pairwise_i8x16(evens), 3));
-                v128_store(
-                    offsets.add(1),
-                    i16x8_shl(i16x8_extadd_pairwise_i8x16(odds), 3),
-                );
                 *self.scales.get_unchecked_mut(group) = peak / 127.0;
             }
         }
@@ -1730,6 +1769,25 @@ mod tests {
     }
 
     #[test]
+    fn reused_activation_drops_old_padding_and_corrections() {
+        let mut reused = Activation::default();
+        for n in [96, 95, 65, 63, 33, 32, 31, 1, 0] {
+            for x in [0.0, -0.25, f32::NAN, f32::INFINITY] {
+                reused.quantize(&[1.0; 96]);
+                let values = vec![x; n];
+                let mut fresh = Activation::default();
+                fresh.quantize(&values);
+                reused.quantize(&values);
+                assert_eq!(reused.blocks, fresh.blocks);
+                assert_eq!(reused.scales.len(), fresh.scales.len());
+                for (a, b) in reused.scales.iter().zip(&fresh.scales) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn vectorized_paths_match_scalar_bit_for_bit() {
         for (rows, columns) in [(6, 32), (5, 70), (7, 513), (4, 1024)] {
             let (_, matrix) = matrix(rows, columns, 3 + rows as u64);
@@ -1744,8 +1802,7 @@ mod tests {
             }
             let mut activation = Activation::default();
             activation.quantize(&input);
-            assert_eq!(activation.codes, reference.codes);
-            assert_eq!(activation.offsets, reference.offsets);
+            assert_eq!(activation.blocks, reference.blocks);
             assert_eq!(
                 activation
                     .scales
@@ -1768,6 +1825,111 @@ mod tests {
                 scalar.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 dispatched.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             );
+        }
+    }
+
+    #[test]
+    fn four_row_decode_preserves_reduction_and_signed_zero() {
+        let (rows, columns) = (12, 1024 + 13);
+        let (_, mut matrix) = matrix(rows, columns, 700);
+        // 非对齐起点、两个完整四行组、三行尾部。全零输入且无偏置时，首个输出为负零。
+        matrix.bytes[SCALE_BYTES..2 * SCALE_BYTES].copy_from_slice(&(-0.0_f32).to_le_bytes());
+        let mut activation = Activation::default();
+        let bias = pseudo_random(rows, 701);
+        for input in [vec![0.0; columns], pseudo_random(columns, 702)] {
+            activation.quantize(&input);
+            for add in [None, Some(bias.as_slice())] {
+                let mut actual = vec![f32::INFINITY; rows + 1];
+                matrix.compute_rows_into(&activation, 1..rows, add, &mut actual[1..rows]);
+                assert_eq!(actual[0], f32::INFINITY);
+                assert_eq!(actual[rows], f32::INFINITY);
+                for (row, value) in actual.iter().enumerate().take(rows).skip(1) {
+                    let expected = matrix.row_scalar(&activation, row, add);
+                    assert_eq!(value.to_bits(), expected.to_bits(), "row={row}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signed_q4_tiles_and_avx2_fallback_match_scalar_bits() {
+        // 8 个整组加一组列尾，非整行起点、两次 4 行解码和剩余单行。
+        let (rows, columns, stride) = (11, 8 * GROUP_SIZE + 13, 15);
+        let (start, end) = (1, 10);
+        let mut bytes = vec![0_u8; matrix_bytes(rows, columns).unwrap()];
+        let (scales, rest) = bytes.split_at_mut(rows * SCALE_BYTES);
+        let (codes, nibbles) = rest.split_at_mut(rows * groups(columns));
+        for scale in scales.chunks_exact_mut(SCALE_BYTES) {
+            scale.copy_from_slice(&0.003_f32.to_le_bytes());
+        }
+        for (index, code) in codes.iter_mut().enumerate() {
+            *code = [i8::MIN as u8, 127, 0, 1, 255][index % 5];
+        }
+        for (index, packed) in nibbles.iter_mut().enumerate() {
+            *packed = [0x00, 0xff, 0x0f, 0xf0, 0x88, 0xa4][index % 6];
+        }
+        let matrix = Q4Matrix::new(rows, columns, bytes).unwrap();
+        let bias = pseudo_random(rows, 79);
+        let activations: Vec<_> = (0..=9)
+            .map(|token| {
+                let mut input = pseudo_random(columns, 3 + token);
+                match token {
+                    0 => input.fill(-1.0),
+                    1 => input.fill(1.0),
+                    2 => input.fill(0.0),
+                    _ => {}
+                }
+                let mut activation = Activation::default();
+                activation.quantize(&input);
+                activation
+            })
+            .collect();
+        for count in 1..=activations.len() {
+            let tile = &activations[..count];
+            let mut expected = vec![f32::INFINITY.to_bits(); count * stride];
+            for (token, activation) in tile.iter().enumerate() {
+                for row in start..end {
+                    expected[token * stride + row] =
+                        matrix.row_scalar(activation, row, Some(&bias)).to_bits();
+                }
+            }
+            let mut actual = vec![f32::INFINITY; expected.len()];
+            unsafe {
+                matrix.compute_rows(
+                    tile,
+                    start..end,
+                    Some(&bias),
+                    actual.as_mut_ptr().add(start),
+                    stride,
+                );
+            }
+            assert!(
+                actual
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(expected.iter().copied()),
+                "dispatch, tokens={count}"
+            );
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                actual.fill(f32::INFINITY);
+                unsafe {
+                    matrix.compute_rows_avx2::<false>(
+                        tile,
+                        start..end,
+                        Some(&bias),
+                        actual.as_mut_ptr().add(start),
+                        stride,
+                    );
+                }
+                assert!(
+                    actual
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .eq(expected.iter().copied()),
+                    "AVX2, tokens={count}"
+                );
+            }
         }
     }
 
@@ -1805,7 +1967,15 @@ mod tests {
 
     #[test]
     fn batched_tokens_match_single_token_bit_for_bit() {
-        for (rows, columns, tokens) in [(300, 1024, 7), (9, 70, 5), (40, 96, 4), (300, 1024, 1)] {
+        for (rows, columns, tokens) in [
+            (300, 1024, 17),
+            (300, 1024, 8),
+            (300, 1024, 7),
+            (9, 70, 9),
+            (9, 70, 5),
+            (40, 96, 4),
+            (300, 1024, 1),
+        ] {
             let (_, matrix) = matrix(rows, columns, 50 + tokens as u64);
             let weight = Weight::Q4(matrix);
             let bias = pseudo_random(rows, 3);

@@ -1,0 +1,307 @@
+{
+  "scope": "单一 Windows x64 主机、Qwen3 0.6B 分块 INT8、256 输入、64 输出。隔离诊断，不采信计时，不计速度排名。",
+  "revisions": {
+    "ncnn_llm": "0538ae8b9e2d47f597ba3491e35d2f610c3a3114",
+    "ncnn": "ab44b9012ab510309b63a55d30784c1eda0ac4ec",
+    "nncoss": "56f19309cd839013c718919eac93a54982112b49"
+  },
+  "compiler": "MSVC 14.44.35207, x64 Release, CMake/Ninja, NCNN_RUNTIME_CPU=ON",
+  "cpu": {
+    "avx2": 1,
+    "avx_vnni": 1,
+    "avx_vnni_int8": 0,
+    "avx512": 0,
+    "l2_bytes": 2097152
+  },
+  "sha256": {
+    "gemm_wq_int8.h": "6d71858f8cfe9f901e43cbba9995562d04d067b3bd93d9d153dabd76e54018b4",
+    "ncnn_llm_gpt.cpp": "ca5034228a45d9bf56fd073fbea5483d72eb3dfa90f0cd9f3783717177b5cbb2",
+    "benchllm.cpp": "a9f185f9066fe9c2a38b4915ddeff6a99ce1d6fae305a5b5da6e6405b3af5a0e",
+    "benchllm.cpp.obj": "90f18bcdd7811ed6b94d3f1e4e0dd7fce99701bdb00e4c0773923964f5cf2512",
+    "ncnn.lib": "04f37ecbbc2ef4a3a7b0ec69e5478f3c20bd80b80d17d54e8597ba9e20f3acd2",
+    "ncnn_llm.lib": "2f28c5468bf33870e5f5d371b9757aaaaece47160624cb33792af43e8785565b",
+    "qwen3_decoder.ncnn.bin": "d625e72d8d4bc2d0557e3f96ccc85720e31b44a3cd78b74d01041e5492fd4c54",
+    "qwen3_embed_token.ncnn.bin": "297c38d88b9a0196016090f18ac0b84b8975566233bdafc2f610048d8c64cb5b",
+    "qwen3_decoder.ncnn.param": "c71fac81c6afc3250cd88611dd2ab6c1aabe60a015a086a634b0f9ff0cd6b22d",
+    "qwen3_embed_token.ncnn.param": "f8d8741ea4dec2e2e0a43dcbd0d9993cfa59d2a729bbabeb75bba9101f8a91ab",
+    "qwen3_proj_out.ncnn.param": "f541d86b9c837bc2718edfacca1ae5e21607f8bf5fdf0f20612386654cb86ca8",
+    "model.json": "33e433565ba3fb4982c8bf854e64f62952a6193ce94c26154f82bc1ae1ed6ee5",
+    "vocab.txt": "36c3749fd3c87e2402f612459b45ae4e6ce5488a3ecde47a8a3ea3ed3d5dda5a",
+    "merges.txt": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3",
+    "nncoss_exe": "0e2094878d29b90913472cb4980e1190d7279614488cf5154d088629b626321f",
+    "stock_benchllm_exe": "c3af669e3facd33b16afb1f9fd720b7cf5f741513279c4627340b40df080c661",
+    "nncoss_int8_package": "683cea0c9de15e97e0010897d6162b4c8612191236af26a20c5e504cdec10877"
+  },
+  "workload": {
+    "model": "qwen3_0.6b_int8",
+    "benchllm_argv": [
+      "1",
+      "6",
+      "0",
+      "-1",
+      "0",
+      "256",
+      "63"
+    ],
+    "temperature": 0,
+    "do_sample": false,
+    "repetition_penalty": 1,
+    "threads": 6,
+    "prompt_tokens": 256,
+    "prefill_ids": 1,
+    "decode_ids": 63,
+    "token_hash": "FNV-1a 64 over LE u32 IDs",
+    "prompt_hash": "d83fdb12ed784a67"
+  },
+  "vulkan": {
+    "requested_device": 2,
+    "decoder_backend": "CPU",
+    "stock_probe": [
+      "[ncnn_llm_gpt] Vulkan enabled, using device 2",
+      "[ncnn_llm_gpt] Notice: decoder contains layers not supported by Vulkan (such as block-quantized INT8 Gemm). Switching decoder to CPU.",
+      "Threads = 6, PP = 256, TG = 63, Loop = 1, Vulkan = on",
+      "--- qwen3_0.6b_int8 (int8) ---"
+    ],
+    "gemm_param": "18=801",
+    "bits": 8,
+    "block_size": 64,
+    "fallback_id_trace_hash": "5792134ee3104778",
+    "block_quantized_gemm_count": 196
+  },
+  "nncoss": {
+    "cpu": {
+      "device_name": "CPU",
+      "prompt_hash": "d83fdb12ed784a67",
+      "first_tokens": [
+        34208,
+        916,
+        279,
+        15678,
+        5562,
+        13,
+        13795,
+        847,
+        3745,
+        448,
+        4236,
+        20403,
+        44204,
+        502,
+        13299,
+        13
+      ],
+      "tokens_hash": "3587067018455177"
+    },
+    "gpu": {
+      "device_name": "GPU（NVIDIA GeForce RTX 4060 Laptop GPU）",
+      "prompt_hash": "d83fdb12ed784a67",
+      "first_tokens": [
+        34208,
+        916,
+        279,
+        15678,
+        5562,
+        13,
+        13795,
+        847,
+        3745,
+        448,
+        4236,
+        20403,
+        44204,
+        502,
+        13299,
+        13
+      ],
+      "tokens_hash": "3587067018455177"
+    }
+  },
+  "weight_checks": {
+    "checked_decoder_bytes": 468189184,
+    "checked_package_payload_bytes": 779354112,
+    "bf16_embeddings": [
+      151936,
+      1024
+    ],
+    "tied": true,
+    "layers": 28,
+    "rmsnorm": 113,
+    "gemm": 196,
+    "rope_theta": 100000,
+    "reciprocal_scale_and_codes_match": true
+  },
+  "ablation": {
+    "stock": "原始内核",
+    "aligned": "只对齐 TILE_N 至 8",
+    "unpack": "只修正 8×8 解包编译条件",
+    "both": "两处同时修正",
+    "_no_bf16": "另关 decoder BF16。其余组保留默认 BF16 设置。"
+  },
+  "runs": {
+    "stock": {
+      "prompt_hash": "d83fdb12ed784a67",
+      "first_16": [
+        29999,
+        8312,
+        8312,
+        6610,
+        8312,
+        8312,
+        6610,
+        6610,
+        8312,
+        8312,
+        6610,
+        8312,
+        8312,
+        118058,
+        8312,
+        8312
+      ],
+      "count": 64,
+      "tokens_hash": "5792134ee3104778",
+      "matches_reference": false
+    },
+    "stock_no_bf16": {
+      "prompt_hash": "d83fdb12ed784a67",
+      "first_16": [
+        29999,
+        8312,
+        8312,
+        6610,
+        8312,
+        8312,
+        6610,
+        6610,
+        8312,
+        8312,
+        6610,
+        8312,
+        8312,
+        118058,
+        8312,
+        8312
+      ],
+      "count": 64,
+      "tokens_hash": "5792134ee3104778",
+      "matches_reference": false
+    },
+    "aligned": {
+      "prompt_hash": "d83fdb12ed784a67",
+      "first_16": [
+        1212,
+        279,
+        3974,
+        13,
+        20,
+        13,
+        576,
+        3974,
+        13,
+        28788,
+        0,
+        576,
+        3974,
+        220,
+        16,
+        13
+      ],
+      "count": 64,
+      "tokens_hash": "4dcae05503e67ae6",
+      "matches_reference": false
+    },
+    "unpack": {
+      "prompt_hash": "d83fdb12ed784a67",
+      "first_16": [
+        29999,
+        8312,
+        8312,
+        6610,
+        8312,
+        8312,
+        6610,
+        6610,
+        8312,
+        8312,
+        6610,
+        8312,
+        8312,
+        118058,
+        8312,
+        8312
+      ],
+      "count": 64,
+      "tokens_hash": "5792134ee3104778",
+      "matches_reference": false
+    },
+    "both": {
+      "prompt_hash": "d83fdb12ed784a67",
+      "first_16": [
+        34208,
+        916,
+        279,
+        15678,
+        5562,
+        13,
+        13795,
+        847,
+        3745,
+        448,
+        4236,
+        20403,
+        44204,
+        502,
+        13299,
+        13
+      ],
+      "count": 64,
+      "tokens_hash": "3587067018455177",
+      "matches_reference": true
+    },
+    "both_no_bf16": {
+      "prompt_hash": "d83fdb12ed784a67",
+      "first_16": [
+        34208,
+        916,
+        279,
+        15678,
+        5562,
+        13,
+        13795,
+        847,
+        3745,
+        448,
+        4236,
+        20403,
+        44204,
+        502,
+        13299,
+        13
+      ],
+      "count": 64,
+      "tokens_hash": "3587067018455177",
+      "matches_reference": true
+    }
+  },
+  "first_layer_probe": {
+    "conditions": "另一次提取中间激活的 CPU 实验，禁用 BF16。取每个算子实际上游作为输入，独立复算。误差值为近似值。",
+    "projection_rows_zero_based": [
+      0,
+      1,
+      15,
+      64,
+      128,
+      255
+    ],
+    "embedding_max_abs_diff": 0,
+    "rmsnorm_max_abs_diff": 4.292e-06,
+    "stock_q_l2_reference": 35.844,
+    "stock_q_l2_actual": 210090,
+    "stock_q_max_abs_diff": 38820,
+    "stock_q_first_large_error_col_zero_based": 168,
+    "stock_final_projection_max_abs_diff": 1.907e-06,
+    "tile_n_128_and_unpack_first_layer_gemm_max_abs_diff": 9.537e-07,
+    "tile_n_4_first_id": 34208,
+    "fixed_tile_n_128_first_id": 5822
+  }
+}

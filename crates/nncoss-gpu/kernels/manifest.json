@@ -125,6 +125,7 @@
     "crates/nncoss-gpu/kernels/rms_norm.spv": "43dcebb9ef49ff436c5b8df48d68ab32e308bf1533e18b6ba910dd1d4df0df2f",
     "crates/nncoss-gpu/kernels/swiglu_rows.spv": "8ff0dcb3d2fdd60d29ac98b8b13521be866d529634dfad46a096c281aca13299",
     "crates/nncoss-gpu/kernels/vector_add.spv": "64f51fe07a262b586f7bdf2d347e0e4ed2ddc0f808c26aa2ee7a15b23ffcfbae",
+    "crates/nncoss-gpuc/src/build.rs": "6b665e3e27566c8cabdc78038d8fa91f84522878c610e402714ccfa6c7fcebf0",
     "crates/nncoss-gpuc/src/lib.rs": "5bb4dce562f34a986bd44e521cfc49ef640f877e83ea9f6f9a301b630a4bc76b"
   },
   "kernels": [

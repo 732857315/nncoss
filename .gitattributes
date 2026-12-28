@@ -1,2 +1,7 @@
 modelbook/**/*.parquet filter=lfs diff=lfs merge=lfs -text
 modelbook/**/*.jsonl filter=lfs diff=lfs merge=lfs -text
+# nncoss-gpuc hashes these inputs byte for byte on every host.
+crates/nncoss-gpu-kernels/src/*.rs text eol=lf
+crates/nncoss-gpuc/src/lib.rs text eol=lf
+crates/nncoss-gpuc/src/build.rs text eol=lf
+crates/nncoss-gpu/kernels/*.spv binary

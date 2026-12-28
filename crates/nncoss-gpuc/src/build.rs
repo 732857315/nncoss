@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 const TRIPLE: &str = "spirv-unknown-vulkan1.3-compute";
 
-/// 全部 114 个 GPU 内核名与每组线程数，与 `nncoss-gpu` 调度严格一致。
+/// 全部 GPU 内核名与每组线程数，与 `nncoss-gpu` 调度严格一致。
 const KERNELS: &[(&str, u32)] = &[
     ("vector_add", 64),
     ("q8_matvec_f32", 64),
@@ -162,6 +162,7 @@ fn kernel_sources(root: &Path) -> Result<Vec<PathBuf>, String> {
     }
     files.sort();
     files.push(root.join("crates/nncoss-gpuc/src/lib.rs"));
+    files.push(root.join("crates/nncoss-gpuc/src/build.rs"));
     Ok(files)
 }
 
@@ -173,16 +174,14 @@ fn compute_hashes(root: &Path, sources: &[PathBuf]) -> Result<BTreeMap<String, S
     }
     let mut map = BTreeMap::new();
     for path in all {
-        if path.exists() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|e| e.to_string())?
-                .to_string_lossy()
-                .replace('\\', "/");
-            let digest =
-                sha256_file(&path).map_err(|e| format!("计算 {} 哈希失败：{e}", path.display()))?;
-            map.insert(rel, digest);
-        }
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let digest =
+            sha256_file(&path).map_err(|e| format!("计算 {} 哈希失败：{e}", path.display()))?;
+        map.insert(rel, digest);
     }
     Ok(map)
 }
@@ -196,7 +195,48 @@ fn expected_kernels_json() -> Value {
     )
 }
 
+fn module_names() -> BTreeSet<String> {
+    KERNELS
+        .iter()
+        .map(|(name, _)| format!("{name}.spv"))
+        .collect()
+}
+
+fn check_modules(names: &BTreeSet<String>) -> Result<(), String> {
+    let expected = module_names();
+    if let Some(missing) = expected.difference(names).next() {
+        return Err(format!("缺少已注册的内核 {missing}"));
+    }
+    if let Some(extra) = names.difference(&expected).next() {
+        return Err(format!("发现未注册的内核 {extra}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn manifest_rejects_missing_and_unregistered_modules() {
+    let mut names = module_names();
+    assert_eq!(names.len(), KERNELS.len());
+    check_modules(&names).unwrap();
+    let first = names.pop_first().unwrap();
+    assert!(check_modules(&names).is_err());
+    names.insert(first);
+    names.insert("orphan.spv".to_string());
+    assert!(check_modules(&names).is_err());
+}
+
 fn check_manifest(root: &Path) -> Result<(), String> {
+    let dir = root.join("crates/nncoss-gpu/kernels");
+    let mut names = BTreeSet::new();
+    for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let extension = path.extension().and_then(|s| s.to_str());
+        if extension.is_some_and(|s| s.eq_ignore_ascii_case("spv")) {
+            let name = path.file_name().ok_or("内核路径无文件名")?;
+            names.insert(name.to_string_lossy().into_owned());
+        }
+    }
+    check_modules(&names)?;
     let manifest_path = root.join("crates/nncoss-gpu/kernels/manifest.json");
     if !manifest_path.is_file() {
         return Err(

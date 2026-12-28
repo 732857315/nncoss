@@ -4,6 +4,7 @@ use crate::*;
 fn gpu() -> Option<Gpu> {
     match Gpu::new(Preference::Discrete) {
         Ok(gpu) => {
+            assert!(gpu.bit_exact() || std::env::var_os("NNCOSS_GPU_REQUIRED").is_none());
             eprintln!("GPU：{}，逐位相同：{}", gpu.name(), gpu.bit_exact());
             Some(gpu)
         }

@@ -1065,7 +1065,10 @@ mod tests {
     #[cfg(nncoss_gpu)]
     #[test]
     fn quantized_linear_matches_cpu_on_gpu() {
-        let Ok(device) = crate::device::Device::gpu() else {
+        use crate::device::Device;
+        use crate::layers::gpu_tests::open_gpu;
+
+        let Some((device, exact)) = open_gpu(Device::gpu()) else {
             return;
         };
         let (outputs, inputs) = (37, 64);
@@ -1080,7 +1083,8 @@ mod tests {
             ("q4_1tok", base.quantize_q4().unwrap(), 1usize),
             ("q4_5tok", base.quantize_q4().unwrap(), 5usize),
         ];
-        let tolerance = if device.bit_exact() { 0.0 } else { 1e-4 };
+        assert!(exact || std::env::var_os("NNCOSS_GPU_REQUIRED").is_none());
+        let tolerance = if exact { 0.0 } else { 1e-4 };
         for (name, layer, rows) in variants {
             let x = test_values(rows * inputs, 30 + rows as u32);
             let cpu = layer.forward(&x);
@@ -1097,9 +1101,10 @@ mod tests {
         }
 
         // CPU + GPU 协同按行切分（Q4 / Q8(32) / Q8(64)）应与 CPU 逐位一致。
-        let Ok(hybrid) = crate::device::Device::hybrid() else {
+        let Some((hybrid, hybrid_exact)) = open_gpu(Device::hybrid()) else {
             return;
         };
+        assert!(hybrid_exact || std::env::var_os("NNCOSS_GPU_REQUIRED").is_none());
         let gpu_ctx = hybrid.hybrid_gpu().unwrap();
         let (h_out, h_in) = (195, 128);
         let hw = test_values(h_out * h_in, 41);
@@ -1112,6 +1117,10 @@ mod tests {
             ("hybrid_q8_64", h_base.quantize_q8(64).unwrap()),
         ] {
             let cpu = layer.forward(&hx);
+            if std::env::var_os("NNCOSS_GPU_REQUIRED").is_some() {
+                let (rows, _) = layer.split_gpu_runner(gpu_ctx, 0.50).unwrap().unwrap();
+                assert!(rows > 0 && rows < h_out, "{name}");
+            }
             let hyb = layer.forward_hybrid_split(&hx, gpu_ctx, 0.50).unwrap();
             assert_eq!(cpu.len(), hyb.len(), "{name}");
             for (i, (&c, &g)) in cpu.iter().zip(&hyb).enumerate() {

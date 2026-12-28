@@ -77,12 +77,13 @@ fn gpu_sessions_are_reused_from_a_clean_state() {
         }
     };
     let exact = device.bit_exact();
+    assert!(exact || std::env::var_os("NNCOSS_GPU_REQUIRED").is_none());
     let decoder = Decoder::from(SPEC.model(SyntheticWeights::Q4));
     let prompt = [3, 14, 15, 92, 65, 35, 89, 79, 32, 38, 46];
     let mut cpu = decoder.session(&Device::Cpu, 64).unwrap();
     let expected = greedy(&mut cpu, &prompt, 6);
 
-    let mut first = decoder.session(&device, 64).unwrap();
+    let mut first = decoder.session_strict(&device, 64).unwrap();
     assert!(first.is_gpu());
     assert_eq!(first.capacity(), 256);
     first.set_capture_hidden(true);
@@ -90,18 +91,18 @@ fn gpu_sessions_are_reused_from_a_clean_state() {
     first.prefill(&prompt[..4]).unwrap();
     drop(first);
 
-    let mut second = decoder.session(&device, 30).unwrap();
+    let mut second = decoder.session_strict(&device, 30).unwrap();
     assert_eq!(second.position(), 0);
     assert_eq!(second.capacity(), 256);
     compare_logits(&expected, &greedy(&mut second, &prompt, 6), exact);
 
-    let mut third = decoder.session(&device, 300).unwrap();
+    let mut third = decoder.session_strict(&device, 300).unwrap();
     assert_eq!(third.capacity(), 512);
     compare_logits(&expected, &greedy(&mut third, &prompt, 6), exact);
 
-    let fourth = decoder.session(&device, 10).unwrap();
+    let fourth = decoder.session_strict(&device, 10).unwrap();
     drop((second, third, fourth));
-    let largest = decoder.session(&device, 400).unwrap();
+    let largest = decoder.session_strict(&device, 400).unwrap();
     assert_eq!(largest.capacity(), 512);
 }
 
@@ -118,9 +119,14 @@ fn hybrid_session_matches_cpu_bit_for_bit() {
         }
     };
     let exact = device.bit_exact();
+    assert!(exact || std::env::var_os("NNCOSS_GPU_REQUIRED").is_none());
     let prompt = [3, 14, 15, 92, 65, 35, 89, 79, 32, 38, 46];
     for weights in [
         SyntheticWeights::Q4,
+        SyntheticWeights::Int8 {
+            block: 64,
+            embeddings: SyntheticEmbeddings::Int8,
+        },
         SyntheticWeights::Int8 {
             block: 32,
             embeddings: SyntheticEmbeddings::Int8,
@@ -129,7 +135,18 @@ fn hybrid_session_matches_cpu_bit_for_bit() {
         let decoder = Decoder::from(SPEC.model(weights));
         let mut cpu = decoder.session(&Device::Cpu, 64).unwrap();
         let expected = greedy(&mut cpu, &prompt, 4);
-        let mut hybrid = decoder.session(&device, 64).unwrap();
+        // CI 用 NNCOSS_HYBRID_SPLIT=0.5 为微型模型开启分片。
+        let mut hybrid = decoder.session_strict(&device, 64).unwrap();
+        assert!(matches!(&hybrid, DecoderSession::Cpu(session) if session.is_hybrid()));
         compare_logits(&expected, &greedy(&mut hybrid, &prompt, 4), exact);
+        if std::env::var_os("NNCOSS_GPU_REQUIRED").is_some() {
+            let DecoderSession::Cpu(session) = &hybrid else {
+                unreachable!();
+            };
+            // 一次 prefill 和四步 decode 的输出投影均须成功，四步解码逐层收回 up。
+            let (heads, up) = session.hybrid_dispatches();
+            assert_eq!(heads, 5, "输出投影回退 CPU");
+            assert_eq!(up, 4 * SPEC.layers, "MLP 上投影回退 CPU");
+        }
     }
 }

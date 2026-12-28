@@ -14,7 +14,13 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  validate:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   build-native:
+    needs: validate
     name: build-native (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -40,6 +46,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "release-${{ matrix.label }}"
+      - name: Check kernel manifest on the target OS
+        run: cargo run -p nncoss-gpuc -- build --check
       - name: Build native release artifacts
         run: cargo build --release -p nncoss-cli -p nncoss-runtime
       - name: Verify native CLI smoke check
@@ -58,6 +66,7 @@ jobs:
             TAG="dev-${GITHUB_SHA::7}"
           fi
           STAGE="nncoss-${TAG}-${{ matrix.label }}"
+          [[ "$TAG" =~ ^[a-zA-Z0-9._+-]+$ ]] || exit 1
           mkdir -p "dist/${STAGE}"
           if [ "${{ runner.os }}" = "Linux" ]; then
             cp target/release/nncoss target/release/libnncoss_runtime.so target/release/libnncoss_runtime.a "dist/${STAGE}/"
@@ -70,7 +79,8 @@ jobs:
             if [ -f target/release/nncoss_runtime.dll.lib ]; then
               cp target/release/nncoss_runtime.dll.lib "dist/${STAGE}/"
             fi
-            pwsh -NoProfile -Command "Compress-Archive -Path 'dist/${STAGE}' -DestinationPath 'dist/${STAGE}.zip' -Force"
+            export STAGE
+            pwsh -NoProfile -Command 'Compress-Archive -LiteralPath "dist/$env:STAGE" -DestinationPath "dist/$env:STAGE.zip" -Force -ErrorAction Stop'
           fi
       - name: Upload native artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -80,6 +90,7 @@ jobs:
           if-no-files-found: error
 
   build-wasm:
+    needs: validate
     name: build-wasm (wasm32-unknown-unknown)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -112,6 +123,7 @@ jobs:
             TAG="dev-${GITHUB_SHA::7}"
           fi
           STAGE="nncoss-${TAG}-wasm32"
+          [[ "$TAG" =~ ^[a-zA-Z0-9._+-]+$ ]] || exit 1
           mkdir -p "dist/${STAGE}"
           cp target/wasm32-unknown-unknown/release/nncoss_runtime.wasm "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
@@ -124,8 +136,8 @@ jobs:
 
   publish:
     name: publish-github-release
-    needs: [build-native, build-wasm]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [validate, build-native, build-wasm]
+    if: success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -136,20 +148,43 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: Generate SHA-256 checksums
+      - name: Verify the release set and generate SHA-256 checksums
         working-directory: release-assets
-        run: sha256sum nncoss-* > SHA256SUMS.txt && cat SHA256SUMS.txt
-      - name: Create or update GitHub Release
+        shell: bash
+        run: |
+          export LC_ALL=C
+          shopt -s nullglob dotglob
+          archives=(*)
+          [[ ${#archives[@]} -eq 4 ]]
+          for suffix in x86_64-linux.tar.gz aarch64-macos.tar.gz x86_64-windows.zip wasm32.tar.gz; do
+            file="nncoss-${GITHUB_REF_NAME}-$suffix"
+            [[ -f "$file" && -s "$file" ]]
+          done
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish a new release only for an unchanged tag on main
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+        shell: bash
         run: |
-          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
-          else
-            PRE_ARGS=()
-            if [[ "${TAG}" == *-* ]]; then
-              PRE_ARGS+=(--prerelease)
-            fi
-            gh release create "${TAG}" release-assets/* "${PRE_ARGS[@]}" --title "nncoss ${TAG}" --generate-notes --repo "${GITHUB_REPOSITORY}"
+          set -euo pipefail
+          version='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          [[ "$TAG" =~ $version ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          ancestor=$(gh api "$repo/compare/$GITHUB_SHA...main" --jq .merge_base_commit.sha)
+          [[ "$ancestor" == "$GITHUB_SHA" ]]
+          ref=$(gh api "$repo/git/ref/tags/$TAG" --jq '.object | [.type, .sha] | @tsv')
+          read -r kind current <<< "$ref"
+          if [[ "$kind" == tag ]]; then
+            ref=$(gh api "$repo/git/tags/$current" --jq '.object | [.type, .sha] | @tsv')
+            read -r kind current <<< "$ref"
           fi
+          [[ "$kind" == commit ]]
+          [[ "$current" == "$GITHUB_SHA" ]]
+          pre=()
+          if [[ "${TAG%%+*}" == *-* ]]; then
+            pre+=(--prerelease)
+          fi
+          gh release create "$TAG" release-assets/* "${pre[@]}" --verify-tag \
+            --title "nncoss $TAG" --generate-notes --repo "$GITHUB_REPOSITORY"

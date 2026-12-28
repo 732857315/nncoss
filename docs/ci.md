@@ -66,10 +66,12 @@
 - `cargo run -p nncoss-gpuc -- build --check`：入库的 SPIR-V 与内核源码、`nncoss-gpuc` 改写代码的哈希一致。CI 没有安装 LLVM 23，不重新编译内核；改动内核后需在本地运行 `cargo run -p nncoss-gpuc -- build` 重新生成。
 - `cargo fmt --all --check`，以及 `cargo clippy -p nncoss-gpu -p nncoss-gpuc -p nncoss-gpu-kernels --all-targets -- -D warnings`；内核 crate 另在 `wasm32-unknown-unknown` 目标上执行 Clippy，nncoss-llm 另带 `synthetic` 特性执行 Clippy。
 - `cargo test -p nncoss-gpuc`：在固定的 IR 夹具与 SPIR-V 片段上检查入口属性、缓冲区类型推断、共享内存改写、load／store 改回元素类型、NaN 判断、合并指令的移动、NoContraction 修饰与非法内核的拒绝；除法与开方的修正另用解释器执行生成的指令，设备误差在 ±6 ULP 之间时都与 CPU 的正确舍入相同。
-- 安装 Mesa 的 lavapipe 后，以 `NNCOSS_GPU_REQUIRED=1` 运行 `cargo test -p nncoss-gpu --release`：除法、开方、取整、f16 转换与 max 在设备上与 CPU 逐位相同（不计次正规数），强制修正除法与开方、并让设备的近似值偏 ±2 ULP 时也相同；设备支持整数点积时强制使用 `_dot` 内核，INT8 与 Q4 合成模型与 CPU 一致；`vector_add`、单独的 INT8 矩阵乘向量；合成模型上 GPU 的 decode 与批量 prefill 在每一步都与 nncoss-llm 的 CPU 推理一致，覆盖 INT8 的两种块长与三种嵌入、Q4 模型（hidden 与 intermediate 不是 32 的倍数）、f32 模型、共享与不共享的 LM Head、偏置、QK 归一化、两种 RoPE、不同的 GQA 分组与跨段的注意力；很短的 prompt（少于 `SMALL_PREFILL` 个 token，逐个按 decode 处理）在分界两侧都一致，空的 prefill 报错；不支持的模型被拒绝。没有 Vulkan 设备时测试失败而不是跳过。
-- “一致”在 `Gpu::bit_exact()` 为真的设备上是逐位相同，否则是最大误差不超过最大 logit 的 5%。lavapipe 会合并乘加，`Gpu::new` 检测到后给内核加上 NoContraction，之后是逐位相同的设备，CI 中逐位比较；exp 与 SiLU 不比较非有限输入（lavapipe 把 `x × 0` 当作 0）。lavapipe 在调用线程上编译着色器，测试以 `RUST_MIN_STACK=33554432` 运行；并行的测试线程偶尔让 lavapipe 崩溃（SIGSEGV），所以用 `--test-threads=1` 逐个运行。同一步还运行 `nncoss-chat` 中 GPU 上的对话与 CPU 贪心生成相同的测试、`nncoss-nn` 中名字含 `gpu` 的测试，以及 `cargo test -p nncoss-vision --release -- --nocapture --test-threads=1` 验证视觉模型在 GPU 上的前向一致性。会话的测试检查用完的 GPU 会话留给下一次复用时从空的上下文开始、设置回到默认、结果与 CPU 相同，容量按 256 取整、最多留 2 个；`gpu_tests` 用随机权重的各种层（线性层、两种归一化、各种激活与门控 MLP、Snake、三种卷积与转置卷积、注意力与 RoPE、Transformer 块、数组的相加、缩放相加、限幅、切片与拼接）在 GPU 与 CPU 上各算一遍，`Gpu::bit_exact()` 为真时逐位比较，否则相对误差不超过 1e-4；超出内核范围的注意力回到 CPU 计算，结果仍然相同。
+- 安装 Mesa 的 lavapipe 后，以 `NNCOSS_GPU_REQUIRED=1` 运行 `cargo test -p nncoss-gpu --release`：除法、开方、取整、f16 转换与 max 在设备上与 CPU 逐位相同（不计次正规数），强制修正除法与开方、并让设备的近似值偏 ±2 ULP 时也相同；CI 设备必须支持整数点积，并强制测试 `_dot` 内核，INT8 与 Q4 合成模型与 CPU 一致；`vector_add`、单独的 INT8 矩阵乘向量；合成模型上 GPU 的 decode 与批量 prefill 在每一步都与 nncoss-llm 的 CPU 推理一致，覆盖 INT8 的两种块长与三种嵌入、Q4 模型（hidden 与 intermediate 不是 32 的倍数）、f32 模型、共享与不共享的 LM Head、偏置、QK 归一化、两种 RoPE、不同的 GQA 分组与跨段的注意力；很短的 prompt（少于 `SMALL_PREFILL` 个 token，逐个按 decode 处理）在分界两侧都一致，空的 prefill 报错；不支持的模型被拒绝。没有 Vulkan 设备时测试失败而不是跳过。
+- “一致”在 `Gpu::bit_exact()` 为真的设备上是逐位相同，否则是最大误差不超过最大 logit 的 5%。lavapipe 会合并乘加，`Gpu::new` 检测到后给内核加上 NoContraction，之后是逐位相同的设备，CI 中逐位比较；exp 与 SiLU 不比较非有限输入（lavapipe 把 `x × 0` 当作 0）。lavapipe 在调用线程上编译着色器，测试以 `RUST_MIN_STACK=33554432` 运行；并行的测试线程偶尔让 lavapipe 崩溃（SIGSEGV），所以用 `--test-threads=1` 逐个运行。同一步还运行 `nncoss-chat` 和 `nncoss-nn` 的全部库测试，以及 `cargo test -p nncoss-vision --release -- --nocapture --test-threads=1` 验证视觉模型在 GPU 上的前向一致性。会话的测试检查用完的 GPU 会话留给下一次复用时从空的上下文开始、设置回到默认、结果与 CPU 相同，容量按 256 取整、最多留 2 个；`gpu_tests` 用随机权重的各种层（线性层、两种归一化、各种激活与门控 MLP、Snake、三种卷积与转置卷积、注意力与 RoPE、Transformer 块、数组的相加、缩放相加、限幅、切片与拼接）在 GPU 与 CPU 上各算一遍，`Gpu::bit_exact()` 为真时逐位比较，否则相对误差不超过 1e-4；超出内核范围的注意力回到 CPU 计算，结果仍然相同。
 
 lavapipe 在 CPU 上执行 Vulkan，只验证 SPIR-V 与主机代码；真实 GPU 上的结果与速度只在本地测量。
+
+GPU 作业还用 `spirv-val --target-env vulkan1.2` 检查每份 SPIR-V，并在强制 Vulkan 的进程中用 `synthetic` 特性执行 LLM 库测试和 `decoder_gpu`。CI 要求精确设备，显式近似模式另行测试。混合会话设置 `NNCOSS_HYBRID_SPLIT=0.5` 和 `NNCOSS_HYBRID_MLP=1`，对 Q4 及块长 32、64 的 INT8 分别检查五次输出投影与四步逐层上投影的实际回收次数。清单纳入编译器构建配置，相关源码按 LF 检出。缺少或多出 SPIR-V 都会失败。
 
 ## 多平台发布 CD
 
@@ -77,7 +79,7 @@ lavapipe 在 CPU 上执行 Vulkan，只验证 SPIR-V 与主机代码；真实 GP
 
 - **原生构建矩阵**：在 `ubuntu-latest`（`x86_64-linux`）、`macos-latest`（`aarch64-macos`）与 `windows-latest`（`x86_64-windows`）上分别构建 release 版 `nncoss` CLI 与统一的 `nncoss-runtime` 动态库／静态库（含 `nncoss_llm_*` 兼容符号），并运行 `nncoss verify chunked` 冒烟验证后打包归档。
 - **WASM 构建**：在 `ubuntu-latest` 上构建 `wasm32-unknown-unknown` release 版 `nncoss_runtime.wasm` 并归档。
-- **发布汇总**：仅在 `refs/tags/v*` 触发时授予最小权限 `contents: write`，汇总四份压缩包并生成 `SHA256SUMS.txt` 发布到 GitHub Releases。
+- 发布工作流先复用同一提交的三项 CI 验收。验收通过后才构建，原生平台均复核内核清单。手动运行只做验收和打包。只有推送形如 `v1.2.3` 或 `v1.2.3-rc.1` 的版本标签才允许发布。发布前重新核对轻量或单层附注标签、目标提交与 main 的祖先关系，并核对四份压缩包的名称、数量与非空状态，生成 `SHA256SUMS.txt`。已有发布不自动覆盖。
 
 ## GitHub 合并门禁
 

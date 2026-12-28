@@ -1015,15 +1015,18 @@ mod tests {
         assert_eq!(out.json["height"], 8);
         assert!(out.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-        if let Ok(gpu) = Device::gpu()
-            && gpu.bit_exact()
-        {
-            let gpu_img = model
-                .on_device(gpu)
-                .sample(8, 8, 2, 3.0, 1.0, 123, None, |_, _, _| true)
-                .unwrap();
-            assert_eq!(gpu_img.rgb, cpu_img.rgb, "GPU 与 CPU 扩散输出应逐像素一致");
-        }
+        let required = std::env::var_os("NNCOSS_GPU_REQUIRED").is_some();
+        let gpu = match Device::gpu() {
+            Ok(gpu) if gpu.bit_exact() => gpu,
+            Ok(_) if required => panic!("扩散对拍要求逐位一致的 GPU"),
+            Err(error) if required => panic!("要求 GPU：{error}"),
+            _ => return,
+        };
+        let gpu_img = model
+            .on_device(gpu)
+            .sample(8, 8, 2, 3.0, 1.0, 123, None, |_, _, _| true)
+            .unwrap();
+        assert_eq!(gpu_img.rgb, cpu_img.rgb, "GPU 与 CPU 扩散输出应逐像素一致");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -10,6 +10,7 @@ use nncoss_llm::{RopeMode, Session};
 fn gpu() -> Option<Gpu> {
     match Gpu::new(Preference::Discrete) {
         Ok(gpu) => {
+            assert!(gpu.bit_exact() || std::env::var_os("NNCOSS_GPU_REQUIRED").is_none());
             eprintln!("GPU：{}，逐位相同：{}", gpu.name(), gpu.bit_exact());
             Some(gpu)
         }
@@ -167,6 +168,10 @@ fn corrected_rounding_matches_the_cpu_bit_for_bit() {
 fn integer_dot_kernels_match_the_cpu_bit_for_bit() {
     let Some(mut gpu) = gpu() else { return };
     if !gpu.set_integer_dot(true) {
+        assert!(
+            std::env::var_os("NNCOSS_GPU_REQUIRED").is_none(),
+            "CI 设备缺少整数点积支持"
+        );
         eprintln!("跳过：设备不支持整数点积");
         return;
     }

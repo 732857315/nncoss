@@ -63,6 +63,18 @@ impl HybridDense {
             .and_then(|s| s.trim().parse::<f32>().ok())
             .map(|v| v.clamp(0.0, 0.95))
             .unwrap_or(default_frac);
+        let enable_mlp = std::env::var("NNCOSS_HYBRID_MLP")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let hybrid = Self::with_split(gpu, model, frac, enable_mlp);
+        if head_bytes > 0 && vocab >= 128 && frac > 0.0 && hybrid.head_runner.is_none() {
+            return Err("不能创建混合输出投影的 GPU 分片".into());
+        }
+        Ok(hybrid)
+    }
+
+    fn with_split(gpu: &nncoss_gpu::Gpu, model: &Model, frac: f32, enable_mlp: bool) -> Self {
+        let vocab = model.config.vocab_size;
         let split = if frac <= 0.0 || vocab < 128 {
             0
         } else {
@@ -70,7 +82,7 @@ impl HybridDense {
             raw.clamp(64, vocab.saturating_sub(64) & !63usize)
         };
         let head_runner = if split >= 64 && split < vocab {
-            match head {
+            match model.head() {
                 nncoss_core::Weight::Q4(m) => {
                     nncoss_gpu::nn::GpuMatvecRunner::from_q4_rows(gpu, m, 0..split, None).ok()
                 }
@@ -82,9 +94,6 @@ impl HybridDense {
         } else {
             None
         };
-        let enable_mlp = std::env::var("NNCOSS_HYBRID_MLP")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let up_runners = if enable_mlp {
             let inter = model.config.intermediate_size;
             model
@@ -103,11 +112,11 @@ impl HybridDense {
         } else {
             Vec::new()
         };
-        Ok(Self {
+        Self {
             head_split: if head_runner.is_some() { split } else { 0 },
             head_runner,
             up_runners,
-        })
+        }
     }
 
     fn compute_head(&self, weight: &nncoss_core::Weight, x: &[f32], out: &mut [f32]) -> bool {
@@ -220,6 +229,8 @@ pub struct Session {
     accepted: usize,
     #[cfg(nncoss_gpu)]
     hybrid: Option<Arc<HybridDense>>,
+    #[cfg(all(nncoss_gpu, feature = "synthetic"))]
+    hybrid_dispatches: (usize, usize),
     #[cfg(test)]
     fail_at_position: Option<usize>,
 }
@@ -264,6 +275,8 @@ impl Session {
             accepted: 0,
             #[cfg(nncoss_gpu)]
             hybrid: None,
+            #[cfg(all(nncoss_gpu, feature = "synthetic"))]
+            hybrid_dispatches: (0, 0),
             #[cfg(test)]
             fail_at_position: None,
         })
@@ -618,6 +631,12 @@ impl Session {
         Ok(())
     }
 
+    /// 合成对拍用。只统计已从 GPU 成功收回的输出投影分片和 MLP 上投影。
+    #[cfg(all(nncoss_gpu, feature = "synthetic"))]
+    pub fn hybrid_dispatches(&self) -> (usize, usize) {
+        self.hybrid_dispatches
+    }
+
     fn commit_hidden(&mut self, decoding: bool) {
         if !self.compute_logits {
             self.has_logits = false;
@@ -652,6 +671,10 @@ impl Session {
                     &mut self.logits,
                 );
             }
+            #[cfg(all(nncoss_gpu, feature = "synthetic"))]
+            if hybrid_done {
+                self.hybrid_dispatches.0 += 1;
+            }
             if !hybrid_done {
                 linear_into(
                     self.model.head(),
@@ -676,6 +699,8 @@ impl Session {
             hidden_row,
             #[cfg(nncoss_gpu)]
             hybrid,
+            #[cfg(all(nncoss_gpu, feature = "synthetic"))]
+            hybrid_dispatches,
             ..
         } = self;
         let config = &model.config;
@@ -985,6 +1010,10 @@ impl Session {
                         );
                         if pending_up.collect(&mut scratch.up[..inner]).is_ok() {
                             hybrid_mlp_done = true;
+                            #[cfg(feature = "synthetic")]
+                            {
+                                hybrid_dispatches.1 += 1;
+                            }
                         }
                     }
                     if !hybrid_mlp_done {
@@ -1156,6 +1185,52 @@ mod tests {
     use crate::ops::{apply_rope, rms_norm, silu, softmax};
     use crate::q4::linear;
     use crate::test_utils::{TinySpec, tiny_model};
+
+    #[cfg(nncoss_gpu)]
+    #[test]
+    fn hybrid_head_runs_both_slices_without_fallback() {
+        let gpu = match nncoss_gpu::Gpu::new(nncoss_gpu::Preference::Discrete) {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("NNCOSS_GPU_REQUIRED").is_none(),
+                    "要求 GPU：{error}"
+                );
+                return;
+            }
+        };
+        assert!(gpu.bit_exact() || std::env::var_os("NNCOSS_GPU_REQUIRED").is_none());
+        // 小模型默认不分片。显式分给 GPU 128 行，剩下 67 行交给 CPU。
+        let spec = TinySpec {
+            vocab: 195,
+            hidden: 128,
+            intermediate: 128,
+            head_dim: 32,
+            ..TinySpec::WIDE
+        };
+        let input: Vec<_> = (0..spec.hidden)
+            .map(|i| ((i * 23 + 7) % 53) as f32 / 16.0 - 1.5)
+            .collect();
+        for model in [
+            spec.quantized_model(),
+            spec.int8_model_with(32, true),
+            spec.int8_model_with(64, true),
+        ] {
+            let hybrid = HybridDense::with_split(&gpu, &model, 0.75, false);
+            assert_eq!(hybrid.head_split, 128);
+            let expected = linear(model.head(), spec.vocab, spec.hidden, &input, None);
+            let mut actual = vec![f32::NAN; spec.vocab];
+            // compute_head 返回 false 时会话会整行回退 CPU，单看 logits 无法发现。
+            assert!(hybrid.compute_head(model.head(), &input, &mut actual));
+            if gpu.bit_exact() {
+                for (row, (cpu, value)) in expected.iter().zip(&actual).enumerate() {
+                    assert_eq!(cpu.to_bits(), value.to_bits(), "LM Head 第 {row} 行");
+                }
+            } else {
+                assert_close(&actual, &expected);
+            }
+        }
+    }
 
     fn assert_close(actual: &[f32], expected: &[f32]) {
         assert_eq!(actual.len(), expected.len());

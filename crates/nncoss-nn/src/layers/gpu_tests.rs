@@ -1,5 +1,5 @@
 //! 各种层在 GPU 上（`run` 收到显存中的数组）与 CPU 上的结果比较：在除法、开方与乘加逐位
-//! 相同的设备上要求逐位相同，其他设备（例如软件实现的 lavapipe）上允许很小的误差。
+//! 相同的设备上要求逐位相同，其他设备上允许很小的误差。
 //!
 //! 没有 GPU 时跳过；设置 `NNCOSS_GPU_REQUIRED=1` 时没有 GPU 算失败。
 
@@ -12,12 +12,15 @@ use crate::weights::Weights;
 
 /// 测试用的 GPU 与它是否逐位精确。
 fn gpu() -> Option<(Device, bool)> {
-    match Device::gpu() {
+    let pair = open_gpu(Device::gpu())?;
+    assert!(pair.1 || std::env::var_os("NNCOSS_GPU_REQUIRED").is_none());
+    Some(pair)
+}
+
+pub(super) fn open_gpu(result: Result<Device, String>) -> Option<(Device, bool)> {
+    match result {
         Ok(device) => {
-            let Device::Gpu(context) = &device else {
-                unreachable!()
-            };
-            let exact = context.gpu().bit_exact();
+            let exact = device.bit_exact();
             eprintln!(
                 "{}：{}",
                 device.name(),
@@ -778,10 +781,10 @@ fn vision_kquant_group_norm_and_causal_conv_match_cpu() {
 
 #[test]
 fn approximate_fast_kernels_match_cpu() {
-    let Ok(device) = Device::gpu_with(
+    let Some((device, _)) = open_gpu(Device::gpu_with(
         crate::device::GpuPreference::Discrete,
         crate::device::GpuPrecision::Approximate,
-    ) else {
+    )) else {
         return;
     };
     let (rows, width) = (17usize, 384usize);

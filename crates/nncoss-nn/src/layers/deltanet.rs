@@ -931,12 +931,17 @@ mod tests {
         }
     }
 
+    #[cfg(nncoss_gpu)]
     #[test]
     fn deltanet_gpu_matches_cpu_bit_for_bit() {
-        let Ok(gpu) = Device::gpu() else {
+        let Some((gpu, exact)) = crate::layers::gpu_tests::open_gpu(Device::gpu()) else {
             return;
         };
-        if !gpu.bit_exact() {
+        if !exact {
+            assert!(
+                std::env::var_os("NNCOSS_GPU_REQUIRED").is_none(),
+                "DeltaNet 对拍要求逐位一致的 GPU"
+            );
             return;
         }
         for grouping in [HeadGrouping::Grouped, HeadGrouping::Tiled] {
@@ -991,8 +996,9 @@ mod tests {
                 .unwrap();
             assert_eq!(c1.len(), g1.len());
             for (i, (&c, &g)) in c1.iter().zip(&g1).enumerate() {
-                assert!(
-                    (c - g).abs() <= 1e-5 * (1.0 + c.abs()),
+                assert_eq!(
+                    c.to_bits(),
+                    g.to_bits(),
                     "prefill {grouping:?}[{i}] cpu={c} gpu={g}"
                 );
             }
@@ -1006,9 +1012,11 @@ mod tests {
                 .unwrap()
                 .into_vec()
                 .unwrap();
+            assert_eq!(c2.len(), g2.len());
             for (i, (&c, &g)) in c2.iter().zip(&g2).enumerate() {
-                assert!(
-                    (c - g).abs() <= 1e-5 * (1.0 + c.abs()),
+                assert_eq!(
+                    c.to_bits(),
+                    g.to_bits(),
                     "decode {grouping:?}[{i}] cpu={c} gpu={g}"
                 );
             }

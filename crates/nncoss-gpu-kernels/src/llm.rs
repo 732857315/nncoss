@@ -8,7 +8,9 @@
 //! - `step` 缓冲区为 [位置, token]，每个 token 由主机写入，命令缓冲区只录制一次。
 //! - INT8 激活与权重一样按块量化：码按顺序每 4 个打包成一个 u32（小端），每块一个 f32 还原系数；
 //!   块长 32 或 64，用 block_shift（5 或 6）表示。
-//! - f16 KV Cache：每个 KV 头 [容量][head_dim] 个 f16，两个打包成一个 u32。
+//! - f16 KV Cache：每个 KV 头的 V 按 [位置][维度] 存放，两个 f16 打包成一个 u32。
+//!   capacity 最高位为 1 时，K 用 [维度组][位置][8] 布局，让相邻线程读连续的 16 字节向量。
+//!   不置位时保持原始 K 行布局与每组 4 个查询的调度，兼容独立调用内核的用户。
 
 use crate::gpu::{
     F32Buffer, SharedF32, SharedU32, U32Buffer, U32x4Buffer, barrier, dot4_i8, fma, from_bits,
@@ -496,18 +498,20 @@ fn quantize<S: Source>(source: S, n: u32, width: u32, shift: u32) {
 fn block_dot<const VECTORS: u32, D: Dot4>(
     weights: U32x4Buffer<0>,
     first_unit: u32,
+    part_stride: u32,
+    sign: u32,
     block: u32,
 ) -> i32 {
     let codes = Codes {};
     let mut dot = 0i32;
     let mut part = 0u32;
     while part < VECTORS {
-        let unit = first_unit + part * MATVEC;
+        let unit = first_unit + part * part_stride;
         let activation = (block * VECTORS + part) * 4;
-        dot += D::dot4(weights.get::<0>(unit), codes.get(activation))
-            + D::dot4(weights.get::<1>(unit), codes.get(activation + 1))
-            + D::dot4(weights.get::<2>(unit), codes.get(activation + 2))
-            + D::dot4(weights.get::<3>(unit), codes.get(activation + 3));
+        dot += D::dot4(weights.get::<0>(unit) ^ sign, codes.get(activation))
+            + D::dot4(weights.get::<1>(unit) ^ sign, codes.get(activation + 1))
+            + D::dot4(weights.get::<2>(unit) ^ sign, codes.get(activation + 2))
+            + D::dot4(weights.get::<3>(unit) ^ sign, codes.get(activation + 3));
         part += 1;
     }
     dot
@@ -522,6 +526,8 @@ struct Shape {
     blocks: u32,
     items: u32,
     chunks: u32,
+    shared_rows: bool,
+    row: u32,
 }
 
 impl Shape {
@@ -537,14 +543,24 @@ impl Shape {
     /// 第 chunk 段中本线程那一项的第一个 16 字节。
     #[inline(always)]
     fn unit<const VECTORS: u32>(self, chunk: u32) -> u32 {
-        (self.group * self.chunks + chunk) * VECTORS * MATVEC + self.local
+        if self.shared_rows {
+            let base = (self.row >> 6) * self.blocks + self.block(chunk);
+            base * VECTORS * 64 + (self.row & 63)
+        } else {
+            (self.group * self.chunks + chunk) * VECTORS * MATVEC + self.local
+        }
     }
 
     /// 写出 点积 × (权重系数 × 激活系数)（CPU：`dot as f32 * (descale_w * descale_a)`）。
     #[inline(always)]
     fn term(self, chunk: u32, dot: i32) {
         let item = chunk * MATVEC + self.local;
-        let descale = F32Buffer::<1>.get(self.group * self.items + min_u32(item, self.items - 1));
+        let offset = if self.shared_rows {
+            ((self.row >> 6) * self.blocks + self.block(chunk)) * 64 + (self.row & 63)
+        } else {
+            self.group * self.items + min_u32(item, self.items - 1)
+        };
+        let descale = F32Buffer::<1>.get(offset);
         let scale = CodeScales {}.get(self.block(chunk));
         Terms {}.set(item, dot as f32 * (descale * scale));
     }
@@ -554,6 +570,12 @@ impl Shape {
         block_dot::<VECTORS, D>(
             U32x4Buffer::<0>,
             self.unit::<VECTORS>(chunk),
+            if self.shared_rows { 64 } else { MATVEC },
+            if self.shared_rows {
+                0x80808080u32
+            } else {
+                0u32
+            },
             self.block(chunk),
         )
     }
@@ -612,10 +634,10 @@ impl<Q: Quantizer> Prologue for Quantize<Q> {
 /// 每个输出维度再按同样的顺序 value = value × old + u × new，最后除以权重之和。
 pub(crate) struct Merge<Q>(PhantomData<Q>);
 
-/// 每个头每段的 (old, new) 与权重之和：[头][段] 两个 f32，之后是每个头的权重之和。
-type Factors = SharedF32<8, 1056>;
-/// Factors 中每个头最多的段数（上下文 ≤ 16 × 256）。
-const MAX_CHUNKS: u32 = 16;
+/// 每段最多 32 个头。第 0 段无需合并，用其槽位存各头的权重和。
+/// 段 1..32 的 new 放在 Factors，old 按位借用量化前空闲的 Codes。
+type Factors = SharedF32<8, 1024>;
+const HEAD_STRIDE: u32 = 32;
 
 impl<Q: Quantizer> Prologue for Merge<Q> {
     #[inline(always)]
@@ -641,11 +663,11 @@ impl<Q: Quantizer> Prologue for Merge<Q> {
                 let new = attention_weight(partial_max - maximum);
                 state_max = maximum;
                 state_total = state_total * old + partials.get(slot + 1) * new;
-                factors.set((local * MAX_CHUNKS + chunk) * 2, old);
-                factors.set((local * MAX_CHUNKS + chunk) * 2 + 1, new);
+                Codes {}.set(chunk * HEAD_STRIDE + local, to_bits(old));
+                factors.set(chunk * HEAD_STRIDE + local, new);
                 chunk += 1;
             }
-            factors.set(heads * MAX_CHUNKS * 2 + local, state_total);
+            factors.set(local, state_total);
         }
         barrier();
         let mut index = local;
@@ -654,17 +676,15 @@ impl<Q: Quantizer> Prologue for Merge<Q> {
             let mut value = partials.get(head * width + 2 + d);
             let mut chunk = 1u32;
             while chunk < used {
-                let old = factors.get((head * MAX_CHUNKS + chunk) * 2);
-                let new = factors.get((head * MAX_CHUNKS + chunk) * 2 + 1);
+                let old = from_bits(Codes {}.get(chunk * HEAD_STRIDE + head));
+                let new = factors.get(chunk * HEAD_STRIDE + head);
                 value = value * old + partials.get((chunk * heads + head) * width + 2 + d) * new;
                 chunk += 1;
             }
-            staging.set(
-                padded(index),
-                value / factors.get(heads * MAX_CHUNKS * 2 + head),
-            );
+            staging.set(padded(index), value / factors.get(head));
             index += MATVEC;
         }
+        // 所有线程都读完 old 后，量化器才能覆盖 Codes。
         barrier();
         Q::quantize(Staged, n, params.get(2) << shift, shift);
     }
@@ -711,18 +731,32 @@ impl Prologue for Loaded {
 ///
 /// 缓冲区：0 码（u32x4），1 还原系数，2 输入，3 范数权重，4 输出，5 偏置，6 参数，7 step。
 /// 参数：[rows（SwiGLU 时为输出个数）, row_shift, blocks, block_shift, 偏置, n, eps 的位, heads,
-/// log2(head_dim)]。R × blocks ≤ 2048，补齐到整块的激活长度 ≤ 6144。
+/// log2(head_dim)]。row_shift 最高位置 1 时共用预填充权重，读取码后翻转各字节符号位。
+/// R × blocks ≤ 2048，补齐到整块的激活长度 ≤ 6144。
 #[inline(always)]
 fn matvec<const VECTORS: u32, D: Dot4, P: Prologue, const EPILOGUE: u32>() {
     let params = U32Buffer::<6>;
     P::run(params);
     let local = local_id(0);
-    let (rows, row_shift, blocks) = (params.get(0), params.get(1), params.get(2));
+    let (rows, layout, blocks) = (params.get(0), params.get(1), params.get(2));
+    let row_shift = layout & 0x7fffffff;
+    let shared_rows = (layout >> 31) != 0;
     let group = group_id(0);
     let rows_per_group = 1u32 << row_shift;
     let items = rows_per_group * blocks;
     let chunks = (items + MATVEC - 1) / MATVEC;
+    // 预填充每 64 行一组，gate 和 up 分居上下半表。尾组中多余的线程
+    // 仍参与屏障，但只借用最后一行，结果由输出范围检查丢弃。
+    let slot = local & (rows_per_group - 1);
+    let row = if EPILOGUE == 2 {
+        let half = rows_per_group / 2;
+        min_u32(group * half + (slot & (half - 1)), rows - 1) + if slot < half { 0 } else { rows }
+    } else {
+        min_u32(group * rows_per_group + slot, rows - 1)
+    };
     let shape = Shape {
+        row,
+        shared_rows,
         group,
         local,
         row_shift,
@@ -997,6 +1031,12 @@ pub extern "C" fn bf16_matvec() {
 type Head = SharedF32<7, 256>;
 type HeadLanes = SharedF32<8, 8>;
 
+/// [3] 的低 31 位仍是实际容量。缓存写入、解码与批量注意力共用同一标志。
+#[inline(always)]
+fn cache_layout<const F32: bool>(raw: u32) -> (u32, bool) {
+    (raw & 0x7fff_ffff, !F32 && raw >> 31 != 0)
+}
+
 /// 每组一个头：先是 heads 个 Q 头，再是 kv_heads 个 K 头，最后 kv_heads 个 V 头。每组 128 个线程。
 ///
 /// Q、K：可选的逐头 RMSNorm（CPU `rms_norm_heads`，8 路平方和），再按 RoPE 表旋转
@@ -1029,6 +1069,7 @@ fn qk_rope_cache_with<const F32: bool>() {
     let local = local_id(0);
     let (heads, kv_heads, head_dim, capacity) =
         (params.get(0), params.get(1), params.get(2), params.get(3));
+    let (capacity, striped) = cache_layout::<F32>(capacity);
     let (normalize, mode, epsilon) = (params.get(4), params.get(5), from_bits(params.get(6)));
     let v_offset = params.get(7);
     // 组 (头, token)：第 t 个 token 在位置 step[0] + t，qkv 每个 token 一行。
@@ -1138,7 +1179,11 @@ fn qk_rope_cache_with<const F32: bool>() {
             let packed =
                 f32_to_f16(values.get(word * 2)) | (f32_to_f16(values.get(word * 2 + 1)) << 16);
             cache.set(
-                cache_base + (kv_head * capacity + position) * half + word,
+                if is_key && striped {
+                    kv_head * capacity * half + ((word / 4) * capacity + position) * 4 + (word & 3)
+                } else {
+                    cache_base + (kv_head * capacity + position) * half + word
+                },
                 packed,
             );
             word += 128;
@@ -1173,60 +1218,100 @@ fn half_of(w0: u32, w1: u32, w2: u32, w3: u32, element: u32) -> f32 {
     }
 }
 
-/// 一个 Q 头对一个 K 行的点积（CPU `dot_rows`：low、high 各 8 路，每次前进 16 维，
-/// 最后 `horizontal_sum(low + high)`）。`row` 是这个 K 行第一个 16 字节的位置。
+/// 两个 Q 与同一 K 的点积共用半精度读取和解包。每个 Q 仍按 CPU 的 low、high 各 8 路
+/// 累加后以相同次序求和。单头解码只取第一个返回值，内联后去掉第二组累加器。
+/// Q 起点与相邻查询的间距以 f32 为单位，K 的行起点和维度步长以 16 字节为单位。
 #[inline(always)]
-fn key_dot(keys: U32x4Buffer<1>, query: Query, row: u32, head_dim: u32) -> f32 {
+fn key_dot<const ID: u32, const SIZE: u32>(
+    keys: U32x4Buffer<1>,
+    query: SharedF32<ID, SIZE>,
+    q_base: u32,
+    q_step: u32,
+    row: u32,
+    stride: u32,
+    head_dim: u32,
+) -> (f32, f32) {
     let (mut l0, mut l1, mut l2, mut l3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut l_next0, mut l_next1, mut l_next2, mut l_next3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let (mut l4, mut l5, mut l6, mut l7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut l_next4, mut l_next5, mut l_next6, mut l_next7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let (mut h0, mut h1, mut h2, mut h3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut h_next0, mut h_next1, mut h_next2, mut h_next3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let (mut h4, mut h5, mut h6, mut h7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut h_next4, mut h_next5, mut h_next6, mut h_next7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let mut offset = 0u32;
     while offset < head_dim {
-        let low = row + offset / 8;
+        let low = row + (offset / 8) * stride;
         let (a0, a1, a2, a3) = (
             keys.get::<0>(low),
             keys.get::<1>(low),
             keys.get::<2>(low),
             keys.get::<3>(low),
         );
-        let high = low + 1;
+        let high = low + stride;
         let (b0, b1, b2, b3) = (
             keys.get::<0>(high),
             keys.get::<1>(high),
             keys.get::<2>(high),
             keys.get::<3>(high),
         );
-        l0 += query.get(offset) * half_of(a0, a1, a2, a3, 0);
-        l1 += query.get(offset + 1) * half_of(a0, a1, a2, a3, 1);
-        l2 += query.get(offset + 2) * half_of(a0, a1, a2, a3, 2);
-        l3 += query.get(offset + 3) * half_of(a0, a1, a2, a3, 3);
-        l4 += query.get(offset + 4) * half_of(a0, a1, a2, a3, 4);
-        l5 += query.get(offset + 5) * half_of(a0, a1, a2, a3, 5);
-        l6 += query.get(offset + 6) * half_of(a0, a1, a2, a3, 6);
-        l7 += query.get(offset + 7) * half_of(a0, a1, a2, a3, 7);
-        h0 += query.get(offset + 8) * half_of(b0, b1, b2, b3, 0);
-        h1 += query.get(offset + 9) * half_of(b0, b1, b2, b3, 1);
-        h2 += query.get(offset + 10) * half_of(b0, b1, b2, b3, 2);
-        h3 += query.get(offset + 11) * half_of(b0, b1, b2, b3, 3);
-        h4 += query.get(offset + 12) * half_of(b0, b1, b2, b3, 4);
-        h5 += query.get(offset + 13) * half_of(b0, b1, b2, b3, 5);
-        h6 += query.get(offset + 14) * half_of(b0, b1, b2, b3, 6);
-        h7 += query.get(offset + 15) * half_of(b0, b1, b2, b3, 7);
+        l0 += query.get(q_base + offset) * half_of(a0, a1, a2, a3, 0);
+        l_next0 += query.get(q_base + q_step + offset) * half_of(a0, a1, a2, a3, 0);
+        l1 += query.get(q_base + offset + 1) * half_of(a0, a1, a2, a3, 1);
+        l_next1 += query.get(q_base + q_step + offset + 1) * half_of(a0, a1, a2, a3, 1);
+        l2 += query.get(q_base + offset + 2) * half_of(a0, a1, a2, a3, 2);
+        l_next2 += query.get(q_base + q_step + offset + 2) * half_of(a0, a1, a2, a3, 2);
+        l3 += query.get(q_base + offset + 3) * half_of(a0, a1, a2, a3, 3);
+        l_next3 += query.get(q_base + q_step + offset + 3) * half_of(a0, a1, a2, a3, 3);
+        l4 += query.get(q_base + offset + 4) * half_of(a0, a1, a2, a3, 4);
+        l_next4 += query.get(q_base + q_step + offset + 4) * half_of(a0, a1, a2, a3, 4);
+        l5 += query.get(q_base + offset + 5) * half_of(a0, a1, a2, a3, 5);
+        l_next5 += query.get(q_base + q_step + offset + 5) * half_of(a0, a1, a2, a3, 5);
+        l6 += query.get(q_base + offset + 6) * half_of(a0, a1, a2, a3, 6);
+        l_next6 += query.get(q_base + q_step + offset + 6) * half_of(a0, a1, a2, a3, 6);
+        l7 += query.get(q_base + offset + 7) * half_of(a0, a1, a2, a3, 7);
+        l_next7 += query.get(q_base + q_step + offset + 7) * half_of(a0, a1, a2, a3, 7);
+        h0 += query.get(q_base + offset + 8) * half_of(b0, b1, b2, b3, 0);
+        h_next0 += query.get(q_base + q_step + offset + 8) * half_of(b0, b1, b2, b3, 0);
+        h1 += query.get(q_base + offset + 9) * half_of(b0, b1, b2, b3, 1);
+        h_next1 += query.get(q_base + q_step + offset + 9) * half_of(b0, b1, b2, b3, 1);
+        h2 += query.get(q_base + offset + 10) * half_of(b0, b1, b2, b3, 2);
+        h_next2 += query.get(q_base + q_step + offset + 10) * half_of(b0, b1, b2, b3, 2);
+        h3 += query.get(q_base + offset + 11) * half_of(b0, b1, b2, b3, 3);
+        h_next3 += query.get(q_base + q_step + offset + 11) * half_of(b0, b1, b2, b3, 3);
+        h4 += query.get(q_base + offset + 12) * half_of(b0, b1, b2, b3, 4);
+        h_next4 += query.get(q_base + q_step + offset + 12) * half_of(b0, b1, b2, b3, 4);
+        h5 += query.get(q_base + offset + 13) * half_of(b0, b1, b2, b3, 5);
+        h_next5 += query.get(q_base + q_step + offset + 13) * half_of(b0, b1, b2, b3, 5);
+        h6 += query.get(q_base + offset + 14) * half_of(b0, b1, b2, b3, 6);
+        h_next6 += query.get(q_base + q_step + offset + 14) * half_of(b0, b1, b2, b3, 6);
+        h7 += query.get(q_base + offset + 15) * half_of(b0, b1, b2, b3, 7);
+        h_next7 += query.get(q_base + q_step + offset + 15) * half_of(b0, b1, b2, b3, 7);
         offset += 16;
     }
-    sum_lanes(
-        l0 + h0,
-        l1 + h1,
-        l2 + h2,
-        l3 + h3,
-        l4 + h4,
-        l5 + h5,
-        l6 + h6,
-        l7 + h7,
+    (
+        sum_lanes(
+            l0 + h0,
+            l1 + h1,
+            l2 + h2,
+            l3 + h3,
+            l4 + h4,
+            l5 + h5,
+            l6 + h6,
+            l7 + h7,
+        ),
+        sum_lanes(
+            l_next0 + h_next0,
+            l_next1 + h_next1,
+            l_next2 + h_next2,
+            l_next3 + h_next3,
+            l_next4 + h_next4,
+            l_next5 + h_next5,
+            l_next6 + h_next6,
+            l_next7 + h_next7,
+        ),
     )
 }
-
 /// f32 缓存的 [`key_dot`]：16 字节是 4 个 f32，每次前进 16 维读 4 个 16 字节。
 #[inline(always)]
 fn key_dot_f32(keys: U32x4Buffer<1>, query: Query, row: u32, head_dim: u32) -> f32 {
@@ -1327,6 +1412,172 @@ pub extern "C" fn attention() {
     attention_with::<false>();
 }
 
+/// 分条 f16 KV 缓存的成对 GQA 解码。与 attention 绑定相同，网格 (段, Q 头对, 1)。
+/// 每个 KV 头拥有偶数个 Q 头，head_dim ≤ 128；相邻两头共享 K、V 读取和解包。
+#[unsafe(no_mangle)]
+pub extern "C" fn attention_gqa2() {
+    let (qkv, keys, values, partials) = (
+        F32Buffer::<0>,
+        U32x4Buffer::<1>,
+        U32Buffer::<2>,
+        F32Buffer::<3>,
+    );
+    let (step, params) = (U32Buffer::<4>, U32Buffer::<5>);
+    let query = Query {};
+    let probabilities = SharedF32::<10, 512>;
+    let reduce = SharedF32::<11, 256>;
+    let small = SharedF32::<12, 32>;
+    let local = local_id(0);
+    let (heads, head_dim) = (params.get(0), params.get(2));
+    let (capacity, _) = cache_layout::<false>(params.get(3));
+    let (group_magic, scale, v_offset) = (params.get(4), from_bits(params.get(6)), params.get(7));
+    let (chunk, head) = (group_id(0), group_id(1) * 2);
+    let kv_head = (head * group_magic) >> 16;
+    let count = step.get(0) + 1;
+    let begin = chunk * CHUNK;
+    if count > begin {
+        let length = min_u32(count - begin, CHUNK);
+        if local < head_dim {
+            query.set(local, qkv.get(head * head_dim + local));
+            query.set(head_dim + local, qkv.get((head + 1) * head_dim + local));
+        }
+        barrier();
+
+        let key_base = kv_head * capacity * (head_dim / 8) + begin;
+        let (mut a, mut b) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut j = local;
+        while j < length {
+            let (x, y) = key_dot(keys, query, 0, head_dim, key_base + j, capacity, head_dim);
+            probabilities.set(j, x * scale);
+            probabilities.set(CHUNK + j, y * scale);
+            a = max(a, x * scale);
+            b = max(b, y * scale);
+            j += 128;
+        }
+        reduce.set(local, a);
+        reduce.set(128 + local, b);
+        barrier();
+
+        // 每头 8 组各 16 项求最大值。64 线程负责一头的权重计算。
+        if local < 16 {
+            let mut part = reduce.get(local * 16);
+            let mut i = 1u32;
+            while i < 16 {
+                part = max(part, reduce.get(local * 16 + i));
+                i += 1;
+            }
+            small.set(local, part);
+        }
+        barrier();
+        let which = local >> 6;
+        let lane = local & 63;
+        let base = which * CHUNK;
+        let mut maximum = small.get(which * 8);
+        let mut i = 1u32;
+        while i < 8 {
+            maximum = max(maximum, small.get(which * 8 + i));
+            i += 1;
+        }
+        let mut j = lane;
+        while j < length {
+            probabilities.set(
+                base + j,
+                attention_weight(probabilities.get(base + j) - maximum),
+            );
+            j += 64;
+        }
+        barrier();
+
+        // 保持 CPU 同序的 8 路求和，最后追加非整组尾部。
+        let full = length & !7;
+        let sums = 16 + which * 8;
+        if lane < 8 {
+            let mut sum = 0.0f32;
+            let mut j = lane;
+            while j < full {
+                sum += probabilities.get(base + j);
+                j += 8;
+            }
+            small.set(sums + lane, sum);
+        }
+        barrier();
+        let width = head_dim + 2;
+        let slot = (chunk * heads + head) * width;
+        if lane == 0 {
+            let mut total = sum_lanes(
+                small.get(sums),
+                small.get(sums + 1),
+                small.get(sums + 2),
+                small.get(sums + 3),
+                small.get(sums + 4),
+                small.get(sums + 5),
+                small.get(sums + 6),
+                small.get(sums + 7),
+            );
+            let mut rest = full;
+            while rest < length {
+                total += probabilities.get(base + rest);
+                rest += 1;
+            }
+            partials.set(slot + which * width, maximum);
+            partials.set(slot + which * width + 1, total);
+        }
+
+        // 每次读一个 f16 对，同时更新两头各两个维度，沿位置方向依次累加。
+        let d = local * 2;
+        if d < head_dim {
+            let v_base = v_offset + (kv_head * capacity + begin) * (head_dim / 2);
+            let (mut x0, mut x1, mut y0, mut y1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let mut j = 0u32;
+            while j + 4 <= length {
+                let (v0, w0) = prefill_value_pair::<false>(values, v_base, j, head_dim, d);
+                let (v1, w1) = prefill_value_pair::<false>(values, v_base, j + 1, head_dim, d);
+                let (v2, w2) = prefill_value_pair::<false>(values, v_base, j + 2, head_dim, d);
+                let (v3, w3) = prefill_value_pair::<false>(values, v_base, j + 3, head_dim, d);
+                let a = probabilities.get(j);
+                let b = probabilities.get(CHUNK + j);
+                x0 += a * v0;
+                x1 += a * w0;
+                y0 += b * v0;
+                y1 += b * w0;
+                let a = probabilities.get(j + 1);
+                let b = probabilities.get(CHUNK + j + 1);
+                x0 += a * v1;
+                x1 += a * w1;
+                y0 += b * v1;
+                y1 += b * w1;
+                let a = probabilities.get(j + 2);
+                let b = probabilities.get(CHUNK + j + 2);
+                x0 += a * v2;
+                x1 += a * w2;
+                y0 += b * v2;
+                y1 += b * w2;
+                let a = probabilities.get(j + 3);
+                let b = probabilities.get(CHUNK + j + 3);
+                x0 += a * v3;
+                x1 += a * w3;
+                y0 += b * v3;
+                y1 += b * w3;
+                j += 4;
+            }
+            while j < length {
+                let (v, w) = prefill_value_pair::<false>(values, v_base, j, head_dim, d);
+                let a = probabilities.get(j);
+                let b = probabilities.get(CHUNK + j);
+                x0 += a * v;
+                x1 += a * w;
+                y0 += b * v;
+                y1 += b * w;
+                j += 1;
+            }
+            partials.set(slot + 2 + d, x0);
+            partials.set(slot + 3 + d, x1);
+            partials.set(slot + width + 2 + d, y0);
+            partials.set(slot + width + 3 + d, y1);
+        }
+    }
+}
+
 /// f32 缓存的 [`attention`]（CPU `chunk_blocked_f32`，与 f16 缓存的运算顺序相同）。
 #[unsafe(no_mangle)]
 pub extern "C" fn attention_f32() {
@@ -1348,6 +1599,7 @@ fn attention_with<const F32: bool>() {
     let small = Small {};
     let local = local_id(0);
     let (heads, head_dim, capacity) = (params.get(0), params.get(2), params.get(3));
+    let (capacity, striped) = cache_layout::<F32>(capacity);
     let (group_magic, scale, v_offset) = (params.get(4), from_bits(params.get(6)), params.get(7));
     // 组 (段, Q 头, token)：第 t 个 token 看到位置 0..=step[0] + t。
     let (chunk, head, token) = (group_id(0), group_id(1), group_id(2));
@@ -1365,121 +1617,555 @@ fn attention_with<const F32: bool>() {
         CHUNK
     };
     let row = token * (heads + 2 * kv_heads) * head_dim;
-    let mut d = local;
-    while d < head_dim {
-        query.set(d, qkv.get(row + head * head_dim + d));
-        d += 128;
-    }
-    barrier();
-    // 分数：每个线程两个位置。K 的一行是 head_dim / 8（f16）或 head_dim / 4（f32）个 16 字节。
-    let vectors = if F32 { head_dim / 4 } else { head_dim / 8 };
-    let mut candidate = f32::NEG_INFINITY;
-    let mut j = local;
-    while j < length {
-        let row = (kv_head * capacity + begin + j) * vectors;
-        let dot = if F32 {
-            key_dot_f32(keys, query, row, head_dim)
-        } else {
-            key_dot(keys, query, row, head_dim)
-        };
-        let score = dot * scale;
-        probabilities.set(j, score);
-        candidate = max(candidate, score);
-        j += 128;
-    }
-    reduce.set(local, candidate);
-    barrier();
-    if local < 8 {
-        let mut part = reduce.get(local * 16);
+    // 空段（count ≤ begin）在 finish_rows / Merge 中不会被读取，直接跳过全部显存读与屏障。
+    if length > 0 {
+        let mut d = local;
+        while d < head_dim {
+            query.set(d, qkv.get(row + head * head_dim + d));
+            d += 128;
+        }
+        barrier();
+        // 分数：每个线程两个位置，16 字节向量化加载（零循环内屏障）。
+        let vectors = if F32 { head_dim / 4 } else { head_dim / 8 };
+        let mut candidate = f32::NEG_INFINITY;
+        let mut j = local;
+        while j < length {
+            let row = (kv_head * capacity + begin + j) * vectors;
+            let dot = if F32 {
+                key_dot_f32(keys, query, row, head_dim)
+            } else {
+                let (base, stride) = if striped {
+                    (kv_head * capacity * vectors + begin + j, capacity)
+                } else {
+                    (row, 1)
+                };
+                key_dot(keys, query, 0, 0, base, stride, head_dim).0
+            };
+            let score = dot * scale;
+            probabilities.set(j, score);
+            candidate = max(candidate, score);
+            j += 128;
+        }
+        reduce.set(local, candidate);
+        barrier();
+        if local < 8 {
+            let mut part = reduce.get(local * 16);
+            let mut k = 1u32;
+            while k < 16 {
+                part = max(part, reduce.get(local * 16 + k));
+                k += 1;
+            }
+            small.set(local, part);
+        }
+        barrier();
+        let mut maximum = small.get(0);
         let mut k = 1u32;
-        while k < 16 {
-            part = max(part, reduce.get(local * 16 + k));
+        while k < 8 {
+            maximum = max(maximum, small.get(k));
             k += 1;
         }
-        small.set(local, part);
-    }
-    barrier();
-    let mut maximum = small.get(0);
-    let mut k = 1u32;
-    while k < 8 {
-        maximum = max(maximum, small.get(k));
-        k += 1;
-    }
-    let mut j = local;
-    while j < length {
-        probabilities.set(j, attention_weight(probabilities.get(j) - maximum));
-        j += 128;
-    }
-    barrier();
-    // 权重之和：CPU `sum` 的 8 路。
-    let full = length / 8;
-    if local < 8 {
-        let mut lane = 0.0f32;
-        let mut c = 0u32;
-        while c < full {
-            lane += probabilities.get(c * 8 + local);
-            c += 1;
-        }
-        small.set(8 + local, lane);
-    }
-    barrier();
-    let mut total = sum_lanes(
-        small.get(8),
-        small.get(9),
-        small.get(10),
-        small.get(11),
-        small.get(12),
-        small.get(13),
-        small.get(14),
-        small.get(15),
-    );
-    let mut rest = full * 8;
-    while rest < length {
-        total += probabilities.get(rest);
-        rest += 1;
-    }
-    // 输出：第 d 维依次累加 权重 × V[d]。
-    let row_words = if F32 { head_dim } else { head_dim / 2 };
-    let base = v_offset + (kv_head * capacity + begin) * row_words;
-    let width = head_dim + 2;
-    let slot = ((token * chunks + chunk) * heads + head) * width;
-    let mut d = local;
-    while d < head_dim {
-        let mut sum = 0.0f32;
-        let mut j = 0u32;
-        while j + 8 <= length {
-            let (v0, v1, v2, v3) = (
-                value_at::<F32>(values, base, j, head_dim, d),
-                value_at::<F32>(values, base, j + 1, head_dim, d),
-                value_at::<F32>(values, base, j + 2, head_dim, d),
-                value_at::<F32>(values, base, j + 3, head_dim, d),
-            );
-            let (v4, v5, v6, v7) = (
-                value_at::<F32>(values, base, j + 4, head_dim, d),
-                value_at::<F32>(values, base, j + 5, head_dim, d),
-                value_at::<F32>(values, base, j + 6, head_dim, d),
-                value_at::<F32>(values, base, j + 7, head_dim, d),
-            );
-            sum += probabilities.get(j) * v0;
-            sum += probabilities.get(j + 1) * v1;
-            sum += probabilities.get(j + 2) * v2;
-            sum += probabilities.get(j + 3) * v3;
-            sum += probabilities.get(j + 4) * v4;
-            sum += probabilities.get(j + 5) * v5;
-            sum += probabilities.get(j + 6) * v6;
-            sum += probabilities.get(j + 7) * v7;
-            j += 8;
-        }
+        let mut j = local;
         while j < length {
-            sum += probabilities.get(j) * value_at::<F32>(values, base, j, head_dim, d);
-            j += 1;
+            probabilities.set(j, attention_weight(probabilities.get(j) - maximum));
+            j += 128;
         }
-        // 空段（count ≤ begin）也写出：合并时只读用到的段。
-        partials.set(slot + 2 + d, sum);
-        d += 128;
+        barrier();
+        // 权重之和：CPU `sum` 的 8 路。
+        let full = length / 8;
+        if local < 8 {
+            let mut lane = 0.0f32;
+            let mut c = 0u32;
+            while c < full {
+                lane += probabilities.get(c * 8 + local);
+                c += 1;
+            }
+            small.set(8 + local, lane);
+        }
+        barrier();
+        let mut total = sum_lanes(
+            small.get(8),
+            small.get(9),
+            small.get(10),
+            small.get(11),
+            small.get(12),
+            small.get(13),
+            small.get(14),
+            small.get(15),
+        );
+        let mut rest = full * 8;
+        while rest < length {
+            total += probabilities.get(rest);
+            rest += 1;
+        }
+        // 输出：第 d 维依次累加 权重 × V[d]。
+        let row_words = if F32 { head_dim } else { head_dim / 2 };
+        let base = v_offset + (kv_head * capacity + begin) * row_words;
+        let width = head_dim + 2;
+        let slot = ((token * chunks + chunk) * heads + head) * width;
+        let mut d = local;
+        while d < head_dim {
+            let mut sum = 0.0f32;
+            let mut j = 0u32;
+            while j + 8 <= length {
+                let (v0, v1, v2, v3) = (
+                    value_at::<F32>(values, base, j, head_dim, d),
+                    value_at::<F32>(values, base, j + 1, head_dim, d),
+                    value_at::<F32>(values, base, j + 2, head_dim, d),
+                    value_at::<F32>(values, base, j + 3, head_dim, d),
+                );
+                let (v4, v5, v6, v7) = (
+                    value_at::<F32>(values, base, j + 4, head_dim, d),
+                    value_at::<F32>(values, base, j + 5, head_dim, d),
+                    value_at::<F32>(values, base, j + 6, head_dim, d),
+                    value_at::<F32>(values, base, j + 7, head_dim, d),
+                );
+                sum += probabilities.get(j) * v0;
+                sum += probabilities.get(j + 1) * v1;
+                sum += probabilities.get(j + 2) * v2;
+                sum += probabilities.get(j + 3) * v3;
+                sum += probabilities.get(j + 4) * v4;
+                sum += probabilities.get(j + 5) * v5;
+                sum += probabilities.get(j + 6) * v6;
+                sum += probabilities.get(j + 7) * v7;
+                j += 8;
+            }
+            while j < length {
+                sum += probabilities.get(j) * value_at::<F32>(values, base, j, head_dim, d);
+                j += 1;
+            }
+            partials.set(slot + 2 + d, sum);
+            d += 128;
+        }
+        if local == 0 {
+            partials.set(slot, maximum);
+            partials.set(slot + 1, total);
+        }
     }
-    if local == 0 {
-        partials.set(slot, maximum);
-        partials.set(slot + 1, total);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 批量 Prefill 分块注意力（8 个查询 token 共享同一段 K/V 合并读取，步长 129 零 bank 冲突，严格 0-ULP 逐位一致）
+
+const PREF_STRIDE: u32 = 129;
+type PrefQ = SharedF32<13, 1032>; // 8 queries * 129 stride (零 half-warp bank 冲突)
+type PrefK = SharedF32<14, 2064>; // 16 keys * 129 stride (消除 16-way bank 冲突)
+type PrefP = SharedF32<15, 2048>; // 8 queries * 256 chunk positions (8 KB)
+type PrefRed = SharedF32<16, 128>; // 8 queries * 16 lanes (0.5 KB)
+
+/// 共享内存中 16 路点积（严格复现 `key_dot` / CPU `dot_rows` 的 `l0..l7 / h0..h7 + sum_lanes` 顺序）。
+#[inline(always)]
+fn key_dot_shared(q_base: u32, k_base: u32, head_dim: u32) -> f32 {
+    let (pq, pk) = (PrefQ {}, PrefK {});
+    let (mut l0, mut l1, mut l2, mut l3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut l4, mut l5, mut l6, mut l7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut h0, mut h1, mut h2, mut h3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut h4, mut h5, mut h6, mut h7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut offset = 0u32;
+    while offset < head_dim {
+        let qo = q_base + offset;
+        let ko = k_base + offset;
+        l0 += pq.get(qo) * pk.get(ko);
+        l1 += pq.get(qo + 1) * pk.get(ko + 1);
+        l2 += pq.get(qo + 2) * pk.get(ko + 2);
+        l3 += pq.get(qo + 3) * pk.get(ko + 3);
+        l4 += pq.get(qo + 4) * pk.get(ko + 4);
+        l5 += pq.get(qo + 5) * pk.get(ko + 5);
+        l6 += pq.get(qo + 6) * pk.get(ko + 6);
+        l7 += pq.get(qo + 7) * pk.get(ko + 7);
+        h0 += pq.get(qo + 8) * pk.get(ko + 8);
+        h1 += pq.get(qo + 9) * pk.get(ko + 9);
+        h2 += pq.get(qo + 10) * pk.get(ko + 10);
+        h3 += pq.get(qo + 11) * pk.get(ko + 11);
+        h4 += pq.get(qo + 12) * pk.get(ko + 12);
+        h5 += pq.get(qo + 13) * pk.get(ko + 13);
+        h6 += pq.get(qo + 14) * pk.get(ko + 14);
+        h7 += pq.get(qo + 15) * pk.get(ko + 15);
+        offset += 16;
+    }
+    sum_lanes(
+        l0 + h0,
+        l1 + h1,
+        l2 + h2,
+        l3 + h3,
+        l4 + h4,
+        l5 + h5,
+        l6 + h6,
+        l7 + h7,
+    )
+}
+
+#[inline(always)]
+fn query_chunk_len(step0: u32, first_token: u32, q: u32, tokens: u32, begin: u32) -> u32 {
+    let tok = first_token + q;
+    if tok >= tokens {
+        0
+    } else {
+        let count = step0 + tok + 1;
+        if count <= begin {
+            0
+        } else {
+            min_u32(count - begin, CHUNK)
+        }
+    }
+}
+
+/// 半精度缓存的一个字正好是相邻两个维度。全精度时两组查询复用同一个值。
+#[inline(always)]
+fn prefill_value_pair<const F32: bool>(
+    values: U32Buffer<2>,
+    base: u32,
+    position: u32,
+    head_dim: u32,
+    d: u32,
+) -> (f32, f32) {
+    if F32 {
+        let v = from_bits(values.get(base + position * head_dim + d));
+        (v, v)
+    } else {
+        let word = values.get(base + position * (head_dim / 2) + d / 2);
+        (unpack_half::<0>(word), unpack_half::<1>(word))
+    }
+}
+
+/// f16 缓存按维度组存 K 时每组算 8 个查询。超过 16 段时网格为 (ceil(tokens / 8), heads, chunks)。
+/// 其余情况为 (chunks, heads, 查询块数)，旧的按行缓存仍为每组 4 个查询。
+#[unsafe(no_mangle)]
+pub extern "C" fn attention_prefill() {
+    attention_prefill_with::<false>();
+}
+
+/// f32 KV 缓存的批量 prefill 分块注意力（调度组为 (chunks, heads, ceil(tokens / 8))）。
+#[unsafe(no_mangle)]
+pub extern "C" fn attention_prefill_f32() {
+    attention_prefill_with::<true>();
+}
+
+#[inline(always)]
+fn attention_prefill_with<const F32: bool>() {
+    let (qkv, keys, values, partials) = (
+        F32Buffer::<0>,
+        U32Buffer::<1>,
+        U32Buffer::<2>,
+        F32Buffer::<3>,
+    );
+    let (step, params) = (U32Buffer::<4>, U32Buffer::<5>);
+    let (pq, pk, pp, pred) = (PrefQ {}, PrefK {}, PrefP {}, PrefRed {});
+    let local = local_id(0);
+    let (heads, kv_heads, head_dim, capacity) =
+        (params.get(0), params.get(1), params.get(2), params.get(3));
+    let (group_magic, tokens, scale, v_offset) = (
+        params.get(4),
+        params.get(5),
+        from_bits(params.get(6)),
+        params.get(7),
+    );
+    let (capacity, striped) = cache_layout::<F32>(capacity);
+    // 大容量 f16 缓存让相邻查询块复用同一段 KV，轴序与主机 Prefill::record 一致。
+    let (chunk, q_tile) = if striped && capacity > 16 * CHUNK {
+        (group_id(2), group_id(0))
+    } else {
+        (group_id(0), group_id(2))
+    };
+    let head = group_id(1);
+    let kv_head = (head * group_magic) >> 16;
+    let tile = if F32 || striped { 8 } else { 4 };
+    let first_token = q_tile * tile;
+    let tokens = min_u32(tokens, first_token + tile);
+    let last_token = tokens - 1;
+    let step0 = step.get(0);
+    let begin = chunk * CHUNK;
+    let max_count = step0 + last_token + 1;
+
+    // 整块 8 个查询 token 全部在因果段之前时，零显存读零屏障跳过。
+    if begin < max_count {
+        let max_len = min_u32(max_count - begin, CHUNK);
+        let qkv_stride = (heads + 2 * kv_heads) * head_dim;
+        // 1. 协作合并读取 8 个 Q 向量进共享内存（head_dim ∈ {16, 32, 64, 128}，无运行时除法）。
+        let q_shift = if head_dim == 128 {
+            7u32
+        } else if head_dim == 64 {
+            6
+        } else if head_dim == 32 {
+            5
+        } else {
+            4
+        };
+        let q_mask = head_dim - 1;
+        let mut idx = local;
+        while idx < (head_dim << 3) {
+            let q = idx >> q_shift;
+            let d = idx & q_mask;
+            let tok = min_u32(first_token + q, tokens - 1);
+            pq.set(
+                q * PREF_STRIDE + d,
+                qkv.get(tok * qkv_stride + head * head_dim + d),
+            );
+            idx += 128;
+        }
+        barrier();
+
+        // 2. f32 仍以 16 个 K 为一块经共享内存转置。f16 在写入时已排好，直接读向量。
+        let row_words = if F32 { head_dim } else { head_dim / 2 };
+        let k_head_base = (kv_head * capacity + begin) * row_words;
+        let q_idx = local >> 4;
+        let k_sub = local & 15;
+        let q_len = query_chunk_len(step0, first_token, q_idx, tokens, begin);
+        let mut cand = f32::NEG_INFINITY;
+        if F32 {
+            let row_shift = q_shift;
+            let row_mask = row_words - 1;
+            let mut k_base = 0u32;
+            while k_base < max_len {
+                let tile_k = min_u32(16, max_len - k_base);
+                let total_words = tile_k << row_shift;
+                let mut w_idx = local;
+                while w_idx < total_words {
+                    let ks = w_idx >> row_shift;
+                    let w_off = w_idx & row_mask;
+                    let word = keys.get(k_head_base + ((k_base + ks) << row_shift) + w_off);
+                    pk.set(ks * PREF_STRIDE + w_off, from_bits(word));
+                    w_idx += 128;
+                }
+                barrier();
+                let j = k_base + k_sub;
+                if j < q_len {
+                    let score =
+                        key_dot_shared(q_idx * PREF_STRIDE, k_sub * PREF_STRIDE, head_dim) * scale;
+                    pp.set(q_idx * CHUNK + j, score);
+                    cand = max(cand, score);
+                }
+                barrier();
+                k_base += 16;
+            }
+        } else {
+            let vectors = head_dim / 8;
+            let pos_stride = if striped { 1 } else { vectors };
+            let dim_stride = if striped { capacity } else { 1 };
+            let vector_base = kv_head * capacity * vectors + begin * pos_stride;
+            // 每 32 个线程共算相邻两个查询，K 的读取和解包减半。尾批和因果段边界
+            // 可能只有一个查询可见，分别限制写入。共享 Q 已用本批最后一行补齐。
+            let pair = q_idx & !1u32;
+            let n0 = query_chunk_len(step0, first_token, pair, tokens, begin);
+            let n1 = query_chunk_len(step0, first_token, pair + 1, tokens, begin);
+            let mut j = local & 31;
+            while j < n0 || j < n1 {
+                let (x, y) = key_dot(
+                    U32x4Buffer::<1>,
+                    pq,
+                    pair * PREF_STRIDE,
+                    PREF_STRIDE,
+                    vector_base + j * pos_stride,
+                    dim_stride,
+                    head_dim,
+                );
+                if j < n0 {
+                    pp.set(pair * CHUNK + j, x * scale);
+                }
+                if j < n1 {
+                    pp.set((pair + 1) * CHUNK + j, y * scale);
+                }
+                j += 32;
+            }
+            // 点积阶段每对查询用 32 路，求最大值和权重时恢复到每个查询 16 路。
+            barrier();
+            let mut j = k_sub;
+            while j < q_len {
+                cand = max(cand, pp.get(q_idx * CHUNK + j));
+                j += 16;
+            }
+        }
+        // 3. 8 个查询并行计算精确最大值、attention_weight 与 CPU 同序 8 路权重和。
+        let chunks = (capacity + CHUNK - 1) / CHUNK;
+        let width = head_dim + 2;
+        pred.set(q_idx * 16 + k_sub, cand);
+        barrier();
+        let mut maximum = pred.get(q_idx * 16);
+        let mut lane = 1u32;
+        while lane < 16 {
+            maximum = max(maximum, pred.get(q_idx * 16 + lane));
+            lane += 1;
+        }
+        let mut j = k_sub;
+        while j < q_len {
+            pp.set(
+                q_idx * 256 + j,
+                attention_weight(pp.get(q_idx * 256 + j) - maximum),
+            );
+            j += 16;
+        }
+        barrier();
+        let full = q_len / 8;
+        if k_sub < 8 {
+            let mut sum_lane = 0.0f32;
+            let mut c = 0u32;
+            while c < full {
+                sum_lane += pp.get(q_idx * 256 + c * 8 + k_sub);
+                c += 1;
+            }
+            pred.set(q_idx * 16 + k_sub, sum_lane);
+        }
+        barrier();
+        if k_sub == 0 && q_len > 0 {
+            let mut total = sum_lanes(
+                pred.get(q_idx * 16),
+                pred.get(q_idx * 16 + 1),
+                pred.get(q_idx * 16 + 2),
+                pred.get(q_idx * 16 + 3),
+                pred.get(q_idx * 16 + 4),
+                pred.get(q_idx * 16 + 5),
+                pred.get(q_idx * 16 + 6),
+                pred.get(q_idx * 16 + 7),
+            );
+            let mut rest = full * 8;
+            while rest < q_len {
+                total += pp.get(q_idx * 256 + rest);
+                rest += 1;
+            }
+            let slot = (((first_token + q_idx) * chunks + chunk) * heads + head) * width;
+            partials.set(slot, maximum);
+            partials.set(slot + 1, total);
+        }
+
+        // 4. 每线程仍有 8 个累加器。f32 计算 8 个查询的同一维度，f16 让两组
+        // 各 64 线程分别负责前后 4 个查询，同时使用同一个字的低、高半部。
+        let q0 = if F32 { 0u32 } else { (local >> 6) * 4 };
+        let q1 = if F32 { 4u32 } else { q0 };
+        let d0 = if F32 { local } else { (local & 63) * 2 };
+        let d1 = if F32 { d0 } else { d0 + 1 };
+        if d0 < head_dim && first_token + q0 < tokens {
+            let v_base = v_offset + k_head_base;
+            let p0 = q0 * CHUNK;
+            let p1 = q1 * CHUNK;
+            let len0 = query_chunk_len(step0, first_token, q0, tokens, begin);
+            let len1 = query_chunk_len(step0, first_token, q0 + 1, tokens, begin);
+            let len2 = query_chunk_len(step0, first_token, q0 + 2, tokens, begin);
+            let len3 = query_chunk_len(step0, first_token, q0 + 3, tokens, begin);
+            let len4 = query_chunk_len(step0, first_token, q1, tokens, begin);
+            let len5 = query_chunk_len(step0, first_token, q1 + 1, tokens, begin);
+            let len6 = query_chunk_len(step0, first_token, q1 + 2, tokens, begin);
+            let len7 = query_chunk_len(step0, first_token, q1 + 3, tokens, begin);
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let (mut s4, mut s5, mut s6, mut s7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let mut j = 0u32;
+            let min_len = min_u32(
+                min_u32(min_u32(len0, len1), min_u32(len2, len3)),
+                min_u32(min_u32(len4, len5), min_u32(len6, len7)),
+            );
+            while j + 4 <= min_len {
+                let (v0, w0) = prefill_value_pair::<F32>(values, v_base, j, head_dim, d0);
+                let (v1, w1) = prefill_value_pair::<F32>(values, v_base, j + 1, head_dim, d0);
+                let (v2, w2) = prefill_value_pair::<F32>(values, v_base, j + 2, head_dim, d0);
+                let (v3, w3) = prefill_value_pair::<F32>(values, v_base, j + 3, head_dim, d0);
+                s0 += pp.get(p0 + j) * v0;
+                s4 += pp.get(p1 + j) * w0;
+                s0 += pp.get(p0 + j + 1) * v1;
+                s4 += pp.get(p1 + j + 1) * w1;
+                s0 += pp.get(p0 + j + 2) * v2;
+                s4 += pp.get(p1 + j + 2) * w2;
+                s0 += pp.get(p0 + j + 3) * v3;
+                s4 += pp.get(p1 + j + 3) * w3;
+                s1 += pp.get(p0 + j + 256) * v0;
+                s5 += pp.get(p1 + j + 256) * w0;
+                s1 += pp.get(p0 + j + 257) * v1;
+                s5 += pp.get(p1 + j + 257) * w1;
+                s1 += pp.get(p0 + j + 258) * v2;
+                s5 += pp.get(p1 + j + 258) * w2;
+                s1 += pp.get(p0 + j + 259) * v3;
+                s5 += pp.get(p1 + j + 259) * w3;
+                s2 += pp.get(p0 + j + 512) * v0;
+                s6 += pp.get(p1 + j + 512) * w0;
+                s2 += pp.get(p0 + j + 513) * v1;
+                s6 += pp.get(p1 + j + 513) * w1;
+                s2 += pp.get(p0 + j + 514) * v2;
+                s6 += pp.get(p1 + j + 514) * w2;
+                s2 += pp.get(p0 + j + 515) * v3;
+                s6 += pp.get(p1 + j + 515) * w3;
+                s3 += pp.get(p0 + j + 768) * v0;
+                s7 += pp.get(p1 + j + 768) * w0;
+                s3 += pp.get(p0 + j + 769) * v1;
+                s7 += pp.get(p1 + j + 769) * w1;
+                s3 += pp.get(p0 + j + 770) * v2;
+                s7 += pp.get(p1 + j + 770) * w2;
+                s3 += pp.get(p0 + j + 771) * v3;
+                s7 += pp.get(p1 + j + 771) * w3;
+                j += 4;
+            }
+            while j < max_len {
+                let (v, w) = prefill_value_pair::<F32>(values, v_base, j, head_dim, d0);
+                if j < len0 {
+                    s0 += pp.get(p0 + j) * v;
+                }
+                if j < len4 {
+                    s4 += pp.get(p1 + j) * w;
+                }
+                if j < len1 {
+                    s1 += pp.get(p0 + j + 256) * v;
+                }
+                if j < len5 {
+                    s5 += pp.get(p1 + j + 256) * w;
+                }
+                if j < len2 {
+                    s2 += pp.get(p0 + j + 512) * v;
+                }
+                if j < len6 {
+                    s6 += pp.get(p1 + j + 512) * w;
+                }
+                if j < len3 {
+                    s3 += pp.get(p0 + j + 768) * v;
+                }
+                if j < len7 {
+                    s7 += pp.get(p1 + j + 768) * w;
+                }
+                j += 1;
+            }
+            if len0 > 0 {
+                partials.set(
+                    (((first_token + q0) * chunks + chunk) * heads + head) * width + 2 + d0,
+                    s0,
+                );
+            }
+            if len4 > 0 {
+                partials.set(
+                    (((first_token + q1) * chunks + chunk) * heads + head) * width + 2 + d1,
+                    s4,
+                );
+            }
+            if len1 > 0 {
+                partials.set(
+                    (((first_token + q0 + 1) * chunks + chunk) * heads + head) * width + 2 + d0,
+                    s1,
+                );
+            }
+            if len5 > 0 {
+                partials.set(
+                    (((first_token + q1 + 1) * chunks + chunk) * heads + head) * width + 2 + d1,
+                    s5,
+                );
+            }
+            if len2 > 0 {
+                partials.set(
+                    (((first_token + q0 + 2) * chunks + chunk) * heads + head) * width + 2 + d0,
+                    s2,
+                );
+            }
+            if len6 > 0 {
+                partials.set(
+                    (((first_token + q1 + 2) * chunks + chunk) * heads + head) * width + 2 + d1,
+                    s6,
+                );
+            }
+            if len3 > 0 {
+                partials.set(
+                    (((first_token + q0 + 3) * chunks + chunk) * heads + head) * width + 2 + d0,
+                    s3,
+                );
+            }
+            if len7 > 0 {
+                partials.set(
+                    (((first_token + q1 + 3) * chunks + chunk) * heads + head) * width + 2 + d1,
+                    s7,
+                );
+            }
+        }
     }
 }

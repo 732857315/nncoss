@@ -47,27 +47,31 @@ struct PipelineKey {
     rounding: Option<i32>,
 }
 
+// 管线本身强持有 Device。缓存由 Gpu 及仍可执行的命令持有，避免 Device 经缓存持有自己。
+type SharedPipelines = Arc<Mutex<HashMap<PipelineKey, Arc<Pipeline>>>>;
+
 pub(crate) struct Device {
     instance: &'static ash::Instance,
     physical: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
     family: u32,
+    timestamp_period: f32,
+    max_storage_buffer_range: u32,
+    timestamp_valid_bits: u32,
     pipeline_cache: vk::PipelineCache,
     transfer: Mutex<Transfer>,
-    pipelines: Mutex<HashMap<PipelineKey, Arc<Pipeline>>>,
     /// vkQueueSubmit 要求同一个队列的提交互斥（多个线程共用一块 GPU 时）。
     submit: Mutex<()>,
 }
 
 impl Device {
-    /// 提交一个命令缓冲（与其他线程的提交互斥），不等待完成。
+    /// 依次提交命令缓冲（与其他线程的提交互斥），不等待完成。
     fn submit(
         &self,
-        command: vk::CommandBuffer,
+        commands: &[vk::CommandBuffer],
         fence: vk::Fence,
     ) -> std::result::Result<(), vk::Result> {
-        let commands = [command];
         let _guard = self
             .submit
             .lock()
@@ -75,7 +79,7 @@ impl Device {
         unsafe {
             self.device.queue_submit(
                 self.queue,
-                &[vk::SubmitInfo::default().command_buffers(&commands)],
+                &[vk::SubmitInfo::default().command_buffers(commands)],
                 fence,
             )
         }
@@ -86,9 +90,6 @@ impl Drop for Device {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
-            if let Ok(mut map) = self.pipelines.lock() {
-                map.clear();
-            }
             if let Ok(transfer) = self.transfer.lock() {
                 self.device.destroy_fence(transfer.fence, None);
                 self.device.destroy_command_pool(transfer.pool, None);
@@ -175,6 +176,7 @@ unsafe fn create_instance() -> std::result::Result<Vulkan, String> {
 #[derive(Clone)]
 pub struct Gpu {
     device: Arc<Device>,
+    pipelines: SharedPipelines,
     name: String,
     /// 设备会把乘与加合并成一次舍入的乘加：创建管线前给内核加上 NoContraction。
     exact: bool,
@@ -333,21 +335,81 @@ impl Pipeline {
     }
 }
 
+/// 栅栏已重置并不等于命令已提交。只有提交成功后才有需要等待的工作。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Flight {
+    #[default]
+    Idle,
+    Fence,
+    /// 合并提交的第一条命令没有自己的完成栅栏。正常路径中由第二条命令同步完成，
+    /// 仅在等待失败后重试或析构时，才需要通过队列等待，避免借用另一条命令的栅栏。
+    Paired,
+}
+
+impl Flight {
+    fn submit(
+        &mut self,
+        first: Option<&mut Self>,
+        submit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if *self != Self::Idle || first.as_deref().is_some_and(|s| *s != Self::Idle) {
+            return Err(Error("命令仍在执行，请先等待上次提交完成".into()));
+        }
+        submit()?;
+        *self = Self::Fence;
+        if let Some(first) = first {
+            *first = Self::Paired;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        first: Option<&mut Self>,
+        wait: impl FnOnce(Self) -> Result<()>,
+    ) -> Result<()> {
+        if *self != Self::Idle {
+            wait(*self)?;
+            *self = Self::Idle;
+            if let Some(first) = first {
+                *first = Self::Idle;
+            }
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self, device: &Device, fence: vk::Fence, first: Option<&mut Self>) -> Result<()> {
+        self.finish(first, |flight| unsafe {
+            match flight {
+                Self::Idle => unreachable!(),
+                Self::Fence => device.device.wait_for_fences(&[fence], true, u64::MAX),
+                Self::Paired => {
+                    let _guard = device.submit.lock().unwrap_or_else(|p| p.into_inner());
+                    device.device.queue_wait_idle(device.queue)
+                }
+            }
+            .map_err(|e| error("等待 GPU 命令", e))
+        })
+    }
+}
+
 /// 复用的临时计算批次资源：避免 `Context::flush` 每次提交都反复创建销毁命令池、描述符池与栅栏。
 pub(crate) struct TransientBatch {
     device: Arc<Device>,
+    _pipelines: SharedPipelines,
     pool: vk::CommandPool,
     command: vk::CommandBuffer,
     descriptors: vk::DescriptorPool,
     capacity: usize,
     fence: vk::Fence,
+    flight: Flight,
 }
 
 impl Drop for TransientBatch {
     fn drop(&mut self) {
+        let _ = self.flight.wait(&self.device, self.fence, None);
         unsafe {
             let device = &self.device.device;
-            let _ = device.wait_for_fences(&[self.fence], true, u64::MAX);
             device.destroy_fence(self.fence, None);
             device.destroy_descriptor_pool(self.descriptors, None);
             device.destroy_command_pool(self.pool, None);
@@ -358,18 +420,22 @@ impl Drop for TransientBatch {
 /// 录制好的一串命令，可以反复提交。引用的缓冲区与管线必须比它活得久。
 pub struct Recording {
     device: Arc<Device>,
+    _pipelines: SharedPipelines,
     pool: vk::CommandPool,
     command: vk::CommandBuffer,
     descriptors: vk::DescriptorPool,
     fence: vk::Fence,
+    /// 录制时没有使用 SIMULTANEOUS_USE。对同一命令的重置、提交和等待须互斥。
+    flight: Mutex<Flight>,
     dispatches: usize,
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
+        let flight = self.flight.get_mut().unwrap_or_else(|p| p.into_inner());
+        let _ = flight.wait(&self.device, self.fence, None);
         unsafe {
             let device = &self.device.device;
-            let _ = device.wait_for_fences(&[self.fence], true, u64::MAX);
             device.destroy_fence(self.fence, None);
             device.destroy_descriptor_pool(self.descriptors, None);
             device.destroy_command_pool(self.pool, None);
@@ -378,6 +444,10 @@ impl Drop for Recording {
 }
 
 impl Recording {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Flight> {
+        self.flight.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// 录制的调度次数。
     pub fn dispatches(&self) -> usize {
         self.dispatches
@@ -591,6 +661,13 @@ const INTEL: u32 = 0x8086;
 /// 每个描述符集最多的绑定数。
 const MAX_BINDINGS: u32 = 8;
 
+fn upload_end(offset: usize, len: usize) -> Result<usize> {
+    len.max(16)
+        .checked_next_multiple_of(16)
+        .and_then(|bytes| offset.checked_add(bytes))
+        .ok_or_else(|| Error("批量上传暂存区大小溢出".into()))
+}
+
 impl Gpu {
     /// 加载 Vulkan 并打开一块 GPU。macOS 上需要 MoltenVK 与 Vulkan loader（见 docs/gpu.md）。
     /// 等同于 [`Precision::Exact`] 的 [`Gpu::with_precision`]。
@@ -623,13 +700,15 @@ impl Gpu {
             let name = CStr::from_ptr(properties.device_name.as_ptr())
                 .to_string_lossy()
                 .into_owned();
-            let Some(family) = instance
-                .get_physical_device_queue_family_properties(physical)
+            let queue_families = instance.get_physical_device_queue_family_properties(physical);
+            let Some(family) = queue_families
                 .iter()
                 .position(|family| family.queue_flags.contains(vk::QueueFlags::COMPUTE))
             else {
                 return Err(Error(format!("{name} 没有计算队列")));
             };
+            let timestamp_valid_bits = queue_families[family].timestamp_valid_bits;
+            let timestamp_period = properties.limits.timestamp_period;
             let family = family as u32;
             let device_extensions = instance
                 .enumerate_device_extension_properties(physical)
@@ -731,15 +810,18 @@ impl Gpu {
                     device,
                     queue,
                     family,
+                    timestamp_period,
+                    max_storage_buffer_range: properties.limits.max_storage_buffer_range,
+                    timestamp_valid_bits,
                     pipeline_cache,
                     transfer: Mutex::new(Transfer {
                         pool: transfer_pool,
                         command: transfer_command,
                         fence: transfer_fence,
                     }),
-                    pipelines: Mutex::new(HashMap::new()),
                     submit: Mutex::new(()),
                 }),
+                pipelines: Arc::new(Mutex::new(HashMap::new())),
                 name,
                 exact: false,
                 rounding: None,
@@ -856,6 +938,10 @@ impl Gpu {
         &self.name
     }
 
+    pub(crate) fn max_storage_buffer_range(&self) -> usize {
+        self.device.max_storage_buffer_range as usize
+    }
+
     fn allocate(&self, bytes: usize, placement: Placement) -> Result<Buffer> {
         unsafe {
             let device = &self.device.device;
@@ -954,6 +1040,25 @@ impl Gpu {
         Ok(buffer)
     }
 
+    /// 批量分配并在单次命令提交内清零多块显存缓冲，避免大量串行栅栏等待（WDDM 每次提交约 0.4 ms）。
+    pub fn zeroed_many(&self, sizes: &[usize]) -> Result<Vec<Buffer>> {
+        if sizes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut buffers = Vec::with_capacity(sizes.len());
+        for &bytes in sizes {
+            buffers.push(self.buffer(bytes)?);
+        }
+        self.submit(|command| unsafe {
+            for buffer in &buffers {
+                self.device
+                    .device
+                    .cmd_fill_buffer(command, buffer.buffer, 0, vk::WHOLE_SIZE, 0);
+            }
+        })?;
+        Ok(buffers)
+    }
+
     /// 经暂存区把数据复制到显存。
     pub fn upload(&self, data: &[u8]) -> Result<Buffer> {
         let target = self.buffer(data.len())?;
@@ -963,12 +1068,50 @@ impl Gpu {
         Ok(target)
     }
 
+    /// 经单次暂存区与单次队列提交批量上传多块数据（例如参数常量缓冲），消除上百次往返栅栏等待。
+    pub fn upload_many(&self, slices: &[&[u8]]) -> Result<Vec<Buffer>> {
+        if slices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut targets = Vec::with_capacity(slices.len());
+        let mut offsets = Vec::with_capacity(slices.len());
+        let mut total = 0usize;
+        for slice in slices {
+            offsets.push(total);
+            total = upload_end(total, slice.len())?;
+            targets.push(self.buffer(slice.len())?);
+        }
+        let mut staging = self.host_buffer(total.max(16))?;
+        for (slice, &offset) in slices.iter().zip(&offsets) {
+            if !slice.is_empty() {
+                staging.write(offset, slice);
+            }
+        }
+        self.submit(|command| unsafe {
+            for ((slice, &offset), target) in slices.iter().zip(&offsets).zip(&targets) {
+                if !slice.is_empty() {
+                    self.device.device.cmd_copy_buffer(
+                        command,
+                        staging.buffer,
+                        target.buffer,
+                        &[vk::BufferCopy::default()
+                            .src_offset(offset as u64)
+                            .size(slice.len() as u64)],
+                    );
+                }
+            }
+        })?;
+        Ok(targets)
+    }
+
     /// 经单次暂存区与单次队列提交成对上传两块权重缓冲（如 codes+descales 或 nibbles+meta），减半上传往返。
     pub fn upload_pair(&self, a: &[u8], b: &[u8]) -> Result<(Buffer, Buffer)> {
         let target_a = self.buffer(a.len())?;
         let target_b = self.buffer(b.len())?;
         let off_b = a.len().next_multiple_of(16);
-        let total = off_b + b.len();
+        let total = off_b
+            .checked_add(b.len())
+            .ok_or_else(|| Error("成对上传暂存区大小溢出".into()))?;
         let mut staging = self.host_buffer(total)?;
         if !a.is_empty() {
             staging.write(0, a);
@@ -1037,7 +1180,7 @@ impl Gpu {
                 .map_err(|e| error("结束录制", e))?;
             let started = Instant::now();
             self.device
-                .submit(transfer.command, transfer.fence)
+                .submit(&[transfer.command], transfer.fence)
                 .and_then(|_| device.wait_for_fences(&[transfer.fence], true, u64::MAX))
                 .map_err(|e| error("提交并等待", e))?;
             Ok(started.elapsed().as_secs_f64())
@@ -1064,7 +1207,6 @@ impl Gpu {
             rounding: self.rounding,
         };
         if let Some(pipeline) = self
-            .device
             .pipelines
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1073,11 +1215,7 @@ impl Gpu {
             return Ok(Arc::clone(pipeline));
         }
         let pipeline = Arc::new(self.pipeline(kernel)?);
-        let mut cache = self
-            .device
-            .pipelines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         Ok(Arc::clone(cache.entry(key).or_insert(pipeline)))
     }
 
@@ -1198,10 +1336,12 @@ impl Gpu {
             };
             let mut recording = Recording {
                 device: self.device.clone(),
+                _pipelines: self.pipelines.clone(),
                 pool,
                 command: vk::CommandBuffer::null(),
                 descriptors,
                 fence,
+                flight: Mutex::new(Flight::Idle),
                 dispatches: 0,
             };
             recording.command = device
@@ -1239,7 +1379,32 @@ impl Gpu {
         capacity: usize,
         record: impl FnOnce(&mut Recorder<'_>) -> Result<()>,
     ) -> Result<()> {
+        let _ = self.run_transient_inner(slot, capacity, 0, |r, _| record(r))?;
+        Ok(())
+    }
+
+    /// 带 Vulkan 硬件时间戳与主机耗时分解的临时批执行（仅 `NNCOSS_GPU_PROFILE=1` 触发）。
+    pub(crate) fn run_transient_profiled(
+        &self,
+        slot: &mut Option<TransientBatch>,
+        capacity: usize,
+        timestamp_slots: usize,
+        record: impl FnOnce(&mut Recorder<'_>, &mut dyn FnMut(u32)) -> Result<()>,
+    ) -> Result<(f64, f64, Vec<f64>)> {
+        self.run_transient_inner(slot, capacity, timestamp_slots, record)
+    }
+
+    fn run_transient_inner(
+        &self,
+        slot: &mut Option<TransientBatch>,
+        capacity: usize,
+        timestamp_slots: usize,
+        record: impl FnOnce(&mut Recorder<'_>, &mut dyn FnMut(u32)) -> Result<()>,
+    ) -> Result<(f64, f64, Vec<f64>)> {
         let wanted = capacity.max(64).next_power_of_two();
+        let use_timestamps = timestamp_slots > 0
+            && self.device.timestamp_valid_bits > 0
+            && self.device.timestamp_period > 0.0;
         unsafe {
             let device = &self.device.device;
             if slot.is_none() {
@@ -1292,44 +1457,81 @@ impl Gpu {
                 };
                 *slot = Some(TransientBatch {
                     device: self.device.clone(),
+                    _pipelines: self.pipelines.clone(),
                     pool,
                     command,
                     descriptors,
                     capacity: wanted,
                     fence,
+                    flight: Flight::Idle,
                 });
             }
             let batch = slot.as_mut().expect("TransientBatch 已初始化");
+            let query_pool = if use_timestamps {
+                Some(
+                    device
+                        .create_query_pool(
+                            &vk::QueryPoolCreateInfo::default()
+                                .query_type(vk::QueryType::TIMESTAMP)
+                                .query_count(timestamp_slots as u32),
+                            None,
+                        )
+                        .map_err(|e| error("创建时间戳查询池", e))?,
+                )
+            } else {
+                None
+            };
+            let t_rec = Instant::now();
             if capacity > batch.capacity {
                 let sizes = [vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count(wanted as u32 * MAX_BINDINGS)];
-                let new_pool = device
-                    .create_descriptor_pool(
-                        &vk::DescriptorPoolCreateInfo::default()
-                            .max_sets(wanted as u32)
-                            .pool_sizes(&sizes),
-                        None,
-                    )
-                    .map_err(|e| error("扩容描述符池", e))?;
+                let new_pool = match device.create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(wanted as u32)
+                        .pool_sizes(&sizes),
+                    None,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if let Some(qp) = query_pool {
+                            device.destroy_query_pool(qp, None);
+                        }
+                        return Err(error("扩容描述符池", e));
+                    }
+                };
                 device.destroy_descriptor_pool(batch.descriptors, None);
                 batch.descriptors = new_pool;
                 batch.capacity = wanted;
-            } else {
-                device
-                    .reset_descriptor_pool(batch.descriptors, vk::DescriptorPoolResetFlags::empty())
-                    .map_err(|e| error("重置描述符池", e))?;
+            } else if let Err(e) = device
+                .reset_descriptor_pool(batch.descriptors, vk::DescriptorPoolResetFlags::empty())
+            {
+                if let Some(qp) = query_pool {
+                    device.destroy_query_pool(qp, None);
+                }
+                return Err(error("重置描述符池", e));
             }
-            device
-                .reset_command_buffer(batch.command, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| error("重置命令缓冲", e))?;
-            device
-                .begin_command_buffer(
-                    batch.command,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(|e| error("开始复用录制", e))?;
+            if let Err(e) =
+                device.reset_command_buffer(batch.command, vk::CommandBufferResetFlags::empty())
+            {
+                if let Some(qp) = query_pool {
+                    device.destroy_query_pool(qp, None);
+                }
+                return Err(error("重置命令缓冲", e));
+            }
+            if let Err(e) = device.begin_command_buffer(
+                batch.command,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            ) {
+                if let Some(qp) = query_pool {
+                    device.destroy_query_pool(qp, None);
+                }
+                return Err(error("开始复用录制", e));
+            }
+            if let Some(qp) = query_pool {
+                device.cmd_reset_query_pool(batch.command, qp, 0, timestamp_slots as u32);
+            }
             let mut recorder = Recorder {
                 device,
                 command: batch.command,
@@ -1338,58 +1540,140 @@ impl Gpu {
                 barriers: true,
                 last_pipeline: vk::Pipeline::null(),
             };
-            if let Err(err) = record(&mut recorder) {
+            let cmd = batch.command;
+            let mut write_ts = |idx: u32| {
+                if let Some(qp) = query_pool {
+                    device.cmd_write_timestamp(
+                        cmd,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        qp,
+                        idx,
+                    );
+                }
+            };
+            if let Err(err) = record(&mut recorder, &mut write_ts) {
+                if let Some(qp) = query_pool {
+                    device.destroy_query_pool(qp, None);
+                }
                 *slot = None;
                 return Err(err);
             }
             release(device, batch.command);
             if let Err(e) = device.end_command_buffer(batch.command) {
+                if let Some(qp) = query_pool {
+                    device.destroy_query_pool(qp, None);
+                }
                 *slot = None;
                 return Err(error("结束复用录制", e));
             }
-            device
-                .reset_fences(&[batch.fence])
-                .map_err(|e| error("重置复用栅栏", e))?;
-            if let Err(e) = self.device.submit(batch.command, batch.fence) {
+            let record_ms = t_rec.elapsed().as_secs_f64() * 1e3;
+            let t_sub = Instant::now();
+            let result = batch
+                .flight
+                .submit(None, || self.submit_commands(&[batch.command], batch.fence))
+                .and_then(|()| batch.flight.wait(&self.device, batch.fence, None));
+            if let Err(e) = result {
+                // 等待失败时先由批次的析构重试，再释放本次查询使用的资源。
                 *slot = None;
-                return Err(error("提交复用命令", e));
+                if let Some(qp) = query_pool {
+                    device.destroy_query_pool(qp, None);
+                }
+                return Err(e);
             }
-            if let Err(e) = device.wait_for_fences(&[batch.fence], true, u64::MAX) {
-                *slot = None;
-                return Err(error("等待复用栅栏", e));
-            }
-            Ok(())
+            let submit_wait_ms = t_sub.elapsed().as_secs_f64() * 1e3;
+            let timestamps_ms = if let Some(qp) = query_pool {
+                let mut raw = vec![0u64; timestamp_slots];
+                let mask = if self.device.timestamp_valid_bits >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << self.device.timestamp_valid_bits) - 1
+                };
+                let res = device.get_query_pool_results(
+                    qp,
+                    0,
+                    &mut raw,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                );
+                device.destroy_query_pool(qp, None);
+                if res.is_ok() {
+                    let period_ms = f64::from(self.device.timestamp_period) * 1e-6;
+                    let base = raw[0] & mask;
+                    raw.into_iter()
+                        .map(|t| ((t & mask).wrapping_sub(base) & mask) as f64 * period_ms)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            Ok((record_ms, submit_wait_ms, timestamps_ms))
         }
     }
 
     /// 非阻塞提交录制好的命令缓冲，供调用方在 GPU 执行期间并行推进 CPU 计算，随后调用 [`Gpu::wait`]。
     pub fn submit_async(&self, recording: &Recording) -> Result<()> {
+        self.lock_recording(recording)?.submit(None, || {
+            self.submit_commands(&[recording.command], recording.fence)
+        })
+    }
+
+    fn lock_recording<'a>(
+        &self,
+        recording: &'a Recording,
+    ) -> Result<std::sync::MutexGuard<'a, Flight>> {
+        if !Arc::ptr_eq(&self.device, &recording.device) {
+            return Err(Error("录制命令属于另一台设备".into()));
+        }
+        Ok(recording.lock())
+    }
+
+    fn submit_commands(&self, commands: &[vk::CommandBuffer], fence: vk::Fence) -> Result<()> {
         unsafe {
             let device = &self.device.device;
             device
-                .reset_fences(&[recording.fence])
+                .reset_fences(&[fence])
                 .map_err(|e| error("重置栅栏", e))?;
             self.device
-                .submit(recording.command, recording.fence)
+                .submit(commands, fence)
                 .map_err(|e| error("提交命令", e))
         }
     }
 
+    /// 同一会话的两个已录制命令按顺序在一个队列提交中执行。第一段末尾的
+    /// `release` 已包含计算和传输屏障，第二段可直接使用其输出；一次栅栏等待覆盖两段。
+    pub(crate) fn run_pair(&self, first: &Recording, last: &Recording) -> Result<()> {
+        // 按固定地址顺序取得两把锁，直至等待结束，避免反向提交死锁及另一线程复用第一段。
+        let (mut first_flight, mut last_flight) = match std::ptr::from_ref(first)
+            .cmp(&std::ptr::from_ref(last))
+        {
+            std::cmp::Ordering::Less => (self.lock_recording(first)?, self.lock_recording(last)?),
+            std::cmp::Ordering::Greater => {
+                let b = self.lock_recording(last)?;
+                (self.lock_recording(first)?, b)
+            }
+            std::cmp::Ordering::Equal => return Err(Error("不能重复提交同一条命令".into())),
+        };
+        last_flight.submit(Some(&mut first_flight), || {
+            self.submit_commands(&[first.command, last.command], last.fence)
+        })?;
+        last_flight.wait(&self.device, last.fence, Some(&mut first_flight))
+    }
+
     /// 等待先前经 [`Gpu::submit_async`] 提交的命令缓冲执行完毕。
     pub fn wait(&self, recording: &Recording) -> Result<()> {
-        unsafe {
-            self.device
-                .device
-                .wait_for_fences(&[recording.fence], true, u64::MAX)
-                .map_err(|e| error("等待栅栏", e))
-        }
+        self.lock_recording(recording)?
+            .wait(&self.device, recording.fence, None)
     }
 
     /// 提交录制好的命令并等它完成，返回从提交到完成的秒数。
     pub fn run(&self, recording: &Recording) -> Result<f64> {
         let started = Instant::now();
-        self.submit_async(recording)?;
-        self.wait(recording)?;
+        let mut flight = self.lock_recording(recording)?;
+        flight.submit(None, || {
+            self.submit_commands(&[recording.command], recording.fence)
+        })?;
+        flight.wait(&self.device, recording.fence, None)?;
         Ok(started.elapsed().as_secs_f64())
     }
 
@@ -1435,4 +1719,118 @@ pub fn words(bytes: &[u8]) -> Vec<u32> {
         .iter()
         .map(|chunk| u32::from_le_bytes(*chunk))
         .collect()
+}
+
+#[cfg(test)]
+mod flight_tests {
+    use super::*;
+
+    #[test]
+    fn cached_pipelines_live_through_recordings_and_release_the_device() {
+        let gpu = match Gpu::new(Preference::Discrete) {
+            Ok(gpu) => gpu,
+            Err(e) if std::env::var_os("NNCOSS_GPU_REQUIRED").is_some_and(|v| v == "1") => {
+                panic!("没有可用的 Vulkan 设备：{e}")
+            }
+            Err(_) => return,
+        };
+        let device = Arc::downgrade(&gpu.device);
+        let clone = gpu.clone();
+        let pipeline = gpu.cached_pipeline(crate::PROBE_MATH).unwrap();
+        let weak = Arc::downgrade(&pipeline);
+        drop(pipeline);
+        drop(gpu);
+        let pipeline = clone.cached_pipeline(crate::PROBE_MATH).unwrap();
+        assert!(Arc::ptr_eq(&weak.upgrade().unwrap(), &pipeline));
+        let x = clone.upload(bytes_of(&[1.0f32])).unwrap();
+        let y = clone.upload(bytes_of(&[2.0f32])).unwrap();
+        let output = clone.buffer(12 * 4).unwrap();
+        let n = clone.upload(bytes_of(&[1u32])).unwrap();
+        let recording = clone
+            .record(1, |r| {
+                r.dispatch(&pipeline, &[&x, &y, &output, &n], [1, 1, 1])
+            })
+            .unwrap();
+        drop(pipeline);
+        clone.run(&recording).unwrap();
+        drop(clone);
+        assert!(weak.upgrade().is_some());
+        drop(recording);
+        assert!(weak.upgrade().is_none());
+        drop((x, y, output, n));
+        assert!(device.upgrade().is_none());
+    }
+
+    #[test]
+    fn upload_offsets_align_and_reject_overflow() {
+        assert_eq!(upload_end(0, 0).unwrap(), 16);
+        assert_eq!(upload_end(16, 16).unwrap(), 32);
+        assert_eq!(upload_end(32, 17).unwrap(), 64);
+        assert!(upload_end(0, usize::MAX).is_err());
+        assert!(upload_end(usize::MAX - 15, 1).is_err());
+    }
+
+    #[test]
+    fn failed_submit_does_not_wait_for_an_unsignaled_fence() {
+        let mut first = Flight::Idle;
+        let mut last = Flight::Idle;
+        let fail = || Err(Error("重置后提交失败".into()));
+        assert!(last.submit(None, fail).is_err());
+        assert!(last.submit(Some(&mut first), fail).is_err());
+        for flight in [&mut first, &mut last] {
+            flight
+                .finish(None, |_| panic!("提交失败时不应等待"))
+                .unwrap();
+            // 出错后仍可提交，成功且尚未等待时禁止再次重置。
+            flight.submit(None, || Ok(())).unwrap();
+            assert!(flight.submit(None, || panic!("重复重置")).is_err());
+            flight.finish(None, |_| Ok(())).unwrap();
+            assert_eq!(*flight, Flight::Idle);
+        }
+    }
+
+    #[test]
+    fn paired_commands_share_completion_and_preserve_failed_wait() {
+        let mut first = Flight::Idle;
+        let mut last = Flight::Idle;
+        last.submit(Some(&mut first), || Ok(())).unwrap();
+        assert!(
+            last.finish(Some(&mut first), |_| Err(Error("等待失败".into())))
+                .is_err()
+        );
+        assert_eq!(first, Flight::Paired);
+        assert_eq!(last, Flight::Fence);
+        assert!(first.submit(None, || panic!("第一段仍在执行")).is_err());
+        last.finish(Some(&mut first), |flight| {
+            assert_eq!(flight, Flight::Fence);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((first, last), (Flight::Idle, Flight::Idle));
+    }
+
+    #[test]
+    fn recordings_exclude_resubmission_and_lock_in_both_orders() {
+        let gpu = match Gpu::new(Preference::Discrete) {
+            Ok(gpu) => gpu,
+            Err(e) if std::env::var_os("NNCOSS_GPU_REQUIRED").is_some_and(|v| v == "1") => {
+                panic!("没有可用的 Vulkan 设备：{e}");
+            }
+            Err(_) => return,
+        };
+        let first = gpu.record(1, |_| Ok(())).unwrap();
+        let last = gpu.record(1, |_| Ok(())).unwrap();
+        assert!(gpu.run_pair(&first, &first).is_err());
+        gpu.submit_async(&first).unwrap();
+        assert!(gpu.submit_async(&first).is_err());
+        assert!(gpu.run_pair(&first, &last).is_err());
+        assert!(gpu.run_pair(&last, &first).is_err());
+        gpu.wait(&first).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| gpu.run_pair(&first, &last).unwrap());
+            gpu.run_pair(&last, &first).unwrap();
+        });
+        gpu.run(&first).unwrap();
+        gpu.run(&last).unwrap();
+    }
 }

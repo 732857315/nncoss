@@ -1,14 +1,15 @@
 //! prefill：一次处理多个 token。每个 token 的运算与 decode 完全相同（逐位一致），只是一个权重块
 //! 读进来后用于多个 token，读权重的次数少得多。
 //!
-//! 激活的格式（每个 token 一行）：码以 f32 存放（[-127, 127] 的整数），每块一个码之和与一个还原系数。
+//! 激活的格式（每个 token 一行）：通常以 f32 存放 [-127, 127] 的整数码、每块码之和与还原系数。
+//! 32-token 整数点积路径可在量化阶段把每 4 个码打包为 u32；只需额外保存每块还原系数。
 //! 权重为“每个线程一行”的布局（见 [`gemm`]），码以 code + 128 的无符号字节存放：
 //! Σ (w + 128) × a 的每个部分和都是绝对值小于 2^24 的整数，在 f32 中精确，与求和顺序无关；
 //! 减去 128 × Σa 就是 CPU 的整数点积，之后的缩放与按块累加的顺序与 CPU 相同。
 
 use crate::gpu::{
     F32Buffer, SharedF32, SharedU32, U32Buffer, U32x4Buffer, barrier, dot4_i8, from_bits, group_id,
-    local_id, sqrt, to_i32,
+    local_id, sqrt, to_bits, to_i32,
 };
 use crate::llm::{
     CHUNK, Lanes, MIN_PEAK, attention_weight, min_u32, not_finite, padded, sum_squares,
@@ -30,6 +31,9 @@ const SWIGLU: (u32, u32, u32, u32) = (68, 4, 2, 64);
 /// finish_rows 的一组：一个头，head_dim ≤ 256。
 const HEAD: (u32, u32, u32, u32) = (272, 16, 8, 256);
 
+/// 量化调度的 block_shift 与 32-token GEMM 第 6 号参数的高位。未置位时保持原布局。
+const PACKED_CODES: u32 = 1 << 31;
+
 /// 把共享内存 Values 中的 count 个值（元素位置 offset..offset + count，offset 是块长的倍数）按块
 /// 量化（CPU `Activation8::quantize`），写出第 token 个 token 的码（f32）、每块码之和与还原系数。
 /// width 为整个激活补齐到整块的长度；这一段补齐到整块，超出 count 的码为零。组内所有线程都要调用。
@@ -42,9 +46,11 @@ fn quantize_rows<const VALUES: u32, const PEAKS: u32, const SCALES: u32, const C
     count: u32,
     width: u32,
     shift: u32,
-    outputs: (F32Buffer<2>, F32Buffer<3>, F32Buffer<4>),
+    outputs: (U32Buffer<2>, F32Buffer<3>, F32Buffer<4>),
 ) {
     let (values_out, sums_out, scales_out) = outputs;
+    let packed = (shift & PACKED_CODES) != 0;
+    let shift = shift & !PACKED_CODES;
     let (values, peaks) = (Values::<VALUES> {}, Peaks::<PEAKS> {});
     let (block_scales, codes) = (BlockScales::<SCALES> {}, Codes::<CODES> {});
     let local = local_id(0);
@@ -109,20 +115,36 @@ fn quantize_rows<const VALUES: u32, const PEAKS: u32, const SCALES: u32, const C
         let code = min(max(round_away(value * scale), -127.0), 127.0);
         let code = if inside & (scale != 0.0) { code } else { 0.0 };
         codes.set(element, code);
-        values_out.set(token * width + offset + element, code);
+        if !packed {
+            values_out.set(token * width + offset + element, to_bits(code));
+        }
         element += threads;
     }
     barrier();
-    let mut index = local;
-    while index < blocks {
-        let mut sum = 0.0f32;
-        let mut k = 0u32;
-        while k < block {
-            sum += codes.get(index * block + k);
-            k += 1;
+    if packed {
+        // 复用原先求块和之前的同步。span 已补齐到 32 或 64 的倍数，末块的无效码为零。
+        let mut word = local;
+        while word < span / 4 {
+            let i = word * 4;
+            let value = packed_code(codes.get(i))
+                | (packed_code(codes.get(i + 1)) << 8)
+                | (packed_code(codes.get(i + 2)) << 16)
+                | (packed_code(codes.get(i + 3)) << 24);
+            values_out.set((token * width + offset) / 4 + word, value);
+            word += threads;
         }
-        sums_out.set(token * all_blocks + (offset >> shift) + index, sum);
-        index += threads;
+    } else {
+        let mut index = local;
+        while index < blocks {
+            let mut sum = 0.0f32;
+            let mut k = 0u32;
+            while k < block {
+                sum += codes.get(index * block + k);
+                k += 1;
+            }
+            sums_out.set(token * all_blocks + (offset >> shift) + index, sum);
+            index += threads;
+        }
     }
     barrier();
 }
@@ -156,7 +178,7 @@ pub extern "C" fn norm_rows() {
         index += 256;
     }
     barrier();
-    let outputs = (F32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
+    let outputs = (U32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
     quantize_rows::<{ ROW.0 }, { ROW.1 }, { ROW.2 }, { ROW.3 }>(
         256, token, 0, n, width, shift, outputs,
     );
@@ -182,7 +204,7 @@ pub extern "C" fn swiglu_rows() {
     values.set(padded(local), value);
     barrier();
     let count = if first + 64 < n { 64 } else { n - first };
-    let outputs = (F32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
+    let outputs = (U32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
     quantize_rows::<{ SWIGLU.0 }, { SWIGLU.1 }, { SWIGLU.2 }, { SWIGLU.3 }>(
         64, token, first, count, width, shift, outputs,
     );
@@ -208,7 +230,7 @@ pub extern "C" fn quantize_rows_q8() {
     values.set(padded(local), value);
     barrier();
     let count = if first + 64 < n { 64 } else { n - first };
-    let outputs = (F32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
+    let outputs = (U32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
     quantize_rows::<{ SWIGLU.0 }, { SWIGLU.1 }, { SWIGLU.2 }, { SWIGLU.3 }>(
         64, token, first, count, width, shift, outputs,
     );
@@ -252,7 +274,7 @@ pub extern "C" fn finish_rows() {
         d += 128;
     }
     barrier();
-    let outputs = (F32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
+    let outputs = (U32Buffer::<2>, F32Buffer::<3>, F32Buffer::<4>);
     let offset = head * head_dim;
     quantize_rows::<{ HEAD.0 }, { HEAD.1 }, { HEAD.2 }, { HEAD.3 }>(
         128, token, offset, head_dim, width, shift, outputs,
@@ -306,7 +328,7 @@ fn dot16(w: (u32, u32, u32, u32), first: u32) -> f32 {
 /// MODE：0 写出（参数 2 非零时加偏置），1 加到输出上（残差）。
 /// 缓冲区：0 码（u32x4），1 还原系数，2 激活码（f32），3 每块码之和，4 每块还原系数，
 /// 5 输出，6 偏置，7 参数 [rows, blocks, 偏置, tokens, width（激活补齐后的长度）, 输出每行的长度,
-/// 输出末尾空位的下标]。
+/// 预留（32-token GEMM 使用高位标记打包码）]。
 #[inline(always)]
 fn gemm<const VECTORS: u32, const MODE: u32>() {
     let (weights, params) = (U32x4Buffer::<0>, U32Buffer::<7>);
@@ -421,235 +443,24 @@ fn gemm<const VECTORS: u32, const MODE: u32>() {
         barrier();
         block += 1;
     }
-    // 不按条件写：超出 rows 或 tokens 的结果写到输出末尾的一个空位（参数 6）。
     let target = group * 64 + row;
-    let output = F32Buffer::<5>;
-    let spare = params.get(6);
-    let bias_value = F32Buffer::<6>.get(min_u32(target, rows - 1));
-    let token = first_token;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t0
-    } else if bias != 0 {
-        t0 + bias_value
-    } else {
-        t0
-    };
-    output.set(at, value);
-    let token = first_token + 1;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t1
-    } else if bias != 0 {
-        t1 + bias_value
-    } else {
-        t1
-    };
-    output.set(at, value);
-    let token = first_token + 2;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t2
-    } else if bias != 0 {
-        t2 + bias_value
-    } else {
-        t2
-    };
-    output.set(at, value);
-    let token = first_token + 3;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t3
-    } else if bias != 0 {
-        t3 + bias_value
-    } else {
-        t3
-    };
-    output.set(at, value);
-    let token = first_token + 4;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t4
-    } else if bias != 0 {
-        t4 + bias_value
-    } else {
-        t4
-    };
-    output.set(at, value);
-    let token = first_token + 5;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t5
-    } else if bias != 0 {
-        t5 + bias_value
-    } else {
-        t5
-    };
-    output.set(at, value);
-    let token = first_token + 6;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t6
-    } else if bias != 0 {
-        t6 + bias_value
-    } else {
-        t6
-    };
-    output.set(at, value);
-    let token = first_token + 7;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t7
-    } else if bias != 0 {
-        t7 + bias_value
-    } else {
-        t7
-    };
-    output.set(at, value);
-    let token = first_token + 8;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t8
-    } else if bias != 0 {
-        t8 + bias_value
-    } else {
-        t8
-    };
-    output.set(at, value);
-    let token = first_token + 9;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t9
-    } else if bias != 0 {
-        t9 + bias_value
-    } else {
-        t9
-    };
-    output.set(at, value);
-    let token = first_token + 10;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t10
-    } else if bias != 0 {
-        t10 + bias_value
-    } else {
-        t10
-    };
-    output.set(at, value);
-    let token = first_token + 11;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t11
-    } else if bias != 0 {
-        t11 + bias_value
-    } else {
-        t11
-    };
-    output.set(at, value);
-    let token = first_token + 12;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t12
-    } else if bias != 0 {
-        t12 + bias_value
-    } else {
-        t12
-    };
-    output.set(at, value);
-    let token = first_token + 13;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t13
-    } else if bias != 0 {
-        t13 + bias_value
-    } else {
-        t13
-    };
-    output.set(at, value);
-    let token = first_token + 14;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t14
-    } else if bias != 0 {
-        t14 + bias_value
-    } else {
-        t14
-    };
-    output.set(at, value);
-    let token = first_token + 15;
-    let at = if (token < tokens) & (target < rows) {
-        token * stride + target
-    } else {
-        spare
-    };
-    let value = if MODE == 1 {
-        output.get(at) + t15
-    } else if bias != 0 {
-        t15 + bias_value
-    } else {
-        t15
-    };
-    output.set(at, value);
+    let out = Output::new(target, rows, first_token, tokens, stride, bias);
+    out.store::<MODE>(0, t0);
+    out.store::<MODE>(1, t1);
+    out.store::<MODE>(2, t2);
+    out.store::<MODE>(3, t3);
+    out.store::<MODE>(4, t4);
+    out.store::<MODE>(5, t5);
+    out.store::<MODE>(6, t6);
+    out.store::<MODE>(7, t7);
+    out.store::<MODE>(8, t8);
+    out.store::<MODE>(9, t9);
+    out.store::<MODE>(10, t10);
+    out.store::<MODE>(11, t11);
+    out.store::<MODE>(12, t12);
+    out.store::<MODE>(13, t13);
+    out.store::<MODE>(14, t14);
+    out.store::<MODE>(15, t15);
 }
 
 /// 块长 64，写出（可加偏置）。
@@ -703,30 +514,46 @@ struct Output {
     first_token: u32,
     tokens: u32,
     stride: u32,
-    spare: u32,
     bias: u32,
     bias_value: f32,
 }
 
 impl Output {
-    /// 不按条件写：超出 rows 或 tokens 的结果写到输出末尾的一个空位。
+    /// 无偏置时第 6 号绑定是占位缓冲区，不按行号读取。
+    #[inline(always)]
+    fn new(target: u32, rows: u32, first_token: u32, tokens: u32, stride: u32, bias: u32) -> Self {
+        let bias_value = if (bias != 0) & (target < rows) {
+            F32Buffer::<6>.get(target)
+        } else {
+            0.0
+        };
+        Self {
+            target,
+            rows,
+            first_token,
+            tokens,
+            stride,
+            bias,
+            bias_value,
+        }
+    }
+
+    /// 尾块的补齐线程不读写输出，避免同时更新同一个空位。
     #[inline(always)]
     fn store<const MODE: u32>(self, offset: u32, total: f32) {
         let output = F32Buffer::<5>;
         let token = self.first_token + offset;
-        let at = if (token < self.tokens) & (self.target < self.rows) {
-            token * self.stride + self.target
-        } else {
-            self.spare
-        };
-        let value = if MODE == 1 {
-            output.get(at) + total
-        } else if self.bias != 0 {
-            total + self.bias_value
-        } else {
-            total
-        };
-        output.set(at, value);
+        if (token < self.tokens) & (self.target < self.rows) {
+            let at = token * self.stride + self.target;
+            let value = if MODE == 1 {
+                output.get(at) + total
+            } else if self.bias != 0 {
+                total + self.bias_value
+            } else {
+                total
+            };
+            output.set(at, value);
+        }
     }
 }
 
@@ -847,16 +674,7 @@ fn gemm_dot<const VECTORS: u32, const MODE: u32>() {
         block += 1;
     }
     let target = group * 64 + row;
-    let out = Output {
-        target,
-        rows,
-        first_token,
-        tokens,
-        stride,
-        spare: params.get(6),
-        bias,
-        bias_value: F32Buffer::<6>.get(min_u32(target, rows - 1)),
-    };
+    let out = Output::new(target, rows, first_token, tokens, stride, bias);
     out.store::<MODE>(0, t0);
     out.store::<MODE>(1, t1);
     out.store::<MODE>(2, t2);
@@ -897,4 +715,324 @@ pub extern "C" fn gemm32_dot() {
 #[unsafe(no_mangle)]
 pub extern "C" fn gemm32_add_dot() {
     gemm_dot::<2, 1>();
+}
+
+// ---------------------------------------------------------------------------------------------
+// 32-token INT8 预填充，128 个线程共同计算 64 行 × 32 个 token。
+
+const TOKENS32: u32 = 32;
+type TilePacked32 = SharedU32<9, 512>; // 每个 token 占 8 或 16 个紧排的 u32
+type TileScales32<const SIZE: u32> = SharedF32<10, SIZE>;
+
+// 每个 32 码块含两个 16 字节向量，第二个向量与第一个相隔 64 行。
+type Block32 = (u32, u32, u32, u32, u32, u32, u32, u32);
+
+#[inline(always)]
+fn signed_block32(unit: u32) -> Block32 {
+    const SIGN: u32 = 0x8080_8080;
+    let w = U32x4Buffer::<0>;
+    (
+        w.get::<0>(unit) ^ SIGN,
+        w.get::<1>(unit) ^ SIGN,
+        w.get::<2>(unit) ^ SIGN,
+        w.get::<3>(unit) ^ SIGN,
+        w.get::<0>(unit + 64) ^ SIGN,
+        w.get::<1>(unit + 64) ^ SIGN,
+        w.get::<2>(unit + 64) ^ SIGN,
+        w.get::<3>(unit + 64) ^ SIGN,
+    )
+}
+
+#[inline(always)]
+fn dot_block32(w: Block32, a: Block32) -> i32 {
+    dot4_i8(w.0, a.0)
+        + dot4_i8(w.1, a.1)
+        + dot4_i8(w.2, a.2)
+        + dot4_i8(w.3, a.3)
+        + dot4_i8(w.4, a.4)
+        + dot4_i8(w.5, a.5)
+        + dot4_i8(w.6, a.6)
+        + dot4_i8(w.7, a.7)
+}
+
+/// 每线程计算相隔 32 的两行和相同的 8 个 token。相邻 32 个线程读取连续的权重，
+/// 共享相同激活。仍由整个工作组同步，不依赖子组宽度。
+#[inline(always)]
+fn gemm_dot_32<const VECTORS: u32, const MODE: u32, const SCALES: u32>() {
+    const SIGN: u32 = 0x8080_8080;
+    let (weights, values, params) = (U32x4Buffer::<0>, U32Buffer::<2>, U32Buffer::<7>);
+    let packed = (params.get(6) & PACKED_CODES) != 0;
+    let (descales, scales) = (F32Buffer::<1>, F32Buffer::<4>);
+    let (tile_a, tile_scales) = (TilePacked32 {}, TileScales32::<SCALES> {});
+    let (rows, blocks, bias) = (params.get(0), params.get(1), params.get(2));
+    let (tokens, width, stride) = (params.get(3), params.get(4), params.get(5));
+    let local = local_id(0);
+    // 残差投影的输入通常比输出宽。同一组权重先服务相邻的 8 个 token 块，
+    // 减少重新读取。原调度的 x 是行组、y 是 token 块，展平后重新划分，
+    // 总组数不变。只在恰好 8 块时重排，尾块仍由 Output 按实际长度保护。
+    let (group, token_group) = if MODE == 1 && tokens > 7 * TOKENS32 && tokens <= 8 * TOKENS32 {
+        let linear = group_id(1) * ((rows + 63) >> 6) + group_id(0);
+        (linear >> 3, linear & 7)
+    } else {
+        (group_id(0), group_id(1))
+    };
+    let r_base = local & 31;
+    let s_base = (local >> 5) * 8;
+    let block_first_token = token_group * TOKENS32;
+    let last_token = tokens - 1;
+    let block_length = VECTORS * 16;
+    let words = VECTORS * 4;
+
+    let (mut t00, mut t01, mut t02, mut t03) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut t04, mut t05, mut t06, mut t07) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut t10, mut t11, mut t12, mut t13) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut t14, mut t15, mut t16, mut t17) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+
+    let mut block = 0u32;
+    while block < blocks {
+        let page = if VECTORS == 2 { block & 1 } else { 0 };
+        let code_base = page * (TOKENS32 * words);
+        let scale_base = page * TOKENS32;
+        let mut index = local;
+        while index < TOKENS32 * words {
+            let (i, word) = (index / words, index % words);
+            let token = min_u32(block_first_token + i, last_token);
+            let unit = (token * width + block * block_length) / 4 + word;
+            let value = if packed {
+                values.get(unit)
+            } else {
+                let at = unit * 4;
+                packed_code(from_bits(values.get(at)))
+                    | (packed_code(from_bits(values.get(at + 1))) << 8)
+                    | (packed_code(from_bits(values.get(at + 2))) << 16)
+                    | (packed_code(from_bits(values.get(at + 3))) << 24)
+            };
+            tile_a.set(code_base + index, value);
+            index += 128;
+        }
+        if local < TOKENS32 {
+            let at = min_u32(block_first_token + local, last_token) * blocks + block;
+            tile_scales.set(scale_base + local, scales.get(at));
+        }
+        if VECTORS == 2 {
+            // 较小的残差投影中每个计算单元可并行的工作组少，
+            // 提前读取权重与还原系数，让访存与共享激活的同步部分重叠。
+            // 32 码块一次读入两行权重。每个 token 独立完成点积与缩放，
+            // 避免循环携带 16 个整数部分和。每个输出的浮点累加次序不变。
+            let matrix_block = group * blocks + block;
+            let unit = matrix_block * 128 + r_base;
+            let w0 = signed_block32(unit);
+            let w1 = signed_block32(unit + 32);
+            let desc0 = descales.get(matrix_block * 64 + r_base);
+            let desc1 = descales.get(matrix_block * 64 + r_base + 32);
+            barrier();
+            macro_rules! accumulate {
+                ($offset:literal, $t0:ident, $t1:ident) => {{
+                    let at = code_base + (s_base + $offset) * words;
+                    let a = (
+                        tile_a.get(at),
+                        tile_a.get(at + 1),
+                        tile_a.get(at + 2),
+                        tile_a.get(at + 3),
+                        tile_a.get(at + 4),
+                        tile_a.get(at + 5),
+                        tile_a.get(at + 6),
+                        tile_a.get(at + 7),
+                    );
+                    let s = tile_scales.get(scale_base + s_base + $offset);
+                    $t0 += dot_block32(w0, a) as f32 * (desc0 * s);
+                    $t1 += dot_block32(w1, a) as f32 * (desc1 * s);
+                }};
+            }
+            accumulate!(0, t00, t10);
+            accumulate!(1, t01, t11);
+            accumulate!(2, t02, t12);
+            accumulate!(3, t03, t13);
+            accumulate!(4, t04, t14);
+            accumulate!(5, t05, t15);
+            accumulate!(6, t06, t16);
+            accumulate!(7, t07, t17);
+            // 两页交替。再次写到本页前，全组已通过下一块写后的屏障。
+            block += 1;
+            continue;
+        }
+
+        barrier();
+        let (mut d00, mut d01, mut d02, mut d03) = (0i32, 0i32, 0i32, 0i32);
+        let (mut d04, mut d05, mut d06, mut d07) = (0i32, 0i32, 0i32, 0i32);
+        let (mut d10, mut d11, mut d12, mut d13) = (0i32, 0i32, 0i32, 0i32);
+        let (mut d14, mut d15, mut d16, mut d17) = (0i32, 0i32, 0i32, 0i32);
+
+        let mut part = 0u32;
+        while part < VECTORS {
+            let u0 = ((group * blocks + block) * VECTORS + part) * 64 + r_base;
+            let u1 = u0 + 32;
+            let (w00, w01, w02, w03) = (
+                weights.get::<0>(u0) ^ SIGN,
+                weights.get::<1>(u0) ^ SIGN,
+                weights.get::<2>(u0) ^ SIGN,
+                weights.get::<3>(u0) ^ SIGN,
+            );
+            let (w10, w11, w12, w13) = (
+                weights.get::<0>(u1) ^ SIGN,
+                weights.get::<1>(u1) ^ SIGN,
+                weights.get::<2>(u1) ^ SIGN,
+                weights.get::<3>(u1) ^ SIGN,
+            );
+
+            // 顺次消费每组 4 个打包字，缩短各激活的存活时间。
+            let a_base = code_base + s_base * words + part * 4;
+            let at = a_base;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
+            );
+            d00 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d10 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            let at = a_base + words;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
+            );
+            d01 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d11 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            let at = a_base + 2 * words;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
+            );
+            d02 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d12 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            let at = a_base + 3 * words;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
+            );
+            d03 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d13 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            let at = a_base + 4 * words;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
+            );
+            d04 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d14 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            let at = a_base + 5 * words;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
+            );
+            d05 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d15 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            let at = a_base + 6 * words;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
+            );
+            d06 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d16 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            let at = a_base + 7 * words;
+            let (a0, a1, a2, a3) = (
+                tile_a.get(at),
+                tile_a.get(at + 1),
+                tile_a.get(at + 2),
+                tile_a.get(at + 3),
+            );
+            d07 += dot4_i8(w00, a0) + dot4_i8(w01, a1) + dot4_i8(w02, a2) + dot4_i8(w03, a3);
+            d17 += dot4_i8(w10, a0) + dot4_i8(w11, a1) + dot4_i8(w12, a2) + dot4_i8(w13, a3);
+            part += 1;
+        }
+
+        let desc_base = (group * blocks + block) * 64 + r_base;
+        let desc0 = descales.get(desc_base);
+        let desc1 = descales.get(desc_base + 32);
+        let s = tile_scales.get(scale_base + s_base);
+        t00 += d00 as f32 * (desc0 * s);
+        t10 += d10 as f32 * (desc1 * s);
+        let s = tile_scales.get(scale_base + s_base + 1);
+        t01 += d01 as f32 * (desc0 * s);
+        t11 += d11 as f32 * (desc1 * s);
+        let s = tile_scales.get(scale_base + s_base + 2);
+        t02 += d02 as f32 * (desc0 * s);
+        t12 += d12 as f32 * (desc1 * s);
+        let s = tile_scales.get(scale_base + s_base + 3);
+        t03 += d03 as f32 * (desc0 * s);
+        t13 += d13 as f32 * (desc1 * s);
+        let s = tile_scales.get(scale_base + s_base + 4);
+        t04 += d04 as f32 * (desc0 * s);
+        t14 += d14 as f32 * (desc1 * s);
+        let s = tile_scales.get(scale_base + s_base + 5);
+        t05 += d05 as f32 * (desc0 * s);
+        t15 += d15 as f32 * (desc1 * s);
+        let s = tile_scales.get(scale_base + s_base + 6);
+        t06 += d06 as f32 * (desc0 * s);
+        t16 += d16 as f32 * (desc1 * s);
+        let s = tile_scales.get(scale_base + s_base + 7);
+        t07 += d07 as f32 * (desc0 * s);
+        t17 += d17 as f32 * (desc1 * s);
+
+        // 64 码块占满一页，所有线程读完才能覆盖。
+        barrier();
+        block += 1;
+    }
+
+    let first_tok = block_first_token + s_base;
+    let r0 = group * 64 + r_base;
+    let r1 = r0 + 32;
+    let out0 = Output::new(r0, rows, first_tok, tokens, stride, bias);
+    out0.store::<MODE>(0, t00);
+    out0.store::<MODE>(1, t01);
+    out0.store::<MODE>(2, t02);
+    out0.store::<MODE>(3, t03);
+    out0.store::<MODE>(4, t04);
+    out0.store::<MODE>(5, t05);
+    out0.store::<MODE>(6, t06);
+    out0.store::<MODE>(7, t07);
+    let out1 = Output::new(r1, rows, first_tok, tokens, stride, bias);
+    out1.store::<MODE>(0, t10);
+    out1.store::<MODE>(1, t11);
+    out1.store::<MODE>(2, t12);
+    out1.store::<MODE>(3, t13);
+    out1.store::<MODE>(4, t14);
+    out1.store::<MODE>(5, t15);
+    out1.store::<MODE>(6, t16);
+    out1.store::<MODE>(7, t17);
+}
+
+/// 2×8 寄存器分块 32-token `gemm64_dot`。
+#[unsafe(no_mangle)]
+pub extern "C" fn gemm64_dot32() {
+    gemm_dot_32::<4, 0, 32>();
+}
+
+/// 2×8 寄存器分块 32-token `gemm64_add_dot`。
+#[unsafe(no_mangle)]
+pub extern "C" fn gemm64_add_dot32() {
+    gemm_dot_32::<4, 1, 32>();
+}
+
+/// 2×8 寄存器分块 32-token `gemm32_dot`。
+#[unsafe(no_mangle)]
+pub extern "C" fn gemm32_dot32() {
+    gemm_dot_32::<2, 0, 64>();
+}
+
+/// 2×8 寄存器分块 32-token `gemm32_add_dot`。
+#[unsafe(no_mangle)]
+pub extern "C" fn gemm32_add_dot32() {
+    gemm_dot_32::<2, 1, 64>();
 }

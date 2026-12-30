@@ -93,6 +93,7 @@ jobs:
           done
       - name: Rebuild and validate WGSL compute kernels
         run: |
+          cargo test --locked --manifest-path tools/wgsl/Cargo.toml
           cargo run --locked --manifest-path tools/wgsl/Cargo.toml -- --check
           for shader in crates/nncoss-gpu/kernels/wgsl/*.spv; do
             spirv-val --target-env vulkan1.1 "$shader"

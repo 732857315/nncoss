@@ -11,6 +11,69 @@ const DOT_NATIVE: &str = "fn dot4(codes: u32, activations: u32) -> i32 {
     return dot4I8Packed(codes, activations);
 }";
 
+// Vulkan VUID-StandaloneSpirv-None-10684 forbids an explicit layout on
+// ordinary Workgroup storage. Naga also emits ArrayStride on fixed scratch
+// arrays. A decoration belongs to the type, so never strip one from a type
+// that is also reachable through another storage class or a composite.
+fn normalize_workgroup_layout(words: &[u32]) -> Result<Vec<u32>, String> {
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_DECORATE: u32 = 71;
+    const WORKGROUP: u32 = 4;
+    const ARRAY_STRIDE: u32 = 6;
+
+    let (header, mut rest) = words.split_at_checked(5).ok_or("missing SPIR-V header")?;
+    let mut arrays = BTreeSet::new();
+    let mut workgroup = BTreeSet::new();
+    let mut shared = BTreeSet::new();
+    let mut instructions = Vec::new();
+    while let Some(&first) = rest.first() {
+        let len = (first >> 16) as usize;
+        if len == 0 || len > rest.len() {
+            return Err("invalid SPIR-V instruction length".into());
+        }
+        let (inst, tail) = rest.split_at(len);
+        rest = tail;
+        instructions.push(inst);
+        match (first & 0xffff, &inst[1..]) {
+            (OP_TYPE_ARRAY, [id, elem, _]) => {
+                arrays.insert(*id);
+                shared.insert(*elem);
+            }
+            (OP_TYPE_RUNTIME_ARRAY, [_, elem]) => {
+                shared.insert(*elem);
+            }
+            (OP_TYPE_STRUCT, [_, members @ ..]) => shared.extend(members.iter().copied()),
+            (OP_TYPE_POINTER, [_, WORKGROUP, ty]) => {
+                workgroup.insert(*ty);
+            }
+            (OP_TYPE_POINTER, [_, _, ty]) => {
+                shared.insert(*ty);
+            }
+            _ => {}
+        }
+    }
+
+    let mut output = Vec::with_capacity(words.len());
+    output.extend_from_slice(header);
+    for inst in instructions {
+        if let [op, ty, ARRAY_STRIDE, _] = inst
+            && op & 0xffff == OP_DECORATE
+            && arrays.contains(ty)
+            && workgroup.contains(ty)
+        {
+            if shared.contains(ty) {
+                return Err(format!("workgroup array %{ty} needs a distinct layout type"));
+            }
+            continue;
+        }
+        output.extend_from_slice(inst);
+    }
+    Ok(output)
+}
+
 fn compile(src: &str, entry: &str, name: &str, packed: bool) -> Result<Vec<u8>, String> {
     let mut module = wgsl::parse_str(src).map_err(|e| e.emit_to_string(src))?;
     let point = module
@@ -45,6 +108,7 @@ fn compile(src: &str, entry: &str, name: &str, packed: bool) -> Result<Vec<u8>, 
     {
         return Err("unexpected packed integer dot product capabilities".into());
     }
+    let words = normalize_workgroup_layout(&words)?;
     Ok(words.into_iter().flat_map(u32::to_le_bytes).collect())
 }
 
@@ -116,5 +180,43 @@ fn main() {
     }
     if failed {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Minimal instruction stream for the layout pass, with one scratch array
+    // and a runtime array in a storage buffer. Decorations precede the types.
+    fn fixture() -> Vec<u32> {
+        let mut words = vec![0x0723_0203, 0x0001_0300, 0, 10, 0];
+        words.extend([4 << 16 | 71, 3, 6, 4]); // OpDecorate %3 ArrayStride 4
+        words.extend([4 << 16 | 71, 4, 6, 4]); // OpDecorate %4 ArrayStride 4
+        words.extend([4 << 16 | 28, 3, 1, 2]); // OpTypeArray
+        words.extend([3 << 16 | 29, 4, 1]); // OpTypeRuntimeArray
+        words.extend([3 << 16 | 30, 5, 4]); // OpTypeStruct
+        words.extend([4 << 16 | 32, 6, 4, 3]); // Workgroup pointer
+        words.extend([4 << 16 | 32, 7, 12, 5]); // StorageBuffer pointer
+        words
+    }
+
+    #[test]
+    fn remove_only_workgroup_stride() {
+        let mut expected = fixture();
+        let result = normalize_workgroup_layout(&expected).unwrap();
+        expected.drain(5..9);
+        assert_eq!(result, expected);
+        assert_eq!(normalize_workgroup_layout(&result).unwrap(), result);
+    }
+
+    #[test]
+    fn refuse_to_change_shared_array_types() {
+        let mut direct = fixture();
+        direct.extend([4 << 16 | 32, 8, 12, 3]);
+        assert!(normalize_workgroup_layout(&direct).is_err());
+        let mut nested = fixture();
+        nested.extend([3 << 16 | 30, 8, 3]);
+        assert!(normalize_workgroup_layout(&nested).is_err());
     }
 }

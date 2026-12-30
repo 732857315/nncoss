@@ -91,6 +91,13 @@ jobs:
           for module in crates/nncoss-gpu/kernels/*.spv; do
             spirv-val --target-env vulkan1.2 "$module"
           done
+      - name: Rebuild and validate WGSL compute kernels
+        run: |
+          cargo test --locked --manifest-path tools/wgsl/Cargo.toml
+          cargo run --locked --manifest-path tools/wgsl/Cargo.toml -- --check
+          for shader in crates/nncoss-gpu/kernels/wgsl/*.spv; do
+            spirv-val --target-env vulkan1.1 "$shader"
+          done
       - name: Run Clippy on GPU crates
         run: cargo clippy -p nncoss-gpu -p nncoss-gpuc -p nncoss-gpu-kernels --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
       - name: Run Clippy on WASM kernels

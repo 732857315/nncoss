@@ -457,3 +457,390 @@ fn hybrid_runners_match_cpu_bit_exact() {
         }
     }
 }
+
+#[test]
+fn tiled_kquant_batch_matches_scalar_with_partial_tiles() {
+    use nncoss_core::{
+        GgmlType,
+        gguf::{Q8KActivation, dot_row_q8k_scalar},
+    };
+    for use_dot in [true, false] {
+        let Some(mut gpu) = gpu() else { return };
+        let accelerated = gpu.integer_dot();
+        if use_dot && !accelerated {
+            continue;
+        }
+        gpu.set_integer_dot(use_dot);
+        let ctx = nn::Context::new(gpu);
+        let (rows, width, tokens) = (19, 768, 13);
+        let input: Vec<f32> = (0..tokens * width)
+            .map(|i| ((i * 31 % 97) as f32 - 49.0) / 13.0)
+            .collect();
+        let x = ctx.upload(&input).unwrap();
+        let bias: Vec<f32> = (0..rows).map(|r| r as f32 / 16.0).collect();
+        let b = ctx.upload(&bias).unwrap();
+        for ty in [GgmlType::Q4K, GgmlType::Q5K] {
+            let stride = ty.row_bytes(width).unwrap();
+            let mut src: Vec<u8> = (0..rows * stride)
+                .map(|i| (i * 137 + i / 23) as u8)
+                .collect();
+            for blk in src.chunks_exact_mut(ty.row_bytes(256).unwrap()) {
+                blk[..4].copy_from_slice(&[0, 10, 0, 8]);
+            }
+            let w = ctx
+                .upload_kquant_bytes(ty, rows, width, &src)
+                .unwrap()
+                .unwrap();
+            let add = ty == GgmlType::Q5K;
+            let y = ctx
+                .quant_linear(&x, &w, add.then_some(&b))
+                .unwrap()
+                .unwrap()
+                .download()
+                .unwrap();
+            for (t, row) in input.chunks_exact(width).enumerate() {
+                let mut act = Q8KActivation::default();
+                act.quantize(row);
+                for (r, code) in src.chunks_exact(stride).enumerate() {
+                    let expected =
+                        dot_row_q8k_scalar(ty, code, &act.blocks) + if add { bias[r] } else { 0.0 };
+                    let value = y[t * rows + r];
+                    if ctx.gpu().bit_exact() {
+                        assert_eq!(value.to_bits(), expected.to_bits(), "{ty:?} at {t}/{r}");
+                    } else {
+                        assert!((value - expected).abs() <= 1e-4 * (1.0 + expected.abs()));
+                    }
+                }
+            }
+        }
+        let name = if use_dot {
+            "kquant_batch_dot"
+        } else {
+            "kquant_batch"
+        };
+        assert_eq!(ctx.completed_kernels().get(name), Some(&2));
+    }
+}
+
+#[test]
+fn device_greedy_matches_generator_and_historical_ties() {
+    let Some(gpu) = gpu() else { return };
+    let ctx = nn::Context::new(gpu);
+    let mut logits = vec![-1.0; 523];
+    logits[3] = -0.0;
+    logits[257] = 0.0;
+    logits[513] = 0.0;
+    let select = |total: u32, values: &[f32]| {
+        let raw = ctx.upload(values).unwrap();
+        ctx.compute(
+            NNCOSS_GREEDY,
+            &[&raw],
+            1,
+            &[values.len() as u32, total],
+            [1, 1, 1],
+        )
+        .unwrap()
+        .download()
+        .unwrap()[0]
+            .to_bits()
+    };
+    assert_eq!(select(0, &logits), 3);
+    assert_eq!(select(1, &logits), 513);
+    logits[50] = f32::NAN;
+    assert_eq!(select(0, &logits), u32::MAX);
+    assert_eq!(select(1, &logits), 50);
+    assert_eq!(select(1, &[f32::from_bits(u32::MAX)]), 0);
+}
+
+mod kquant_decode {
+    use super::*;
+    use nncoss_core::gguf::{GgmlType, GgufMatrix, Q8KActivation, dot_row_q8k_scalar};
+
+    fn fixture(ty: GgmlType, rows: usize, width: usize) -> GgufMatrix {
+        let mut raw = vec![0u8; rows * ty.row_bytes(width).unwrap()];
+        let mut seed = 0xc06d_72b9u32;
+        for (i, block) in raw.chunks_exact_mut(ty.row_bytes(256).unwrap()).enumerate() {
+            for b in &mut block[4..] {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *b = (seed >> 24) as u8;
+            }
+            // Vary scales between blocks so an accidental f32 reassociation
+            // is observable. Exercise each of Q5_K's eight high-bit planes.
+            let scale = [0x0a17u16, 0x1601, 0x0b81, 0x107a][i % 4];
+            block[..2].copy_from_slice(&scale.to_le_bytes());
+            block[2..4].copy_from_slice(&0x0d03u16.to_le_bytes());
+            if ty == GgmlType::Q5K && i < 8 {
+                block[16..48].fill(1 << i);
+            }
+        }
+        GgufMatrix::new(ty, rows, width, raw).unwrap()
+    }
+
+    fn input(len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| ((i * 53 % 211) as f32 - 105.0) * (i / 256 % 11 + 1) as f32 / 73.0)
+            .collect()
+    }
+
+    fn entry(ty: GgmlType, packed: bool) -> &'static str {
+        match (ty, packed) {
+            (GgmlType::Q4K, true) => "nn_matvec_q4k_dot",
+            (GgmlType::Q5K, true) => "nn_matvec_q5k_dot",
+            (GgmlType::Q4K, false) => NN_MATVEC_Q4K.entry,
+            (GgmlType::Q5K, false) => NN_MATVEC_Q5K.entry,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn packed_and_fallback_match_cpu() {
+        let Some(mut gpu) = gpu() else { return };
+        for dot in [false, true] {
+            if gpu.set_integer_dot(dot) != dot {
+                continue;
+            }
+            let ctx = nn::Context::new(gpu.clone());
+            for ty in [GgmlType::Q4K, GgmlType::Q5K] {
+                for (rows, width, tokens, bias, eligible) in [
+                    (8, 256, 1, false, true),
+                    (72, 2048, 1, false, true),
+                    (24, 8192, 1, false, true),
+                    (7, 512, 1, false, false),
+                    (16, 768, 1, true, false),
+                    (16, 512, 2, false, false),
+                ] {
+                    let matrix = fixture(ty, rows, width);
+                    let weight = ctx.upload_kquant(&matrix).unwrap().unwrap();
+                    let values = input(width * tokens);
+                    let x = ctx.upload(&values).unwrap();
+                    let extra = input(rows);
+                    let b = bias.then(|| ctx.upload(&extra).unwrap());
+                    let before = ctx.completed_kernels();
+                    let out = ctx.quant_linear(&x, &weight, b.as_ref()).unwrap().unwrap();
+                    let actual = out.download().unwrap();
+                    assert_eq!(actual.len(), rows * tokens);
+                    for (t, row) in values.chunks_exact(width).enumerate() {
+                        let mut act = Q8KActivation::default();
+                        act.quantize(row);
+                        for (r, codes) in matrix.bytes.chunks_exact(matrix.row_bytes).enumerate() {
+                            let reference = dot_row_q8k_scalar(ty, codes, &act.blocks)
+                                + if bias { extra[r] } else { 0.0 };
+                            let y = actual[t * rows + r];
+                            if ctx.gpu().bit_exact() {
+                                assert_eq!(
+                                    reference.to_bits(),
+                                    y.to_bits(),
+                                    "{ty:?} dot={dot} width={width} token={t} row={r}"
+                                );
+                            } else {
+                                assert!((reference - y).abs() <= 1e-4 * (1.0 + reference.abs()));
+                            }
+                        }
+                    }
+                    let after = ctx.completed_kernels();
+                    let name = entry(ty, dot && eligible);
+                    assert_eq!(after[name], before.get(name).copied().unwrap_or(0) + 1);
+                    assert!(!after.contains_key(MOE_GROUPED_K_DOT.entry));
+                    assert!(!after.contains_key(MOE_GROUPED_K.entry));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "compares single-token projections with resident weights on a packed dot GPU"]
+    fn throughput() {
+        use std::time::Instant;
+        let mut gpu = gpu().expect("requires a Vulkan device");
+        assert!(gpu.set_integer_dot(true), "requires packed integer dot");
+        let fast = nn::Context::new(gpu.clone());
+        gpu.set_integer_dot(false);
+        let baseline = nn::Context::new(gpu);
+        const REPS: usize = 16;
+        const SAMPLES: usize = 15;
+        for ty in [GgmlType::Q4K, GgmlType::Q5K] {
+            for (rows, width) in [(512, 2048), (2048, 512), (256, 8192), (4096, 2048)] {
+                let mat = fixture(ty, rows, width);
+                let values = input(width);
+                let prepare = |ctx: &nn::Context| {
+                    let x = ctx.upload(&values).unwrap();
+                    let w = ctx.upload_kquant(&mat).unwrap().unwrap();
+                    let result = ctx
+                        .quant_linear(&x, &w, None)
+                        .unwrap()
+                        .unwrap()
+                        .download()
+                        .unwrap();
+                    (x, w, result)
+                };
+                let data = [prepare(&baseline), prepare(&fast)];
+                for (&a, &b) in data[0].2.iter().zip(&data[1].2) {
+                    if fast.gpu().bit_exact() {
+                        assert_eq!(a.to_bits(), b.to_bits());
+                    } else {
+                        assert!((a - b).abs() <= 1e-4 * (1.0 + a.abs()));
+                    }
+                }
+                // One extra batch warms each pool. Alternate execution order.
+                // Timings include activation quantization, recording and one
+                // queue wait per REPS projections, excluding upload/readback.
+                let contexts = [&baseline, &fast];
+                let mut times = [[0.0; SAMPLES]; 2];
+                for sample in 0..=SAMPLES {
+                    for i in [sample % 2, 1 - sample % 2] {
+                        let (x, w, _) = &data[i];
+                        let ctx = contexts[i];
+                        let start = Instant::now();
+                        for _ in 0..REPS {
+                            ctx.quant_linear(x, w, None).unwrap().unwrap();
+                        }
+                        ctx.flush().unwrap();
+                        if sample > 0 {
+                            times[i][sample - 1] =
+                                start.elapsed().as_secs_f64() * 1e6 / REPS as f64;
+                        }
+                    }
+                }
+                let [old, new] = times.map(|mut samples| {
+                    samples.sort_by(f64::total_cmp);
+                    samples[SAMPLES / 2]
+                });
+                eprintln!(
+                    "{ty:?} rows={rows} cols={width} baseline_us={old:.2} packed_us={new:.2} speedup={:.2}x",
+                    old / new
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn memory_heaps_count_each_heap_once() {
+    use ash::vk;
+    let mut properties = vk::PhysicalDeviceMemoryProperties {
+        memory_heap_count: 4,
+        memory_type_count: 7,
+        ..Default::default()
+    };
+    for (i, size) in [1024, 2048, 4096, 8192].into_iter().enumerate() {
+        properties.memory_heaps[i].size = size;
+    }
+    properties.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+    let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+    let types = [
+        (0, local | coherent), // Host-visible VRAM is still device local.
+        (0, coherent),
+        (1, coherent),
+        (1, coherent | vk::MemoryPropertyFlags::HOST_CACHED),
+        (2, vk::MemoryPropertyFlags::HOST_VISIBLE),
+        (2, local | coherent),
+        (3, coherent),
+    ];
+    for (ty, (heap, flags)) in properties.memory_types.iter_mut().zip(types) {
+        ty.heap_index = heap;
+        ty.property_flags = flags;
+    }
+    assert_eq!(device::memory_heap_sizes(&properties), (1024, 2048 + 8192));
+}
+
+#[test]
+fn shared_workspace_and_copy_segments_round_trip() {
+    let Some(gpu) = gpu() else { return };
+    let ctx = nn::Context::new(gpu.clone());
+    let other = nn::Context::new(gpu);
+    let (local, shared) = ctx.memory_heaps();
+    assert!(local > 0);
+    assert!(ctx.shared_workspace(0).is_err());
+    assert!(ctx.shared_workspace(usize::MAX).is_err());
+    let n = 11;
+    let src = ctx
+        .upload(&[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.])
+        .unwrap();
+    let dst = ctx.workspace(n).unwrap();
+    let result = ctx.workspace(n).unwrap();
+    assert!(other.device_allocated_bytes() >= 3 * nn::Context::allocation_size(n * 4));
+    let slots = if shared != 0 {
+        ctx.shared_workspace(n).unwrap()
+    } else {
+        // UMA devices may expose only local heaps. Test the same transfers
+        // there and verify that a shared request never takes local memory.
+        assert!(ctx.shared_workspace(n).is_err());
+        ctx.workspace(n).unwrap()
+    };
+    assert_eq!(slots.len(), n);
+    let foreign = other.workspace(n).unwrap();
+    assert!(ctx.copy_segments(&foreign, &dst, &[(0, 0, 1)]).is_err());
+    assert!(ctx.copy_segments(&src, &foreign, &[(0, 0, 1)]).is_err());
+    assert!(
+        ctx.copy_segments(&src, &src.truncate(9), &[(0, 5, 1)])
+            .is_err()
+    );
+    for bad in [
+        (0, 0, 0),
+        (n, 0, 1),
+        (0, n - 1, 2),
+        (usize::MAX, 0, 1),
+        (0, usize::MAX, 1),
+        (2, 3, usize::MAX),
+    ] {
+        assert!(ctx.copy_segments(&src, &slots, &[bad]).is_err());
+    }
+    assert!(
+        ctx.copy_segments(&src, &slots, &[(1, 3, 2), (6, 2, 2)])
+            .is_err()
+    );
+    ctx.copy_segments(&src, &slots, &[]).unwrap();
+    // Queue without intervening flushes. Exercise transfer read-after-write,
+    // overwriting a previously read range and repeated sources in one copy.
+    ctx.copy_segments(&src, &slots, &[(0, 4, 7), (7, 0, 4)])
+        .unwrap();
+    ctx.copy_segments(&slots, &dst, &[(0, 7, 4), (4, 0, 7)])
+        .unwrap();
+    ctx.copy_segments(&src, &slots, &[(3, 0, 2), (3, 4, 2)])
+        .unwrap();
+    ctx.copy_segments(&slots, &dst, &[(0, 2, 2), (4, 6, 2)])
+        .unwrap();
+    ctx.compute_into(
+        VECTOR_ADD,
+        &[&dst, &src, &slots],
+        1 << 2,
+        &[n as u32],
+        [1, 1, 1],
+    )
+    .unwrap();
+    ctx.copy_segments(&slots, &result, &[(0, 0, n)]).unwrap();
+    drop(slots); // The queued work owns the backing allocation until completion.
+    assert_eq!(
+        dst.download().unwrap(),
+        [1., 2., 4., 5., 5., 6., 4., 5., 9., 10., 11.]
+    );
+    assert_eq!(
+        result.download().unwrap(),
+        [2., 4., 7., 9., 10., 12., 11., 13., 18., 20., 22.]
+    );
+}
+
+#[test]
+fn sparse_upload_preserves_slots_and_rejects_overlap() {
+    let Some(gpu) = gpu() else { return };
+    let ctx = nn::Context::new(gpu);
+    let dst = ctx.upload(&[0.0; 12]).unwrap();
+    let a = [3.0f32, 7.0];
+    let b = [11.0f32, 13.0, 17.0];
+    ctx.upload_segments_into(&dst, &[(9, bytes_of(&b)), (2, bytes_of(&a))])
+        .unwrap();
+    assert!(
+        ctx.upload_segments_into(&dst, &[(10, bytes_of(&b))])
+            .is_err()
+    );
+    assert!(
+        ctx.upload_segments_into(&dst, &[(3, bytes_of(&a)), (2, bytes_of(&b))])
+            .is_err()
+    );
+    assert!(ctx.upload_segments_into(&dst, &[(0, &[0u8; 3])]).is_err());
+    assert_eq!(
+        dst.download().unwrap(),
+        [0., 0., 3., 7., 0., 0., 0., 0., 0., 11., 13., 17.]
+    );
+}

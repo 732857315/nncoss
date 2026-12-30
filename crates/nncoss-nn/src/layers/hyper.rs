@@ -24,6 +24,17 @@ pub struct HyperConnection {
 }
 
 impl HyperConnection {
+    /// 预先上传低秩混合投影与可选的残差注回投影。
+    #[cfg(nncoss_gpu)]
+    pub fn preload_gpu(&self, ctx: &std::sync::Arc<nncoss_gpu::nn::Context>) -> Result<(), String> {
+        self.input_mix_weight_down.preload_gpu(ctx)?;
+        self.input_mix_weight_up.preload_gpu(ctx)?;
+        if let Some(inject) = &self.block_inject_weight {
+            inject.preload_gpu(ctx)?;
+        }
+        Ok(())
+    }
+
     pub fn new(
         hc_count: usize,
         hidden_size: usize,
@@ -112,6 +123,88 @@ impl HyperConnection {
             None
         };
         Self::new(hc_count, hidden_size, hc_norm, down, up, inject)
+    }
+
+    #[cfg(nncoss_gpu)]
+    fn dispatch(
+        kernel: nncoss_gpu::Kernel,
+        inputs: &[&Array],
+        len: usize,
+        h: usize,
+        hc: usize,
+    ) -> Result<Array, String> {
+        let arrays = inputs
+            .iter()
+            .map(|a| match a {
+                Array::Gpu(x) => Ok(x),
+                _ => Err("HyperConnection 需要同一设备上的输入".to_string()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let groups = len.div_ceil(128);
+        let params = [len as u32, h as u32, hc as u32, (1.0 / hc as f32).to_bits()];
+        arrays[0]
+            .context()
+            .compute(
+                kernel,
+                &arrays,
+                len,
+                &params,
+                [groups.min(65535) as u32, groups.div_ceil(65535) as u32, 1],
+            )
+            .map(Array::Gpu)
+            .map_err(crate::device::gpu_error)
+    }
+
+    #[cfg(nncoss_gpu)]
+    pub fn expand_device(input: &Array, hc: usize, h: usize) -> Result<Array, String> {
+        if h == 0 || hc == 0 || !input.len().is_multiple_of(h) {
+            return Err("无效的残差流形状".into());
+        }
+        let n = input.len().checked_mul(hc).ok_or("残差流长度溢出")?;
+        Self::dispatch(nncoss_gpu::HC_EXPAND, &[input], n, h, hc)
+    }
+
+    /// Keep the projection and its raw injection logits on the device.
+    #[cfg(nncoss_gpu)]
+    pub fn mix_device(&self, input: &Array) -> Result<(Array, Option<Array>), String> {
+        let (h, hc) = (self.hidden_size, self.hc_count);
+        if !input.len().is_multiple_of(h * hc) {
+            return Err("HyperConnection 输入形状不匹配".into());
+        }
+        let normed = self.hc_norm.run(input.clone())?;
+        let down = self.input_mix_weight_down.run(&normed)?;
+        let inject = self
+            .block_inject_weight
+            .as_ref()
+            .map(|proj| proj.run(&normed))
+            .transpose()?;
+        let act = Self::dispatch(nncoss_gpu::HC_ACT, &[&down], down.len(), h, hc)?;
+        let up = self.input_mix_weight_up.run(&act)?;
+        let mixed = Self::dispatch(nncoss_gpu::HC_MIX, &[&normed, &up], input.len() / hc, h, hc)?;
+        Ok((mixed, inject))
+    }
+
+    #[cfg(nncoss_gpu)]
+    pub fn combine_device(
+        &self,
+        input: &Array,
+        sub: &Array,
+        injection: &Array,
+    ) -> Result<Array, String> {
+        let (h, hc) = (self.hidden_size, self.hc_count);
+        if !input.len().is_multiple_of(h * hc)
+            || sub.len() != input.len() / hc
+            || injection.len() != input.len() / h
+        {
+            return Err("HyperConnection 注回形状不匹配".into());
+        }
+        Self::dispatch(
+            nncoss_gpu::HC_COMBINE,
+            &[input, sub, injection],
+            input.len(),
+            h,
+            hc,
+        )
     }
 
     pub fn hc_count(&self) -> usize {

@@ -153,6 +153,22 @@ impl Mlp {
         }
     }
 
+    /// 预先上传前馈投影，保留主机权重供 CPU 与混合会话复用。
+    #[cfg(nncoss_gpu)]
+    pub fn preload_gpu(&self, ctx: &std::sync::Arc<nncoss_gpu::nn::Context>) -> Result<(), String> {
+        match self {
+            Self::Gated { gate, up, down, .. } => {
+                gate.preload_gpu(ctx)?;
+                up.preload_gpu(ctx)?;
+                down.preload_gpu(ctx)
+            }
+            Self::Plain { first, second, .. } => {
+                first.preload_gpu(ctx)?;
+                second.preload_gpu(ctx)
+            }
+        }
+    }
+
     /// 将前馈层内全部线性权重上传至指定 GPU 并释放主机内存副本。
     #[cfg(nncoss_gpu)]
     pub fn offload_to_gpu(
@@ -185,6 +201,15 @@ impl Mlp {
 
     #[cfg(nncoss_gpu)]
     pub(crate) fn gpu(&self, x: &DeviceArray) -> Result<DeviceArray, String> {
+        self.gpu_projection(&nncoss_gpu::nn::ProjectionInput::new(x))
+    }
+
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn gpu_projection(
+        &self,
+        input: &nncoss_gpu::nn::ProjectionInput<'_>,
+    ) -> Result<DeviceArray, String> {
+        let x = input.values();
         let context = x.context();
         match self {
             Self::Gated {
@@ -193,7 +218,7 @@ impl Mlp {
                 down,
                 activation,
             } => {
-                let (gate, up) = (gate.gpu(x)?, up.gpu(x)?);
+                let (gate, up) = (gate.gpu_projection(input)?, up.gpu_projection(input)?);
                 let gated = context
                     .gated(&gate, &up, activation.kernel())
                     .map_err(gpu_error)?;

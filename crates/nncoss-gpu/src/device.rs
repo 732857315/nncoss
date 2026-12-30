@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -51,8 +52,8 @@ struct PipelineKey {
 type SharedPipelines = Arc<Mutex<HashMap<PipelineKey, Arc<Pipeline>>>>;
 
 pub(crate) struct Device {
-    instance: &'static ash::Instance,
-    physical: vk::PhysicalDevice,
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
+    local_bytes: Arc<AtomicU64>,
     device: ash::Device,
     queue: vk::Queue,
     family: u32,
@@ -106,6 +107,8 @@ impl Drop for Device {
 struct Vulkan {
     _entry: ash::Entry,
     instance: ash::Instance,
+    // Independent logical devices can refer to the same physical heap.
+    local_bytes: Mutex<HashMap<vk::PhysicalDevice, Arc<AtomicU64>>>,
 }
 
 static VULKAN: std::sync::OnceLock<std::result::Result<Vulkan, String>> =
@@ -166,6 +169,7 @@ unsafe fn create_instance() -> std::result::Result<Vulkan, String> {
         Ok(Vulkan {
             _entry: entry,
             instance,
+            local_bytes: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -185,6 +189,8 @@ pub struct Gpu {
     precision: Precision,
     /// 作了上面的改写之后，各种运算与 CPU 逐位相同。
     bit_exact: bool,
+    /// 设备显式启用了 Vulkan shaderFloat64，允许含双精度运算的可选内核。
+    shader_float64: bool,
     /// 设备支持打包的 4×8 位整数点积（创建设备时已打开）。
     dot_supported: bool,
     /// INT8 内核用整数点积指令的版本：默认在设备有硬件加速时使用，Intel 的设备支持就使用。
@@ -196,6 +202,8 @@ pub struct Gpu {
 enum Placement {
     /// 显存。
     Device,
+    /// 非本地的主机内存，由 GPU 访问，CPU 不映射。
+    Shared,
     /// 主机写、GPU 读。
     Upload,
     /// GPU 写、主机读：尽量用带 CPU 缓存的内存，没有时与 Upload 相同。独立显卡上不带缓存的
@@ -211,11 +219,12 @@ struct Probe {
     arithmetic: bool,
 }
 
-/// GPU 可以访问的缓冲区：显存中的，或主机可见并常驻映射的（[`Gpu::host_buffer`]）。
+/// GPU 可访问的缓冲区。只有上传和回读暂存区常驻映射。
 pub struct Buffer {
     device: Arc<Device>,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
+    local_bytes: u64,
     bytes: usize,
     mapped: *mut u8,
 }
@@ -232,6 +241,11 @@ impl Drop for Buffer {
             }
             self.device.device.destroy_buffer(self.buffer, None);
             self.device.device.free_memory(self.memory, None);
+        }
+        if self.local_bytes != 0 {
+            self.device
+                .local_bytes
+                .fetch_sub(self.local_bytes, Ordering::Relaxed);
         }
     }
 }
@@ -587,6 +601,23 @@ impl Recorder<'_> {
         self.barrier(Access::TRANSFER, Access::COMPUTE.and(Access::TRANSFER));
     }
 
+    /// Copy disjoint destination regions in one command. Either buffer can be
+    /// a previous transfer's destination or a compute shader's output.
+    pub(crate) fn copy_regions(
+        &mut self,
+        source: &Buffer,
+        target: &Buffer,
+        regions: &[vk::BufferCopy],
+    ) {
+        self.barrier(Access::COMPUTE.and(Access::TRANSFER), Access::TRANSFER);
+        // All byte ranges are checked against both logical lengths before enqueue.
+        unsafe {
+            self.device
+                .cmd_copy_buffer(self.command, source.buffer, target.buffer, regions);
+        }
+        self.barrier(Access::TRANSFER, Access::COMPUTE.and(Access::TRANSFER));
+    }
+
     fn barrier(&self, before: Access, after: Access) {
         barrier(self.device, self.command, before, after);
     }
@@ -666,6 +697,34 @@ fn upload_end(offset: usize, len: usize) -> Result<usize> {
         .ok_or_else(|| Error("批量上传暂存区大小溢出".into()))
 }
 
+fn shared_type(ty: &vk::MemoryType, heap: &vk::MemoryHeap) -> bool {
+    let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    ty.property_flags.contains(coherent)
+        && !ty
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        && !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+}
+
+/// A heap with several mappable memory types is still a single capacity.
+pub(crate) fn memory_heap_sizes(properties: &vk::PhysicalDeviceMemoryProperties) -> (usize, usize) {
+    let types = &properties.memory_types[..properties.memory_type_count as usize];
+    let heaps = &properties.memory_heaps[..properties.memory_heap_count as usize];
+    let (mut local, mut shared) = (0usize, 0usize);
+    for (index, heap) in heaps.iter().enumerate() {
+        let bytes = usize::try_from(heap.size).unwrap_or(usize::MAX);
+        if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            local = local.saturating_add(bytes);
+        } else if types
+            .iter()
+            .any(|ty| ty.heap_index as usize == index && shared_type(ty, heap))
+        {
+            shared = shared.saturating_add(bytes);
+        }
+    }
+    (local, shared)
+}
+
 impl Gpu {
     /// 加载 Vulkan 并打开一块 GPU。macOS 上需要 MoltenVK 与 Vulkan loader（见 docs/gpu.md）。
     /// 等同于 [`Precision::Exact`] 的 [`Gpu::with_precision`]。
@@ -676,7 +735,8 @@ impl Gpu {
     /// 打开一块 GPU，并指定对浮点结果的要求。
     pub fn with_precision(preference: Preference, precision: Precision) -> Result<Gpu> {
         unsafe {
-            let instance = &vulkan()?.instance;
+            let vulkan = vulkan()?;
+            let instance = &vulkan.instance;
             let devices = instance
                 .enumerate_physical_devices()
                 .map_err(|e| error("列出 GPU", e))?;
@@ -734,8 +794,10 @@ impl Gpu {
                     && (limits.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE
                         || properties.vendor_id == INTEL);
             }
+            let shader_float64 = query.features.shader_float64 == vk::TRUE;
             let core = vk::PhysicalDeviceFeatures::default()
-                .shader_int64(query.features.shader_int64 == vk::TRUE);
+                .shader_int64(query.features.shader_int64 == vk::TRUE)
+                .shader_float64(shader_float64);
             let mut features = vk::PhysicalDeviceVulkan12Features::default()
                 .shader_int8(supported.shader_int8 == vk::TRUE)
                 .storage_buffer8_bit_access(supported.storage_buffer8_bit_access == vk::TRUE);
@@ -801,8 +863,14 @@ impl Gpu {
                 })?;
             let mut gpu = Gpu {
                 device: Arc::new(Device {
-                    instance,
-                    physical,
+                    memory_properties: instance.get_physical_device_memory_properties(physical),
+                    local_bytes: vulkan
+                        .local_bytes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(physical)
+                        .or_default()
+                        .clone(),
                     device,
                     queue,
                     family,
@@ -821,6 +889,7 @@ impl Gpu {
                 rounding: None,
                 precision,
                 bit_exact: false,
+                shader_float64,
                 dot_supported,
                 dot: dot_accelerated,
             };
@@ -908,6 +977,11 @@ impl Gpu {
         self.rounding.is_some()
     }
 
+    /// 当前逻辑设备是否支持着色器中的 f64 算术。
+    pub fn float64(&self) -> bool {
+        self.shader_float64
+    }
+
     /// INT8 内核是否用整数点积指令。默认在设备报告有硬件加速时使用（Intel 的设备支持就使用），
     /// 结果与不用时逐位相同。
     pub fn integer_dot(&self) -> bool {
@@ -936,25 +1010,42 @@ impl Gpu {
         self.device.max_storage_buffer_range as usize
     }
 
+    pub(crate) fn memory_heaps(&self) -> (usize, usize) {
+        memory_heap_sizes(&self.device.memory_properties)
+    }
+
+    pub(crate) fn device_allocated_bytes(&self) -> usize {
+        usize::try_from(self.device.local_bytes.load(Ordering::Relaxed)).unwrap_or(usize::MAX)
+    }
+
+    pub(crate) fn shared_buffer(&self, bytes: usize) -> Result<Buffer> {
+        if bytes == 0 || bytes > self.memory_heaps().1 {
+            return Err(Error("没有足够的非本地主机可见一致内存".into()));
+        }
+        self.allocate(bytes, Placement::Shared)
+    }
+
     fn allocate(&self, bytes: usize, placement: Placement) -> Result<Buffer> {
         unsafe {
             let device = &self.device.device;
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_SRC
                 | vk::BufferUsageFlags::TRANSFER_DST;
+            let buffer_size = if placement == Placement::Shared {
+                bytes
+            } else {
+                bytes.max(16)
+            };
             let buffer = device
                 .create_buffer(
                     &vk::BufferCreateInfo::default()
-                        .size(bytes.max(16) as u64)
+                        .size(buffer_size as u64)
                         .usage(usage),
                     None,
                 )
                 .map_err(|e| error("创建缓冲区", e))?;
             let requirements = device.get_buffer_memory_requirements(buffer);
-            let memory_properties = self
-                .device
-                .instance
-                .get_physical_device_memory_properties(self.device.physical);
+            let memory_properties = &self.device.memory_properties;
             let coherent =
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let find = |wanted: vk::MemoryPropertyFlags| {
@@ -965,9 +1056,21 @@ impl Gpu {
                             .contains(wanted)
                 })
             };
+            let nonlocal = || {
+                (0..memory_properties.memory_type_count).find(|&index| {
+                    let ty = &memory_properties.memory_types[index as usize];
+                    let heap = &memory_properties.memory_heaps[ty.heap_index as usize];
+                    requirements.memory_type_bits & (1 << index) != 0
+                        && requirements.size <= heap.size
+                        && shared_type(ty, heap)
+                })
+            };
             let index = match placement {
                 Placement::Device => find(vk::MemoryPropertyFlags::DEVICE_LOCAL),
-                Placement::Upload => find(coherent),
+                Placement::Shared => nonlocal(),
+                // Staging buffers mirror a device allocation. Do not consume
+                // the same local heap twice on a resizable-BAR adapter.
+                Placement::Upload => nonlocal().or_else(|| find(coherent)),
                 Placement::Readback => {
                     find(coherent | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| find(coherent))
                 }
@@ -988,17 +1091,33 @@ impl Gpu {
                     return Err(error("分配显存", e));
                 }
             };
+            // Charge the actual allocation, including alignment and any mapped
+            // staging memory backed by a device-local heap. The Buffer guard
+            // also reverses this on a subsequent bind/map error.
+            let heap = memory_properties.memory_types[index as usize].heap_index;
+            let local_bytes = if memory_properties.memory_heaps[heap as usize]
+                .flags
+                .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            {
+                self.device
+                    .local_bytes
+                    .fetch_add(requirements.size, Ordering::Relaxed);
+                requirements.size
+            } else {
+                0
+            };
             let mut result = Buffer {
                 device: self.device.clone(),
                 buffer,
                 memory,
+                local_bytes,
                 bytes,
                 mapped: std::ptr::null_mut(),
             };
             device
                 .bind_buffer_memory(buffer, memory, 0)
                 .map_err(|e| error("绑定显存", e))?;
-            if placement != Placement::Device {
+            if matches!(placement, Placement::Upload | Placement::Readback) {
                 result.mapped = device
                     .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
                     .map_err(|e| error("映射内存", e))?

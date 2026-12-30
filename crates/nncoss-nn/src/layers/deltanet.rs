@@ -11,13 +11,15 @@ use nncoss_core::pool::parallel_chunks_mut;
 use super::{
     Activation, CausalConvState, CausalDepthwiseConv1d, Linear, LinearPrecision, RmsNormGated,
 };
-#[cfg(nncoss_gpu)]
-use crate::device::gpu_error;
-use crate::device::{Array, Device};
+use crate::device::{Array, Device, Param};
 use crate::math::{exp, sigmoid, softplus};
 use crate::weights::Scope;
 
 const L2_NORM_EPS: f32 = 1e-6;
+
+#[cfg(nncoss_gpu)]
+#[path = "deltanet_gpu.rs"]
+mod gpu;
 
 /// Value 头与 Key 头的分组配对方式：
 /// - `Grouped`：HuggingFace safetensors 原始顺序（相邻 `num_v_heads / num_k_heads` 个 V 头共享同一个 K 头，`k_head = v_head / group`）；
@@ -47,10 +49,11 @@ pub struct DeltaNetConfig {
 #[derive(Debug, Clone)]
 pub struct DeltaNetState {
     pub conv: CausalConvState,
-    /// `[num_v_heads][head_k_dim][head_v_dim]`，行主序。
+    /// `[num_v_heads][head_k_dim][head_v_dim]`，行主序。GPU 驻留期间为空，
+    /// 使用 [`Self::sync_host`] 后可读取和修改。
     pub recurrent: Vec<f32>,
     #[cfg(nncoss_gpu)]
-    recurrent_gpu: Option<crate::device::DeviceArray>,
+    recurrent_gpu: Option<std::sync::Arc<crate::device::DeviceArray>>,
     num_v_heads: usize,
     head_k_dim: usize,
     head_v_dim: usize,
@@ -73,11 +76,32 @@ impl DeltaNetState {
 
     pub fn reset(&mut self) {
         self.conv.reset();
-        self.recurrent.fill(0.0);
+        self.recurrent.clear();
+        self.recurrent
+            .resize(self.num_v_heads * self.head_k_dim * self.head_v_dim, 0.0);
         #[cfg(nncoss_gpu)]
         {
             self.recurrent_gpu = None;
         }
+    }
+
+    fn recurrent_len(&self) -> usize {
+        #[cfg(nncoss_gpu)]
+        if let Some(data) = &self.recurrent_gpu {
+            return data.len();
+        }
+        self.recurrent.len()
+    }
+
+    /// 按需读回增量状态；切换至 CPU 时自动调用。
+    pub fn sync_host(&mut self) -> Result<(), String> {
+        self.conv.sync_host()?;
+        #[cfg(nncoss_gpu)]
+        if let Some(data) = &self.recurrent_gpu {
+            self.recurrent = data.download().map_err(crate::device::gpu_error)?;
+            self.recurrent_gpu = None;
+        }
+        Ok(())
     }
 }
 
@@ -91,8 +115,8 @@ pub struct GatedDeltaNet {
     in_proj_a: Linear,
     conv1d: CausalDepthwiseConv1d,
     /// 预先算好的 `-exp(A_log)`（与 GGUF `ssm_a` 一致，避免每次前向重复求指数）。
-    neg_exp_a: Vec<f32>,
-    dt_bias: Vec<f32>,
+    neg_exp_a: Param,
+    dt_bias: Param,
     norm: RmsNormGated,
     out_proj: Linear,
 }
@@ -183,8 +207,8 @@ impl GatedDeltaNet {
             in_proj_b,
             in_proj_a,
             conv1d,
-            neg_exp_a,
-            dt_bias,
+            neg_exp_a: neg_exp_a.into(),
+            dt_bias: dt_bias.into(),
             norm,
             out_proj,
         })
@@ -246,11 +270,8 @@ impl GatedDeltaNet {
         self.run_on(hidden, state, &hidden.device())
     }
 
-    /// 在指定设备上运行 GatedDeltaNet：
-    /// - `Device::Hybrid` 单 token 解码时，将独立的 `in_proj_z` 异步派发到 GPU，与 CPU 侧的
-    ///   `in_proj_qkv + b + a + conv1d + 32 头递推` 完全重叠，并对 `out_proj` 按行切分双总线并行；
-    /// - `Device::Gpu` 原生 GGUF 单 token 解码时，只做一次输入读回，把 `in_proj_qkv`/`in_proj_z`/`out_proj`
-    ///   全部放在预录制 GPU 运行器上执行，且 `in_proj_z` 同样与 CPU 递推重叠。
+    /// 在指定设备上运行。GPU 输入保持整层驻留，主机残差流仅传输层的输入和输出。
+    /// CPU 与 Hybrid 设备复用主机投影和递推，跨设备切换时同步状态。
     pub fn run_on(
         &self,
         hidden: &Array,
@@ -258,12 +279,15 @@ impl GatedDeltaNet {
         target_device: &Device,
     ) -> Result<Array, String> {
         let cfg = self.config;
-        if !hidden.len().is_multiple_of(cfg.hidden_size) {
+        if cfg.hidden_size == 0 || !hidden.len().is_multiple_of(cfg.hidden_size) {
             return Err("GatedDeltaNet 输入长度不能整除 hidden_size".into());
         }
         if state.num_v_heads != cfg.num_v_heads
             || state.head_k_dim != cfg.head_k_dim
             || state.head_v_dim != cfg.head_v_dim
+            || state.recurrent_len() != cfg.num_v_heads * cfg.head_k_dim * cfg.head_v_dim
+            || cfg.head_k_dim == 0
+            || cfg.head_v_dim == 0
         {
             return Err("GatedDeltaNet 状态与层配置不符".into());
         }
@@ -271,131 +295,33 @@ impl GatedDeltaNet {
         if seq_len == 0 {
             return target_device.array(Vec::new());
         }
-        let device = hidden.device();
+        #[cfg(nncoss_gpu)]
+        if let Device::Gpu(context) = target_device {
+            return self.run_gpu(hidden, state, context, seq_len);
+        }
+        state.sync_host()?;
 
-        // 1. 输入投影：
-        // - Device::Gpu（含 GGUF/分页 MoE 主机残差流）：单次输入读回，in_proj_qkv/in_proj_z/out_proj 走预录制 GPU，
-        //   且 in_proj_z 异步与 CPU 递推重叠；
-        // - Device::Cpu 与 Device::Hybrid：单层 DeltaNet 仅 ~1.2 ms，保持 CPU 四路融合零提交开销。
+        // 1. 在主机上共享一次输入，复用四路融合投影。
         #[cfg(nncoss_gpu)]
-        let mut pending_z: Option<crate::device::PendingGpu<'_>> = None;
-        #[cfg(nncoss_gpu)]
-        let mut use_gpu_out = false;
-        #[cfg_attr(not(nncoss_gpu), allow(unused_mut))]
-        let (qkv_proj, mut z_opt, b_host, a_host) = {
+        let downloaded;
+        let input = match hidden {
+            Array::Host(values) => values.as_slice(),
             #[cfg(nncoss_gpu)]
-            if seq_len == 1
-                && target_device.is_gpu()
-                && let Some(context) = target_device.gpu_context()
-                && matches!(
-                    self.in_proj_qkv.weight(),
-                    nncoss_core::Weight::Gguf(_)
-                        | nncoss_core::Weight::Q4(_)
-                        | nncoss_core::Weight::Q8(_)
-                )
-            {
-                let x_owned;
-                let x_host: &[f32] = match hidden {
-                    Array::Host(v) => v.as_slice(),
-                    Array::Gpu(g) => {
-                        x_owned = g.download().map_err(gpu_error)?;
-                        x_owned.as_slice()
-                    }
-                };
-                let qkv = self.in_proj_qkv.forward_on_gpu_from_host(x_host, context)?;
-                // `in_proj_z` 异步派发到 GPU，与随后的 b/a、conv1d、32 头递推并行！
-                pending_z = self.in_proj_z.launch_gpu_async(x_host, context)?;
-                let (b, a) = Linear::forward_pair(&self.in_proj_b, &self.in_proj_a, x_host);
-                use_gpu_out = true;
-                let z = if pending_z.is_some() {
-                    None
-                } else {
-                    Some(Array::Host(
-                        self.in_proj_z.forward_on_gpu_from_host(x_host, context)?,
-                    ))
-                };
-                (Array::Host(qkv), z, b, a)
-            } else {
-                let (qkv_proj, z, b_arr, a_arr) = Linear::run_quad(
-                    &self.in_proj_qkv,
-                    &self.in_proj_z,
-                    &self.in_proj_b,
-                    &self.in_proj_a,
-                    hidden,
-                )?;
-                (qkv_proj, Some(z), b_arr.into_vec()?, a_arr.into_vec()?)
-            }
-            #[cfg(not(nncoss_gpu))]
-            {
-                let (qkv_proj, z, b_arr, a_arr) = Linear::run_quad(
-                    &self.in_proj_qkv,
-                    &self.in_proj_z,
-                    &self.in_proj_b,
-                    &self.in_proj_a,
-                    hidden,
-                )?;
-                (qkv_proj, Some(z), b_arr.into_vec()?, a_arr.into_vec()?)
+            Array::Gpu(values) => {
+                downloaded = values.download().map_err(crate::device::gpu_error)?;
+                &downloaded
             }
         };
+        let (qkv, z, b_host, a_host) = Linear::forward_quad(
+            &self.in_proj_qkv,
+            &self.in_proj_z,
+            &self.in_proj_b,
+            &self.in_proj_a,
+            input,
+        );
 
         // 2. 因果深度卷积 + SiLU
-        let conv_arr = self.conv1d.run(&qkv_proj, Some(&mut state.conv))?;
-
-        // 全 GPU 路径（非单 token CPU 重叠路径）：直接把递推状态常驻显存并调用 `nn_deltanet_step`，
-        // 与 CPU 运算顺序 0-ULP 逐位一致，避免每步往返拷贝递推矩阵。
-        #[cfg(nncoss_gpu)]
-        if !use_gpu_out
-            && device.is_gpu()
-            && cfg.head_k_dim <= 256
-            && let Some(context) = device.gpu_context()
-            && let Some(z_arr) = z_opt.as_ref()
-            && matches!(z_arr, Array::Gpu(_))
-        {
-            let dk = cfg.head_k_dim;
-            let dv = cfg.head_v_dim;
-            let q_scale = 1.0 / (dk as f32).sqrt();
-            let mut gates = Vec::with_capacity(seq_len * cfg.num_v_heads * 2);
-            for t in 0..seq_len {
-                for v_head in 0..cfg.num_v_heads {
-                    let idx = t * cfg.num_v_heads + v_head;
-                    let beta_t = sigmoid(b_host[idx]);
-                    let g_t = self.neg_exp_a[v_head] * softplus(a_host[idx] + self.dt_bias[v_head]);
-                    gates.push(beta_t);
-                    gates.push(exp(g_t));
-                }
-            }
-            let same_ctx = state
-                .recurrent_gpu
-                .as_ref()
-                .is_some_and(|g| std::sync::Arc::ptr_eq(g.context(), context));
-            if !same_ctx {
-                state.recurrent_gpu = Some(context.upload(&state.recurrent).map_err(gpu_error)?);
-            }
-            let state_gpu = state.recurrent_gpu.as_ref().expect("just initialized");
-            let qkv_gpu = conv_arr.on_gpu(context)?;
-            let gates_gpu = context.upload(&gates).map_err(gpu_error)?;
-            let core_gpu = Array::Gpu(
-                context
-                    .deltanet_step(
-                        state_gpu,
-                        &qkv_gpu,
-                        &gates_gpu,
-                        seq_len,
-                        cfg.num_k_heads,
-                        cfg.num_v_heads,
-                        dk,
-                        dv,
-                        cfg.head_grouping == HeadGrouping::Tiled,
-                        q_scale,
-                        L2_NORM_EPS,
-                    )
-                    .map_err(gpu_error)?,
-            );
-            let normed = self.norm.run(&core_gpu, z_arr)?;
-            return self.out_proj.run(&normed);
-        }
-
-        let conv_out = conv_arr.into_vec()?;
+        let conv_out = self.conv1d.forward(&qkv, Some(&mut state.conv))?;
 
         // 3. 按 value 头并行执行 Gated Delta Rule 递推（各头完全独立）
         let dk = cfg.head_k_dim;
@@ -479,44 +405,9 @@ impl GatedDeltaNet {
         };
 
         // 4. 门控 RMSNorm（按 head_v_dim 逐头归一化并乘以 act(z)）+ out_proj
-        #[cfg(nncoss_gpu)]
-        if let Some(pending) = pending_z.take() {
-            let mut z_host = vec![0.0_f32; value_dim];
-            pending.collect(&mut z_host).map_err(gpu_error)?;
-            z_opt = Some(Array::Host(z_host));
-        }
-        let z = z_opt.expect("DeltaNet z 投影结果已就绪");
-
-        #[cfg(nncoss_gpu)]
-        if use_gpu_out && let Some(context) = target_device.gpu_context() {
-            let normed = self.norm.run(&Array::Host(core_out), &z)?.into_vec()?;
-            let out = self.out_proj.forward_on_gpu_from_host(&normed, context)?;
-            return device.array(out);
-        }
-
-        // 若 z 已在 GPU 且目标设备为 GPU，直接上传 core_out 一次在 GPU 完成 RmsNormGated；否则在主机端计算后再按需上传。
-        let z_on_gpu = {
-            #[cfg(nncoss_gpu)]
-            {
-                matches!(z, Array::Gpu(_))
-            }
-            #[cfg(not(nncoss_gpu))]
-            {
-                false
-            }
-        };
-        let normed = if device.is_gpu() && z_on_gpu {
-            let core_gpu = device.array(core_out)?;
-            self.norm.run(&core_gpu, &z)?
-        } else {
-            let normed_host = self.norm.run(&Array::Host(core_out), &z)?;
-            if device.is_gpu() {
-                device.array(normed_host.into_vec()?)?
-            } else {
-                normed_host
-            }
-        };
-        self.out_proj.run(&normed)
+        let normed = self.norm.forward(&core_out, &z)?;
+        let result = self.out_proj.forward(&normed);
+        hidden.device().array(result)
     }
 }
 
@@ -931,6 +822,55 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(nncoss_gpu)]
+    fn deltanet_gpu_gates_match_scalar_math() {
+        let Ok(gpu) = Device::gpu() else {
+            return;
+        };
+        if !gpu.bit_exact() {
+            return;
+        }
+        let ctx = gpu.gpu_context().unwrap();
+        let mut a: Vec<_> = (-384..=384).map(|i| i as f32 / 16.0).collect();
+        a.extend([-90.0, -37.0, -36.5, -30.0, -25.0, 20.0, 20.01, 81.0]);
+        let b = test_values(a.len(), 17);
+        let neg = [-1.0, -0.03125, -2.5];
+        let dt = [0.0, -0.1, 0.375];
+        let a_gpu = ctx.upload(&a).unwrap();
+        let b_gpu = ctx.upload(&b).unwrap();
+        let neg_gpu = ctx.upload(&neg).unwrap();
+        let dt_gpu = ctx.upload(&dt).unwrap();
+        for kernel in [nncoss_gpu::DN_GATES, nncoss_gpu::DN_GATES_F64] {
+            if kernel.entry == nncoss_gpu::DN_GATES_F64.entry && !ctx.gpu().float64() {
+                continue;
+            }
+            let gates = ctx
+                .compute(
+                    kernel,
+                    &[&b_gpu, &a_gpu, &neg_gpu, &dt_gpu],
+                    a.len() * 2,
+                    &[a.len() as u32, neg.len() as u32],
+                    [a.len().div_ceil(64) as u32, 1, 1],
+                )
+                .unwrap()
+                .download()
+                .unwrap();
+            for i in 0..a.len() {
+                let h = i % neg.len();
+                let decay = exp(neg[h] * softplus(a[i] + dt[h]));
+                assert_eq!(gates[i * 2].to_bits(), sigmoid(b[i]).to_bits());
+                assert_eq!(
+                    gates[i * 2 + 1].to_bits(),
+                    decay.to_bits(),
+                    "{}: x={}",
+                    kernel.entry,
+                    a[i] + dt[h]
+                );
+            }
+        }
+    }
+
     #[cfg(nncoss_gpu)]
     #[test]
     fn deltanet_gpu_matches_cpu_bit_for_bit() {
@@ -1002,16 +942,38 @@ mod tests {
                     "prefill {grouping:?}[{i}] cpu={c} gpu={g}"
                 );
             }
+            let mut branch = s_gpu.clone();
+            assert!(branch.recurrent.is_empty());
+            assert_eq!(branch.recurrent_len(), s_cpu.recurrent.len());
+            let mut reset = branch.clone();
+            reset.reset();
+            assert_eq!(reset.recurrent.len(), s_cpu.recurrent.len());
+            assert_eq!(reset.conv.as_slice().len(), s_cpu.conv.as_slice().len());
+            assert!(reset.recurrent.iter().all(|&x| x == 0.0));
+            assert!(reset.conv.as_slice().iter().all(|&x| x == 0.0));
             let c2 = layer
                 .run(&Array::Host(decode.clone()), &mut s_cpu)
                 .unwrap()
                 .into_vec()
                 .unwrap();
             let g2 = layer
-                .run(&gpu.array(decode).unwrap(), &mut s_gpu)
+                .run(&gpu.array(decode.clone()).unwrap(), &mut s_gpu)
                 .unwrap()
                 .into_vec()
                 .unwrap();
+            let from_host = layer
+                .run_on(&Array::Host(decode), &mut branch, &gpu)
+                .unwrap()
+                .into_vec()
+                .unwrap();
+            assert_eq!(from_host, g2, "复制状态后应当独立递推");
+            s_gpu.sync_host().unwrap();
+            branch.sync_host().unwrap();
+            assert_eq!(s_gpu.recurrent, branch.recurrent);
+            assert_eq!(s_gpu.conv.as_slice(), branch.conv.as_slice());
+            s_gpu.reset();
+            assert!(s_gpu.recurrent.iter().all(|&x| x == 0.0));
+            assert!(s_gpu.conv.as_slice().iter().all(|&x| x == 0.0));
             assert_eq!(c2.len(), g2.len());
             for (i, (&c, &g)) in c2.iter().zip(&g2).enumerate() {
                 assert_eq!(

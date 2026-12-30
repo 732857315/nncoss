@@ -330,6 +330,34 @@ impl Device {
 }
 
 #[cfg(nncoss_gpu)]
+thread_local! {
+    static RESIDENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Reject linear and normalization host fallbacks during synchronous dispatch.
+/// The policy belongs to the caller, not to a GPU shared by multiple sessions.
+#[cfg(nncoss_gpu)]
+pub fn with_resident_dispatch<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RESIDENT.set(self.0);
+        }
+    }
+    let _restore = Restore(RESIDENT.replace(true));
+    f()
+}
+
+#[cfg(nncoss_gpu)]
+pub(crate) fn allow_host_fallback(operation: &str) -> Result<(), String> {
+    if RESIDENT.get() {
+        Err(format!("GPU 驻留模式不允许 {operation} 转到主机计算"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(nncoss_gpu)]
 pub(crate) fn gpu_error(error: nncoss_gpu::Error) -> String {
     format!("GPU：{error}")
 }
@@ -785,8 +813,21 @@ impl WeightParam {
                 .get()
                 .is_some_and(|(id, _)| *id == context.id()));
         }
+        // Some formats only support one token or a subset of block sizes.
+        // These still need their original storage for host fallback.
+        if matches!(self.weight.as_ref(), Weight::BF16(_))
+            || matches!(self.weight.as_ref(), Weight::Q8(m) if !matches!(m.block(), 32 | 64))
+        {
+            return Ok(false);
+        }
         let uploaded = self.on(context)?;
-        if matches!(uploaded, GpuWeight::F32(_) | GpuWeight::Quant(_)) {
+        if matches!(uploaded, GpuWeight::F32(_) | GpuWeight::Quant(_))
+            && self
+                .gpu
+                .cell
+                .get()
+                .is_some_and(|(id, _)| *id == context.id())
+        {
             *self.weight = Weight::F32(Vec::new());
             self.host_released = true;
             Ok(true)

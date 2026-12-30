@@ -2,7 +2,7 @@
 //!
 //! Vulkan 只要求除法的误差不超过 2.5 ULP，开方的误差由 1 / inversesqrt 推出，NVIDIA 与 Intel 的驱动
 //! 用倒数近似实现，符合规范但与 CPU 的 IEEE 运算不同，也没有可以关闭的选项。这里把内核中的每个
-//! 除法与开方换成对一个函数的调用：先用设备的运算得到近似的商或根，再用 32 位整数算出余数，
+//! f32 除法与开方换成对一个函数的调用：先用设备的运算得到近似的商或根，再用 32 位整数算出余数，
 //! 修正到向下取整的结果并按就近舍入。整数运算在任何设备上都精确，结果与 CPU 逐位相同。
 
 const MAGIC: u32 = 0x0723_0203;
@@ -307,10 +307,12 @@ pub fn correct_rounding(words: &[u32], estimate_offset: i32) -> Result<Vec<u32>,
     }
     let opcode = |instruction: &[u32]| instruction[0] & 0xffff;
     let (mut float, mut uint, mut boolean, mut glsl) = (None, None, None, None);
+    let mut double = None;
     let mut function_types = Vec::new();
     for instruction in &instructions {
         match (opcode(instruction), &instruction[1..]) {
             (OP_TYPE_FLOAT, [id, 32]) => float = Some(*id),
+            (OP_TYPE_FLOAT, [id, 64]) => double = Some(*id),
             (OP_TYPE_INT, [id, 32, 0]) => uint = Some(*id),
             (OP_TYPE_BOOL, [id]) => boolean = Some(*id),
             (OP_TYPE_FUNCTION, [id, operands @ ..]) => {
@@ -325,12 +327,16 @@ pub fn correct_rounding(words: &[u32], estimate_offset: i32) -> Result<Vec<u32>,
             _ => {}
         }
     }
-    let is_division = |instruction: &[u32]| opcode(instruction) == OP_FDIV;
+    // 混合精度内核（例如 DeltaNet 门控）仅修正 f32；f64 指令保持原类型和操作数。
+    let is_double = |i: &[u32]| double.is_some() && i.get(1).copied() == double;
+    let is_division =
+        |instruction: &[u32]| opcode(instruction) == OP_FDIV && !is_double(instruction);
     let is_root = |instruction: &[u32]| {
         opcode(instruction) == OP_EXT_INST
             && instruction.len() == 6
             && Some(instruction[3]) == glsl
             && instruction[4] == GLSL_SQRT
+            && !is_double(instruction)
     };
     let divides = instructions.iter().any(|i| is_division(i));
     let roots = instructions.iter().any(|i| is_root(i));
@@ -648,6 +654,37 @@ mod tests {
                 .iter()
                 .all(|p| !matches!(p[0] & 0xffff, OP_CONSTANT | OP_TYPE_INT | OP_TYPE_BOOL))
         );
+    }
+
+    #[test]
+    fn mixed_precision_preserves_double_arithmetic() {
+        let div64 = instruction(OP_FDIV, &[8, 25, 5, 6]);
+        let sqrt64 = instruction(OP_EXT_INST, &[8, 26, 9, GLSL_SQRT, 5]);
+        let with_double = |body: &[Vec<u32>]| {
+            let mut words = module(body);
+            let first_function = HEADER.len() + (words[HEADER.len()] >> 16) as usize + 3;
+            words.splice(
+                first_function..first_function,
+                instruction(OP_TYPE_FLOAT, &[8, 64]),
+            );
+            words
+        };
+        let unchanged = with_double(&[div64.clone(), sqrt64.clone()]);
+        assert_eq!(correct_rounding(&unchanged, 0).unwrap(), unchanged);
+        let mixed = with_double(&[
+            div64.clone(),
+            instruction(OP_FDIV, &[2, 20, 5, 6]),
+            sqrt64.clone(),
+            instruction(OP_EXT_INST, &[2, 21, 9, GLSL_SQRT, 6]),
+        ]);
+        let code = parse(&correct_rounding(&mixed, 0).unwrap());
+        assert!(code.contains(&div64) && code.contains(&sqrt64));
+        let calls: Vec<_> = code
+            .iter()
+            .filter(|op| op[0] & 0xffff == OP_FUNCTION_CALL)
+            .map(|op| (op[1], op[2]))
+            .collect();
+        assert_eq!(calls, [(2, 20), (2, 21)]);
     }
 
     #[test]

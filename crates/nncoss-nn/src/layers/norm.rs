@@ -144,6 +144,7 @@ impl LayerNorm {
     pub(crate) fn gpu(&self, x: &DeviceArray) -> Result<DeviceArray, String> {
         let context = x.context();
         if self.width > GPU_ROW {
+            crate::device::allow_host_fallback("Norm")?;
             let data = self.forward(&x.download().map_err(gpu_error)?);
             return context.upload(&data).map_err(gpu_error);
         }
@@ -246,6 +247,7 @@ impl RmsNorm {
     pub(crate) fn gpu(&self, x: &DeviceArray) -> Result<DeviceArray, String> {
         let context = x.context();
         if self.weight.len() > GPU_ROW {
+            crate::device::allow_host_fallback("Norm")?;
             let data = self.forward(&x.download().map_err(gpu_error)?);
             return context.upload(&data).map_err(gpu_error);
         }
@@ -358,6 +360,7 @@ impl GroupedRmsNorm {
                     .map(Array::Gpu)
                     .map_err(gpu_error);
                 }
+                crate::device::allow_host_fallback("Norm")?;
                 let data = self.forward(&x.download().map_err(gpu_error)?);
                 context.upload(&data).map(Array::Gpu).map_err(gpu_error)
             }
@@ -454,6 +457,7 @@ impl RmsNormGated {
             #[cfg(nncoss_gpu)]
             (Array::Gpu(x), gate) => {
                 let context = x.context();
+                crate::device::allow_host_fallback("GatedNorm")?;
                 let x_host = x.download().map_err(gpu_error)?;
                 let g_host = gate.to_vec()?;
                 let out = self.forward(&x_host, &g_host)?;
@@ -461,6 +465,7 @@ impl RmsNormGated {
             }
             #[cfg(nncoss_gpu)]
             (Array::Host(x), Array::Gpu(g)) => {
+                crate::device::allow_host_fallback("GatedNorm")?;
                 let g_host = g.download().map_err(gpu_error)?;
                 self.forward(x, &g_host).map(Array::Host)
             }

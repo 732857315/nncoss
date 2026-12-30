@@ -110,7 +110,30 @@ enum Place {
 /// 按（位置, 大小档）存放空闲的缓冲区。
 #[derive(Default)]
 struct Pool {
-    free: Mutex<HashMap<(Place, usize), Vec<Buffer>>>,
+    free: Mutex<FreeBuffers>,
+}
+
+#[derive(Default)]
+struct FreeBuffers {
+    bins: HashMap<(Place, usize), Vec<Buffer>>,
+    bytes: usize,
+}
+
+impl FreeBuffers {
+    fn take(&mut self, place: Place, class: usize) -> Option<Buffer> {
+        let buffer = self.bins.get_mut(&(place, class))?.pop()?;
+        self.bytes -= class;
+        Some(buffer)
+    }
+    fn recycle(&mut self, place: Place, class: usize, buffer: Buffer) {
+        // Keep one batch plus scratch for changing expert counts; never retain
+        // all high-water marks for unrelated shapes for the entire session.
+        const FREE_LIMIT: usize = MAX_PENDING_BYTES + (256 << 20);
+        if class <= FREE_LIMIT - self.bytes {
+            self.bins.entry((place, class)).or_default().push(buffer);
+            self.bytes += class;
+        }
+    }
 }
 
 /// 大小档：不小于 256 字节，2 的幂之间再分 4 档（最多多用 25%）。
@@ -141,9 +164,7 @@ impl Drop for Block {
             && let Some(pool) = pool.upgrade()
         {
             let mut free = pool.free.lock().unwrap_or_else(|e| e.into_inner());
-            free.entry((self.place, self.class))
-                .or_default()
-                .push(buffer);
+            free.recycle(self.place, self.class, buffer);
         }
     }
 }
@@ -154,6 +175,73 @@ pub struct DeviceArray {
     block: Arc<Block>,
     len: usize,
     context: Arc<Context>,
+}
+
+/// 一次前向中共享同一输入的多路投影。输入在这组投影完成前不得原地修改。
+/// 量化结果不跨层或跨步保存，避免复用缓冲区时误读过期数据。
+pub struct ProjectionInput<'a> {
+    values: &'a DeviceArray,
+    blocks: std::cell::OnceCell<ActivationBlocks>,
+}
+
+/// 原生 K-Quant 投影所需的 Q8_K 编码、分组和与尺度。
+pub struct ActivationBlocks {
+    pub codes: DeviceArray,
+    pub sums: DeviceArray,
+    pub scales: DeviceArray,
+}
+
+impl<'a> ProjectionInput<'a> {
+    pub fn new(values: &'a DeviceArray) -> Self {
+        Self {
+            values,
+            blocks: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub fn values(&self) -> &'a DeviceArray {
+        self.values
+    }
+
+    pub fn q8k(&self, width: usize) -> Result<&ActivationBlocks> {
+        let x = self.values;
+        if width == 0
+            || !width.is_multiple_of(256)
+            || x.is_empty()
+            || !x.len.is_multiple_of(width)
+            || x.len > u32::MAX as usize
+            || width.div_ceil(256 * 64) > MAX_GROUPS
+            || x.len / width > MAX_GROUPS
+        {
+            return Err(Error("invalid Q8_K activation shape".into()));
+        }
+        if let Some(blocks) = self.blocks.get() {
+            return Ok(blocks);
+        }
+        let ctx = x.context();
+        let n = x.len / 256;
+        let per_row = width / 256;
+        let codes = ctx.output(n * 64)?;
+        let sums = ctx.output(n * 8)?;
+        let scales = ctx.output(n)?;
+        ctx.dispatch_with_outputs(
+            QUANTIZE_ROWS_Q8K,
+            &[
+                Some(&x.block),
+                Some(&codes.block),
+                Some(&sums.block),
+                Some(&scales.block),
+            ],
+            0b1110,
+            &[per_row as u32],
+            [per_row.div_ceil(64) as u32, (x.len / width) as u32, 1],
+        )?;
+        Ok(self.blocks.get_or_init(|| ActivationBlocks {
+            codes,
+            sums,
+            scales,
+        }))
+    }
 }
 
 impl fmt::Debug for DeviceArray {
@@ -255,11 +343,17 @@ impl fmt::Debug for QuantWeight {
 /// 队列中的一条命令。
 enum Op {
     Dispatch {
+        entry: &'static str,
         pipeline: Arc<Pipeline>,
         buffers: Vec<Arc<Block>>,
         /// 写入绑定位掩码（第 i 位为 1 表示该绑定被内核写入，用于精确插入屏障）。
         outputs: u8,
         groups: [u32; 3],
+    },
+    UploadRegions {
+        staging: Arc<Block>,
+        target: Arc<Block>,
+        regions: Vec<ash::vk::BufferCopy>,
     },
     Copy {
         source: Arc<Block>,
@@ -272,9 +366,10 @@ enum Op {
 
 #[derive(Default)]
 struct Queue {
+    failed: bool,
     ops: Vec<Op>,
     dispatches: usize,
-    /// 上次提交以来新分配的字节数。
+    /// 上次提交以来借出的缓冲区字节数，包含从池中复用的块。
     allocated: usize,
 }
 
@@ -284,6 +379,8 @@ static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub struct Context {
     id: u64,
     gpu: Gpu,
+    completed: Mutex<HashMap<&'static str, u64>>,
+    spill_bytes: AtomicU64,
     pipelines: Mutex<HashMap<&'static str, Arc<Pipeline>>>,
     pool: Arc<Pool>,
     queue: Mutex<Queue>,
@@ -349,6 +446,8 @@ impl Context {
         Arc::new_cyclic(|me| Context {
             id,
             gpu,
+            completed: Mutex::new(HashMap::new()),
+            spill_bytes: AtomicU64::new(0),
             pipelines: Mutex::new(HashMap::new()),
             pool: Arc::new(Pool::default()),
             queue: Mutex::new(Queue::default()),
@@ -360,6 +459,23 @@ impl Context {
 
     pub fn gpu(&self) -> &Gpu {
         &self.gpu
+    }
+
+    /// 单个存储缓冲区在本设备上的最大绑定范围（字节）。
+    pub fn storage_buffer_limit(&self) -> usize {
+        self.gpu.max_storage_buffer_range()
+    }
+
+    /// 物理设备的本地显存堆和非本地主机可见一致内存堆总容量，单位为字节。
+    /// 同一堆只计一次，返回值不代表当前剩余容量。
+    pub fn memory_heaps(&self) -> (usize, usize) {
+        self.gpu.memory_heaps()
+    }
+
+    /// 本进程 nncoss 在该物理设备本地堆上仍持有的 Vulkan 缓冲区分配字节数，
+    /// 包含池中未释放的空闲块，不含其他进程或驱动内部开销。
+    pub fn device_allocated_bytes(&self) -> usize {
+        self.gpu.device_allocated_bytes()
     }
 
     /// 进程内单调递增的唯一上下文编号，用于缓存键（避免复用已释放地址导致 ABA）。
@@ -383,10 +499,40 @@ impl Context {
 
     /// 从池中取一块（没有时分配）。
     fn block(&self, bytes: usize, place: Place) -> Result<Arc<Block>> {
+        self.pooled_block(bytes, place, true)
+    }
+
+    /// 因独显分配失败而在非本地堆上分配的工作区累计字节数，不含专家缓存。
+    pub fn spill_bytes(&self) -> u64 {
+        self.spill_bytes.load(Ordering::Relaxed)
+    }
+
+    // A shared block must never be returned to a local-only pool bin.
+    fn spill_block(&self, bytes: usize, local_error: Error) -> Result<Arc<Block>> {
+        let bytes = bytes.max(16);
+        let buffer = self.gpu.shared_buffer(bytes).map_err(|err| {
+            Error(format!(
+                "GPU 工作区 {bytes} 字节分配失败，本地堆 {local_error}，共享堆 {err}"
+            ))
+        })?;
+        self.spill_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allocated += bytes;
+        Ok(Arc::new(Block {
+            buffer: Some(buffer),
+            place: Place::Device,
+            class: 0,
+            pool: None,
+        }))
+    }
+
+    fn pooled_block(&self, bytes: usize, place: Place, allow_shared: bool) -> Result<Arc<Block>> {
         let class = size_class(bytes);
         let reused = {
             let mut free = self.pool.free.lock().unwrap_or_else(|e| e.into_inner());
-            free.get_mut(&(place, class)).and_then(Vec::pop)
+            free.take(place, class)
         };
         let buffer = match reused {
             Some(buffer) => buffer,
@@ -396,26 +542,30 @@ impl Context {
                     Place::Upload => self.gpu.host_buffer(class),
                     Place::Readback => self.gpu.readback_buffer(class),
                 };
-                let buffer = match buffer {
+                match buffer {
                     Ok(buffer) => buffer,
                     Err(_) => {
                         // 显存不够时先完成队列中的命令、放掉池中的空闲缓冲区再试一次。
                         self.flush()?;
                         self.trim();
                         match place {
-                            Place::Device => self.gpu.buffer(class)?,
+                            Place::Device => match self.gpu.buffer(class) {
+                                Ok(buffer) => buffer,
+                                Err(err) if allow_shared => return self.spill_block(bytes, err),
+                                Err(err) => return Err(err),
+                            },
                             Place::Upload => self.gpu.host_buffer(class)?,
                             Place::Readback => self.gpu.readback_buffer(class)?,
                         }
                     }
-                };
-                self.queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .allocated += class;
-                buffer
+                }
             }
         };
+        // Reused staging and device blocks are pinned until the next flush too.
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allocated += class;
         Ok(Arc::new(Block {
             buffer: Some(buffer),
             place,
@@ -426,11 +576,8 @@ impl Context {
 
     /// 放掉池中所有空闲的缓冲区。
     pub fn trim(&self) {
-        self.pool
-            .free
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let unused = std::mem::take(&mut *self.pool.free.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(unused);
     }
 
     fn array(&self, block: Arc<Block>, len: usize) -> DeviceArray {
@@ -444,6 +591,130 @@ impl Context {
     /// 新的显存数组（内容未定义，由随后的命令写入）。
     fn output(&self, len: usize) -> Result<DeviceArray> {
         Ok(self.array(self.block(len.max(1) * 4, Place::Device)?, len))
+    }
+
+    /// Counts completed dispatches by operation. A dense projection that shares
+    /// a shader with grouped MoE has its own counter, separate from routing.
+    pub fn completed_kernels(&self) -> HashMap<&'static str, u64> {
+        self.completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Allocate a device result. The final binding is the u32 parameter block.
+    pub fn compute(
+        &self,
+        kernel: Kernel,
+        inputs: &[&DeviceArray],
+        output_len: usize,
+        params: &[u32],
+        groups: [u32; 3],
+    ) -> Result<DeviceArray> {
+        if inputs.len() > 6 || output_len == 0 || output_len > u32::MAX as usize / 4 {
+            return Err(Error(format!("{}: invalid output shape", kernel.entry)));
+        }
+        let output = self.output(output_len)?;
+        let mut arrays = inputs.to_vec();
+        arrays.push(&output);
+        self.compute_into(kernel, &arrays, 1 << inputs.len(), params, groups)?;
+        Ok(output)
+    }
+
+    /// Dispatch a registered kernel, marking all written buffers for barriers.
+    pub fn compute_into(
+        &self,
+        kernel: Kernel,
+        arrays: &[&DeviceArray],
+        outputs: u8,
+        params: &[u32],
+        groups: [u32; 3],
+    ) -> Result<()> {
+        if arrays.len() > 7
+            || arrays.len() + 1 != kernel.bindings
+            || params.is_empty()
+            || outputs == 0
+            || outputs >> arrays.len() != 0
+            || arrays
+                .iter()
+                .any(|a| a.context().id() != self.id() || a.len == 0)
+            || groups.iter().any(|&g| g == 0 || g as usize > MAX_GROUPS)
+        {
+            return Err(Error(format!("{}: invalid GPU dispatch", kernel.entry)));
+        }
+        let blocks = arrays.iter().map(|a| Some(&a.block)).collect::<Vec<_>>();
+        self.dispatch_with_outputs(kernel, &blocks, outputs, params, groups)
+    }
+
+    pub fn zeros(&self, len: usize) -> Result<DeviceArray> {
+        if len > u32::MAX as usize / 4 {
+            return Err(Error("GPU array too large".into()));
+        }
+        self.upload(&vec![0.0; len])
+    }
+
+    /// Offsets and length are measured in 32-bit elements.
+    pub fn copy_range(
+        &self,
+        src: &DeviceArray,
+        src_offset: usize,
+        dst: &DeviceArray,
+        dst_offset: usize,
+        len: usize,
+    ) -> Result<()> {
+        if src.context().id() != self.id()
+            || dst.context().id() != self.id()
+            || src_offset.checked_add(len).is_none_or(|end| end > src.len)
+            || dst_offset.checked_add(len).is_none_or(|end| end > dst.len)
+            || (Arc::ptr_eq(&src.block, &dst.block) && src_offset.abs_diff(dst_offset) < len)
+        {
+            return Err(Error("invalid GPU buffer copy".into()));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        self.push(Op::Copy {
+            source: src.block.clone(),
+            source_offset: src_offset * 4,
+            target: dst.block.clone(),
+            target_offset: dst_offset * 4,
+            bytes: len * 4,
+        })
+    }
+
+    /// Upload a page without converting its native block quantization.
+    pub fn upload_kquant_bytes(
+        &self,
+        ty: nncoss_core::GgmlType,
+        rows: usize,
+        columns: usize,
+        bytes: &[u8],
+    ) -> Result<Option<QuantWeight>> {
+        use nncoss_core::GgmlType::{Q4K, Q5K, Q6K};
+        if !matches!(ty, Q4K | Q5K | Q6K)
+            || rows == 0
+            || columns == 0
+            || !columns.is_multiple_of(256)
+            || bytes.len() > u32::MAX as usize - 3
+            || ty.row_bytes(columns).and_then(|n| n.checked_mul(rows)) != Some(bytes.len())
+        {
+            return Ok(None);
+        }
+        let words = bytes.len().div_ceil(4);
+        let weights = if bytes.len().is_multiple_of(4) {
+            self.upload_bytes(bytes, words)?.block
+        } else {
+            let mut buf = bytes.to_vec();
+            buf.resize(words * 4, 0);
+            self.upload_bytes(&buf, words)?.block
+        };
+        Ok(Some(QuantWeight(Arc::new(QuantWeightKind::KQuant {
+            ty,
+            weights,
+            rows,
+            columns,
+            n_blocks: columns / 256,
+        }))))
     }
 
     fn dummy(&self) -> Result<Arc<Block>> {
@@ -462,8 +733,19 @@ impl Context {
     }
 
     fn push(&self, op: Op) -> Result<()> {
+        if let Op::Dispatch { buffers, entry, .. } = &op {
+            let limit = self.gpu.max_storage_buffer_range();
+            if buffers.iter().any(|b| b.buffer().bytes() > limit) {
+                return Err(Error(format!(
+                    "{entry} 的缓冲区超过设备单次绑定上限 {limit} 字节"
+                )));
+            }
+        }
         let full = {
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.failed {
+                return Err(Error("GPU 提交失败，请重建设备上下文".into()));
+            }
             if matches!(op, Op::Dispatch { .. }) {
                 queue.dispatches += 1;
             }
@@ -495,6 +777,18 @@ impl Context {
         params: &[u32],
         groups: [u32; 3],
     ) -> Result<()> {
+        self.dispatch_named(kernel, kernel.entry, buffers, outputs, params, groups)
+    }
+
+    fn dispatch_named(
+        &self,
+        kernel: Kernel,
+        counter: &'static str,
+        buffers: &[Option<&Arc<Block>>],
+        outputs: u8,
+        params: &[u32],
+        groups: [u32; 3],
+    ) -> Result<()> {
         let pipeline = self.pipeline(kernel)?;
         let parameters = self.block(params.len() * 4, Place::Upload)?;
         // SAFETY: `parameters` 刚从池/分配器独占取出，尚未入队或共享给 GPU。
@@ -508,6 +802,7 @@ impl Context {
         assert_eq!(bound.len(), kernel.bindings, "{} 的绑定数", kernel.entry);
         assert!(bound.len() <= 8, "{} 的绑定数超过上限 8", kernel.entry);
         self.push(Op::Dispatch {
+            entry: counter,
             pipeline,
             buffers: bound,
             outputs,
@@ -527,6 +822,7 @@ impl Context {
         assert_eq!(bound.len(), kernel.bindings, "{} 的绑定数", kernel.entry);
         assert!(bound.len() <= 8, "{} 的绑定数超过上限 8", kernel.entry);
         self.push(Op::Dispatch {
+            entry: kernel.entry,
             pipeline,
             buffers: bound,
             outputs,
@@ -539,6 +835,9 @@ impl Context {
         let mut flushing = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
         let ops = {
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.failed {
+                return Err(Error("GPU 提交失败，请重建设备上下文".into()));
+            }
             queue.dispatches = 0;
             queue.allocated = 0;
             std::mem::take(&mut queue.ops)
@@ -550,13 +849,14 @@ impl Context {
             .iter()
             .filter(|op| matches!(op, Op::Dispatch { .. }))
             .count();
-        self.gpu.run_transient(&mut flushing, dispatches, |r| {
+        let submitted = self.gpu.run_transient(&mut flushing, dispatches, |r| {
             // 按缓冲区数据依赖插入 COMPUTE→COMPUTE 屏障：互不冲突的调度（如 Q/K/V、gate/up、多路 RoI）
             // 无需串行等待，提升 GPU 并行度。
             let mut dirty: HashSet<ash::vk::Buffer> = HashSet::new();
             for op in &ops {
                 match op {
                     Op::Dispatch {
+                        entry: _,
                         pipeline,
                         buffers,
                         outputs,
@@ -582,6 +882,14 @@ impl Context {
                             }
                         }
                     }
+                    Op::UploadRegions {
+                        staging,
+                        target,
+                        regions,
+                    } => {
+                        r.copy_regions(staging.buffer(), target.buffer(), regions);
+                        dirty.clear();
+                    }
                     Op::Copy {
                         source,
                         source_offset,
@@ -601,7 +909,21 @@ impl Context {
                 }
             }
             Ok(())
-        })?;
+        });
+        if let Err(error) = submitted {
+            // Enqueued uploads may already have entries in weight/page caches.
+            // A failed submission makes this context unsafe to reuse.
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.failed = true;
+            queue.ops.clear();
+            return Err(error);
+        }
+        let mut counts = self.completed.lock().unwrap_or_else(|e| e.into_inner());
+        for op in &ops {
+            if let Op::Dispatch { entry, .. } = op {
+                *counts.entry(*entry).or_default() += 1;
+            }
+        }
         Ok(())
     }
 
@@ -757,6 +1079,20 @@ impl Context {
         weight: &QuantWeight,
         bias: Option<&DeviceArray>,
     ) -> Result<Option<DeviceArray>> {
+        self.quant_projection(&ProjectionInput::new(x), weight, bias)
+    }
+
+    /// 同一输入的多路量化投影可共用一份临时激活块。
+    pub fn quant_projection(
+        &self,
+        input: &ProjectionInput<'_>,
+        weight: &QuantWeight,
+        bias: Option<&DeviceArray>,
+    ) -> Result<Option<DeviceArray>> {
+        let x = input.values();
+        if x.context().id() != self.id() {
+            return Err(Error("projection input belongs to another device".into()));
+        }
         match weight.0.as_ref() {
             QuantWeightKind::Q4 {
                 nibbles,
@@ -1007,27 +1343,98 @@ impl Context {
                 if u32::try_from(qs_words.max(out_len).max(total_blocks * 256)).is_err() {
                     return Ok(None);
                 }
-                let qs = self.output(qs_words)?;
-                let bsums = self.output(total_blocks * 8)?;
-                let d_act = self.output(total_blocks)?;
-                self.dispatch_with_outputs(
-                    QUANTIZE_ROWS_Q8K,
-                    &[
-                        Some(&x.block),
-                        Some(&qs.block),
-                        Some(&bsums.block),
-                        Some(&d_act.block),
-                    ],
-                    (1u8 << 1) | (1u8 << 2) | (1u8 << 3),
-                    &[*n_blocks as u32],
-                    [g_blk as u32, tokens as u32, 1],
-                )?;
+                let ActivationBlocks {
+                    codes: qs,
+                    sums: bsums,
+                    scales: d_act,
+                } = input.q8k(*columns)?;
                 let output = self.output(out_len)?;
-                let kernel = match ty {
-                    nncoss_core::GgmlType::Q4K => NN_MATVEC_Q4K,
-                    nncoss_core::GgmlType::Q5K => NN_MATVEC_Q5K,
-                    nncoss_core::GgmlType::Q6K => NN_MATVEC_Q6K,
-                    _ => return Ok(None),
+                let packed = match ty {
+                    nncoss_core::GgmlType::Q4K => Some((36, "nn_matvec_q4k_dot")),
+                    nncoss_core::GgmlType::Q5K => Some((44, "nn_matvec_q5k_dot")),
+                    _ => None,
+                };
+                if x.len == *columns
+                    && bias.is_none()
+                    && rows.is_multiple_of(8)
+                    && *rows / 8 <= MAX_GROUPS
+                    && self.gpu.integer_dot()
+                    && let Some((words, counter)) = packed
+                {
+                    // A bias-free matvec is a single page and a single task.
+                    // The permanent zero buffer maps permutation[0] and [3]
+                    // to input row and page 0. Only integer sums are parallel;
+                    // the shader folds the 256-value blocks in source order.
+                    self.dispatch_named(
+                        crate::MOE_GROUPED_K_DOT,
+                        counter,
+                        &[
+                            Some(weights),
+                            Some(&qs.block),
+                            Some(&bsums.block),
+                            Some(&d_act.block),
+                            None,
+                            Some(&output.block),
+                        ],
+                        1 << 5,
+                        &[*rows as u32, *n_blocks as u32, words, 0, 0, 0, 1, 0, 0],
+                        [(*rows / 8) as u32, 1, 1],
+                    )?;
+                    return Ok(Some(output));
+                }
+                if tokens >= 8
+                    && rows.div_ceil(8) <= MAX_GROUPS
+                    && let Some((words, _)) = packed
+                {
+                    let kernel = if self.gpu.integer_dot() {
+                        crate::KQUANT_BATCH_DOT
+                    } else {
+                        crate::KQUANT_BATCH
+                    };
+                    self.dispatch_with_outputs(
+                        kernel,
+                        &[
+                            Some(weights),
+                            Some(&qs.block),
+                            Some(&bsums.block),
+                            Some(&d_act.block),
+                            Some(&output.block),
+                            bias.map(|b| &b.block),
+                        ],
+                        1 << 4,
+                        &[
+                            *rows as u32,
+                            *n_blocks as u32,
+                            u32::from(bias.is_some()),
+                            tokens as u32,
+                            words,
+                        ],
+                        [rows.div_ceil(8) as u32, tokens.div_ceil(8) as u32, 1],
+                    )?;
+                    return Ok(Some(output));
+                }
+                // 大词表单 token：每个工作组同时处理 16 个 Q6_K 超块，只并行归约整数。
+                // 通用内核用末参数表示行跨度，此变体则用它将二维组号还原为一维。
+                let fast_head = *ty == nncoss_core::GgmlType::Q6K
+                    && tokens == 1
+                    && *rows >= 16_384
+                    && (1..=16).contains(n_blocks);
+                let (kernel, grid, stride) = if fast_head {
+                    let (grid, gx) = Self::grid(*rows, 16 / *n_blocks);
+                    let kernel = if self.gpu.integer_dot() {
+                        crate::Q6K_HEAD_DOT
+                    } else {
+                        crate::Q6K_HEAD
+                    };
+                    (kernel, grid, gx)
+                } else {
+                    let kernel = match ty {
+                        nncoss_core::GgmlType::Q4K => NN_MATVEC_Q4K,
+                        nncoss_core::GgmlType::Q5K => NN_MATVEC_Q5K,
+                        nncoss_core::GgmlType::Q6K => NN_MATVEC_Q6K,
+                        _ => return Ok(None),
+                    };
+                    (kernel, [g_rows as u32, tokens as u32, 1], *rows as u32)
                 };
                 self.dispatch_with_outputs(
                     kernel,
@@ -1044,9 +1451,9 @@ impl Context {
                         *rows as u32,
                         *n_blocks as u32,
                         u32::from(bias.is_some()),
-                        *rows as u32,
+                        stride,
                     ],
-                    [g_rows as u32, tokens as u32, 1],
+                    grid,
                 )?;
                 Ok(Some(output))
             }
@@ -2069,7 +2476,7 @@ impl Context {
             num_k_heads > 0 && num_v_heads.is_multiple_of(num_k_heads),
             "DeltaNet 头数无效"
         );
-        self.dispatch(
+        self.dispatch_with_outputs(
             NN_DELTANET_STEP,
             &[
                 Some(&state.block),
@@ -2077,6 +2484,7 @@ impl Context {
                 Some(&gates.block),
                 Some(&output.block),
             ],
+            0b1001,
             &[
                 u32_of(seq_len, "序列长")?,
                 num_k_heads as u32,
@@ -2094,3 +2502,201 @@ impl Context {
 }
 
 include!("nn_runners.rs");
+
+#[cfg(test)]
+#[test]
+fn spill_workspace_runs_device_math_outside_local_pool() {
+    let gpu = match Gpu::new(crate::Preference::Discrete) {
+        Ok(gpu) => gpu,
+        Err(err) if std::env::var_os("NNCOSS_GPU_REQUIRED").is_some() => panic!("{err}"),
+        Err(_) => return,
+    };
+    let ctx = Context::new(gpu);
+    if ctx.memory_heaps().1 == 0 {
+        return;
+    }
+    let x = ctx.upload(&[1., -1., 0.25, 4.]).unwrap();
+    let local = ctx.device_allocated_bytes();
+    let block = ctx
+        .spill_block(16, Error("test allocation failure".into()))
+        .unwrap();
+    assert!(block.pool.is_none());
+    assert_eq!(ctx.device_allocated_bytes(), local);
+    assert_eq!(ctx.spill_bytes(), 16);
+    let shared = ctx.array(block, 4);
+    ctx.copy_segments(&x, &shared, &[(0, 0, 4)]).unwrap();
+    let sum = ctx.add(&shared, &x).unwrap();
+    assert_eq!(sum.download().unwrap(), [2., -2., 0.5, 8.]);
+}
+
+#[cfg(test)]
+#[path = "q6k_head_tests.rs"]
+mod q6k_head_tests;
+
+impl Context {
+    /// Physical byte count for a pooled buffer of the requested length.
+    pub fn allocation_size(bytes: usize) -> usize {
+        size_class(bytes)
+    }
+
+    /// 在非本地内存堆上独立创建恰好 len 个 32 位元素的 GPU 缓冲区。
+    /// 不映射到 CPU，不参与临时缓冲池。读取前需先写入对应区域。
+    pub fn shared_workspace(&self, len: usize) -> Result<DeviceArray> {
+        let bytes = len
+            .checked_mul(4)
+            .ok_or_else(|| Error("共享缓冲区长度溢出".into()))?;
+        let buffer = self.gpu.shared_buffer(bytes)?;
+        let block = Arc::new(Block {
+            buffer: Some(buffer),
+            place: Place::Device,
+            class: 0,
+            pool: None,
+        });
+        Ok(self.array(block, len))
+    }
+
+    /// 使用一次 GPU 传输指令在同一上下文的两个独立缓冲区之间复制多个区域。
+    /// 各项为 (源偏移, 目标偏移, 长度)，单位均为 32 位元素。目标区域不能重叠。
+    pub fn copy_segments(
+        &self,
+        src: &DeviceArray,
+        dst: &DeviceArray,
+        regions: &[(usize, usize, usize)],
+    ) -> Result<()> {
+        if src.context().id() != self.id()
+            || dst.context().id() != self.id()
+            || Arc::ptr_eq(&src.block, &dst.block)
+        {
+            return Err(Error("批量复制需要同一上下文中的独立缓冲区".into()));
+        }
+        if regions.is_empty() {
+            return Ok(());
+        }
+        if regions.len() > u32::MAX as usize {
+            return Err(Error("GPU 复制区域数量超限".into()));
+        }
+        let mut copies = Vec::with_capacity(regions.len());
+        for &(source, target, len) in regions {
+            if len == 0
+                || source.checked_add(len).is_none_or(|end| end > src.len)
+                || target.checked_add(len).is_none_or(|end| end > dst.len)
+            {
+                return Err(Error("GPU 复制区域为空或越界".into()));
+            }
+            copies.push(
+                ash::vk::BufferCopy::default()
+                    .src_offset((source * 4) as u64)
+                    .dst_offset((target * 4) as u64)
+                    .size((len * 4) as u64),
+            );
+        }
+        copies.sort_unstable_by_key(|region| region.dst_offset);
+        if copies
+            .windows(2)
+            .any(|pair| pair[0].dst_offset + pair[0].size > pair[1].dst_offset)
+        {
+            return Err(Error("GPU 复制目标区域重叠".into()));
+        }
+        self.push(Op::UploadRegions {
+            staging: src.block.clone(),
+            target: dst.block.clone(),
+            regions: copies,
+        })
+    }
+
+    /// Upload only the missed slots. Offsets are in words and may be unordered.
+    pub fn upload_segments_into(&self, dst: &DeviceArray, chunks: &[(usize, &[u8])]) -> Result<()> {
+        if dst.context().id() != self.id() {
+            return Err(Error("wrong upload device".into()));
+        }
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let mut ordered = chunks.to_vec();
+        ordered.sort_unstable_by_key(|(offset, _)| *offset);
+        let mut regions = Vec::with_capacity(chunks.len());
+        let mut bytes = 0usize;
+        let mut previous = 0usize;
+        for &(offset, chunk) in &ordered {
+            if chunk.is_empty()
+                || !chunk.len().is_multiple_of(4)
+                || offset < previous
+                || offset
+                    .checked_add(chunk.len() / 4)
+                    .is_none_or(|end| end > dst.len)
+            {
+                return Err(Error(
+                    "unaligned, overlapping or out-of-bounds GPU page".into(),
+                ));
+            }
+            regions.push(
+                ash::vk::BufferCopy::default()
+                    .src_offset(bytes as u64)
+                    .dst_offset((offset * 4) as u64)
+                    .size(chunk.len() as u64),
+            );
+            bytes += chunk.len();
+            previous = offset + chunk.len() / 4;
+        }
+        let staging = self.block(bytes, Place::Upload)?;
+        for (region, (_, chunk)) in regions.iter().zip(ordered) {
+            // SAFETY: the fresh staging block is private until the single enqueue below.
+            unsafe {
+                staging
+                    .buffer()
+                    .write_shared(region.src_offset as usize, chunk);
+            }
+        }
+        self.push(Op::UploadRegions {
+            staging,
+            target: dst.block.clone(),
+            regions,
+        })
+    }
+
+    /// 仅从本地工作区池分配。驻留专家槽可自行缩小容量，不借用共享区额度。
+    pub fn local_workspace(&self, len: usize) -> Result<DeviceArray> {
+        if len == 0 || len > u32::MAX as usize / 4 {
+            return Err(Error("invalid GPU workspace size".into()));
+        }
+        Ok(self.array(self.pooled_block(len * 4, Place::Device, false)?, len))
+    }
+
+    /// Scratch storage must be overwritten by a kernel before it is consumed.
+    pub fn workspace(&self, len: usize) -> Result<DeviceArray> {
+        if len == 0 || len > u32::MAX as usize / 4 {
+            return Err(Error("invalid GPU workspace size".into()));
+        }
+        self.output(len)
+    }
+
+    /// Concatenate aligned slices directly in one staging allocation and
+    /// record a single transfer. No second host-side packing buffer is needed.
+    pub fn upload_segments(&self, chunks: &[&[u8]]) -> Result<DeviceArray> {
+        let bytes = chunks.iter().try_fold(0usize, |total, chunk| {
+            if chunk.is_empty() || !chunk.len().is_multiple_of(4) {
+                return Err(Error("unaligned or empty GPU upload segment".into()));
+            }
+            total
+                .checked_add(chunk.len())
+                .ok_or_else(|| Error("GPU upload length overflow".into()))
+        })?;
+        let target = self.workspace(bytes / 4)?;
+        let staging = self.block(bytes, Place::Upload)?;
+        let mut offset = 0;
+        for chunk in chunks {
+            // SAFETY: This freshly acquired staging buffer is private until
+            // the copy below. Its full length was checked above.
+            unsafe { staging.buffer().write_shared(offset, chunk) };
+            offset += chunk.len();
+        }
+        self.push(Op::Copy {
+            source: staging,
+            source_offset: 0,
+            target: target.block.clone(),
+            target_offset: 0,
+            bytes,
+        })?;
+        Ok(target)
+    }
+}

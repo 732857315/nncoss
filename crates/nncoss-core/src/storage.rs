@@ -1,14 +1,14 @@
 //! 模型包与权重文件的统一随机读抽象（原生文件、内存切片、WASM 宿主回调共用）。
 
 use std::fs::File;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 #[cfg(all(unix, target_pointer_width = "64"))]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use std::sync::Mutex;
 
 /// 可以按位置读的字节序列。
@@ -50,13 +50,84 @@ pub fn check_range(name: &Path, total: u64, offset: u64, length: usize) -> Resul
     }
 }
 
+/// Synchronous Windows file handles serialize requests even for different
+/// offsets. Reopen the *same file object* (not its path) for large model
+/// pages, so concurrent workers never race on a shared seek position.
+#[cfg(windows)]
+struct PageReaders {
+    handles: Vec<File>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(windows)]
+impl PageReaders {
+    fn new(file: File, length: u64) -> Self {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn ReOpenFile(original: RawHandle, access: u32, sharing: u32, flags: u32) -> RawHandle;
+        }
+        let mut handles = vec![file];
+        if length >= (64 << 20) {
+            // Independent handles for queued reads. Sharing flags match File::open.
+            const GENERIC_READ: u32 = 0x8000_0000;
+            const SHARE_READ_WRITE_DELETE: u32 = 7;
+            const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+            let count = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(8);
+            for _ in 1..count {
+                // SAFETY: the source handle remains live while reopening.
+                let handle = unsafe {
+                    ReOpenFile(
+                        handles[0].as_raw_handle(),
+                        GENERIC_READ,
+                        SHARE_READ_WRITE_DELETE,
+                        FILE_FLAG_RANDOM_ACCESS,
+                    )
+                };
+                if handle as isize == -1 || handle.is_null() {
+                    break;
+                }
+                // SAFETY: every successful ReOpenFile returns a new owned handle.
+                handles.push(unsafe { File::from_raw_handle(handle) });
+            }
+        }
+        Self {
+            handles,
+            next: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn read_at(&self, mut offset: u64, mut out: &mut [u8]) -> std::io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        use std::sync::atomic::Ordering;
+        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.handles.len();
+        let file = &self.handles[i];
+        while !out.is_empty() {
+            match file.seek_read(out, offset) {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    offset += n as u64;
+                    out = &mut out[n..];
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 本地文件随机读存储（Unix/macOS 上使用无锁 `pread` 支持多线程零争用并发分页读取）。
 pub struct FileStorage {
     path: PathBuf,
     #[cfg(unix)]
     file: File,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     file: Mutex<File>,
+    #[cfg(windows)]
+    file: PageReaders,
     length: u64,
 }
 
@@ -71,8 +142,10 @@ impl FileStorage {
             path: path.to_path_buf(),
             #[cfg(unix)]
             file,
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             file: Mutex::new(file),
+            #[cfg(windows)]
+            file: PageReaders::new(file, length),
             length,
         })
     }
@@ -91,7 +164,13 @@ impl Storage for FileStorage {
                 .read_exact_at(buffer, offset)
                 .map_err(|error| format!("读取 {} 失败：{error}", self.path.display()))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.file
+                .read_at(offset, buffer)
+                .map_err(|error| format!("读取 {} 失败：{error}", self.path.display()))
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let mut file = self.file.lock().unwrap_or_else(|error| error.into_inner());
             file.seek(SeekFrom::Start(offset))
@@ -203,6 +282,38 @@ mod tests {
         assert!(storage.read_vec(8, 3).is_err());
         assert!(storage.read_vec(u64::MAX, 1).is_err());
         assert_eq!(storage.read_vec(10, 0).unwrap(), Vec::<u8>::new());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reads_preserve_file_identity_and_offsets() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("readers-{}.bin", std::process::id()));
+        let data: Vec<_> = (0..262144usize).map(|i| (i * 71 + i / 211) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(64 << 20).unwrap();
+        drop(file);
+        let storage = FileStorage::open(&path).unwrap();
+        std::thread::scope(|scope| {
+            for lane in 0..12 {
+                let storage = &storage;
+                let data = &data;
+                scope.spawn(move || {
+                    for step in 0..32 {
+                        let start = (lane * 42791 + step * 7121) % (data.len() - 8192);
+                        assert_eq!(
+                            storage.read_vec(start as u64, 8192).unwrap(),
+                            data[start..start + 8192]
+                        );
+                    }
+                });
+            }
+        });
+        assert!(storage.read_vec(storage.len() - 1, 2).is_err());
+        drop(storage);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

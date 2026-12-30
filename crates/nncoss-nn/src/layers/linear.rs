@@ -259,6 +259,16 @@ impl Linear {
         self.weight.is_host_released()
     }
 
+    /// 在第一批输入之前上传核心投影，保留主机副本供 CPU 会话复用。
+    #[cfg(nncoss_gpu)]
+    pub fn preload_gpu(&self, context: &Arc<Context>) -> Result<(), String> {
+        if let Some(bias) = &self.bias {
+            bias.on(context)?;
+        }
+        self.weight.on(context)?;
+        Ok(())
+    }
+
     /// 将权重（及可选偏置）上传至指定 GPU 并在支持全精度/量化路径时释放主机内存副本。
     #[cfg(nncoss_gpu)]
     pub fn offload_to_gpu(&mut self, context: &Arc<Context>) -> Result<bool, String> {
@@ -582,7 +592,14 @@ impl Linear {
                 Ok((Array::Host(ya), Array::Host(yb)))
             }
             #[cfg(nncoss_gpu)]
-            Array::Gpu(x) => Ok((Array::Gpu(a.gpu(x)?), Array::Gpu(b.gpu(x)?))),
+            Array::Gpu(x) => {
+                let input = nncoss_gpu::nn::ProjectionInput::new(x);
+                let group = &[a, b];
+                Ok((
+                    Array::Gpu(a.gpu_mixed(&input, group)?),
+                    Array::Gpu(b.gpu_mixed(&input, group)?),
+                ))
+            }
         }
     }
 
@@ -599,11 +616,15 @@ impl Linear {
                 Ok((Array::Host(ya), Array::Host(yb), Array::Host(yc)))
             }
             #[cfg(nncoss_gpu)]
-            Array::Gpu(x) => Ok((
-                Array::Gpu(a.gpu(x)?),
-                Array::Gpu(b.gpu(x)?),
-                Array::Gpu(c.gpu(x)?),
-            )),
+            Array::Gpu(x) => {
+                let input = nncoss_gpu::nn::ProjectionInput::new(x);
+                let group = &[a, b, c];
+                Ok((
+                    Array::Gpu(a.gpu_mixed(&input, group)?),
+                    Array::Gpu(b.gpu_mixed(&input, group)?),
+                    Array::Gpu(c.gpu_mixed(&input, group)?),
+                ))
+            }
         }
     }
 
@@ -626,12 +647,16 @@ impl Linear {
                 ))
             }
             #[cfg(nncoss_gpu)]
-            Array::Gpu(x) => Ok((
-                Array::Gpu(a.gpu(x)?),
-                Array::Gpu(b.gpu(x)?),
-                Array::Gpu(c.gpu(x)?),
-                Array::Gpu(d.gpu(x)?),
-            )),
+            Array::Gpu(x) => {
+                let input = nncoss_gpu::nn::ProjectionInput::new(x);
+                let group = &[a, b, c, d];
+                Ok((
+                    Array::Gpu(a.gpu_mixed(&input, group)?),
+                    Array::Gpu(b.gpu_mixed(&input, group)?),
+                    Array::Gpu(c.gpu_mixed(&input, group)?),
+                    Array::Gpu(d.gpu_mixed(&input, group)?),
+                ))
+            }
         }
     }
 
@@ -826,8 +851,54 @@ impl Linear {
         }
     }
 
+    /// A mixed-weight one-token CPU job uses the sixteen-accumulator dot
+    /// product even for its f32 projections. Homogeneous f32 and batched
+    /// projections use the original segmented GEMM on both devices.
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn gpu_mixed(
+        &self,
+        input: &nncoss_gpu::nn::ProjectionInput<'_>,
+        group: &[&Linear],
+    ) -> Result<DeviceArray, String> {
+        let x = input.values();
+        if x.len() != self.inputs
+            || !matches!(self.weight(), Weight::F32(_))
+            || !group.iter().any(|l| !matches!(l.weight(), Weight::F32(_)))
+            || !can_fuse_host(group, 1)
+        {
+            return self.gpu_projection(input);
+        }
+        let context = x.context();
+        let GpuWeight::F32(w) = self.weight.on(context)? else {
+            return Err("F32 组合投影权重格式错误".into());
+        };
+        let bias = optional_on(self.bias.as_ref(), context)?;
+        context
+            .compute(
+                nncoss_gpu::LINEAR_F32_FOLD,
+                &[x, &w, bias.as_ref().unwrap_or(x)],
+                self.outputs,
+                &[
+                    self.inputs as u32,
+                    self.outputs as u32,
+                    u32::from(bias.is_some()),
+                ],
+                [self.outputs.div_ceil(4) as u32, 1, 1],
+            )
+            .map_err(gpu_error)
+    }
+
     #[cfg(nncoss_gpu)]
     pub(crate) fn gpu(&self, x: &DeviceArray) -> Result<DeviceArray, String> {
+        self.gpu_projection(&nncoss_gpu::nn::ProjectionInput::new(x))
+    }
+
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn gpu_projection(
+        &self,
+        input: &nncoss_gpu::nn::ProjectionInput<'_>,
+    ) -> Result<DeviceArray, String> {
+        let x = input.values();
         let context = x.context();
         let rows = x.len() / self.inputs;
         let bias = optional_on(self.bias.as_ref(), context)?;
@@ -843,17 +914,22 @@ impl Linear {
                 .map_err(gpu_error),
             GpuWeight::Quant(weight) => {
                 if let Some(output) = context
-                    .quant_linear(x, &weight, bias.as_ref())
+                    .quant_projection(input, &weight, bias.as_ref())
                     .map_err(gpu_error)?
                 {
                     return Ok(output);
                 }
+                if self.is_host_released() {
+                    return Err("GPU 不支持该投影形状且主机副本已释放".into());
+                }
                 // 超出预编译量化核范围时回退 CPU 逐位核，并放回同一显存上下文。
+                crate::device::allow_host_fallback("Linear")?;
                 let host = x.download().map_err(gpu_error)?;
                 let output = self.forward(&host);
                 context.upload(&output).map_err(gpu_error)
             }
             GpuWeight::Q8Matvec(runner) => {
+                crate::device::allow_host_fallback("Linear")?;
                 let host = x.download().map_err(gpu_error)?;
                 let output = if rows == 1 {
                     let mut out = vec![0.0_f32; self.outputs];
@@ -875,6 +951,7 @@ impl Linear {
             }
             GpuWeight::HostFallback => {
                 // 小权重或超宽原生 GGUF 投影直接走 CPU 块量化核并放回显存上下文。
+                crate::device::allow_host_fallback("Linear")?;
                 let host = x.download().map_err(gpu_error)?;
                 let output = self.forward(&host);
                 context.upload(&output).map_err(gpu_error)
@@ -1060,6 +1137,41 @@ mod tests {
         assert_eq!(ta, q4.forward(&x));
         assert_eq!(tb, q8_32.forward(&x));
         assert_eq!(tc, bf16.forward(&x));
+    }
+
+    #[cfg(nncoss_gpu)]
+    #[test]
+    fn mixed_f32_single_step_matches_cpu_fold() {
+        let Ok(device) = crate::device::Device::gpu() else {
+            return;
+        };
+        let ctx = device.gpu_context().unwrap();
+        let inputs = 2048;
+        let rows = 33;
+        let gate = Linear::new(
+            test_values(inputs * rows, 9),
+            Some(test_values(rows, 4)),
+            rows,
+            inputs,
+        )
+        .unwrap();
+        let quant = Linear::new(test_values(inputs * 16, 3), None, 16, inputs)
+            .unwrap()
+            .quantize_q4()
+            .unwrap();
+        for tokens in [1, 3] {
+            let x = test_values(tokens * inputs, 77);
+            let expected = Linear::forward_pair(&gate, &quant, &x).0;
+            let actual = Linear::run_pair(&gate, &quant, &device.array(x).unwrap())
+                .unwrap()
+                .0
+                .into_vec()
+                .unwrap();
+            if ctx.gpu().bit_exact() {
+                assert_eq!(actual, expected);
+            }
+        }
+        assert_eq!(ctx.completed_kernels().get("linear_f32_fold"), Some(&1));
     }
 
     #[cfg(nncoss_gpu)]

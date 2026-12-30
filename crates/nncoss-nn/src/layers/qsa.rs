@@ -10,17 +10,22 @@
 use nncoss_core::pool::{parallel_chunks_mut, parallel_map};
 
 use super::{Linear, LinearPrecision, RmsNorm};
-#[cfg(nncoss_gpu)]
-use crate::device::gpu_error;
 use crate::device::{Array, Device};
 use crate::math::{exp, pow64, sigmoid, sin_cos64};
 use crate::weights::Scope;
+
+#[cfg(nncoss_gpu)]
+#[path = "qsa_gpu.rs"]
+mod gpu;
 
 /// 局部 RoPE 频率表（支持任意长度，按位置按需计算以适配 1M 上下文而无须预分配巨型表）。
 #[derive(Debug, Clone)]
 pub struct PartialRope {
     rotary_dim: usize,
     inv_freq: Vec<f64>,
+    // 只缓存不随位置变化的频率位串，各层和各个 token 复用同一设备副本。
+    #[cfg(nncoss_gpu)]
+    inv_freq_gpu: crate::device::GpuCache,
 }
 
 impl PartialRope {
@@ -37,6 +42,8 @@ impl PartialRope {
             .collect();
         Ok(Self {
             rotary_dim,
+            #[cfg(nncoss_gpu)]
+            inv_freq_gpu: crate::device::GpuCache::default(),
             inv_freq,
         })
     }
@@ -136,6 +143,8 @@ pub struct QsaCache {
     /// 当前未满块的首 token 绝对位置（用于块满时做块首 RoPE）。
     tail_start_pos: usize,
     len: usize,
+    #[cfg(nncoss_gpu)]
+    gpu: Option<std::sync::Arc<gpu::Cache>>,
 }
 
 impl QsaCache {
@@ -151,6 +160,8 @@ impl QsaCache {
             raw_tail_k: Vec::new(),
             tail_start_pos: 0,
             len: 0,
+            #[cfg(nncoss_gpu)]
+            gpu: None,
         }
     }
 
@@ -167,6 +178,10 @@ impl QsaCache {
         self.v.clear();
         self.compressed_k.clear();
         self.raw_tail_k.clear();
+        #[cfg(nncoss_gpu)]
+        {
+            self.gpu = None;
+        }
         self.tail_start_pos = 0;
         self.len = 0;
     }
@@ -455,8 +470,8 @@ impl QsaAttention {
     }
 
     /// 在指定设备上运行 QSA 注意力：CPU 端将 `q/k/v/indexer` 四路合并为一次量化派发；
-    /// `Device::Hybrid` 单 token 解码时对大矩阵 `q_proj` 与 `o_proj` 启用 CPU+GPU 按行并行切分；
-    /// `Device::Gpu` 原生 GGUF 单 token 解码时仅读回一次输入并走预录制 GPU 运行器。
+    /// GPU 残差流的 KV、索引选择和注意力都留在设备上。主机残差流在 CPU 上维护缓存，
+    /// 仅在目标设备为 GPU 时把 Q/K/V、索引投影和输出投影派发到显卡。
     pub fn run_on(
         &self,
         hidden: &Array,
@@ -482,75 +497,41 @@ impl QsaAttention {
         let device = hidden.device();
         let start_pos = cache.len;
 
-        // 1. Q（含输出门控）、K、V 与 Indexer QK 四路融合线性投影
         #[cfg(nncoss_gpu)]
-        let mut use_gpu_out = false;
-        let (q_and_gate, mut k_new, v_new, idx_qk) = {
+        if let (Device::Gpu(ctx), Array::Gpu(input)) = (target_device, hidden) {
+            return gpu::run(self, ctx, input, rope, cache);
+        }
+        #[cfg(nncoss_gpu)]
+        cache.restore_host()?;
+
+        // 主机残差流仍由 GPU 完成四路投影，一次提交取回四个结果。
+        // 所有投影共用 Linear::run 的原生量化路径，避免把 GGUF 权重重编码为 Q8。
+        #[cfg(nncoss_gpu)]
+        let uploaded;
+        #[cfg(nncoss_gpu)]
+        let input = if target_device.is_gpu() {
+            uploaded = hidden.on(target_device)?;
+            &uploaded
+        } else {
+            hidden
+        };
+        #[cfg(not(nncoss_gpu))]
+        let input = hidden;
+        let projected = Linear::run_quad(
+            &self.q_proj,
+            &self.k_proj,
+            &self.v_proj,
+            &self.indexer.index_qk_proj,
+            input,
+        )?;
+        let (q_and_gate, mut k_new, v_new, idx_qk) = match projected {
+            (Array::Host(q), Array::Host(k), Array::Host(v), Array::Host(i)) => (q, k, v, i),
             #[cfg(nncoss_gpu)]
-            if seq_len == 1
-                && target_device.is_gpu()
-                && let Some(context) = target_device.gpu_context()
-                && matches!(
-                    self.q_proj.weight(),
-                    nncoss_core::Weight::Gguf(_)
-                        | nncoss_core::Weight::Q4(_)
-                        | nncoss_core::Weight::Q8(_)
-                )
-            {
-                let x_owned;
-                let x_host: &[f32] = match hidden {
-                    Array::Host(v) => v.as_slice(),
-                    Array::Gpu(g) => {
-                        x_owned = g.download().map_err(gpu_error)?;
-                        x_owned.as_slice()
-                    }
-                };
-                let pending_q = self.q_proj.launch_gpu_async(x_host, context)?;
-                let (k, v, iqk) = Linear::forward_triple(
-                    &self.k_proj,
-                    &self.v_proj,
-                    &self.indexer.index_qk_proj,
-                    x_host,
-                );
-                let q = if let Some(pending) = pending_q {
-                    let mut buf = vec![0.0_f32; self.q_proj.outputs()];
-                    pending.collect(&mut buf).map_err(gpu_error)?;
-                    buf
-                } else {
-                    self.q_proj.forward_on_gpu_from_host(x_host, context)?
-                };
-                use_gpu_out = true;
-                (q, k, v, iqk)
-            } else {
-                let (q_arr, k_arr, v_arr, iqk_arr) = Linear::run_quad(
-                    &self.q_proj,
-                    &self.k_proj,
-                    &self.v_proj,
-                    &self.indexer.index_qk_proj,
-                    hidden,
-                )?;
-                (
-                    q_arr.into_vec()?,
-                    k_arr.into_vec()?,
-                    v_arr.into_vec()?,
-                    iqk_arr.into_vec()?,
-                )
-            }
-            #[cfg(not(nncoss_gpu))]
-            {
-                let (q_arr, k_arr, v_arr, iqk_arr) = Linear::run_quad(
-                    &self.q_proj,
-                    &self.k_proj,
-                    &self.v_proj,
-                    &self.indexer.index_qk_proj,
-                    hidden,
-                )?;
-                (
-                    q_arr.into_vec()?,
-                    k_arr.into_vec()?,
-                    v_arr.into_vec()?,
-                    iqk_arr.into_vec()?,
-                )
+            (q, k, v, i) => {
+                let [q, k, v, i] = Array::to_vecs(&[&q, &k, &v, &i])?
+                    .try_into()
+                    .map_err(|_| "QSA 投影输出数量不符")?;
+                (q, k, v, i)
             }
         };
 
@@ -637,9 +618,9 @@ impl QsaAttention {
         });
 
         #[cfg(nncoss_gpu)]
-        if use_gpu_out && let Some(context) = target_device.gpu_context() {
-            let out = self.o_proj.forward_on_gpu_from_host(&attn_out, context)?;
-            return device.array(out);
+        if let Device::Gpu(ctx) = target_device {
+            let input = ctx.upload(&attn_out).map_err(crate::device::gpu_error)?;
+            return self.o_proj.run(&Array::Gpu(input))?.on(&device);
         }
 
         let attn_arr = device.array(attn_out)?;
@@ -652,8 +633,7 @@ mod tests {
     use super::*;
     use crate::layers::test_values;
 
-    #[test]
-    fn prefill_matches_incremental_decode_across_qsa_budget_boundary() {
+    fn fixture() -> (QsaAttention, PartialRope) {
         // 故意设小预算 budget=8, compress_ratio=4，测试序列长度 15 跨过稀疏截断边界时 prefill 与逐 token 一致。
         let cfg = QsaConfig {
             hidden_size: 8,
@@ -668,6 +648,10 @@ mod tests {
             indexer_compress_ratio: 4,
         };
         let rope = PartialRope::new(cfg.head_dim, 0.5, 10_000.0).unwrap();
+        (build_layer(cfg), rope)
+    }
+
+    fn build_layer(cfg: QsaConfig) -> QsaAttention {
         let q_dim = cfg.num_heads * cfg.head_dim;
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
         let idx_out = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
@@ -684,7 +668,7 @@ mod tests {
             RmsNorm::new_zero_centered(test_values(cfg.indexer_head_dim, 13), 1e-6).unwrap(),
         )
         .unwrap();
-        let attn = QsaAttention::new(
+        QsaAttention::new(
             cfg,
             Linear::new(
                 test_values(q_dim * 2 * cfg.hidden_size, 1),
@@ -718,8 +702,13 @@ mod tests {
             RmsNorm::new_zero_centered(test_values(cfg.head_dim, 6), 1e-6).unwrap(),
             indexer,
         )
-        .unwrap();
+        .unwrap()
+    }
 
+    #[test]
+    fn prefill_matches_incremental_decode_across_qsa_budget_boundary() {
+        let (attn, rope) = fixture();
+        let cfg = attn.config();
         let seq = 15;
         let input = test_values(seq * cfg.hidden_size, 77);
         let mut full_cache = attn.new_cache();
@@ -747,6 +736,175 @@ mod tests {
                 (a - b).abs() <= 1e-6 * (1.0 + a.abs()),
                 "第 {i} 个元素不一致：{a} vs {b}"
             );
+        }
+    }
+
+    #[cfg(nncoss_gpu)]
+    #[test]
+    fn qsa_gpu_matches_cpu_across_tail_selection_and_cache_growth() {
+        let device = match Device::gpu() {
+            Ok(device) => device,
+            Err(err) => {
+                assert!(std::env::var_os("NNCOSS_GPU_REQUIRED").is_none(), "{err}");
+                return;
+            }
+        };
+        let ctx = device.gpu_context().unwrap();
+        let (layer, rope) = fixture();
+        let h = layer.config().hidden_size;
+        let input = test_values(73 * h, 128);
+        let mut cpu = layer.new_cache();
+        let mut resident = layer.new_cache();
+        let mut assisted = layer.new_cache();
+        let mut pos = 0;
+        // The second chunk finishes a block opened in the first. The first
+        // single-token step enters sparse selection, and the last grows KV.
+        for n in [3, 8, 1, 1, 45, 15] {
+            let values = input[pos * h..(pos + n) * h].to_vec();
+            let host = Array::Host(values.clone());
+            let gpu = device.array(values).unwrap();
+            let reference = layer
+                .run(&host, &rope, &mut cpu)
+                .unwrap()
+                .into_vec()
+                .unwrap();
+            let on_device = layer.run(&gpu, &rope, &mut resident).unwrap();
+            assert!(matches!(on_device, Array::Gpu(_)));
+            assert!(resident.k.is_empty() && resident.v.is_empty() && resident.gpu.is_some());
+            let mixed = layer.run_on(&host, &rope, &mut assisted, &device).unwrap();
+            assert!(matches!(mixed, Array::Host(_)));
+            for output in [on_device, mixed] {
+                let actual = output.into_vec().unwrap();
+                assert_eq!(reference.len(), actual.len());
+                for (i, (&a, &b)) in reference.iter().zip(&actual).enumerate() {
+                    if device.bit_exact() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "position {pos}, element {i}: {a} vs {b}"
+                        );
+                    } else {
+                        assert!((a - b).abs() < 1e-4 * (1.0 + a.abs()));
+                    }
+                }
+            }
+            pos += n;
+            assert_eq!(resident.len(), pos);
+            // 未初始化容量不能随快照被读回，未满块、恰好满块和下个块都要覆盖。
+            if matches!(pos, 3 | 12 | 13) {
+                let mut snapshot = resident.clone();
+                snapshot.restore_host().unwrap();
+                assert_eq!(snapshot.k.len(), cpu.k.len());
+                assert_eq!(snapshot.v.len(), cpu.v.len());
+                assert_eq!(snapshot.compressed_k.len(), cpu.compressed_k.len());
+                assert_eq!(snapshot.raw_tail_k.len(), cpu.raw_tail_k.len());
+                if device.bit_exact() {
+                    assert_eq!(snapshot.compressed_k, cpu.compressed_k);
+                    assert_eq!(snapshot.raw_tail_k, cpu.raw_tail_k);
+                }
+            }
+        }
+        let counts = ctx.completed_kernels();
+        for name in [
+            "qsa_extract",
+            "qsa_mean",
+            "qsa_rope",
+            "qsa_rank",
+            "qsa_select",
+            "qsa_scores",
+            "qsa_softmax",
+            "qsa_value",
+        ] {
+            assert!(counts.contains_key(name), "kernel {name} did not run");
+        }
+        // Divergent prefixes must not alias the next KV row.
+        let mut fork = resident.clone();
+        let left = device.array(vec![0.0; h]).unwrap();
+        let right = device.array(vec![1.0; h]).unwrap();
+        layer.run(&left, &rope, &mut fork).unwrap();
+        layer.run(&right, &rope, &mut resident).unwrap();
+        fork.restore_host().unwrap();
+        resident.restore_host().unwrap();
+        let valid = pos * layer.config().head_dim * layer.config().num_kv_heads;
+        assert_eq!(fork.k[..valid], resident.k[..valid]);
+        assert_ne!(fork.k[valid..], resident.k[valid..]);
+        let width = layer.config().indexer_head_dim;
+        assert_eq!(fork.raw_tail_k[..width], resident.raw_tail_k[..width]);
+        assert_ne!(fork.raw_tail_k[width..], resident.raw_tail_k[width..]);
+        resident.reset();
+        assert!(resident.is_empty());
+    }
+
+    #[cfg(nncoss_gpu)]
+    #[test]
+    fn qsa_gpu_8192_nonzero_prefix_matches_cpu() {
+        let device = match Device::gpu() {
+            Ok(device) => device,
+            Err(err) => {
+                assert!(std::env::var_os("NNCOSS_GPU_REQUIRED").is_none(), "{err}");
+                return;
+            }
+        };
+        // Preserve the model's attention and index dimensions. Narrow only
+        // the fixture's input/output projections and seed an existing prefix.
+        let cfg = QsaConfig {
+            hidden_size: 8,
+            num_heads: 16,
+            num_kv_heads: 2,
+            head_dim: 256,
+            rms_norm_eps: 1e-6,
+            indexer_n_heads: 4,
+            indexer_kv_heads: 1,
+            indexer_head_dim: 128,
+            indexer_budget: 2048,
+            indexer_compress_ratio: 4,
+        };
+        let rope = PartialRope::new(cfg.head_dim, 0.25, 10_000_000.0).unwrap();
+        let layer = build_layer(cfg);
+        let mut cpu = layer.new_cache();
+        cpu.len = 8187;
+        let kv = cpu.len * cfg.num_kv_heads * cfg.head_dim;
+        cpu.k = test_values(kv, 101);
+        cpu.v = test_values(kv, 203);
+        cpu.tail_start_pos = cpu.len - cpu.len % cfg.indexer_compress_ratio;
+        let groups = cpu.tail_start_pos / cfg.indexer_compress_ratio;
+        cpu.compressed_k = test_values(groups * cfg.indexer_head_dim, 307);
+        cpu.raw_tail_k = test_values((cpu.len - cpu.tail_start_pos) * cfg.indexer_head_dim, 409);
+        let mut resident = cpu.clone();
+        for n in [3, 1, 1] {
+            let input = test_values(n * cfg.hidden_size, cpu.len as u32);
+            let gpu = device.array(input.clone()).unwrap();
+            let reference = layer
+                .run(&Array::Host(input), &rope, &mut cpu)
+                .unwrap()
+                .into_vec()
+                .unwrap();
+            let result = layer
+                .run(&gpu, &rope, &mut resident)
+                .unwrap()
+                .into_vec()
+                .unwrap();
+            assert_eq!(reference.len(), result.len());
+            for (i, (&a, &b)) in reference.iter().zip(&result).enumerate() {
+                if device.bit_exact() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "prefix {}, element {i}: {a} vs {b}",
+                        cpu.len
+                    );
+                } else {
+                    assert!((a - b).abs() < 1e-4 * (1.0 + a.abs()));
+                }
+            }
+        }
+        assert_eq!(resident.len(), 8192);
+        resident.restore_host().unwrap();
+        assert!(resident.raw_tail_k.is_empty());
+        if device.bit_exact() {
+            assert_eq!(cpu.compressed_k, resident.compressed_k);
+            assert_eq!(cpu.k[kv..], resident.k[kv..]);
+            assert_eq!(cpu.v[kv..], resident.v[kv..]);
         }
     }
 }

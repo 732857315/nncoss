@@ -13,10 +13,16 @@ use nncoss_core::pool::parallel_map;
 use super::{
     Activation, CausalConvState, CausalDepthwiseConv1d, GroupedRmsNorm, Linear, LinearPrecision,
 };
-use crate::device::Array;
+use crate::device::{Array, Device};
+#[cfg(nncoss_gpu)]
+use crate::device::{Context, DeviceArray, gpu_error};
 use crate::math::sigmoid;
 use crate::package::Package;
 use crate::weights::{Scope, Weights};
+
+#[cfg(nncoss_gpu)]
+#[path = "ple_gpu.rs"]
+mod gpu;
 
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const SPLITMIX_M1: u64 = 0xBF58_476D_1CE4_E5B9;
@@ -83,6 +89,19 @@ pub fn find_nth_prime_after(start: usize, count: usize) -> usize {
 pub trait NgramTable: Send + Sync {
     fn row_dim(&self) -> usize;
     fn read_row(&self, row: usize) -> Result<Vec<f32>, String>;
+
+    /// 默认按行读取主机数据；原生压缩表重载此方法，直接交给 GPU 反量化。
+    #[cfg(nncoss_gpu)]
+    fn read_rows_gpu(&self, rows: &[usize], context: &Arc<Context>) -> Result<DeviceArray, String> {
+        crate::device::allow_host_fallback("PLE lookup")?;
+        let count = rows
+            .len()
+            .checked_mul(self.row_dim())
+            .ok_or("N-gram 表长度溢出")?;
+        let mut values = vec![0.0; count];
+        self.read_rows_into(rows, &mut values)?;
+        context.upload(&values).map_err(gpu_error)
+    }
 
     /// 批量读取多行并连续写入 `dst`（长度 `rows.len() * row_dim()`）；磁盘后端可并发与缓存加速。
     fn read_rows_into(&self, rows: &[usize], dst: &mut [f32]) -> Result<(), String> {
@@ -340,6 +359,12 @@ impl NgramTable for PackageNgramTable {
         self.dim
     }
 
+    #[cfg(nncoss_gpu)]
+    fn read_rows_gpu(&self, rows: &[usize], context: &Arc<Context>) -> Result<DeviceArray, String> {
+        self.package
+            .read_quant_rows_gpu(&self.group, &self.tensor_name, rows, self.scale, context)
+    }
+
     fn read_row(&self, row: usize) -> Result<Vec<f32>, String> {
         let slot = Self::slot_of(row);
         {
@@ -453,6 +478,8 @@ pub struct NgramPle {
     layer_multipliers: Vec<i64>,
     head_vocab_sizes: Vec<usize>,
     head_offsets: Vec<usize>,
+    #[cfg(nncoss_gpu)]
+    gpu_hash_params: std::sync::OnceLock<Result<Vec<u32>, String>>,
     table: Arc<dyn NgramTable>,
     key_proj: Linear,
     value_proj: Linear,
@@ -528,6 +555,14 @@ impl NgramPle {
         if layer_multipliers.len() != config.ngram_size
             || head_vocab_sizes.len() != ngram_heads
             || head_offsets.len() != ngram_heads
+            || head_vocab_sizes
+                .iter()
+                .zip(&head_offsets)
+                .any(|(&vocab, &offset)| {
+                    vocab == 0
+                        || i64::try_from(vocab).is_err()
+                        || offset.checked_add(vocab - 1).is_none()
+                })
         {
             return Err("NgramPle 哈希表长度与配置不匹配".into());
         }
@@ -564,6 +599,8 @@ impl NgramPle {
             layer_multipliers,
             head_vocab_sizes,
             head_offsets,
+            #[cfg(nncoss_gpu)]
+            gpu_hash_params: std::sync::OnceLock::new(),
             table,
             key_proj,
             value_proj,
@@ -641,10 +678,21 @@ impl NgramPle {
         input_ids: &[u32],
         state: &mut PleState,
     ) -> Result<Array, String> {
+        self.run_on(hidden_states, input_ids, state, &hidden_states.device())
+    }
+
+    /// 在指定计算设备执行 PLE。宿主残差流仅在层边界传输，结果与输入驻留位置一致。
+    pub fn run_on(
+        &self,
+        hidden_states: &Array,
+        input_ids: &[u32],
+        state: &mut PleState,
+        #[cfg_attr(not(nncoss_gpu), allow(unused_variables))] target_device: &Device,
+    ) -> Result<Array, String> {
         let cfg = self.config;
         let hc_hidden = cfg.hc_count * cfg.hidden_size;
         let seq_len = input_ids.len();
-        if hidden_states.len() != seq_len * hc_hidden {
+        if seq_len.checked_mul(hc_hidden) != Some(hidden_states.len()) {
             return Err("NgramPle 输入 hidden_states 与 input_ids 长度不匹配".into());
         }
         if seq_len == 0 {
@@ -654,6 +702,21 @@ impl NgramPle {
 
         // 1. 拼接最近 `ngram_size - 1` 个历史 token 并更新状态
         let ctx_len = cfg.ngram_size - 1;
+        if state.prev_tokens.len() != ctx_len || state.eos_token_id != cfg.eos_token_id {
+            return Err("NgramPle 增量状态与层配置不匹配".into());
+        }
+        #[cfg(nncoss_gpu)]
+        if let Device::Gpu(context) = target_device {
+            let result = self.run_gpu(hidden_states, input_ids, state, context)?;
+            // 哈希核已直接读取两个分段，主机仅保留下一次调用所需的尾部。
+            let retained = ctx_len.saturating_sub(seq_len);
+            if retained != 0 {
+                state.prev_tokens.copy_within(seq_len.., 0);
+            }
+            state.prev_tokens[retained..]
+                .copy_from_slice(&input_ids[seq_len.saturating_sub(ctx_len)..]);
+            return Ok(result);
+        }
         let mut history = Vec::with_capacity(ctx_len + seq_len);
         history.extend_from_slice(&state.prev_tokens);
         history.extend_from_slice(input_ids);
@@ -885,6 +948,38 @@ mod tests {
                 (a - b).abs() <= 1e-6 * (1.0 + a.abs()),
                 "第 {i} 个元素不一致：{a} vs {b}"
             );
+        }
+
+        #[cfg(nncoss_gpu)]
+        if let Ok(device) = Device::gpu()
+            && device.bit_exact()
+        {
+            // 跨 EOS 的分块、逐步解码与整段一致，卷积窗口可随时移交 CPU。
+            let mut state = ple.new_state();
+            let mut actual = Vec::new();
+            for range in [0..4, 4..5, 5..8] {
+                let data = hidden[range.start * hc_hidden..range.end * hc_hidden].to_vec();
+                let values = ple
+                    .run(&device.array(data).unwrap(), &tokens[range], &mut state)
+                    .unwrap();
+                assert!(matches!(values, Array::Gpu(_)));
+                actual.extend(values.into_vec().unwrap());
+            }
+            state.conv.sync_host().unwrap();
+            assert_eq!(state.conv.as_slice(), full_state.conv.as_slice());
+            assert_eq!(actual, full);
+
+            // 强制包含带符号溢出的 64 位乘法及负余数。
+            let mut signed = ple.clone();
+            signed.layer_multipliers = vec![i64::MAX - 7, i64::MIN + 3, -327681];
+            signed.gpu_hash_params = std::sync::OnceLock::new();
+            let ids = [u32::MAX, 0x8000_0001, 2, 19, 4, 100000, 2, 90];
+            let x = Array::Host(hidden);
+            let expected = signed.run(&x, &ids, &mut signed.new_state()).unwrap();
+            let gpu = signed
+                .run_on(&x, &ids, &mut signed.new_state(), &device)
+                .unwrap();
+            assert_eq!(gpu.into_vec().unwrap(), expected.into_vec().unwrap());
         }
     }
 }

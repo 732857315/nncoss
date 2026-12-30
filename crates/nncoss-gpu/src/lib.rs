@@ -34,11 +34,11 @@ pub struct Kernel {
 }
 
 macro_rules! kernels {
-    ($($constant:ident = $entry:literal, $threads:literal, $bindings:literal;)*) => {
+    ($folder:literal, $($constant:ident = $entry:literal, $threads:literal, $bindings:literal;)*) => {
         $(
             pub const $constant: Kernel = Kernel {
                 entry: $entry,
-                spirv: include_bytes!(concat!("../kernels/", $entry, ".spv")),
+                spirv: include_bytes!(concat!("../kernels/", $folder, $entry, ".spv")),
                 threads: $threads,
                 bindings: $bindings,
             };
@@ -46,7 +46,44 @@ macro_rules! kernels {
     };
 }
 
-kernels! {
+kernels! { "wgsl/",
+    // WGSL start
+    DEQUANT_ROWS = "dequant_rows", 64, 3;
+    DN_GATES = "dn_gates", 64, 6;
+    DN_GATES_F64 = "dn_gates_f64", 64, 6;
+    HC_ACT = "hc_act", 128, 3;
+    HC_COMBINE = "hc_combine", 128, 5;
+    HC_EXPAND = "hc_expand", 128, 3;
+    HC_MIX = "hc_mix", 128, 4;
+    KQUANT_BATCH = "kquant_batch", 64, 7;
+    KQUANT_BATCH_DOT = "kquant_batch_dot", 64, 7;
+    LINEAR_F32_FOLD = "linear_f32_fold", 64, 5;
+    MOE_GATHER = "moe_gather", 64, 4;
+    MOE_GROUPED_K = "moe_grouped_k", 64, 7;
+    MOE_GROUPED_K_DOT = "moe_grouped_k_dot", 64, 7;
+    MOE_GROUPED_K_BATCH = "moe_grouped_k_batch", 64, 7;
+    MOE_GROUPED_K_BATCH_DOT = "moe_grouped_k_batch_dot", 64, 7;
+    MOE_REDUCE = "moe_reduce", 64, 7;
+    MOE_ROUTE = "moe_route", 64, 3;
+    MOE_SWIGLU = "moe_swiglu", 64, 3;
+    NNCOSS_GREEDY = "nncoss_greedy", 256, 3;
+    PLE_GATE = "ple_gate", 64, 5;
+    PLE_INDICES = "ple_indices", 64, 3;
+    Q6K_HEAD = "q6k_head", 128, 7;
+    Q6K_HEAD_DOT = "q6k_head_dot", 128, 7;
+    QSA_ANGLES = "qsa_angles", 64, 3;
+    QSA_EXTRACT = "qsa_extract", 128, 3;
+    QSA_MEAN = "qsa_mean", 128, 3;
+    QSA_RANK = "qsa_rank", 128, 4;
+    QSA_ROPE = "qsa_rope", 128, 4;
+    QSA_SCORES = "qsa_scores", 128, 5;
+    QSA_SELECT = "qsa_select", 128, 3;
+    QSA_SOFTMAX = "qsa_softmax", 128, 3;
+    QSA_VALUE = "qsa_value", 128, 6;
+    // WGSL end
+}
+
+kernels! { "",
     VECTOR_ADD = "vector_add", 64, 4;
     Q8_MATVEC_F32 = "q8_matvec_f32", 64, 5;
     PROBE_MATH = "probe_math", 64, 4;

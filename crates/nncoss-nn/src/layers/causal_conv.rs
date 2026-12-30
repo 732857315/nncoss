@@ -18,6 +18,9 @@ pub struct CausalConvState {
     channels: usize,
     state_len: usize,
     data: Vec<f32>,
+    // 历史是不可变显存数组的最后 state_len 行。快照共享窗口，下次直接从尾部取数。
+    #[cfg(nncoss_gpu)]
+    history_gpu: Option<crate::device::DeviceArray>,
 }
 
 impl CausalConvState {
@@ -27,11 +30,18 @@ impl CausalConvState {
             channels,
             state_len,
             data: vec![0.0; state_len * channels],
+            #[cfg(nncoss_gpu)]
+            history_gpu: None,
         }
     }
 
     pub fn reset(&mut self) {
-        self.data.fill(0.0);
+        self.data.clear();
+        self.data.resize(self.channels * self.state_len, 0.0);
+        #[cfg(nncoss_gpu)]
+        {
+            self.history_gpu = None;
+        }
     }
 
     pub fn channels(&self) -> usize {
@@ -42,8 +52,24 @@ impl CausalConvState {
         self.state_len
     }
 
+    /// 主机历史。使用驻留接口后先调用 [`Self::sync_host`]，常规 `run` 自动同步。
     pub fn as_slice(&self) -> &[f32] {
         &self.data
+    }
+
+    /// 将驻留历史移交主机。只有从 GPU 切换至 CPU 或显式读取时才需要同步。
+    pub fn sync_host(&mut self) -> Result<(), String> {
+        #[cfg(nncoss_gpu)]
+        if let Some(history) = &self.history_gpu {
+            let n = self.channels * self.state_len;
+            let tail = history
+                .context()
+                .slice(history, history.len() - n, n)
+                .map_err(gpu_error)?;
+            self.data = tail.download().map_err(gpu_error)?;
+            self.history_gpu = None;
+        }
+        Ok(())
     }
 }
 
@@ -149,7 +175,7 @@ impl CausalDepthwiseConv1d {
     pub fn forward(
         &self,
         input: &[f32],
-        state: Option<&mut CausalConvState>,
+        mut state: Option<&mut CausalConvState>,
     ) -> Result<Vec<f32>, String> {
         let c = self.channels;
         if !input.len().is_multiple_of(c) {
@@ -172,6 +198,9 @@ impl CausalDepthwiseConv1d {
             return Ok(Vec::new());
         }
 
+        if let Some(history) = state.as_deref_mut() {
+            history.sync_host()?;
+        }
         // 拼接 `[历史状态; 当前输入]`，使得输出时刻 t 的第 k 个采样点精确落在 `t + k * dilation`。
         let history_slice: &[f32] = match &state {
             Some(s) => &s.data,
@@ -213,6 +242,25 @@ impl CausalDepthwiseConv1d {
 
     /// 在 `input` 所在的设备上执行（GPU 复用 `nn_depthwise1d` 与激活内核，与 CPU 逐位一致）。
     pub fn run(&self, input: &Array, state: Option<&mut CausalConvState>) -> Result<Array, String> {
+        self.run_inner(input, state, false)
+    }
+
+    /// 增量推理路径，历史窗口跟随输入设备，避免每层、每步读回。
+    #[cfg(nncoss_gpu)]
+    pub(crate) fn run_gpu_resident(
+        &self,
+        input: &Array,
+        state: &mut CausalConvState,
+    ) -> Result<Array, String> {
+        self.run_inner(input, Some(state), true)
+    }
+
+    fn run_inner(
+        &self,
+        input: &Array,
+        #[cfg_attr(not(nncoss_gpu), allow(unused_mut))] mut state: Option<&mut CausalConvState>,
+        #[cfg_attr(not(nncoss_gpu), allow(unused_variables))] resident: bool,
+    ) -> Result<Array, String> {
         match input {
             Array::Host(x) => self.forward(x, state).map(Array::Host),
             #[cfg(nncoss_gpu)]
@@ -238,14 +286,43 @@ impl CausalDepthwiseConv1d {
                 if seq_len == 0 {
                     return context.upload(&[]).map(Array::Gpu).map_err(gpu_error);
                 }
-                let combined = if state_len > 0 {
-                    let prefix = match &state {
-                        Some(s) => context.upload(&s.data).map_err(gpu_error)?,
-                        None => context
-                            .upload(&vec![0.0f32; state_len * c])
-                            .map_err(gpu_error)?,
-                    };
-                    context.concat(&[&prefix, x]).map_err(gpu_error)?
+                let n = state_len * c;
+                let combined = if n > 0 {
+                    if let Some(s) = state.as_deref_mut()
+                        && let Some(old) = &s.history_gpu
+                        && old.context().id() != context.id()
+                    {
+                        s.sync_host()?;
+                    }
+                    // 整段写满后才交给卷积核。历史首次使用或从 CPU 切换时直接
+                    // 上传到前缀，后续只复制旧窗口末尾的有效行，不再额外切片。
+                    let combined = context
+                        .workspace(n.checked_add(x.len()).ok_or("卷积输入长度溢出")?)
+                        .map_err(gpu_error)?;
+                    if let Some(old) = state.as_ref().and_then(|s| s.history_gpu.as_ref()) {
+                        context
+                            .copy_range(old, old.len() - n, &combined, 0, n)
+                            .map_err(gpu_error)?;
+                    } else {
+                        let zero;
+                        let prefix = match &state {
+                            Some(s) => &s.data,
+                            None => {
+                                zero = vec![0.0; n];
+                                &zero
+                            }
+                        };
+                        if prefix.len() != n {
+                            return Err("因果卷积主机前缀长度与窗口不符".into());
+                        }
+                        context
+                            .upload_segments_into(&combined, &[(0, nncoss_gpu::bytes_of(prefix))])
+                            .map_err(gpu_error)?;
+                    }
+                    context
+                        .copy_range(x, 0, &combined, n, x.len())
+                        .map_err(gpu_error)?;
+                    combined
                 } else {
                     x.clone()
                 };
@@ -261,12 +338,22 @@ impl CausalDepthwiseConv1d {
                     .map_err(gpu_error)?;
                 let out = self.activation.run(Array::Gpu(conv))?;
                 if let Some(s) = state
-                    && state_len > 0
+                    && n > 0
                 {
-                    let tail = context
-                        .slice(&combined, seq_len * c, state_len * c)
-                        .map_err(gpu_error)?;
-                    s.data = tail.download().map_err(gpu_error)?;
+                    // 单步复用 combined，大批预填充只保留末尾窗口，避免整段常驻。
+                    // x 是内部投影或归一化的只读结果，历史保留不超过两倍窗口。
+                    let history = if x.len() < n {
+                        combined
+                    } else if x.len() - n <= n {
+                        x.clone()
+                    } else {
+                        context.slice(x, x.len() - n, n).map_err(gpu_error)?
+                    };
+                    s.history_gpu = Some(history);
+                    s.data = Vec::new();
+                    if !resident {
+                        s.sync_host()?;
+                    }
                 }
                 Ok(out)
             }
@@ -278,6 +365,64 @@ impl CausalDepthwiseConv1d {
 mod tests {
     use super::*;
     use crate::layers::{assert_close, test_values};
+
+    #[cfg(nncoss_gpu)]
+    #[test]
+    fn gpu_history_can_fork_reset_and_switch_devices() {
+        let gpu = match crate::device::Device::gpu() {
+            Ok(gpu) => gpu,
+            Err(err) => {
+                assert!(std::env::var_os("NNCOSS_GPU_REQUIRED").is_none(), "{err}");
+                return;
+            }
+        };
+        for dilation in [1, 3] {
+            let channels = 8;
+            let conv = CausalDepthwiseConv1d::new(
+                test_values(channels * 4, 71),
+                Some(test_values(channels, 72)),
+                channels,
+                4,
+                dilation,
+                Activation::Identity,
+            )
+            .unwrap();
+            let mut expected = conv.new_state();
+            let mut actual = conv.new_state();
+            let window = actual.state_len();
+            let words = window * channels;
+            // 从非零 CPU 历史切到 GPU，再依次经过大批预填充、单步与完整窗口。
+            let seed = test_values(channels, 73);
+            conv.forward(&seed, Some(&mut expected)).unwrap();
+            conv.forward(&seed, Some(&mut actual)).unwrap();
+            for n in [2 * window + 1, 1, window, 1] {
+                let data = test_values(n * channels, n as u32);
+                let cpu = conv.forward(&data, Some(&mut expected)).unwrap();
+                let out = conv
+                    .run_gpu_resident(&gpu.array(data).unwrap(), &mut actual)
+                    .unwrap()
+                    .into_vec()
+                    .unwrap();
+                assert_close(&cpu, &out, if gpu.bit_exact() { 0.0 } else { 1e-5 });
+                assert!(actual.data.is_empty());
+                let resident = actual.history_gpu.as_ref().unwrap();
+                assert!((words..=2 * words).contains(&resident.len()));
+            }
+            let mut fork = actual.clone();
+            let next = gpu.array(test_values(channels, 99)).unwrap();
+            conv.run_gpu_resident(&next, &mut actual).unwrap();
+            fork.sync_host().unwrap();
+            assert_eq!(fork.as_slice(), expected.as_slice());
+            actual.reset();
+            assert_eq!(actual.as_slice(), vec![0.0; words]);
+            assert!(actual.history_gpu.is_none());
+            let next = test_values(channels, 100);
+            assert_eq!(
+                conv.forward(&next, Some(&mut fork)).unwrap(),
+                conv.forward(&next, Some(&mut expected)).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn prefill_matches_incremental_decode_for_unit_and_dilated_conv() {

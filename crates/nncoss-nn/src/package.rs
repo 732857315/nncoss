@@ -26,6 +26,10 @@ use crate::source::{Source, check_name};
 use crate::storage::{FileStorage, Storage};
 use crate::weights::Weights;
 
+#[cfg(nncoss_gpu)]
+#[path = "package_gpu.rs"]
+mod gpu;
+
 pub const MAGIC: &[u8; 8] = b"NNCSPKG\0";
 pub const VERSION: u32 = 1;
 /// 文件扩展名。
@@ -462,6 +466,8 @@ struct Group {
 
 pub struct Package {
     storage: Arc<dyn Storage>,
+    #[cfg(nncoss_gpu)]
+    row_cache: gpu::CompressedCache,
     kind: String,
     format_label: Option<String>,
     files: BTreeMap<String, Span>,
@@ -652,6 +658,8 @@ impl Package {
         }
         Ok(Self {
             storage,
+            #[cfg(nncoss_gpu)]
+            row_cache: gpu::CompressedCache::default(),
             kind,
             format_label,
             files,

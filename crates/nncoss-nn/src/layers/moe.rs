@@ -16,11 +16,17 @@ use nncoss_core::q4::{Activation as QuantActivation, Linear as QuantJob, linear_
 use super::{Activation, Linear, LinearPrecision, Mlp};
 use crate::device::{Array, Device};
 #[cfg(nncoss_gpu)]
-use crate::device::{Context, GpuSwiGluRunner, gpu_error, quantize_weight_rows_q8_32};
+use crate::device::{DeviceArray, gpu_error};
 use crate::gemm::{Matrix, gemm_serial};
 use crate::math::{exp, sigmoid, silu};
 use crate::package::{ExpertPagesEntry, Package, QuantEncoding};
 use crate::weights::Scope;
+
+#[cfg(nncoss_gpu)]
+#[path = "moe_gpu.rs"]
+mod gpu;
+#[cfg(nncoss_gpu)]
+pub use gpu::GroupedGpuStats;
 
 /// 专家权重后端接口：负责对选中的单个专家执行 SwiGLU MLP 前向。
 pub trait ExpertBank: Send + Sync {
@@ -43,6 +49,28 @@ pub trait ExpertBank: Send + Sync {
     ) -> Result<bool, String> {
         let _ = (selected, x, out);
         Ok(false)
+    }
+
+    /// 返回分页布局供设备端合批读取，其他专家库沿用逐矩阵接口。
+    #[cfg(nncoss_gpu)]
+    fn as_paged(&self) -> Option<&PagedQuantExperts> {
+        None
+    }
+
+    /// 只检查模型元数据，不读专家页，不分配显存。
+    #[cfg(nncoss_gpu)]
+    fn validate_gpu(&self) -> Result<(), String> {
+        Err("该专家库尚未实现 GPU 分组批处理".into())
+    }
+
+    /// 每个条目是专家编号和该专家对应的输入行，返回顺序与输入相同。
+    /// 该接口禁止把计算静默交回 CPU。
+    #[cfg(nncoss_gpu)]
+    fn forward_gpu_batch(
+        &self,
+        _inputs: &[(usize, DeviceArray)],
+    ) -> Result<Vec<DeviceArray>, String> {
+        Err("该专家库尚未实现 GPU 分组批处理".into())
     }
 
     /// 统计当前选中专家中不在内存缓存里的冷专家数量（O(1) 元数据查询，供 CPU+GPU 自适应协同决策）。
@@ -718,6 +746,8 @@ enum CachedExpertWeights {
 }
 
 struct LruEntry {
+    // A recently reused page can survive a one-pass scan of other experts.
+    keep_until: u64,
     weights: Arc<CachedExpertWeights>,
     bytes: usize,
     stamp: u64,
@@ -743,6 +773,8 @@ struct LruState {
 /// 被淘汰的 `.nncoss` 连续专家页直接回收到预映射缓冲池，供下一次冷专家 `pread` 零缺页复用。
 pub struct PagedExpertCache {
     state: Mutex<LruState>,
+    #[cfg(nncoss_gpu)]
+    device_pages: gpu::DevicePages,
 }
 
 impl PagedExpertCache {
@@ -751,6 +783,8 @@ impl PagedExpertCache {
 
     pub fn new(budget_bytes: usize) -> Self {
         Self {
+            #[cfg(nncoss_gpu)]
+            device_pages: gpu::DevicePages::new(budget_bytes),
             state: Mutex::new(LruState {
                 entries: HashMap::new(),
                 free_slabs: Vec::new(),
@@ -785,11 +819,19 @@ impl PagedExpertCache {
     }
 
     fn get(&self, key: (usize, usize)) -> Option<Arc<CachedExpertWeights>> {
+        self.lookup(key, false)
+    }
+
+    fn lookup(&self, key: (usize, usize), protect: bool) -> Option<Arc<CachedExpertWeights>> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.clock = guard.clock.wrapping_add(1);
         let stamp = guard.clock;
+        let horizon = stamp.saturating_add(guard.entries.len() as u64 * 2);
         if let Some(entry) = guard.entries.get_mut(&key) {
             entry.stamp = stamp;
+            if protect {
+                entry.keep_until = horizon;
+            }
             let weights = Arc::clone(&entry.weights);
             guard.hits += 1;
             return Some(weights);
@@ -820,7 +862,7 @@ impl PagedExpertCache {
                                 CachedExpertWeights::GgmlSlab { bytes, .. } if bytes.len() == len
                             )
                     })
-                    .min_by_key(|(_, entry)| entry.stamp)
+                    .min_by_key(|(_, entry)| (entry.keep_until > guard.clock, entry.stamp))
                     .map(|(&k, _)| k);
                 if let Some(key) = oldest {
                     if let Some(removed) = guard.entries.remove(&key) {
@@ -862,7 +904,7 @@ impl PagedExpertCache {
                     let oldest = guard
                         .entries
                         .iter()
-                        .min_by_key(|(_, entry)| entry.stamp)
+                        .min_by_key(|(_, entry)| (entry.keep_until > guard.clock, entry.stamp))
                         .map(|(&k, _)| k);
                     let Some(evict_key) = oldest else {
                         break;
@@ -879,6 +921,7 @@ impl PagedExpertCache {
                 guard.entries.insert(
                     key,
                     LruEntry {
+                        keep_until: 0,
                         weights,
                         bytes,
                         stamp,
@@ -1152,9 +1195,22 @@ impl PagedQuantExperts {
         }
     }
 
+    #[cfg(nncoss_gpu)]
+    fn load_expert_hot(&self, expert: usize) -> Result<Arc<CachedExpertWeights>, String> {
+        self.load_cached(expert, true)
+    }
+
     fn load_expert(&self, expert: usize) -> Result<Arc<CachedExpertWeights>, String> {
+        self.load_cached(expert, false)
+    }
+
+    fn load_cached(
+        &self,
+        expert: usize,
+        protect: bool,
+    ) -> Result<Arc<CachedExpertWeights>, String> {
         let key = (self.layer_id, expert);
-        if let Some(hit) = self.cache.get(key) {
+        if let Some(hit) = self.cache.lookup(key, protect) {
             return Ok(hit);
         }
         let (weights, bytes) = self.read_expert_uncached(expert)?;
@@ -1164,6 +1220,24 @@ impl PagedQuantExperts {
 }
 
 impl ExpertBank for PagedQuantExperts {
+    #[cfg(nncoss_gpu)]
+    fn as_paged(&self) -> Option<&PagedQuantExperts> {
+        Some(self)
+    }
+
+    #[cfg(nncoss_gpu)]
+    fn validate_gpu(&self) -> Result<(), String> {
+        gpu::validate_paged(self)
+    }
+
+    #[cfg(nncoss_gpu)]
+    fn forward_gpu_batch(
+        &self,
+        inputs: &[(usize, DeviceArray)],
+    ) -> Result<Vec<DeviceArray>, String> {
+        gpu::paged_batch(self, inputs)
+    }
+
     fn num_experts(&self) -> usize {
         self.num_experts
     }
@@ -1345,6 +1419,24 @@ impl ExpertBank for PagedQuantExperts {
 }
 
 impl ExpertBank for InMemoryExperts {
+    #[cfg(nncoss_gpu)]
+    fn validate_gpu(&self) -> Result<(), String> {
+        for (gu, down) in &self.experts {
+            for weight in [gu, down] {
+                gpu::validate_resident_weight(weight)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(nncoss_gpu)]
+    fn forward_gpu_batch(
+        &self,
+        inputs: &[(usize, DeviceArray)],
+    ) -> Result<Vec<DeviceArray>, String> {
+        gpu::resident_batch(self, inputs)
+    }
+
     fn num_experts(&self) -> usize {
         self.experts.len()
     }
@@ -1416,18 +1508,6 @@ impl ExpertBank for InMemoryExperts {
     }
 }
 
-#[derive(Default)]
-struct SharedGpuCache {
-    #[cfg(nncoss_gpu)]
-    runner: OnceLock<(u64, Option<Arc<GpuSwiGluRunner>>)>,
-}
-
-impl Clone for SharedGpuCache {
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
-
 /// 稀疏专家混合层（对应 `Qwen4MoeTextSparseMoeBlock`）。
 #[derive(Clone)]
 pub struct SparseMoe {
@@ -1436,8 +1516,6 @@ pub struct SparseMoe {
     gate: Linear,
     experts: Arc<dyn ExpertBank>,
     shared_expert: Option<(Mlp, Linear)>,
-    #[cfg_attr(not(nncoss_gpu), allow(dead_code))]
-    shared_gpu: SharedGpuCache,
 }
 
 impl SparseMoe {
@@ -1475,7 +1553,6 @@ impl SparseMoe {
             gate,
             experts,
             shared_expert,
-            shared_gpu: SharedGpuCache::default(),
         })
     }
 
@@ -1526,64 +1603,12 @@ impl SparseMoe {
         self.experts.hidden_size()
     }
 
-    #[cfg(nncoss_gpu)]
-    fn shared_gpu_runner(&self, gpu: &Arc<Context>) -> Option<&Arc<GpuSwiGluRunner>> {
-        let key = gpu.id();
-        if let Some((cached, runner)) = self.shared_gpu.runner.get() {
-            return (*cached == key).then_some(runner.as_ref()).flatten();
-        }
-        let built = self.shared_expert.as_ref().and_then(|(mlp, _)| {
-            let Mlp::Gated {
-                gate,
-                up,
-                down,
-                activation: Activation::Silu,
-            } = mlp
-            else {
-                return None;
-            };
-            if gate.bias().is_some() || up.bias().is_some() || down.bias().is_some() {
-                return None;
-            }
-            let h = gate.inputs();
-            let inter = gate.outputs();
-            if h > 6144 || inter > 6144 {
-                return None;
-            }
-            let (mut gu_codes, mut gu_desc) =
-                quantize_weight_rows_q8_32(gate.weight(), 0..inter, h);
-            let (up_codes, up_desc) = quantize_weight_rows_q8_32(up.weight(), 0..inter, h);
-            gu_codes.extend_from_slice(&up_codes);
-            gu_desc.extend_from_slice(&up_desc);
-            let (dn_codes, dn_desc) = quantize_weight_rows_q8_32(down.weight(), 0..h, inter);
-            GpuSwiGluRunner::from_q8_raw(
-                gpu.gpu(),
-                &gu_codes,
-                &gu_desc,
-                &dn_codes,
-                &dn_desc,
-                h,
-                inter,
-                32,
-            )
-            .ok()
-            .map(Arc::new)
-        });
-        let _ = self.shared_gpu.runner.set((key, built));
-        self.shared_gpu
-            .runner
-            .get()
-            .and_then(|(k, r)| (*k == key).then_some(r.as_ref()))
-            .flatten()
-    }
-
     pub fn run(&self, hidden: &Array) -> Result<Array, String> {
         self.run_on(hidden, &hidden.device())
     }
 
-    /// 在指定设备上运行 MoE 层：在 `Device::Gpu` 或 `Device::Hybrid` 单 token 解码时，
-    /// 异步派发整层 `shared_expert`（SwiGLU MLP）至 GPU 并行执行，同时 6 核 CPU 满载计算路由专家，
-    /// 彻底隐藏共享专家延迟。
+    /// GPU 只读回已选专家的编号用于调页，激活、路由权重及归约留在设备。
+    /// CPU 和混合模式沿用主机路由和分页专家。
     pub fn run_on(&self, hidden: &Array, target_device: &Device) -> Result<Array, String> {
         let h = self.experts.hidden_size();
         if !hidden.len().is_multiple_of(h) {
@@ -1596,14 +1621,16 @@ impl SparseMoe {
         let device = hidden.device();
         let num_experts = self.experts.num_experts();
 
-        // 单 token GPU / CPU+GPU 缓存感知异步重叠快路径：
-        // - Device::Gpu：始终把整层 shared_expert 派发至 GPU 并与 8 路路由专家并行；
-        // - Device::Hybrid：先极速完成 F32 router + shared_gate 并 O(1) 探测冷专家 miss 数，
-        //   仅在 miss >= 阈值（CPU 磁盘 I/O > 2 ms，完全盖过 GPU 提交延迟）时异步派发 GPU，
-        //   热命中层直接留 CPU 避免 GPU 同步等待！
+        #[cfg(nncoss_gpu)]
+        if let Device::Gpu(context) = target_device {
+            return gpu::run(self, hidden, context, None);
+        }
+
+        // 仅显式要求混合模式将共享专家卸载时才拆开 CPU 的四路融合。
         #[cfg(nncoss_gpu)]
         if seq_len == 1
-            && let Some(gpu) = target_device.gpu_context()
+            && let Some(gpu) = target_device.hybrid_gpu()
+            && hybrid_shared_min_misses() != usize::MAX
             && let Some((ref shared_mlp, ref shared_gate)) = self.shared_expert
         {
             let x_owned;
@@ -1621,20 +1648,10 @@ impl SparseMoe {
                 self.top_k,
                 self.norm_topk_prob,
             );
-            let use_gpu_shared = if target_device.is_gpu() {
-                true
-            } else {
-                let min_misses = hybrid_shared_min_misses();
-                self.experts
-                    .count_cache_misses(&selected)
-                    .is_some_and(|misses| misses >= min_misses)
-            };
-            let pending_shared =
-                if use_gpu_shared && let Some(shared_runner) = self.shared_gpu_runner(gpu) {
-                    Some(shared_runner.launch_async(x_slice).map_err(gpu_error)?)
-                } else {
-                    None
-                };
+            let use_gpu_shared = self
+                .experts
+                .count_cache_misses(&selected)
+                .is_some_and(|misses| misses >= hybrid_shared_min_misses());
             let mut output = vec![0.0_f32; h];
             if !self
                 .experts
@@ -1648,10 +1665,10 @@ impl SparseMoe {
                     }
                 }
             }
-            let shared_out = if let Some(pending) = pending_shared {
-                let mut buf = vec![0.0_f32; h];
-                pending.collect(&mut buf).map_err(gpu_error)?;
-                buf
+            let shared_out = if use_gpu_shared {
+                gpu::validate_shared(shared_mlp)?;
+                let x = gpu.upload(x_slice).map_err(gpu_error)?;
+                shared_mlp.gpu(&x)?.download().map_err(gpu_error)?
             } else {
                 shared_mlp.forward(x_slice)
             };

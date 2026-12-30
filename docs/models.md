@@ -379,6 +379,8 @@ target/release/nncoss-edit apply --input model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss \
 | `model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.gguf` | ModelScope `zonqio/Qwen4-35B-A3B-Uncen-GGUF`（Heretic 去审查全 256 专家版） | 34,694,258,848 | 40 主干层 + 1 MTP（自动跳过）、256 专家（top-8）、1M 上下文、248,320 词表，912 个张量（`Q4_K`/`Q5_K`/`Q6_K`/`Q5_0`/`BF16`/`F16`/`F32`） |
 | `model/Qwen4-35B-A3B-Uncen/Qwen4-35B-A3B-Q4_K_S.nncoss` | [w732857315/nncoss-Qwen4-35B-A3B-Uncen](https://huggingface.co/w732857315/nncoss-Qwen4-35B-A3B-Uncen) 直接下载，或 `nncoss pack` 由源 GGUF 流式打包（74.5 s，峰值 RSS 169 MiB） | 34,205,730,112 | 原生 `.nncoss`（`nncoss-q4_k`），SHA-256 `d36e6df2391c35b82fb69fe1b8168bff412eae382ffce7274464651322f60d1d`，40 层 4 KiB 对齐连续专家页、预置 `tokenizer.json`、剔除 MTP 层，与源 GGUF 248/248 token 逐位一致 |
 
+本地跨引擎对照还使用 `Qwen4-35B-A3B-Q4_K_S.trunk40.gguf`（34,207,518,208 字节）。从上表校验过的原生包提取 40 层主干，拼回拆分的投影，按专家编号将页内三组权重分别排列，得到 882 个张量。保留量化块和浮点值，未重新量化。按 [Qwen 配置](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json) 和 [llama.cpp 加载器](https://github.com/ggml-org/llama.cpp/blob/master/src/models/qwen4exp.cpp) 的布局写入位置分段 `[11, 11, 10, 0]`。该对照文件没有原 GGUF 的 MTP 草稿层和聊天模板。测试时直接传入同一组 token ID，分别检查预填充时间、后续解码时间和输出差异。此重排只用于本地验证，文件不入库。
+
 下载、打包与运行（同目录存在 `.nncoss` 时，`--model Qwen4-35B-A3B-Q4_K_S` 自动优先选择原生 `.nncoss`；亦支持 `--gpu` 与 `--hybrid` CPU+GPU 协同）：
 
 ```bash

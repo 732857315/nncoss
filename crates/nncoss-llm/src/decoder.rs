@@ -281,6 +281,9 @@ impl Decoder {
     }
 
     /// 同 [`Self::session`]，但在 GPU 设备上绝不静默回退到 CPU。
+    /// 模块化模型的该检查针对会话设备。分页 MoE 若还需要嵌入、
+    /// 位置编码与选词也在设备上计算，需对模块化会话启用
+    /// `set_gpu_resident(true)` 和 `set_device_greedy(true)`。
     pub fn session_strict(
         &self,
         device: &Device,

@@ -39,6 +39,8 @@ pub use gated_attn::{CausalGatedAttention, CausalGatedAttnCache, CausalGatedAttn
 pub use hyper::HyperConnection;
 pub use linear::{Linear, LinearPrecision};
 pub use mlp::Mlp;
+#[cfg(nncoss_gpu)]
+pub use moe::GroupedGpuStats;
 pub use moe::{
     ExpertBank, ExpertCacheStats, InMemoryExperts, PagedExpertCache, PagedQuantExperts, SparseMoe,
 };

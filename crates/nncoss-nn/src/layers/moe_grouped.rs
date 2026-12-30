@@ -108,15 +108,20 @@ impl SharedPages {
         use std::sync::atomic::Ordering::Relaxed;
         let n = self.per_block.min(self.capacity - self.slots.len());
         let bytes = n * self.words * 4;
-        if n == 0
-            || self
-                .used
-                .fetch_update(Relaxed, Relaxed, |v| {
-                    v.checked_add(bytes).filter(|&b| b <= self.limit)
-                })
-                .is_err()
-        {
+        if n == 0 {
             return false;
+        }
+        // Reserve the whole block before allocation, even when layers grow concurrently.
+        let counter = &self.used;
+        let mut used = counter.load(Relaxed);
+        loop {
+            let Some(next) = used.checked_add(bytes).filter(|&b| b <= self.limit) else {
+                return false;
+            };
+            match counter.compare_exchange_weak(used, next, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(current) => used = current,
+            }
         }
         match ctx.shared_workspace(n * self.words) {
             Ok(pages) => {

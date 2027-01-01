@@ -175,3 +175,27 @@ fn indexed_eviction_matches_full_scan_on_mixed_trace() {
         assert!(state.used_bytes <= state.budget_bytes);
     }
 }
+
+#[test]
+fn fewer_live_pages_can_shorten_a_renewed_protection_window() {
+    let cache = PagedExpertCache::new(8 * 512);
+    for id in 0..8 {
+        cache.insert((0, id), slab(vec![id as u8; 512]), 512);
+    }
+    cache.lookup((0, 0), true).unwrap(); // stamp 9, protected until 25
+    for id in 1..8 {
+        cache.get((0, id)).unwrap();
+    }
+    // Concurrent reads can reclaim buffers before inserting their replacements.
+    for _ in 0..6 {
+        cache.state.lock().unwrap().evict(None).unwrap();
+    }
+    cache.lookup((0, 0), true).unwrap(); // stamp 17, now protected only until 21
+    cache.get((0, 7)).unwrap();
+    for _ in 0..3 {
+        assert!(cache.get((1, 1)).is_none());
+    }
+    let mut state = cache.state.lock().unwrap();
+    state.evict(None).unwrap();
+    assert!(state.entries.contains_key(&(0, 7)));
+}

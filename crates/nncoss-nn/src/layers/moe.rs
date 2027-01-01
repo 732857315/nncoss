@@ -751,8 +751,8 @@ type PageClass = Option<usize>;
 type Rank = (bool, u64, ExpertKey);
 
 struct LruEntry {
-    // Hits update only the two live timestamps. The eviction index is repaired
-    // lazily, so repeated hits on the same page cost one hash lookup each.
+    // Ordinary hits only update the live timestamps. Defer moving the page
+    // in the eviction index until it becomes a candidate.
     indexed_stamp: u64,
     indexed_until: u64,
     // A recently reused page can survive a one-pass scan of other experts.
@@ -922,6 +922,11 @@ impl PagedExpertCache {
                 entry.keep_until = horizon;
             }
             let weights = Arc::clone(&entry.weights);
+            // Concurrent reclamation can shrink the cache between hits.
+            // An earlier deadline would invalidate the indexed lower bound.
+            if protect && horizon < entry.indexed_until {
+                guard.refresh(key);
+            }
             guard.hits += 1;
             return Some(weights);
         }

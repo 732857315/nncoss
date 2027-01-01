@@ -18,6 +18,66 @@ struct Witness {
     roles: [Terms; 3],
     detail: Option<String>,
     questions: Vec<Terms>,
+    alternatives: Vec<Boundary>,
+    insertions: Vec<Terms>,
+}
+
+// Surroundings of a proposed replacement. No participant or destination
+// text is kept here. Each witness votes at most once for a boundary.
+#[derive(PartialEq, Eq)]
+struct Boundary {
+    opening: String,
+    topic: bool,
+    ending: Terms,
+}
+
+fn proposed<'a>(q: &'a Line, c: &Chain) -> Option<(Boundary, &'a [String], &'a str)> {
+    let Relation(link, tail) = &c.relation;
+    let [x, y, z] = c.roles;
+    if tail.is_empty() || !q.raw.ends_with(['?', '？']) {
+        return None;
+    }
+    let at = unique(&q.words, y)?;
+    let opening = q.raw[..q.offsets[at].start]
+        .rsplit(['，', ',', '；', ';', '：', ':'])
+        .next()?
+        .trim();
+    if !(2..=12).contains(&opening.chars().count()) || !opening.chars().all(char::is_alphabetic) {
+        return None;
+    }
+    let start = at + y.len();
+    let rest = q.words[start..].strip_prefix(link.as_slice())?;
+    let n = rest.windows(tail.len()).position(|v| v == tail)?;
+    let value = &rest[..n];
+    let end = start + link.len() + n;
+    if !(2..=12).contains(&strength(value))
+        || contains(value, link)
+        || [x, y, z]
+            .iter()
+            .any(|r| contains(r, value) || contains(value, r))
+        || !q
+            .fragment(&(at..end + tail.len()))
+            .chars()
+            .all(|ch| ch.is_alphabetic() || ch == ' ')
+    {
+        return None;
+    }
+    let after = &rest[n + tail.len()..];
+    // The object may be named again by a shorter, still distinctive suffix.
+    let topic = (0..x.len()).find(|&i| strength(&x[i..]) >= 2 && after.starts_with(&x[i..]));
+    let ending = &after[topic.map_or(0, |i| x.len() - i)..];
+    if ending.is_empty() || ending.len() > 12 {
+        return None;
+    }
+    Some((
+        Boundary {
+            opening: opening.to_owned(),
+            topic: topic.is_some(),
+            ending: ending.to_vec(),
+        },
+        value,
+        q.fragment(&(start + link.len()..end)),
+    ))
 }
 #[derive(Default)]
 pub(super) struct Paths(BTreeMap<Relation, Vec<Witness>>);
@@ -174,6 +234,64 @@ pub(super) struct Idea {
 }
 
 impl Paths {
+    // Rebind only the final endpoint. A second, independent statement in
+    // each learning scene must mention the proposed value. During dialogue
+    // the value may be new, but both the link and its boundaries must recur.
+    pub(super) fn suppose(&self, lines: &[Line], q: &Line) -> Option<(String, [usize; 2], usize)> {
+        let mut answer = None;
+        for (j, b) in lines.iter().enumerate() {
+            if !b.words.first().is_some_and(|w| q.words.contains(w)) {
+                continue;
+            }
+            for (i, a) in lines.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let Some(c) = connect(a, b) else { continue };
+                let Some(learned) = self.0.get(&c.relation) else {
+                    continue;
+                };
+                let Some((boundary, value, text)) = proposed(q, &c) else {
+                    continue;
+                };
+                let support = learned
+                    .iter()
+                    .filter(|w| w.alternatives.contains(&boundary))
+                    .count();
+                if support < 2 {
+                    continue;
+                }
+                let [x, y, _] = c.roles;
+                // Competing observations, inserted qualifiers and previously
+                // observed question fragments are not fresh destinations.
+                if answer.is_some()
+                    || lines.iter().enumerate().any(|(k, s)| {
+                        k != i && k != j && (contains(&s.words, x) || contains(&s.words, y))
+                    })
+                    || learned.iter().any(|w| {
+                        w.insertions
+                            .iter()
+                            .any(|p| x.ends_with(p) || contains(value, p))
+                            || w.questions.iter().any(|old| {
+                                w.roles.iter().any(|r| contains(old, r))
+                                    && old.iter().any(|t| {
+                                        value.contains(t) && !w.roles.iter().any(|r| r.contains(t))
+                                    })
+                            })
+                    })
+                {
+                    return None;
+                }
+                let mut result = a.raw.clone();
+                let pos = x.len() + c.relation.0.len();
+                result.replace_range(a.offsets[pos].start..a.offsets[pos + y.len() - 1].end, text);
+                Line::new(&result).ok()?;
+                answer = Some((result, [i, j], support));
+            }
+        }
+        answer
+    }
+
     // When the proposed path ends early, turn the speaker's own question
     // around the one known link. Never use the requested fact as evidence.
     pub(super) fn missing_link(&self, lines: &[Line], q: &Line) -> Option<String> {
@@ -247,6 +365,28 @@ impl Paths {
                 let detail = lines
                     .iter()
                     .find(|d| eligible(d) && align(d, c.roles, c.values).is_some());
+                let mut alternatives = vec![];
+                let mut insertions = vec![];
+                let mut questions = vec![];
+                for line in lines {
+                    if line.raw.ends_with(['?', '？']) {
+                        if let Some((boundary, value, _)) = proposed(line, &c) {
+                            if lines
+                                .iter()
+                                .any(|s| eligible(s) && contains(&s.words, value))
+                            {
+                                alternatives.push(boundary);
+                            }
+                        } else {
+                            questions.push(line.words.clone());
+                        }
+                    } else if let Some(rest) = line.words.strip_prefix(c.roles[0])
+                        && let Some(at) = unique(rest, &c.relation.0)
+                        && (1..=3).contains(&at)
+                    {
+                        insertions.push(rest[..at].to_vec());
+                    }
+                }
                 if self.0.len() >= 128 && !self.0.contains_key(&c.relation) {
                     continue;
                 }
@@ -262,11 +402,9 @@ impl Paths {
                     scene,
                     roles: c.roles.map(<[String]>::to_vec),
                     detail: detail.map(|d| d.raw.clone()),
-                    questions: lines
-                        .iter()
-                        .filter(|l| l.raw.ends_with(['?', '？']))
-                        .map(|l| l.words.clone())
-                        .collect(),
+                    questions,
+                    alternatives,
+                    insertions,
                 });
             }
         }
@@ -324,5 +462,93 @@ impl Paths {
             asks: requests.contains(&false),
             follows: requests.contains(&true),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(s: &str) -> Line {
+        Line::new(s).unwrap()
+    }
+    fn paths() -> Paths {
+        let mut paths = Paths::default();
+        for data in [
+            include_str!("../../../../../modelbook/knowledge/listening/paths.json"),
+            include_str!("../../../../../modelbook/knowledge/listening/alternatives.json"),
+        ] {
+            let sets: Vec<Vec<String>> = serde_json::from_str(data).unwrap();
+            for s in sets {
+                let id = super::super::scene_id(&s);
+                if !id.is_multiple_of(5) {
+                    paths.learn(id, &s.iter().map(|s| parse(s)).collect::<Vec<_>>());
+                }
+            }
+        }
+        paths
+    }
+
+    #[test]
+    fn changing_a_destination_only_changes_the_supposition() {
+        let paths = paths();
+        let scene = [
+            parse("我的手表在袋子里。"),
+            parse("他在收拾衣服。"),
+            parse("袋子在卧室里。"),
+        ];
+        for (query, expected) in [
+            ("假如袋子在车厢里呢？", "我的手表在车厢里。"),
+            ("你想过没有，要是袋子在候船室里呢？", "我的手表在候船室里。"),
+            ("假如袋子在阁楼里，手表会在哪儿？", "我的手表在阁楼里。"),
+            ("如果袋子在客厅里，我的手表会在哪儿？", "我的手表在客厅里。"),
+        ] {
+            let q = parse(query);
+            assert!(Paths::default().suppose(&scene, &q).is_none());
+            let (text, ids, support) = paths
+                .suppose(&scene, &q)
+                .unwrap_or_else(|| panic!("{query}"));
+            assert_eq!(ids, [0, 2]);
+            assert_eq!(text, expected);
+            assert!(support >= 2);
+            assert!(paths.suppose(&scene[..2], &q).is_none());
+            assert!(paths.suppose(&scene[1..], &q).is_none());
+            let actual = paths
+                .infer(&scene[0], &scene[2], None, Some(&parse("我的手表在哪儿？")))
+                .unwrap();
+            assert!(actual.asks);
+            assert_eq!(actual.short, "我的手表在卧室里。");
+        }
+    }
+
+    #[test]
+    fn no_unbound_disputed_or_interrogative_destination() {
+        let paths = paths();
+        let mut scene = vec![parse("小刀在笔袋里。"), parse("笔袋在抽屉里。")];
+        for q in [
+            "笔袋在楼道里吗？",
+            "怎么知道笔袋在楼道里呢？",
+            "假如笔袋不在楼道里呢？",
+            "假如笔袋在哪里呢？",
+            "如果笔袋在哪个房间里呢？",
+            "要是笔袋在什么地方里呢？",
+            "假如书包在楼道里呢？",
+            "假如笔袋在抽屉里呢？",
+            "假如笔袋在楼道里，毛笔会在哪儿？",
+            "假如笔袋在楼道里，小刀不在的话呢？",
+            "假如笔袋在楼道里，笔袋还在别处吗？",
+        ] {
+            assert!(paths.suppose(&scene, &parse(q)).is_none(), "{q}");
+        }
+        let q = parse("假如笔袋在楼道里呢？");
+        assert!(paths.suppose(&scene, &q).is_some());
+        for conflict in ["小刀不在笔袋里。", "铅笔在笔袋里。", "笔袋在卧室里。"]
+        {
+            scene.push(parse(conflict));
+            assert!(paths.suppose(&scene, &q).is_none());
+            scene.pop();
+        }
+        scene[0] = parse("小刀不在笔袋里。");
+        assert!(paths.suppose(&scene, &q).is_none());
     }
 }

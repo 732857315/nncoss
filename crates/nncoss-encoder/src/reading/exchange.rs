@@ -28,6 +28,7 @@ enum Pending {
     Choose(Fork),
     Check(Fork, usize),
     Predict(Vec<(String, Row)>),
+    Guess(Vec<(String, Row)>),
     Explain(String),
     Associate(String, String),
 }
@@ -588,6 +589,18 @@ impl Exchange {
                     return Ok(true);
                 }
             }
+            Pending::Guess(rows) => {
+                if let Some(i) = rows.iter().position(|(s, _)| words(s) == line.words) {
+                    turn.feedback = Some(if i == 0 { "matched" } else { "corrected" });
+                    if let Some(brain) = &mut self.reader.association
+                        && let Some((_, other)) = rows.iter().find(|(_, row)| *row != rows[i].1)
+                    {
+                        brain.prefer(rows[i].1, *other)?;
+                        turn.edited = brain.reflect()?.is_some();
+                    }
+                    return Ok(true);
+                }
+            }
             Pending::Predict(rows) => {
                 if let Some(i) = rows.iter().position(|(s, _)| words(s) == line.words) {
                     turn.feedback = Some(if i == 0 { "matched" } else { "corrected" });
@@ -748,7 +761,11 @@ impl Exchange {
                 if delivery.details["mode"] == "inference" {
                     self.evidence = delivery.evidence;
                 }
-                turn.reply = Some(delivery.text);
+                if delivery.details["mode"] == "supposition" {
+                    turn.question = Some(delivery.text);
+                } else {
+                    turn.reply = Some(delivery.text);
+                }
                 turn.expression = Some(delivery.details);
                 return Ok(turn);
             }
@@ -787,21 +804,6 @@ impl Exchange {
             {
                 self.ask(&mut turn, probe, None);
                 self.seeking_link = turn.question.is_some();
-            }
-        }
-        if turn.reply.is_none()
-            && turn.question.is_none()
-            && !book.is_empty()
-            && (!seeking_link || query || !standalone)
-        {
-            turn.reply = self.reader.chat(&self.context, last, book, device)?;
-            if turn
-                .reply
-                .as_deref()
-                .is_some_and(|r| r.ends_with(['?', '？']))
-            {
-                let q = turn.reply.take().unwrap();
-                self.ask(&mut turn, q, None);
             }
         }
         if !query {
@@ -850,6 +852,43 @@ impl Exchange {
                 self.context = recent;
                 self.resolved = None;
                 return Ok(turn);
+            }
+        }
+        if turn.reply.is_none()
+            && turn.question.is_none()
+            && (!just_asked || query)
+            && !seeking_link
+            && let Some((choices, details)) =
+                self.reader
+                    .guess(&line, query.then(|| self.context.last()).flatten(), device)?
+        {
+            let options = choices
+                .iter()
+                .map(|(s, _)| s.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            self.ask(
+                &mut turn,
+                format!("{options}{}", punctuation(&options)),
+                Some(Pending::Guess(choices)),
+            );
+            if turn.question.is_some() {
+                turn.expression = Some(details);
+            }
+        }
+        if turn.reply.is_none()
+            && turn.question.is_none()
+            && !book.is_empty()
+            && (!seeking_link || query || !standalone)
+        {
+            turn.reply = self.reader.chat(&self.context, last, book, device)?;
+            if turn
+                .reply
+                .as_deref()
+                .is_some_and(|r| r.ends_with(['?', '？']))
+            {
+                let q = turn.reply.take().unwrap();
+                self.ask(&mut turn, q, None);
             }
         }
         if turn.reply.is_none()

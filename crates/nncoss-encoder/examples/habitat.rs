@@ -178,6 +178,7 @@ struct Options {
     conversations: Option<PathBuf>,
     feed: Option<PathBuf>,
     listening: Option<PathBuf>,
+    ambient: Option<PathBuf>,
     articles: Option<PathBuf>,
     web: bool,
     explore: Option<PathBuf>,
@@ -222,8 +223,17 @@ fn conversations(path: &Path) -> Result<Vec<Vec<String>>, String> {
 }
 
 fn run(opts: Options) -> Result<(), String> {
+    if opts.ambient.is_some() && (opts.reading.is_none() || opts.listening.is_none()) {
+        return Err("--ambient 需要同时设置 --reading 和 --listening".into());
+    }
     let mut listening = listening::Listening::new(
         opts.listening,
+        opts.feed.as_deref(),
+        opts.conversations.as_deref(),
+    )?;
+    let mut ambient = listening::Ambient::new(
+        opts.ambient,
+        &listening,
         opts.feed.as_deref(),
         opts.conversations.as_deref(),
     )?;
@@ -276,6 +286,7 @@ fn run(opts: Options) -> Result<(), String> {
             if let Some(scenes) = listening.refresh() {
                 state.reading.set_scenes(&scenes)?;
             }
+            ambient.refresh(&mut state.reading)?;
         }
         let changed = initial || stop || paused != pause;
         if changed || (!pause && saved.elapsed() >= Duration::from_secs(10)) {
@@ -315,6 +326,7 @@ fn run(opts: Options) -> Result<(), String> {
                 "ticks":ticks,"export_errors":export_errors,"reading_enabled":cases.is_some(),"reading":state.reading.summary(),
                 "explore":state.explore.summary(notes.is_some(),&worker),
                 "listening":listening.summary(&state.listening),
+                "ambient":ambient.summary(),
                 "web":state.web.summary(opts.web,&web),"conversations_enabled":feed.can_listen(),"feed":feed.summary(&state.feed),
                 "learner":state.mind.summary(),"last_move":last,"survey":live,"recoveries":state.survey.as_ref().map(|s|&s.recoveries),"log_errors":log_errors});
             if let Err(e) = store.status(&status) {
@@ -377,7 +389,7 @@ fn clear(path: &Path) -> Result<(), String> {
     }
 }
 
-const USAGE: &str = "habitat run 目录 --records 日志目录 [--seed-policy 初始策略] [--reading 练习.json [--conversations 对话.json] [--feed 目录] [--listening 已审核的独立目录] [--articles 文章.jsonl] [--web] [--explore 公开笔记.json]] [--interval-ms 毫秒] [--steps 步数] | habitat pause|resume|stop|status 目录";
+const USAGE: &str = "habitat run 目录 --records 日志目录 [--seed-policy 初始策略] [--reading 练习.json [--conversations 对话.json] [--feed 目录] [--listening 已审核的独立目录 [--ambient 环境对话目录]] [--articles 文章.jsonl] [--web] [--explore 公开笔记.json]] [--interval-ms 毫秒] [--steps 步数] | habitat pause|resume|stop|status 目录";
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
@@ -408,6 +420,7 @@ fn main() -> Result<(), String> {
     let mut conversations = None;
     let mut feed = None;
     let mut listening = None;
+    let mut ambient = None;
     let mut articles = None;
     let mut web = false;
     let mut explore = None;
@@ -430,6 +443,7 @@ fn main() -> Result<(), String> {
             Some("--explore") if explore.is_none() => explore = Some(PathBuf::from(value)),
             Some("--feed") if feed.is_none() => feed = Some(PathBuf::from(value)),
             Some("--listening") if listening.is_none() => listening = Some(PathBuf::from(value)),
+            Some("--ambient") if ambient.is_none() => ambient = Some(PathBuf::from(value)),
             Some("--articles") if articles.is_none() => articles = Some(PathBuf::from(value)),
             Some("--interval-ms") => delay = value.to_string_lossy().parse().map_err(|_| USAGE)?,
             Some("--steps") => limit = Some(value.to_string_lossy().parse().map_err(|_| USAGE)?),
@@ -456,6 +470,7 @@ fn main() -> Result<(), String> {
         conversations,
         feed,
         listening,
+        ambient,
         articles,
         web,
         explore,

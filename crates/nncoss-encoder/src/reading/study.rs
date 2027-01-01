@@ -37,6 +37,8 @@ impl Check {
 #[derive(Serialize, Deserialize)]
 pub struct Study {
     reader: Reader,
+    #[serde(skip)]
+    ambient: Vec<Vec<Line>>,
     rng: u64,
     turns: u64,
     experiments: [u64; 3],
@@ -101,6 +103,7 @@ impl Default for Study {
     fn default() -> Self {
         Self {
             reader: Reader::default(),
+            ambient: Vec::new(),
             rng: 0x803b3579b71e9a01,
             turns: 0,
             experiments: [0; 3],
@@ -304,7 +307,8 @@ impl Study {
 
     /// An isolated listener tries to recover the selected events from each proposed utterance.
     pub fn relay(&mut self, lines: &[String], device: &Device) -> Result<(), String> {
-        self.relay.run(&mut self.reader, lines, device)
+        self.relay
+            .run(&mut self.reader, lines, &self.ambient, device)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -325,6 +329,25 @@ impl Study {
 
     pub fn set_scenes(&mut self, scenes: &[&[String]]) -> Result<(), String> {
         self.reader.set_scenes(scenes)
+    }
+
+    /// Background dialogue can disrupt a prediction. It is never a target,
+    /// a live chat participant, or part of the saved projection.
+    pub fn set_ambient(&mut self, scenes: &[&[String]]) -> Result<(), String> {
+        let mut ambient = Vec::new();
+        for lines in scenes {
+            if !(2..=8).contains(&lines.len()) {
+                return Err("环境对话需要两至八句话".into());
+            }
+            ambient.push(
+                lines
+                    .iter()
+                    .map(|s| Line::new(s))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+        }
+        self.ambient = ambient;
+        Ok(())
     }
 
     pub fn check_book(cases: &[Case]) -> Result<(), String> {

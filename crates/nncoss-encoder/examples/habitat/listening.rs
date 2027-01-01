@@ -109,6 +109,45 @@ impl Listening {
     }
 }
 
+// Reuse the reviewed-scene loader with an independent snapshot and clock.
+// Ambient conversations never have a lesson cursor or an ordinary reading slot.
+pub struct Ambient(Listening);
+
+impl Ambient {
+    pub fn new(
+        dir: Option<PathBuf>,
+        lessons: &Listening,
+        feed: Option<&Path>,
+        conversations: Option<&Path>,
+    ) -> Result<Self, String> {
+        let input = Listening::new(dir, None, None)?;
+        if let Some(path) = &input.dir {
+            scenes::separate(path, lessons.dir.as_deref(), None)
+                .and_then(|()| scenes::separate(path, feed, conversations))
+                .map_err(
+                    |_| "--ambient 需要与 --listening、--feed 和 --conversations 分开的独立目录",
+                )?;
+        }
+        Ok(Self(input))
+    }
+
+    pub fn refresh(&mut self, study: &mut Study) -> Result<(), String> {
+        if let Some(scenes) = self.0.refresh() {
+            study.set_ambient(&scenes)?;
+        }
+        Ok(())
+    }
+
+    pub fn summary(&self) -> Value {
+        let input = &self.0;
+        json!({
+            "enabled":input.dir.is_some(), "files":input.catalog.files.len(),
+            "segments":input.catalog.passages.len(), "updates":input.updates,
+            "errors":input.catalog.invalid + input.scan_errors
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +174,26 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_to_an_exam_is_not_an_exam_paper() {
+        for line in [
+            "终于，高考结束。",
+            "高考之后，她坐火车去看海。",
+            "After the Gaokao we walked home.",
+        ] {
+            assert!(!scenes::blocked(line));
+        }
+        for title in [
+            "数学高考题",
+            "高 考 试 题",
+            "Gaokao questions",
+            "高考英语卷",
+            "参考答案",
+        ] {
+            assert!(scenes::blocked(title));
+        }
+    }
+
+    #[test]
     fn reject_unreviewed_sources_and_malformed_groups() {
         let dir = TestDir::new("boundary");
         let good = r#"[["小犬在门口等我。","我推开了门。"]]"#;
@@ -144,7 +203,7 @@ mod tests {
         fs::create_dir(dir.0.join("private")).unwrap();
         fs::write(dir.0.join("private/ignore.json"), good).unwrap();
         for (name, data) in [
-            ("blocked.json", r#"[["高 考","招生说明"]]"#),
+            ("blocked.json", r#"[["高 考","试题"]]"#),
             ("试卷.json", good),
             ("command.json", r#"[["你好。"," /open something"]]"#),
             ("single.json", r#"[["一句。"]]"#),
@@ -190,6 +249,66 @@ mod tests {
         assert!(cleared.is_empty());
         study.set_scenes(&cleared).unwrap();
         assert!(input.refresh().is_none());
+    }
+
+    #[test]
+    fn ambient_rejects_shared_directories() {
+        let lessons = TestDir::new("main");
+        let input = lessons.scan();
+        let dir = TestDir::new("nearby");
+        let noise = Some(dir.0.clone());
+        let file = dir.0.join("conversations.json");
+        fs::write(&file, "[]").unwrap();
+        assert!(Ambient::new(Some(lessons.0.join(".")), &input, None, None).is_err());
+        assert!(Ambient::new(noise.clone(), &input, Some(&dir.0.join(".")), None).is_err());
+        assert!(Ambient::new(noise, &input, None, Some(&file)).is_err());
+    }
+
+    #[test]
+    fn ambient_reloads_independently_and_drops_invalid_or_removed_data() {
+        let dir = TestDir::new("ambient");
+        let lessons = TestDir::new("ambient-main");
+        let mut input = lessons.scan();
+        let mut ambient = Ambient::new(Some(dir.0.clone()), &input, None, None).unwrap();
+        let mut study = Study::default();
+        let reader = json!(study.reader());
+        let path = dir.0.join("chat.json");
+        fs::write(
+            &path,
+            r#"[["伞放哪儿了？","在门旁。"],["谢谢。","不客气。"]]"#,
+        )
+        .unwrap();
+        ambient.refresh(&mut study).unwrap();
+        let status = ambient.summary();
+        assert_eq!(status["files"], 1);
+        assert_eq!(status["segments"], 2);
+        assert_eq!(status["errors"], 0);
+        assert!(!status.to_string().contains("伞"));
+        assert_eq!(reader, json!(study.reader()));
+        assert!(input.next(&Progress::default()).is_none());
+        assert_eq!(study.summary()["dialogue"]["attempts"], 0);
+        assert_eq!(study.summary()["inquiry"]["attempts"], 0);
+        input.refreshed = None;
+        assert!(input.refresh().is_none());
+        ambient.0.refreshed = None;
+        ambient.refresh(&mut study).unwrap();
+        assert_eq!(ambient.summary()["updates"], 1);
+
+        fs::write(&path, r#"[["有空吗？","/open something"]]"#).unwrap();
+        ambient.0.refreshed = None;
+        ambient.refresh(&mut study).unwrap();
+        assert_eq!(ambient.summary()["segments"], 0);
+        assert_eq!(ambient.summary()["errors"], 1);
+        fs::write(&path, r#"[["好久不见。","最近还好吗？"]]"#).unwrap();
+        ambient.0.refreshed = None;
+        ambient.refresh(&mut study).unwrap();
+        assert_eq!(ambient.summary()["segments"], 1);
+        fs::remove_file(&path).unwrap();
+        ambient.0.refreshed = None;
+        ambient.refresh(&mut study).unwrap();
+        assert_eq!(ambient.summary()["segments"], 0);
+        assert_eq!(ambient.summary()["errors"], 0);
+        assert_eq!(ambient.summary()["updates"], 4);
     }
 
     #[test]
@@ -245,26 +364,53 @@ mod tests {
             {"context":["东边吹暖风。","西边吹冷风。"],"question":"西边吹什么？","answer":"冷风"}
         ]).to_string()).unwrap();
         let state = dir.0.join("state");
-        let run_for = |ticks| {
+        let noise = dir.0.join("ambient");
+        fs::create_dir(&noise).unwrap();
+        fs::write(
+            noise.join("street.json"),
+            r#"[["晚饭吃什么？","面条吧。"]]"#,
+        )
+        .unwrap();
+        let options = |ticks| Options {
+            dir: state.clone(),
+            records: dir.0.join("logs"),
+            reading: Some(book.clone()),
+            listening: Some(lessons.clone()),
+            ambient: Some(noise.clone()),
+            interval: Duration::ZERO,
+            limit: Some(ticks),
+            policy: None,
+            conversations: None,
+            feed: None,
+            articles: None,
+            web: false,
+            explore: None,
+        };
+        assert!(
             run(Options {
-                dir: state.clone(),
-                records: dir.0.join("logs"),
-                reading: Some(book.clone()),
-                listening: Some(lessons.clone()),
-                interval: Duration::ZERO,
-                limit: Some(ticks),
-                policy: None,
-                conversations: None,
-                feed: None,
-                articles: None,
-                web: false,
-                explore: None,
+                reading: None,
+                ..options(1)
             })
-            .unwrap();
+            .unwrap_err()
+            .contains("--ambient")
+        );
+        assert!(
+            run(Options {
+                listening: None,
+                ..options(1)
+            })
+            .unwrap_err()
+            .contains("--ambient")
+        );
+        let run_for = |ticks| {
+            run(options(ticks)).unwrap();
             serde_json::from_slice::<Value>(&fs::read(state.join("status.json")).unwrap()).unwrap()
         };
         assert_eq!(run_for(1)["listening"]["processed"], 0);
         let first = run_for(1);
+        assert_eq!(first["ambient"]["segments"], 1);
+        assert_eq!(first["listening"]["segments"], 2);
+        assert!(!first.to_string().contains("面条"));
         assert_eq!(first["listening"]["last_source"], "room.json#1");
         assert_eq!(first["conversations_enabled"], false);
         assert_eq!(first["feed"]["processed"], 0);

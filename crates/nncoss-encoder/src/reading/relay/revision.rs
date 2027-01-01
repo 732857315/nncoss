@@ -273,6 +273,7 @@ mod tests {
         [
             include_str!("../../../../../modelbook/knowledge/listening/paths.json"),
             include_str!("../../../../../modelbook/knowledge/listening/voices.json"),
+            include_str!("../../../../../modelbook/knowledge/listening/alternatives.json"),
         ]
         .into_iter()
         .flat_map(|s| serde_json::from_str::<Vec<Vec<String>>>(s).unwrap())
@@ -296,6 +297,17 @@ mod tests {
         study.reader().clone()
     }
 
+    #[test]
+    fn a_guess_is_not_a_move() {
+        let mut chat = Exchange::new(learner());
+        let mut say = |s| chat.hear(s, &[], &Device::Cpu).unwrap();
+        say("小悠的怀表在紫绒袋里。紫绒袋在书桌里。");
+        let t = say("要是紫绒袋在衣橱里呢？");
+        assert_eq!(t.question.as_deref(), Some("小悠的怀表在衣橱里？"), "{t:?}");
+        assert!(t.reply.is_none());
+        let t = say("小悠的怀表在哪儿？");
+        assert_eq!(t.reply.as_deref(), Some("小悠的怀表在书桌里。"), "{t:?}");
+    }
     #[test]
     fn missing_fact_prompts_a_new_question_and_only_a_direct_answer_closes_the_path() {
         let reader = learner();

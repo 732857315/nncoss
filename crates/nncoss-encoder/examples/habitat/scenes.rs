@@ -15,7 +15,16 @@ pub fn blocked(s: &str) -> bool {
         .flat_map(char::to_lowercase)
         .collect();
     [
-        "高考",
+        "高考题",
+        "高考试题",
+        "高考原题",
+        "高考卷",
+        "高考答案",
+        "高考语文卷",
+        "高考数学卷",
+        "高考英语卷",
+        "高考模拟",
+        "高考作文题",
         "高等学校招生",
         "中考",
         "模拟卷",
@@ -23,8 +32,11 @@ pub fn blocked(s: &str) -> bool {
         "参考答案",
         "题库",
         "真题",
-        "gaokao",
-        "collegeentranceexam",
+        "gaokaoquestion",
+        "gaokaopaper",
+        "gaokaoanswer",
+        "gaokaotest",
+        "collegeentranceexampaper",
         "examquestions",
         "answersheet",
     ]

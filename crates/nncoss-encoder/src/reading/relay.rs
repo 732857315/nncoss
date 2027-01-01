@@ -1,5 +1,6 @@
 //! Self-directed retelling. A second view of the same scene tests what can be
 //! recovered without the prompt. The speaker never saves a sentence or a rule.
+mod associations;
 mod focus;
 mod path;
 mod phrasing;
@@ -15,6 +16,7 @@ type Keys = BTreeSet<String>;
 pub(super) struct Library {
     words: phrasing::Phrasing,
     paths: path::Paths,
+    ideas: associations::Index,
 }
 
 impl Reader {
@@ -33,8 +35,10 @@ impl Reader {
                     .collect::<Result<Vec<_>, _>>()?;
                 lib.words.learn(&scene);
                 lib.paths.learn(id, &scene);
+                lib.ideas.learn(id, &scene);
             }
         }
+        lib.ideas.finish();
         self.library = lib.into();
         Ok(())
     }
@@ -281,6 +285,7 @@ struct Observations {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Lab {
+    association: associations::Practice,
     focus: focus::Search,
     revision: revision::Experiments,
     turns: u64,
@@ -320,6 +325,8 @@ fn scene_id(lines: &[String]) -> u64 {
 impl Lab {
     pub(super) fn summary(&self, reader: &Reader) -> Value {
         let mut r = json!(self);
+        r["association"]["width"] = json!(reader.association.as_ref().map(Brain::width));
+        r["association"]["ideas"] = json!(reader.library.ideas.len());
         r["width"] = json!(reader.voice.as_ref().map(Brain::width));
         r["focus"]["width"] = json!(reader.focus.as_ref().map(Brain::width));
         r["revision"]["width"] = json!(reader.revision.as_ref().map(Brain::width));
@@ -332,6 +339,7 @@ impl Lab {
         &mut self,
         reader: &mut Reader,
         lines: &[String],
+        ambient: &[Vec<Line>],
         device: &Device,
     ) -> Result<(), String> {
         if !(2..=8).contains(&lines.len()) {
@@ -367,6 +375,8 @@ impl Lab {
         let holdout = id.is_multiple_of(5);
         // Stable offset per scene, independent of Study's random stream and any audit outcome.
         let t = self.turns.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(id);
+        self.association
+            .practice(reader, &keysets, ambient, id, t, device)?;
         self.revision.explore(reader, &scene, id, t, device)?;
         let voice = &mut reader.voice;
         self.focus
@@ -532,6 +542,23 @@ impl Reader {
         };
         let mut proposed = None;
         let active = |s: &Line| Some(s.fragment(&(0..s.words.len()))) != superseded;
+        if let Some((text, [i, j], support)) = self.library.paths.suppose(&doc.lines, q) {
+            let evidence = [&doc.lines[i], &doc.lines[j]];
+            if !evidence.iter().all(|s| active(s)) {
+                return Ok(None);
+            }
+            let Some((_, gap)) =
+                revision::select(brain, &evidence, &[(text.clone(), support)], device)?
+            else {
+                return Ok(None);
+            };
+            let proposal = text.trim_end_matches(['。', '！', '!', '.']);
+            return Ok(Some(Delivery {
+                text: format!("{proposal}？"),
+                evidence: vec![],
+                details: json!({"mode":"supposition","sources":[i,j],"witnesses":support,"margin":gap}),
+            }));
+        }
         for (i, a) in doc.lines.iter().enumerate() {
             for (j, b) in doc.lines.iter().enumerate() {
                 if i == j || !active(a) || !active(b) {

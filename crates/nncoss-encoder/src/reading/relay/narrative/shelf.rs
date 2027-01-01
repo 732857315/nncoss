@@ -1,0 +1,370 @@
+//! A conversation-local cursor over externally held reading. Neither the
+//! cursor nor the index nor any text is part of a saved numerical network.
+use super::super::scene_id;
+use super::{Brain, Device, Keys, Reader, draft_set, tokens};
+use crate::reading::Turn;
+use serde_json::json;
+use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
+
+#[derive(Default, Clone)]
+pub(in crate::reading) struct Shelf(Vec<Volume>);
+#[derive(Default, Clone)]
+struct Volume {
+    title: String,
+    author: String,
+    groups: Vec<Vec<String>>,
+    terms: BTreeMap<String, Vec<usize>>,
+    positions: Vec<usize>,
+    total: usize,
+}
+
+#[derive(Default)]
+pub(in crate::reading) struct Thread {
+    book: Option<usize>,
+    scene: usize,
+    topic: Keys,
+    visited: Vec<usize>,
+    previous: Keys,
+}
+
+fn normal(s: &str) -> String {
+    s.replace('著', "着").to_ascii_lowercase()
+}
+
+impl Reader {
+    /// Add the next contiguous part of a local work. Holdouts are never searchable.
+    pub fn index_novel(
+        &mut self,
+        title: &str,
+        author: &str,
+        groups: &[&[String]],
+    ) -> Result<(), String> {
+        let title = normal(title.trim());
+        if title.is_empty()
+            || title.len() > 256
+            || author.len() > 256
+            || title.chars().chain(author.chars()).any(char::is_control)
+            || groups.iter().any(|lines| {
+                !(2..=8).contains(&lines.len())
+                    || lines.iter().any(|s| {
+                        s.trim().is_empty()
+                            || s.trim_start().starts_with('/')
+                            || s.len() > 1024
+                            || s.chars().any(char::is_control)
+                    })
+            })
+        {
+            return Err("无效的小说书目或片段".into());
+        }
+        let shelf = &mut Arc::make_mut(&mut self.novels).0;
+        if shelf.last().is_none_or(|v| v.title != title) {
+            if shelf.iter().any(|v| v.title == title) {
+                return Err("同书各批需要连续".into());
+            }
+            shelf.push(Volume {
+                title,
+                author: author.into(),
+                ..Default::default()
+            });
+        }
+        let volume = shelf.last_mut().unwrap();
+        if volume.author != author {
+            return Err("作者不一致".into());
+        }
+        for lines in groups {
+            volume.total += 1;
+            if scene_id(lines).is_multiple_of(5) {
+                continue;
+            }
+            let terms = lines
+                .iter()
+                .flat_map(|s| tokens(&normal(s)))
+                .collect::<Keys>();
+            let n = volume.groups.len();
+            for term in terms {
+                volume.terms.entry(term).or_default().push(n);
+            }
+            volume.groups.push(lines.to_vec());
+            volume.positions.push(volume.total);
+        }
+        Ok(())
+    }
+}
+
+impl Shelf {
+    fn identify(&self, input: &str, old: Option<usize>) -> Option<(usize, bool, Keys)> {
+        let cited = input
+            .split_once('《')
+            .and_then(|(_, s)| s.split_once('》'))
+            .map(|(title, _)| title);
+        let explicit = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| {
+                cited.map_or_else(
+                    || {
+                        (v.title.chars().count() >= 3 && input.contains(&v.title))
+                            || (!v.author.is_empty() && input.contains(&v.author))
+                    },
+                    |s| s == v.title,
+                )
+            })
+            .collect::<Vec<_>>();
+        if cited.is_some() && explicit.len() != 1 || explicit.len() > 1 {
+            return None;
+        }
+        let terms = tokens(input);
+        let mut ranking = vec![];
+        for (b, v) in self.0.iter().enumerate() {
+            if !explicit.is_empty() && explicit[0].0 != b {
+                continue;
+            }
+            let mut cues = Keys::new();
+            let mut support = 0;
+            for key in &terms {
+                let Some(rows) = v.terms.get(key) else {
+                    continue;
+                };
+                let n = rows.len();
+                let elsewhere = self
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != b)
+                    .filter_map(|(_, other)| other.terms.get(key))
+                    .map(Vec::len)
+                    .sum::<usize>();
+                // Recurrence across *other* books is negative evidence for a name.
+                if n >= 2 && (elsewhere <= 1 || n >= elsewhere * 2) {
+                    cues.insert(key.clone());
+                    support += n.min(128) * 8 / (elsewhere + 1);
+                }
+            }
+            ranking.push((support, b, cues));
+        }
+        ranking.sort_by_key(|(s, _, _)| Reverse(*s));
+        let unique = ranking.first().is_some_and(|(s, _, _)| {
+            *s >= 48 && ranking.get(1).is_none_or(|other| *s > other.0 * 2)
+        });
+        let distinctive = unique
+            && ranking[0].2.iter().any(|k| {
+                self.0[ranking[0].1].terms[k].len() >= 6
+                    && self.0.iter().filter(|v| v.terms.contains_key(k)).count() == 1
+            });
+        let b = if !explicit.is_empty() || (old.is_none() && distinctive) {
+            ranking.first()?.1
+        } else {
+            old?
+        };
+        let (_, _, cues) = ranking.into_iter().find(|(_, i, _)| *i == b)?;
+        Some((b, !explicit.is_empty(), cues))
+    }
+}
+
+impl Volume {
+    fn frequency(&self, t: &str) -> usize {
+        self.terms.get(t).map_or(0, Vec::len)
+    }
+}
+
+// A reversible substring swap may still split a word. Require every new
+// boundary to be attested in another context in this external collection.
+fn witnessed(shelf: &Shelf, rendered: &str, original: &Keys) -> bool {
+    tokens(&normal(rendered))
+        .difference(original)
+        .all(|term| shelf.0.iter().map(|v| v.frequency(term)).sum::<usize>() >= 2)
+}
+
+impl Thread {
+    pub(in crate::reading) fn discuss(
+        &mut self,
+        reader: &Reader,
+        text: &str,
+        device: &Device,
+    ) -> Result<Option<Turn>, String> {
+        if reader.novels.0.is_empty() || text.len() > 2048 {
+            return Ok(None);
+        }
+        let input = normal(text);
+        let shelf = &reader.novels;
+        let Some((b, explicit, cues)) = shelf.identify(&input, self.book) else {
+            *self = Self::default();
+            return Ok(None);
+        };
+        let same = self.book == Some(b);
+        let v = &shelf.0[b];
+        if !same {
+            *self = Self::default()
+        }
+        let terms = tokens(&input.replace(&v.title, " "));
+        let echo = terms.intersection(&reader.library.discussion).count();
+        let total = shelf.0.iter().map(|v| v.groups.len()).sum::<usize>();
+        let mut focus = Keys::new();
+        let mut detail = Keys::new();
+        for t in &terms {
+            let n = v.frequency(t);
+            if n == 0 || reader.library.discussion.contains(t) {
+                continue;
+            }
+            let global = shelf.0.iter().map(|x| x.frequency(t)).sum::<usize>();
+            let localised = n * total > global * v.groups.len() * 2;
+            if cues.contains(t) && (n >= 4 || global == n) {
+                focus.insert(t.clone());
+            } else if localised || reader.library.ideas.marked.contains_key(t) {
+                detail.insert(t.clone());
+            }
+        }
+        let named = focus.iter().any(|k| v.frequency(k) >= 6);
+        let referred = if same {
+            echo > 0 || named || !detail.is_empty()
+        } else {
+            named && (echo > 0 || focus.len() >= 2)
+        };
+        if !(explicit || referred) {
+            *self = Self::default();
+            return Ok(None);
+        }
+        let mut topic = focus.union(&detail).cloned().collect::<Keys>();
+        let resume = same && !explicit;
+        if resume {
+            topic.extend(self.topic.iter().cloned());
+        }
+        // Shortlist by actual query overlap. Keep authorial language,
+        // sentiment and paraphrase status out of the retrieval score.
+        let mut shortlist = BTreeMap::<usize, usize>::new();
+        for key in &topic {
+            if let Some(documents) = v.terms.get(key) {
+                for id in documents {
+                    let strength = if focus.contains(key) || detail.contains(key) {
+                        2
+                    } else {
+                        1
+                    };
+                    *shortlist.entry(*id).or_default() += strength;
+                }
+            }
+        }
+        if topic.is_empty() {
+            shortlist.extend((0..v.groups.len()).map(|i| (i, 0)));
+        }
+        let mut ranked = shortlist
+            .into_iter()
+            .filter(|(i, _)| !self.visited.contains(i))
+            .map(|(i, score)| {
+                let distance = if resume {
+                    v.positions[i]
+                        .checked_sub(v.positions[self.scene])
+                        .unwrap_or(usize::MAX)
+                } else {
+                    0
+                };
+                let contexts = &v.groups[i];
+                let continuity = if resume {
+                    contexts
+                        .iter()
+                        .flat_map(|s| tokens(s))
+                        .filter(|s| self.previous.contains(s))
+                        .collect::<Keys>()
+                        .len()
+                } else {
+                    0
+                };
+                let relevant = terms
+                    .iter()
+                    .filter(|t| {
+                        !topic.contains(*t)
+                            && !reader.library.discussion.contains(*t)
+                            && v.terms
+                                .get(*t)
+                                .is_some_and(|ids| ids.binary_search(&i).is_ok())
+                    })
+                    .count();
+                (
+                    Reverse(score),
+                    Reverse(resume && distance <= 3),
+                    Reverse(continuity),
+                    Reverse(relevant),
+                    i,
+                )
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_unstable();
+        let seed = Brain::storyteller();
+        let net = reader.storyteller.as_ref().unwrap_or(&seed);
+        let mut choices = vec![];
+        let mut coverage = None;
+        for (_, _, _, _, i) in ranked.into_iter().take(12) {
+            let group = &v.groups[i];
+            let n = group.len().min(4);
+            for span in group.windows(n) {
+                let input = span.iter().map(String::as_str).collect::<Vec<_>>();
+                let original = input
+                    .iter()
+                    .flat_map(|s| tokens(&normal(s)))
+                    .collect::<Keys>();
+                for draft in draft_set(&input, &topic, Some(&reader.library.words)) {
+                    let len = draft.text.chars().count();
+                    if !(10..=100).contains(&len)
+                        || draft.sources == 0
+                        || !draft
+                            .text
+                            .ends_with(['。', '！', '？', '”', '」', '』', '!', '?', '.'])
+                        || draft.text.starts_with(['，', '：', '；', '…', '/'])
+                        || draft.text.contains('�')
+                        || text.contains(&draft.text)
+                    {
+                        continue;
+                    }
+                    let rendered = normal(&draft.text);
+                    let carried = topic.iter().filter(|t| rendered.contains(*t)).count();
+                    if !topic.is_empty() && carried == 0 {
+                        continue;
+                    }
+                    if draft.kind == "reworded" && !witnessed(shelf, &rendered, &original) {
+                        continue;
+                    }
+                    let direct = focus.iter().filter(|t| rendered.contains(*t)).count();
+                    let added = detail.iter().filter(|t| rendered.contains(*t)).count();
+                    let connected = if resume {
+                        self.previous.intersection(&draft.seen).count().min(3)
+                    } else {
+                        0
+                    };
+                    let relevance = (direct + added, carried, connected);
+                    if coverage.is_some_and(|best| relevance < best) {
+                        continue;
+                    }
+                    if coverage.is_none_or(|best| relevance > best) {
+                        choices.clear();
+                        coverage = Some(relevance)
+                    }
+                    choices.push((i, draft));
+                }
+            }
+        }
+        if choices.is_empty() {
+            return Ok(None);
+        }
+        let rows = choices.iter().map(|(_, d)| d.row).collect::<Vec<_>>();
+        let selected = net.choose(Some(device), &rows)?.unwrap();
+        let (i, draft) = choices.swap_remove(selected);
+        self.book = Some(b);
+        self.scene = i;
+        self.visited.push(i);
+        if self.visited.len() > 16 {
+            self.visited.remove(0);
+        }
+        if !focus.is_empty() || !resume {
+            self.topic = focus
+        }
+        self.previous = draft.seen;
+        let meta = json!({"mode":"story","title":v.title,"group":v.positions[i],"kind":draft.kind,
+            "sources":draft.sources,"alternatives":rows.len(),"width":net.width()});
+        Ok(Some(Turn {
+            reply: Some(draft.text),
+            expression: Some(meta),
+            ..Default::default()
+        }))
+    }
+}

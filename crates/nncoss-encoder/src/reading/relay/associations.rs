@@ -9,7 +9,7 @@ use std::{cmp::Reverse, collections::BTreeMap};
 pub(super) struct Index {
     scenes: Vec<(u64, Keys)>,
     frequency: BTreeMap<String, usize>,
-    marked: BTreeMap<String, BTreeMap<u64, Keys>>,
+    pub(super) marked: BTreeMap<String, BTreeMap<u64, Keys>>,
 }
 
 impl Index {

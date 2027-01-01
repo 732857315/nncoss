@@ -32,6 +32,10 @@ pub struct Reader {
     revision: Option<Brain>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     association: Option<Brain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    storyteller: Option<Brain>,
+    #[serde(skip)]
+    novels: std::sync::Arc<relay::narrative::Shelf>,
     #[serde(skip)]
     library: std::sync::Arc<relay::Library>,
 }
@@ -46,6 +50,8 @@ impl Default for Reader {
             focus: None,
             revision: None,
             association: None,
+            storyteller: None,
+            novels: Default::default(),
             library: Default::default(),
         }
     }
@@ -67,6 +73,9 @@ impl Reader {
             brain.validate()?;
         }
         if let Some(brain) = &self.association {
+            brain.validate()?;
+        }
+        if let Some(brain) = &self.storyteller {
             brain.validate()?;
         }
         self.policy.validate()

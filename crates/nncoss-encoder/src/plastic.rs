@@ -74,6 +74,19 @@ impl Brain {
         }
     }
 
+    // Teacher initialization for expressive coverage, economy and connections.
+    // No text, speaker, book or role is represented by a particular cell.
+    pub(crate) fn storyteller() -> Self {
+        let mut net = Self::explorer();
+        let cell = |w, b, out| Cell { w, b, out };
+        net.cells = vec![
+            cell([-1, 2, 2, 0, 1, 0, 1, 0], -16, 1),
+            cell([1, 0, 1, 1, 0, 1, 0, 0], -40, 1),
+            cell([0, 1, 0, 0, 0, 1, 1, 0], -48, 1),
+        ];
+        net
+    }
+
     /// 生成独立副本供外部环境对比，调用者决定是否接纳。
     pub fn variants(&self) -> Result<Vec<(Edit, Self)>, String> {
         Ok(self

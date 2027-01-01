@@ -1,6 +1,8 @@
 //! Session-local questions and feedback. The paired evaluation remains frozen.
 #[path = "habitat/materials.rs"]
 mod materials;
+#[path = "readchat/novels.rs"]
+mod novels;
 #[path = "habitat/scenes.rs"]
 mod scenes;
 use nncoss_encoder::reading::{Case, Exchange, Reader, Turn};
@@ -13,7 +15,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "readchat [--state DIR] [--test CASES.json | [--book CONVERSATIONS.json] [--feed DIR] [--listening DIR] [--trace]]\n直接输入中英文，它会根据上下文主动追问。问句以 ? 或 ？结尾，也可用 /ask 提问。/question 额外提问，/reset 清空会话，/quit 退出。\n--listening 启动时读取独立的已审核场景目录，与对话示范分开。\n仅在输入 /search 公开关键词 或 /open https://网址 时联网。搜索只列出标题和链接，打开网页才读取正文。";
+const USAGE: &str = "readchat [--state DIR] [--test CASES.json | [--book CONVERSATIONS.json] [--feed DIR] [--listening DIR] [--novels DIR] [--trace]]
+直接输入中英文，它会根据上下文主动追问。问句以 ? 或 ？结尾，也可用 /ask 提问。/question 额外提问，/reset 清空会话，/quit 退出。
+--listening 启动时读取独立的已审核场景目录，与对话示范分开。
+--novels modelbook/sources/fiction-cn 从本地 inventory.json 和 batches 按书序建立只读索引，/reset 保留索引。小说不用于倾听、对话示范或冻结测试。
+仅在输入 /search 公开关键词 或 /open https://网址 时联网。搜索只列出标题和链接，打开网页才读取正文。";
 
 #[cfg(not(target_arch = "wasm32"))]
 mod online {
@@ -420,6 +426,7 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String>
     let (mut state, mut test, mut book) = (None, None, None);
     let mut feed = None;
     let mut listening = None;
+    let mut novels = None;
     let mut trace = false;
     while let Some(flag) = args.next() {
         let slot = match flag.to_str() {
@@ -430,12 +437,14 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String>
             }
             Some("--feed") if feed.is_none() && test.is_none() => &mut feed,
             Some("--listening") if listening.is_none() && test.is_none() => &mut listening,
+            Some("--novels") if novels.is_none() && test.is_none() => &mut novels,
             Some("--test")
                 if test.is_none()
                     && book.is_none()
                     && !trace
                     && feed.is_none()
-                    && listening.is_none() =>
+                    && listening.is_none()
+                    && novels.is_none() =>
             {
                 &mut test
             }
@@ -472,11 +481,22 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String>
         );
         Ok(())
     } else {
-        if let Some(dir) = listening {
-            scenes::separate(&dir, feed.as_deref(), book.as_deref())?;
-            let (files, _) = scenes::scan(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if let Some(dir) = novels.as_deref() {
+            novels::separate(
+                dir,
+                [listening.as_deref(), feed.as_deref(), book.as_deref()],
+            )?;
+        }
+        if let Some(dir) = listening.as_deref() {
+            scenes::separate(dir, feed.as_deref(), book.as_deref())?;
+            let (files, _) = scenes::scan(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let catalog = scenes::Catalog::from_files(&files);
             reader.set_scenes(&catalog.lines())?;
+        }
+        if let Some(dir) = novels {
+            novels::load(&dir, |title, author, groups| {
+                reader.index_novel(title, author, groups)
+            })?;
         }
         let examples: Option<Vec<Vec<String>>> = book.as_deref().map(read_json).transpose()?;
         chat(
@@ -496,11 +516,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn listening_is_excluded_from_frozen_runs_in_both_orders() {
+    fn local_reading_is_excluded_from_frozen_runs_in_both_orders() {
         for args in [
             ["--listening", "stories", "--test", "cases"],
             ["--test", "cases", "--listening", "stories"],
             ["--listening", "stories", "--listening", "stories"],
+            ["--novels", "books", "--test", "cases"],
+            ["--test", "cases", "--novels", "books"],
+            ["--novels", "books", "--novels", "books"],
         ] {
             assert_eq!(run(args.into_iter().map(Into::into)).unwrap_err(), USAGE);
         }

@@ -2,9 +2,11 @@
 //! recovered without the prompt. The speaker never saves a sentence or a rule.
 mod associations;
 mod focus;
+pub(super) mod narrative;
 mod path;
 mod phrasing;
 mod revision;
+mod story_drafts;
 use super::{Brain, Device, Line, Passage, Reader, Row, contains, strength};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,6 +19,7 @@ pub(super) struct Library {
     words: phrasing::Phrasing,
     paths: path::Paths,
     ideas: associations::Index,
+    discussion: Keys,
 }
 
 impl Reader {
@@ -33,6 +36,14 @@ impl Reader {
                     .iter()
                     .map(|s| Line::new(s))
                     .collect::<Result<Vec<_>, _>>()?;
+                if lines.iter().any(|s| s.contains('《') && s.contains('》')) {
+                    for q in lines
+                        .iter()
+                        .filter(|s| s.ends_with(['?', '？']) && !s.contains('《'))
+                    {
+                        lib.discussion.extend(narrative::tokens(q));
+                    }
+                }
                 lib.words.learn(&scene);
                 lib.paths.learn(id, &scene);
                 lib.ideas.learn(id, &scene);
@@ -286,6 +297,7 @@ struct Observations {
 #[serde(default)]
 pub(super) struct Lab {
     association: associations::Practice,
+    stories: narrative::Practice,
     focus: focus::Search,
     revision: revision::Experiments,
     turns: u64,
@@ -325,6 +337,7 @@ fn scene_id(lines: &[String]) -> u64 {
 impl Lab {
     pub(super) fn summary(&self, reader: &Reader) -> Value {
         let mut r = json!(self);
+        r["stories"]["width"] = json!(reader.storyteller.as_ref().map(Brain::width));
         r["association"]["width"] = json!(reader.association.as_ref().map(Brain::width));
         r["association"]["ideas"] = json!(reader.library.ideas.len());
         r["width"] = json!(reader.voice.as_ref().map(Brain::width));
@@ -377,6 +390,7 @@ impl Lab {
         let t = self.turns.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(id);
         self.association
             .practice(reader, &keysets, ambient, id, t, device)?;
+        self.stories.explore(reader, &scene, id, t, device)?;
         self.revision.explore(reader, &scene, id, t, device)?;
         let voice = &mut reader.voice;
         self.focus

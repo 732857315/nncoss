@@ -44,6 +44,7 @@ pub struct Exchange {
     just_asked: bool,
     seeking_link: bool,
     evidence: Vec<String>,
+    story: super::relay::narrative::Thread,
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -446,6 +447,7 @@ impl Exchange {
         self.previous = None;
         self.seeking_link = false;
         self.evidence.clear();
+        self.story = Default::default();
         if let Some(q) = self.reader.question(&lines, None)? {
             // A request for an observation is not an observation itself.
             self.ask(&mut turn, q, None);
@@ -482,6 +484,7 @@ impl Exchange {
             just_asked: false,
             seeking_link: false,
             evidence: Vec::new(),
+            story: Default::default(),
         }
     }
 
@@ -707,6 +710,13 @@ impl Exchange {
         let line = Line::new(last)?;
         for s in &parts {
             Line::new(s)?;
+        }
+        if let Some(story) = self.story.discuss(&self.reader, text, device)? {
+            self.pending = None;
+            self.previous = None;
+            self.resolved = None;
+            self.evidence.clear();
+            return Ok(story);
         }
         let last_evidence = std::mem::take(&mut self.evidence);
         let standalone = parts.is_empty();

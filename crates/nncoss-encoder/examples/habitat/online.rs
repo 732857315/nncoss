@@ -60,7 +60,7 @@ impl History {
                 self.experiments += 1;
             }
         }
-        let missing = if experiment["both_correct"] == false {
+        let missing = if experiment["recorded"] == 2 && experiment["both_correct"] == false {
             (0..2)
                 .find(|&i| experiment["predictions"][i] != experiment["evidence"][i])
                 .and_then(|i| experiment["evidence"][i].as_str())

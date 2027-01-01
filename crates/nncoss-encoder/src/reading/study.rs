@@ -7,7 +7,9 @@ use std::{
     ops::Range,
 };
 
+mod coverage;
 mod reflection;
+use coverage::Coverage;
 use reflection::{Material, Reflection};
 
 const HISTORY: usize = 64;
@@ -52,6 +54,8 @@ pub struct Study {
     inquiry: Inquiry,
     #[serde(default)]
     reflection: Reflection,
+    #[serde(default)]
+    coverage: Coverage,
     last: Option<Value>,
 }
 
@@ -108,6 +112,7 @@ impl Default for Study {
             dialogue: Dialogue::default(),
             inquiry: Inquiry::default(),
             reflection: Reflection::default(),
+            coverage: Coverage::default(),
             last: None,
         }
     }
@@ -330,7 +335,7 @@ impl Study {
 
     pub fn summary(&self) -> Value {
         json!({"turns":self.turns,"dialogue":self.dialogue,"inquiry":self.inquiry,"edits":self.edits,"structural":self.structural,"width":self.reader.policy.width(),
-            "reflection":self.reflection.summary(),
+            "reflection":self.reflection.summary(),"coverage":self.coverage,
             "tried":self.evaluated,"no_candidate":self.missing,
             "pairs":self.experiments,"both_correct_before_edit":self.successes,"last":self.last})
     }
@@ -610,8 +615,17 @@ impl Study {
         };
         // 完成两次设备预测之后，再按留出位置读回原文核验。缺失证据不会产生标签。
         let answers = self.predictions(&p.tests, device)?;
+        // 旁路只得到读者当时能看到的上下文和问题。绝不将新增选项回填到 p.tests。
+        let extras = self.coverage.sample().then(|| {
+            std::array::from_fn(|k| {
+                let visible: Vec<_> = p.contexts[k].iter().map(|&i| &doc.lines[i]).collect();
+                coverage::additions(&visible, &p.questions[k], &p.tests[k])
+            })
+        });
         let expected =
             std::array::from_fn(|k| doc.lines[p.sources[k]].fragment(&p.holes[k]).to_owned());
+        self.coverage
+            .record(&p.tests, &answers, &expected, &self.reader.policy, extras);
         let pass = answers
             .iter()
             .zip(&expected)

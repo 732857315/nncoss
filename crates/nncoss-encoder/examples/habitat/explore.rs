@@ -77,7 +77,7 @@ fn term(s: &str) -> bool {
         && s.chars()
             .all(|c| c.is_ascii_alphabetic() || c == ' ' || ('\u{4e00}'..='\u{9fff}').contains(&c))
         && s.split_whitespace().count() <= 4
-        && (!s.is_ascii() || len >= 5)
+        && (!s.is_ascii() || s.split_whitespace().any(|w| w.len() >= 5))
 }
 
 // Quotes and maximal phrases that recur across distinct sentences are candidates.
@@ -106,7 +106,15 @@ fn phrases(lines: &[String]) -> Vec<String> {
                 for n in [3, 2, 1] {
                     for chunk in words.windows(n) {
                         let p = chunk.join(" ");
-                        if (n > 1 || p.len() > 6) && rest.iter().any(|t| t.contains(&p)) {
+                        if (n > 1 || p.len() > 6)
+                            && term(&p)
+                            && rest.iter().any(|t| {
+                                t.match_indices(&p).any(|(at, _)| {
+                                    !t[..at].ends_with(char::is_alphabetic)
+                                        && !t[at + p.len()..].starts_with(char::is_alphabetic)
+                                })
+                            })
+                        {
                             add(&p);
                         }
                     }
@@ -284,8 +292,12 @@ impl Journal {
         } else {
             Value::Null
         };
+        // Do not select the next topic using the outcome of a reserved check.
         self.missed = (0..2)
-            .find(|&i| experiment["predictions"][i] != experiment["evidence"][i])
+            .find(|&i| {
+                experiment["recorded"] == 2
+                    && experiment["predictions"][i] != experiment["evidence"][i]
+            })
             .and_then(|i| experiment["evidence"][i].as_str())
             .filter(|s| term(s))
             .map(str::to_owned);
@@ -400,6 +412,12 @@ mod tests {
         assert_ne!(j.plan["origin"], "notes");
         assert!(blocked("高 考 试题"));
         assert!(!term("secret@localhost"));
+        assert!(!term("and a"));
+        assert!(phrases(&["reading".into(), "spreading".into()]).is_empty());
+        assert!(
+            phrases(&["start reading".into(), "reading matters".into()])
+                .contains(&"reading".to_string())
+        );
         assert!(phrases(&["outside".into()]).is_empty());
     }
 }

@@ -95,3 +95,36 @@ fn creates_unseen_probes_from_the_available_material() {
     assert!(p.contains(&"她喜欢看海。".to_string()));
     assert!(p.iter().all(|s| !records.iter().flatten().any(|q| s == q)));
 }
+
+#[test]
+fn replay_uses_observed_corrections_and_keeps_unmarked_alternatives() {
+    let m = open();
+    let mut records = json!([
+        ["我叫小雨。", "Who am I?", "你叫小雨。"],
+        ["更正一下，我叫小北。", "Who am I?", "你是小北。"]
+    ]);
+    let before = serde_json::to_vec(&records).unwrap();
+    let mut question = json!({"chat":"Who am I?","context":{"heard":["我叫小雨。","更正一下，我叫阿澄。"]},"structured":false});
+    let old = m.run(&question, &before).unwrap().json;
+    assert_eq!(old["reply"], "你叫小雨。");
+    assert_eq!(old["choices"].as_array().unwrap().len(), 2);
+    let reflect = json!({"chat":"Hello","adapt":true});
+    assert!(m.run(&reflect, &before).unwrap().json["change"].is_null());
+    // 用另一个话题中的纠正经历做自主回放。复查时撤掉这条经历，只有数值投影变化。
+    records.as_array_mut().unwrap().push(json!([
+        "我住在湖州。",
+        "更正一下，我住在宁波。",
+        "你现在住哪儿？",
+        "我住在宁波。"
+    ]));
+    let replay = m
+        .run(&reflect, &serde_json::to_vec(&records).unwrap())
+        .unwrap()
+        .json;
+    assert!(!replay["change"].is_null());
+    question["brain"] = replay["brain"].clone();
+    assert_eq!(
+        m.run(&question, &before).unwrap().json["reply"],
+        "你是阿澄。"
+    );
+}

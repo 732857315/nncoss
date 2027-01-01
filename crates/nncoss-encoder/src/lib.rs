@@ -6,7 +6,7 @@ mod dialogue;
 mod evolve;
 mod network;
 mod plastic;
-pub use conversation::explorations;
+pub use conversation::{explorations, validate_turn};
 pub use plastic::{Brain, Edit};
 
 pub use evolve::Structure;
@@ -333,10 +333,14 @@ impl Task for Encoder {
 
     fn run(&self, request: &Value, input: &[u8]) -> Result<Output, String> {
         if request.get("chat").is_some() {
-            if request.get("structured") == Some(&Value::Bool(true)) {
+            if let Some(structured) = request.get("structured") {
                 let mut req = request.clone();
                 req.as_object_mut().unwrap().remove("structured");
-                return dialogue::run(self, &req, input);
+                return match structured.as_bool() {
+                    Some(true) => dialogue::run(self, &req, input),
+                    Some(false) => conversation::run(self, &req, input),
+                    None => Err("structured 需要布尔值".into()),
+                };
             }
             return conversation::run(self, request, input);
         }

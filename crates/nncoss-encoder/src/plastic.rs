@@ -27,6 +27,9 @@ pub struct Brain {
     generation: u32,
     cells: Vec<Cell>,
     checks: Vec<Check>,
+    // 持久区满后，仍用本轮新出现的难例检验编辑。临时探针随请求释放。
+    #[serde(skip)]
+    probes: Vec<Check>,
 }
 
 impl Default for Brain {
@@ -37,6 +40,7 @@ impl Default for Brain {
             version: 1,
             generation: 0,
             checks: vec![],
+            probes: vec![],
             cells: vec![
                 cell([3, 2, 1, 0, 1, 0, 0, 0], 0, 2),
                 cell([0, 1, 0, 3, 0, 1, 0, 0], -36, 2),
@@ -121,12 +125,24 @@ impl Brain {
             .sum()
     }
 
+    pub(crate) fn needs_replay(&self) -> bool {
+        self.checks.len() < 48
+    }
+
     pub(crate) fn observe(&mut self, yes: Row, no: Row) {
-        if self.checks.len() < 48
-            && !self.checks.contains(&[yes, no])
-            && !self.checks.contains(&[no, yes])
+        if yes == no
+            || self
+                .checks
+                .iter()
+                .chain(&self.probes)
+                .any(|p| *p == [yes, no] || *p == [no, yes])
         {
+            return;
+        }
+        if self.needs_replay() {
             self.checks.insert(0, [yes, no]);
+        } else {
+            self.probes.push([yes, no]);
         }
     }
 
@@ -193,6 +209,7 @@ impl Brain {
     fn margins(&self) -> Vec<i32> {
         self.checks
             .iter()
+            .chain(&self.probes)
             .map(|[a, b]| self.score(a) - self.score(b))
             .collect()
     }
@@ -200,6 +217,7 @@ impl Brain {
     fn retains(&self, old: &[i32]) -> bool {
         self.checks
             .iter()
+            .chain(&self.probes)
             .zip(old)
             .all(|([a, b], m)| *m <= 0 || self.score(a) > self.score(b))
     }
@@ -237,7 +255,12 @@ impl Brain {
         let Some((weak, _)) = old.iter().enumerate().min_by_key(|(_, m)| **m) else {
             return Ok(None);
         };
-        let [a, b] = self.checks[weak];
+        let &[a, b] = self
+            .checks
+            .iter()
+            .chain(&self.probes)
+            .nth(weak)
+            .ok_or("检查索引无效")?;
         let mut moves = Vec::new();
         for i in 0..self.width() {
             moves.push(Edit::Shrink(i));
@@ -245,17 +268,20 @@ impl Brain {
                 moves.push(Edit::Merge(j, i));
             }
         }
-        for j in 0..D {
-            let sign = (a[j] - b[j]).signum();
-            if sign == 0 {
-                continue;
-            }
-            if sign > 0 {
-                moves.push(Edit::Grow(j, 6));
-            }
-            for (i, c) in self.cells.iter().enumerate() {
-                moves.push(Edit::Weight(i, j, c.w[j] + sign * 2));
-                moves.push(Edit::Split(i, j));
+        // 所有间隔已饱和时，增宽或同宽的候选不可能提高目标值。
+        if old[weak] < 32 {
+            for j in 0..D {
+                let sign = (a[j] - b[j]).signum();
+                if sign == 0 {
+                    continue;
+                }
+                if sign > 0 {
+                    moves.push(Edit::Grow(j, 6));
+                }
+                for (i, c) in self.cells.iter().enumerate() {
+                    moves.push(Edit::Weight(i, j, c.w[j] + sign * 2));
+                    moves.push(Edit::Split(i, j));
+                }
             }
         }
         // 不追求无限放大间隔。分数相同时只接受更小的网络。

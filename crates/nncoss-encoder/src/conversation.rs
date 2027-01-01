@@ -148,6 +148,15 @@ fn features(a: &[Word], b: &[Word]) -> Row {
     ]
 }
 
+fn recency(distance: usize) -> i16 {
+    (32 / (distance + 1)) as i16
+}
+
+fn context_match(a: &[Word], b: &[Word]) -> i16 {
+    let f = features(a, b);
+    (f[0] + f[1] + f[2]) / 3
+}
+
 // 倒序选择互不重叠的前文，允许中间插入无关轮次。
 fn align<'a>(
     m: &'a Memory,
@@ -160,16 +169,13 @@ fn align<'a>(
         let (index, score) = history[..end]
             .iter()
             .enumerate()
-            .map(|(i, t)| {
-                let f = features(&past.words, &t.words);
-                (i, (f[0] + f[1] + f[2]) / 3)
-            })
+            .map(|(i, t)| (i, context_match(&past.words, &t.words)))
             .max_by_key(|&(_, s)| s)?;
         if score < 8 {
             return None;
         }
         if links.is_empty() {
-            row[5] = 32 - (history.len() - 1 - index).min(32) as i16;
+            row[5] = recency(history.len() - 1 - index);
         }
         row[3] += score;
         links.push((past, &history[index]));
@@ -346,6 +352,9 @@ fn choices(
 // 不将自身生成的回复当作正确答案。由调用者单独提供的偏好优先。
 fn replay(brain: &mut Brain, book: &[Memory], offset: usize) {
     for i in 0..book.len().min(8) {
+        if i > 0 && !brain.needs_replay() {
+            break;
+        }
         let index = (i + offset) % book.len();
         let original = &book[index].cue.words;
         if original.len() < 3 {
@@ -353,10 +362,35 @@ fn replay(brain: &mut Brain, book: &[Memory], offset: usize) {
         }
         let probe = &original[1..];
         let mut yes = features(probe, original);
-        if !book[index].past.is_empty() {
-            // 同一句追问换了前文，不能与原经历等价。
-            yes[3] = 24;
-            yes[5] = 32;
+        if let Some(context) = book[index].past.last() {
+            let past = &context.words;
+            let kept = past.len() - past.len() / 3;
+            let partial = context_match(past, &past[..kept]);
+            // 只有同一段经历的应答重复了某一侧独有的片段，才提供先后次序证据。
+            // 单独两段对话里的不同说法不构成纠正，面向第一种说法的追问也合法。
+            if let [first, last] = book[index].past.as_slice()
+                && features(&first.words, &last.words)[1] > 0
+            {
+                let echoes = |x: &Text, y: &Text| {
+                    x.words.windows(2).any(|w| {
+                        let phrase = Span(w).text();
+                        book[index].next.raw.contains(&phrase) && !y.raw.contains(&phrase)
+                    })
+                };
+                let mut recent = features(original, original);
+                recent[3] = partial;
+                recent[5] = recency(0);
+                let mut previous = recent;
+                previous[3] = 32;
+                previous[5] = recency(1);
+                match (echoes(first, last), echoes(last, first)) {
+                    (false, true) => brain.observe(recent, previous),
+                    (true, false) => brain.observe(previous, recent),
+                    _ => {}
+                }
+            }
+            yes[3] = partial;
+            yes[5] = recency(0);
             let mut unrelated = yes;
             unrelated[3] = 0;
             unrelated[5] = 0;
@@ -509,4 +543,8 @@ pub fn explorations(records: &[Vec<String>]) -> Result<Vec<String>, String> {
         }
     }
     Ok(out)
+}
+
+pub fn validate_turn(text: &str) -> Result<(), String> {
+    Text::new(text).map(|_| ())
 }

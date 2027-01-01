@@ -61,9 +61,7 @@ struct Session {
 
 impl Session {
     fn teach(&mut self, text: &str, depth: usize) -> Result<(), String> {
-        if text.trim().is_empty() || text.len() > 1024 || text.chars().any(char::is_control) {
-            return Err("示范需要 1..1024 字节单行文字".into());
-        }
+        nncoss_encoder::validate_turn(text)?;
         let history = self.context["heard"].as_array().ok_or("先输入一条消息")?;
         if history.len() < depth {
             return Err("前文不足".into());

@@ -368,7 +368,7 @@ impl ModelFile {
                         code_slice.fill(0);
                     } else if factor < 0.0 {
                         for byte in code_slice.iter_mut() {
-                            *byte = (-(*byte as i8)) as u8;
+                            *byte = (*byte as i8).saturating_neg() as u8;
                         }
                     }
                 }
@@ -441,7 +441,9 @@ impl ModelFile {
             ));
         }
         let mut rng = seed.max(1);
+        // 原子两阶段：先校验全部扰动结果有限（含 bf16 舍入后）再批量落盘，避免中途溢出造成半修改。
         if tensor.quantized {
+            let mut updates = Vec::with_capacity(rows.len());
             for &row in rows {
                 let off = tensor.offset + row * 4;
                 let factor = (1.0 + unit_noise(&mut rng) * std).max(1e-6);
@@ -449,13 +451,16 @@ impl ModelFile {
                 if !val.is_finite() {
                     return Err(format!("{} 第 {row} 行扰动后溢出", tensor.kind));
                 }
+                updates.push((off, val));
+            }
+            for (off, val) in updates {
                 write_f32(&mut self.bytes, off, val);
             }
             return Ok(rows.len());
         }
         if tensor.int8 {
             let blocks = tensor.columns.div_ceil(self.config.int8_block);
-            let mut changed = 0usize;
+            let mut updates = Vec::with_capacity(rows.len() * blocks);
             for &row in rows {
                 for b in 0..blocks {
                     let off = tensor.offset + (row * blocks + b) * 4;
@@ -464,28 +469,36 @@ impl ModelFile {
                     if !val.is_finite() {
                         return Err(format!("{} 第 {row} 行第 {b} 块扰动后溢出", tensor.kind));
                     }
-                    write_f32(&mut self.bytes, off, val);
-                    changed += 1;
+                    updates.push((off, val));
                 }
+            }
+            let changed = updates.len();
+            for (off, val) in updates {
+                write_f32(&mut self.bytes, off, val);
             }
             return Ok(changed);
         }
         if tensor.bf16 {
-            let mut changed = 0usize;
+            let mut updates = Vec::with_capacity(rows.len() * tensor.columns);
             for &row in rows {
                 for col in 0..tensor.columns {
                     let off = tensor.offset + (row * tensor.columns + col) * 2;
                     let val = read_bf16(&self.bytes, off) + unit_noise(&mut rng) * std;
-                    if !val.is_finite() {
+                    if !val.is_finite()
+                        || !f32::from_bits(u32::from(f32_to_bf16(val)) << 16).is_finite()
+                    {
                         return Err(format!("{} 第 {row} 行 bf16 扰动后溢出", tensor.kind));
                     }
-                    write_bf16(&mut self.bytes, off, val);
+                    updates.push((off, val));
                 }
-                changed += tensor.columns;
+            }
+            let changed = updates.len();
+            for (off, val) in updates {
+                write_bf16(&mut self.bytes, off, val);
             }
             return Ok(changed);
         }
-        let mut changed = 0usize;
+        let mut updates = Vec::with_capacity(rows.len() * tensor.columns);
         for &row in rows {
             for col in 0..tensor.columns {
                 let off = tensor.offset + (row * tensor.columns + col) * 4;
@@ -493,9 +506,86 @@ impl ModelFile {
                 if !val.is_finite() {
                     return Err(format!("{} 第 {row} 行扰动后溢出", tensor.kind));
                 }
+                updates.push((off, val));
+            }
+        }
+        let changed = updates.len();
+        for (off, val) in updates {
+            write_f32(&mut self.bytes, off, val);
+        }
+        Ok(changed)
+    }
+
+    /// 按列区间扰动矩阵（与 `scale_column_ranges` 语义严格一致，供 `Target::QHead` 改写 `o_proj`）。
+    fn perturb_column_ranges(
+        &mut self,
+        tensor: &TensorLayout,
+        ranges: &[(usize, usize)],
+        std: f32,
+        seed: u64,
+    ) -> Result<usize, String> {
+        if tensor.quantized {
+            return Err(format!(
+                "{} 是按行量化的 Q4 矩阵，不支持按列区间扰动（仅支持 f32 与块对齐的 INT8）",
+                tensor.kind
+            ));
+        }
+        for &(start, end) in ranges {
+            if end > tensor.columns || start >= end {
+                return Err(format!(
+                    "{} 列区间 [{start}, {end}) 越界（共 {} 列）",
+                    tensor.kind, tensor.columns
+                ));
+            }
+        }
+        let mut rng = seed.max(1);
+        if tensor.int8 {
+            let block = self.config.int8_block;
+            let blocks = tensor.columns.div_ceil(block);
+            for &(start, end) in ranges {
+                if start % block != 0 || end % block != 0 {
+                    return Err(format!(
+                        "{} 列区间 [{start}, {end}) 未按 INT8 块长 {block} 对齐",
+                        tensor.kind
+                    ));
+                }
+            }
+            let mut updates = Vec::new();
+            for row in 0..tensor.rows {
+                for &(start, end) in ranges {
+                    for b in (start / block)..(end / block) {
+                        let off = tensor.offset + (row * blocks + b) * 4;
+                        let factor = (1.0 + unit_noise(&mut rng) * std).max(1e-6);
+                        let val = read_f32(&self.bytes, off) * factor;
+                        if !val.is_finite() {
+                            return Err(format!("{} 第 {row} 行第 {b} 块扰动后溢出", tensor.kind));
+                        }
+                        updates.push((off, val));
+                    }
+                }
+            }
+            let changed = updates.len();
+            for (off, val) in updates {
                 write_f32(&mut self.bytes, off, val);
             }
-            changed += tensor.columns;
+            return Ok(changed);
+        }
+        let mut updates = Vec::new();
+        for row in 0..tensor.rows {
+            for &(start, end) in ranges {
+                for col in start..end {
+                    let off = tensor.offset + (row * tensor.columns + col) * 4;
+                    let val = read_f32(&self.bytes, off) + unit_noise(&mut rng) * std;
+                    if !val.is_finite() {
+                        return Err(format!("{} 第 {row} 行第 {col} 列扰动后溢出", tensor.kind));
+                    }
+                    updates.push((off, val));
+                }
+            }
+        }
+        let changed = updates.len();
+        for (off, val) in updates {
+            write_f32(&mut self.bytes, off, val);
         }
         Ok(changed)
     }
@@ -516,12 +606,16 @@ impl ModelFile {
             ));
         }
         let mut rng = seed.max(1);
+        let mut updates = Vec::with_capacity(indices.len());
         for &index in indices {
             let off = tensor.offset + index * 4;
             let val = read_f32(&self.bytes, off) + unit_noise(&mut rng) * std;
             if !val.is_finite() {
                 return Err(format!("{} 第 {index} 个元素扰动后溢出", tensor.kind));
             }
+            updates.push((off, val));
+        }
+        for (off, val) in updates {
             write_f32(&mut self.bytes, off, val);
         }
         Ok(indices.len())
@@ -636,14 +730,17 @@ impl ModelFile {
         }
         let mut order: Vec<usize> = (0..count).collect();
         order.insert(insert_at, source);
-        let values = self.rebuild_layers(&order)?;
+        // 在副本上原子执行重排与输出缩放，避免 output_scale 溢出后留下半修改的额外层。
+        let mut staged = Self::parse(self.bytes.clone())?;
+        let values = staged.rebuild_layers(&order)?;
         if (output_scale - 1.0).abs() > 0.0 {
             for kind in ["o_proj", "down_proj"] {
-                let tensor = self.find(kind, Some(insert_at))?;
+                let tensor = staged.find(kind, Some(insert_at))?;
                 let rows: Vec<usize> = (0..tensor.rows).collect();
-                self.scale_rows(&tensor, &rows, output_scale)?;
+                staged.scale_rows(&tensor, &rows, output_scale)?;
             }
         }
+        *self = staged;
         Ok(values)
     }
 
@@ -851,18 +948,16 @@ impl ModelFile {
                 self.perturb_rows(&t, &rows, std, seed)
             }
             Target::QHead => {
-                let t = self.find("q_proj", Some(layered()?))?;
+                let t = self.find("o_proj", Some(layered()?))?;
                 let width = self.config.head_dim;
                 let heads = all(self.config.head_count);
                 check_unique(&heads, "q_head")?;
                 if let Some(h) = heads.iter().find(|&&h| h >= self.config.head_count) {
                     return Err(format!("Q 头 {h} 越界"));
                 }
-                let rows: Vec<usize> = heads
-                    .iter()
-                    .flat_map(|h| h * width..(h + 1) * width)
-                    .collect();
-                self.perturb_rows(&t, &rows, std, seed)
+                let ranges: Vec<(usize, usize)> =
+                    heads.iter().map(|h| (h * width, (h + 1) * width)).collect();
+                self.perturb_column_ranges(&t, &ranges, std, seed)
             }
             Target::Token => {
                 let t = self.find("embed_tokens", None)?;

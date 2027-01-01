@@ -1,0 +1,422 @@
+[
+  {
+    "round": 1,
+    "build": "p4-base",
+    "peak_wset": 1618194432,
+    "results": [
+      {
+        "kind": "llm",
+        "key": "llm|Qwen3-0.6B-Q8_0.gguf|gpu|exact|t6|p4032|g64",
+        "prompt_hash": "205c976bf49801cb",
+        "model": "Qwen3-0.6B-Q8_0.gguf",
+        "device": "gpu",
+        "device_name": "GPU（NVIDIA GeForce RTX 4060 Laptop GPU）",
+        "precision": "exact",
+        "threads": 6,
+        "batch": 1,
+        "prompt_tokens": 4032,
+        "gen_tokens": 64,
+        "warmup": 1,
+        "rounds": 1,
+        "load_ms": 3121.1259999999997,
+        "cold_ttft_ms": 2726.7812,
+        "prefill_samples_ms": [
+          2401.1179
+        ],
+        "ttft_samples_ms": [
+          2401.1634000000004
+        ],
+        "decode_samples_ms": [
+          387.92490000000004
+        ],
+        "decode_tokens": 63,
+        "decode_p50_ms": 387.92490000000004,
+        "decode_p95_ms": 387.92490000000004,
+        "prefill_p50_ms": 2401.1179,
+        "prefill_p95_ms": 2401.1179,
+        "ttft_p50_ms": 2401.1634000000004,
+        "ttft_p95_ms": 2401.1634000000004,
+        "ttft_mean_ms": 2401.1634000000004,
+        "ttft_cv": 0.0,
+        "prefill_tps": 1679.2178343262526,
+        "prefill_p95_tps": 1679.2178343262526,
+        "prefill_mean_tps": 1679.2178343262526,
+        "prefill_cv": 0.0,
+        "decode_tps": 162.40256812594396,
+        "decode_p95_tps": 162.40256812594396,
+        "decode_mean_tps": 162.40256812594396,
+        "cv": 0.0,
+        "peak_rss_mb": 1543.23046875,
+        "tokens_hash": "4aa7c50a1c9db125",
+        "first_tokens": [
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645
+        ]
+      }
+    ]
+  },
+  {
+    "round": 1,
+    "build": "p4d",
+    "peak_wset": 1647591424,
+    "results": [
+      {
+        "kind": "llm",
+        "key": "llm|Qwen3-0.6B-Q8_0.gguf|gpu|exact|t6|p4032|g64",
+        "prompt_hash": "205c976bf49801cb",
+        "model": "Qwen3-0.6B-Q8_0.gguf",
+        "device": "gpu",
+        "device_name": "GPU（NVIDIA GeForce RTX 4060 Laptop GPU）",
+        "precision": "exact",
+        "threads": 6,
+        "batch": 1,
+        "prompt_tokens": 4032,
+        "gen_tokens": 64,
+        "warmup": 1,
+        "rounds": 1,
+        "load_ms": 2817.7059,
+        "cold_ttft_ms": 1554.6992,
+        "prefill_samples_ms": [
+          1368.6047
+        ],
+        "ttft_samples_ms": [
+          1368.6402
+        ],
+        "decode_samples_ms": [
+          381.5923
+        ],
+        "decode_tokens": 63,
+        "decode_p50_ms": 381.5923,
+        "decode_p95_ms": 381.5923,
+        "prefill_p50_ms": 1368.6047,
+        "prefill_p95_ms": 1368.6047,
+        "ttft_p50_ms": 1368.6402,
+        "ttft_p95_ms": 1368.6402,
+        "ttft_mean_ms": 1368.6402,
+        "ttft_cv": 0.0,
+        "prefill_tps": 2946.0661650511647,
+        "prefill_p95_tps": 2946.0661650511647,
+        "prefill_mean_tps": 2946.0661650511647,
+        "prefill_cv": 0.0,
+        "decode_tps": 165.09767099598182,
+        "decode_p95_tps": 165.09767099598182,
+        "decode_mean_tps": 165.09767099598182,
+        "cv": 0.0,
+        "peak_rss_mb": 1571.265625,
+        "tokens_hash": "4aa7c50a1c9db125",
+        "first_tokens": [
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645
+        ]
+      }
+    ]
+  },
+  {
+    "round": 2,
+    "build": "p4d",
+    "peak_wset": 1515585536,
+    "results": [
+      {
+        "kind": "llm",
+        "key": "llm|Qwen3-0.6B-Q8_0.gguf|gpu|exact|t6|p4032|g64",
+        "prompt_hash": "205c976bf49801cb",
+        "model": "Qwen3-0.6B-Q8_0.gguf",
+        "device": "gpu",
+        "device_name": "GPU（NVIDIA GeForce RTX 4060 Laptop GPU）",
+        "precision": "exact",
+        "threads": 6,
+        "batch": 1,
+        "prompt_tokens": 4032,
+        "gen_tokens": 64,
+        "warmup": 1,
+        "rounds": 1,
+        "load_ms": 2569.6216999999997,
+        "cold_ttft_ms": 1410.6365,
+        "prefill_samples_ms": [
+          1368.7364
+        ],
+        "ttft_samples_ms": [
+          1368.7709
+        ],
+        "decode_samples_ms": [
+          380.0656
+        ],
+        "decode_tokens": 63,
+        "decode_p50_ms": 380.0656,
+        "decode_p95_ms": 380.0656,
+        "prefill_p50_ms": 1368.7364,
+        "prefill_p95_ms": 1368.7364,
+        "ttft_p50_ms": 1368.7709,
+        "ttft_p95_ms": 1368.7709,
+        "ttft_mean_ms": 1368.7709,
+        "ttft_cv": 0.0,
+        "prefill_tps": 2945.7826941696003,
+        "prefill_p95_tps": 2945.7826941696003,
+        "prefill_mean_tps": 2945.7826941696003,
+        "prefill_cv": 0.0,
+        "decode_tps": 165.76085812554464,
+        "decode_p95_tps": 165.76085812554464,
+        "decode_mean_tps": 165.76085812554464,
+        "cv": 0.0,
+        "peak_rss_mb": 1445.375,
+        "tokens_hash": "4aa7c50a1c9db125",
+        "first_tokens": [
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645
+        ]
+      }
+    ]
+  },
+  {
+    "round": 2,
+    "build": "p4-base",
+    "peak_wset": 1604718592,
+    "results": [
+      {
+        "kind": "llm",
+        "key": "llm|Qwen3-0.6B-Q8_0.gguf|gpu|exact|t6|p4032|g64",
+        "prompt_hash": "205c976bf49801cb",
+        "model": "Qwen3-0.6B-Q8_0.gguf",
+        "device": "gpu",
+        "device_name": "GPU（NVIDIA GeForce RTX 4060 Laptop GPU）",
+        "precision": "exact",
+        "threads": 6,
+        "batch": 1,
+        "prompt_tokens": 4032,
+        "gen_tokens": 64,
+        "warmup": 1,
+        "rounds": 1,
+        "load_ms": 2700.3632,
+        "cold_ttft_ms": 2602.2728,
+        "prefill_samples_ms": [
+          2459.1562
+        ],
+        "ttft_samples_ms": [
+          2459.1859999999997
+        ],
+        "decode_samples_ms": [
+          377.9708
+        ],
+        "decode_tokens": 63,
+        "decode_p50_ms": 377.9708,
+        "decode_p95_ms": 377.9708,
+        "prefill_p50_ms": 2459.1562,
+        "prefill_p95_ms": 2459.1562,
+        "ttft_p50_ms": 2459.1859999999997,
+        "ttft_p95_ms": 2459.1859999999997,
+        "ttft_mean_ms": 2459.1859999999997,
+        "ttft_cv": 0.0,
+        "prefill_tps": 1639.5867818400475,
+        "prefill_p95_tps": 1639.5867818400475,
+        "prefill_mean_tps": 1639.5867818400475,
+        "prefill_cv": 0.0,
+        "decode_tps": 166.67954244084464,
+        "decode_p95_tps": 166.67954244084464,
+        "decode_mean_tps": 166.67954244084464,
+        "cv": 0.0,
+        "peak_rss_mb": 1530.37890625,
+        "tokens_hash": "4aa7c50a1c9db125",
+        "first_tokens": [
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645
+        ]
+      }
+    ]
+  },
+  {
+    "round": 3,
+    "build": "p4-base",
+    "peak_wset": 1681821696,
+    "results": [
+      {
+        "kind": "llm",
+        "key": "llm|Qwen3-0.6B-Q8_0.gguf|gpu|exact|t6|p4032|g64",
+        "prompt_hash": "205c976bf49801cb",
+        "model": "Qwen3-0.6B-Q8_0.gguf",
+        "device": "gpu",
+        "device_name": "GPU（NVIDIA GeForce RTX 4060 Laptop GPU）",
+        "precision": "exact",
+        "threads": 6,
+        "batch": 1,
+        "prompt_tokens": 4032,
+        "gen_tokens": 64,
+        "warmup": 1,
+        "rounds": 1,
+        "load_ms": 2499.5775999999996,
+        "cold_ttft_ms": 2460.0308,
+        "prefill_samples_ms": [
+          2456.9653000000003
+        ],
+        "ttft_samples_ms": [
+          2457.0085000000004
+        ],
+        "decode_samples_ms": [
+          378.2385
+        ],
+        "decode_tokens": 63,
+        "decode_p50_ms": 378.2385,
+        "decode_p95_ms": 378.2385,
+        "prefill_p50_ms": 2456.9653000000003,
+        "prefill_p95_ms": 2456.9653000000003,
+        "ttft_p50_ms": 2457.0085000000004,
+        "ttft_p95_ms": 2457.0085000000004,
+        "ttft_mean_ms": 2457.0085000000004,
+        "ttft_cv": 0.0,
+        "prefill_tps": 1641.0488174171608,
+        "prefill_p95_tps": 1641.0488174171608,
+        "prefill_mean_tps": 1641.0488174171608,
+        "prefill_cv": 0.0,
+        "decode_tps": 166.5615742448217,
+        "decode_p95_tps": 166.5615742448217,
+        "decode_mean_tps": 166.5615742448217,
+        "cv": 0.0,
+        "peak_rss_mb": 1603.91015625,
+        "tokens_hash": "4aa7c50a1c9db125",
+        "first_tokens": [
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645
+        ]
+      }
+    ]
+  },
+  {
+    "round": 3,
+    "build": "p4d",
+    "peak_wset": 1676988416,
+    "results": [
+      {
+        "kind": "llm",
+        "key": "llm|Qwen3-0.6B-Q8_0.gguf|gpu|exact|t6|p4032|g64",
+        "prompt_hash": "205c976bf49801cb",
+        "model": "Qwen3-0.6B-Q8_0.gguf",
+        "device": "gpu",
+        "device_name": "GPU（NVIDIA GeForce RTX 4060 Laptop GPU）",
+        "precision": "exact",
+        "threads": 6,
+        "batch": 1,
+        "prompt_tokens": 4032,
+        "gen_tokens": 64,
+        "warmup": 1,
+        "rounds": 1,
+        "load_ms": 2620.0359,
+        "cold_ttft_ms": 1442.6597000000002,
+        "prefill_samples_ms": [
+          1366.1547
+        ],
+        "ttft_samples_ms": [
+          1366.1767
+        ],
+        "decode_samples_ms": [
+          384.8119
+        ],
+        "decode_tokens": 63,
+        "decode_p50_ms": 384.8119,
+        "decode_p95_ms": 384.8119,
+        "prefill_p50_ms": 1366.1547,
+        "prefill_p95_ms": 1366.1547,
+        "ttft_p50_ms": 1366.1767,
+        "ttft_p95_ms": 1366.1767,
+        "ttft_mean_ms": 1366.1767,
+        "ttft_cv": 0.0,
+        "prefill_tps": 2951.3495067579097,
+        "prefill_p95_tps": 2951.3495067579097,
+        "prefill_mean_tps": 2951.3495067579097,
+        "prefill_cv": 0.0,
+        "decode_tps": 163.71635076773873,
+        "decode_p95_tps": 163.71635076773873,
+        "decode_mean_tps": 163.71635076773873,
+        "cv": 0.0,
+        "peak_rss_mb": 1599.30078125,
+        "tokens_hash": "4aa7c50a1c9db125",
+        "first_tokens": [
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645,
+          151645
+        ]
+      }
+    ]
+  }
+]

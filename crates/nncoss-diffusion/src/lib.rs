@@ -19,8 +19,8 @@
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder};
 use nncoss_nn::layers::diffusion::{
-    AdaLayerNormZero, FlowMatchEulerScheduler, PRESETS, TimestepEmbedder, VaeDecoderStage2d,
-    VaeResBlock2d, patchify_2d, unpatchify_2d,
+    AdaLayerNormZero, FlowMatchEulerScheduler, TimestepEmbedder, VaeDecoderStage2d, VaeResBlock2d,
+    patchify_2d, unpatchify_2d,
 };
 use nncoss_nn::layers::{
     Activation, Attention, AttentionNames, Conv2d, GroupNorm, LayerNorm, Linear, Mask, Rope,
@@ -135,8 +135,50 @@ pub struct DiffusionConfig {
     pub rope_theta: Option<f32>,
 }
 
+/// 常见扩散/流匹配模型超参预设（仅描述超参结构，权重须另行下载转换）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiffusionPreset {
+    pub name: &'static str,
+    pub family: &'static str,
+    pub latent_channels: usize,
+    pub patch_size: (usize, usize, usize),
+    pub default_shift: f32,
+    pub default_steps: usize,
+    pub default_guidance: f32,
+}
+
+pub const PRESETS: &[DiffusionPreset] = &[
+    DiffusionPreset {
+        name: "z-image-turbo",
+        family: "s3-dit-flow",
+        latent_channels: 16,
+        patch_size: (1, 2, 2),
+        default_shift: 3.0,
+        default_steps: 8,
+        default_guidance: 1.0,
+    },
+    DiffusionPreset {
+        name: "qwen-image",
+        family: "mmdit-flow",
+        latent_channels: 16,
+        patch_size: (1, 2, 2),
+        default_shift: 3.0,
+        default_steps: 28,
+        default_guidance: 4.0,
+    },
+    DiffusionPreset {
+        name: "h3-video",
+        family: "dit-3d-flow",
+        latent_channels: 16,
+        patch_size: (1, 2, 2),
+        default_shift: 5.0,
+        default_steps: 30,
+        default_guidance: 5.0,
+    },
+];
+
 impl DiffusionConfig {
-    /// 按 `nncoss-nn` 内置预设名称（`z-image-turbo`、`qwen-image`、`h3-video`）构造参考超参模板。
+    /// 按 `nncoss-diffusion` 内置预设名称（`z-image-turbo`、`qwen-image`、`h3-video`）构造参考超参模板。
     pub fn from_preset(name: &str) -> Option<Self> {
         let preset = PRESETS.iter().find(|p| p.name == name)?;
         Some(Self {

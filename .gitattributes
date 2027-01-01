@@ -4,6 +4,9 @@ modelbook/**/*.jsonl filter=lfs diff=lfs merge=lfs -text
 crates/nncoss-gpu-kernels/src/*.rs text eol=lf
 crates/nncoss-gpuc/src/lib.rs text eol=lf
 crates/nncoss-gpuc/src/build.rs text eol=lf
+crates/nncoss-gpu/kernels/manifest.json text eol=lf
 crates/nncoss-gpu/kernels/*.spv binary
 crates/nncoss-gpu/kernels/wgsl/*.spv binary
 crates/nncoss-gpu-kernels/wgsl/*.wgsl text eol=lf
+# Keep archived measurements byte-for-byte across Windows and Unix checkouts.
+bench/results/** -text

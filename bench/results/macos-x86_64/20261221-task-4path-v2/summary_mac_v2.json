@@ -1,0 +1,40 @@
+{
+  "meta": {
+    "nncoss_bin_bytes": 23177316,
+    "nncoss_bin_mtime": 1797813027.3473666,
+    "plugin_dylib_bytes": 3690984,
+    "plugin_dylib_mtime": 1797813075.996465,
+    "build_profile": {
+      "opt_level": "3",
+      "lto": "thin",
+      "codegen_units": "16",
+      "strip": "symbols"
+    },
+    "model": "chestnut-vision-v10-cnn448.nncoss",
+    "image": "0003_multi_white_tray_c0f6a11b.jpg",
+    "gated_metrics": [
+      "p50_ms",
+      "p95_ms",
+      "fps",
+      "load_ms",
+      "first_frame_ms",
+      "peak_rss_mb"
+    ]
+  },
+  "check_bench_task_rows": 12,
+  "has_gpu": true,
+  "pairs": {
+    "registry": {
+      "exit_code": 2,
+      "overall_status": "INCONCLUSIVE"
+    },
+    "static": {
+      "exit_code": 1,
+      "overall_status": "FAIL"
+    },
+    "plugin": {
+      "exit_code": 1,
+      "overall_status": "FAIL"
+    }
+  }
+}

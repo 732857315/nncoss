@@ -24,7 +24,7 @@ use nncoss_nn::{Device, DeviceKind, DeviceOptions, GpuPrecision, GpuPreference};
 use crate::config::{CropArch, DetectorArch};
 use crate::geometry::ScaleCalibration;
 use crate::image::RgbImage;
-use crate::model::VisionModel;
+use crate::model::{VisionModel, verify_f32_slice_bit_exact, verify_observations_bit_exact};
 use crate::self_train::{OnlineSelfTrainConfig, ProductionSelfTrainer};
 use crate::tracker::{
     FrameInspection, InspectionArchive, InspectionTracker, MatchSource, QualityVerdict,
@@ -37,6 +37,7 @@ const USAGE: &str = "\
   nncoss vision train [训练选项]               纯 Rust 训练／微调（支持 RF-DETR/DINOv2/JEPA/无标注自训练）
   nncoss vision self-train [自训练选项]        纯 Rust 基于已有模型执行双轨 JEPA 融合与无标注半监督自训练
   nncoss vision verify --model <路径> [--gpu]  纯 Rust 端到端闭环验收（追踪/不可逆锁存/Re-ID/GPU）
+  nncoss vision bench [选项]                   可复现视觉基准（首帧/预热/P50/P95/FPS/峰值 RSS）
 
 质检输入模式（任选其一）:
   --image <路径>...             检测一张或多张图像（支持 PNG/JPEG/BMP/PNM）
@@ -79,6 +80,7 @@ const TRAIN_USAGE: &str = "\
   --arch <cnn-fpn|rf-detr>      一阶段检测架构（默认 cnn-fpn；可选 rf-detr 无 NMS DINOv2+Deformable DETR）
   --crop-arch <cnn|dinov2>      二阶段高分精分类架构（默认 cnn；可选 dinov2 共享主干补丁 MIL）
   --dinov2 <目录>               预训练 Apache-2.0 DINOv2 权重目录（如 facebook/dinov2-with-registers-small）
+  --unfreeze-dino <层数>        二阶段微调时解冻 DINOv2 末 N 层 Transformer 块（默认 0 冻结）
   --d-model <维度>              RF-DETR 投影与解码器隐藏维（默认 192，支持 192/256 等 8 的倍数）
   --queries <数量>              RF-DETR 解码器目标查询数（默认 100）
   --dec-layers <层数>           RF-DETR Deformable DETR 解码层数（默认 3）
@@ -107,9 +109,13 @@ const TRAIN_USAGE: &str = "\
 
 const VERIFY_USAGE: &str = "\
 用法: nncoss vision verify [--model <路径>] [--gpu] [--save-vis <目录>]
+      nncoss vision verify --model <路径> --gpu --parity-dir <目录> [--expect-min <目标数>] [--score <阈值>]
+      nncoss vision verify --model <路径> --gpu --parity-image <图>... [--expect-min <目标数>] [--score <阈值>]
 
-纯 Rust 执行板栗质检全链路验收：6 帧连续锁定、好果翻面变坏永久锁存、翻回好面不回退、
-跨独立图片 Re-ID 复检继承坏果锁存、三维空间体积与理论重量估算，以及可选 Vulkan GPU 0-ULP 对拍。";
+纯 Rust 执行板栗质检全链路验收：
+1. 默认模式：在合成 6 帧序列上验证 CPU 追踪/锁存/Re-ID/物理测量，并标清模型、设备与首帧/稳态耗时；
+   传 --gpu 时同时对拍金字塔与完整 detect() 原始 IEEE-754 位级一致性并单列 GPU 耗时；
+2. --parity-dir / --parity-image 模式：在真实多图上逐图核对 CPU Exact 与 GPU Exact 完整观测的原始 f32 位级一致。";
 
 #[derive(Debug)]
 enum InputMode {
@@ -496,10 +502,179 @@ fn run_train_cli(arguments: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+fn run_bench_cli(arguments: Vec<String>) -> Result<(), String> {
+    let mut model_path: Option<PathBuf> = None;
+    let mut image_path: Option<PathBuf> = None;
+    let mut device_opts = DeviceOptions::default();
+    let mut warmup = 3usize;
+    let mut iters = 30usize;
+    let mut score_override: Option<f32> = None;
+    let mut json_out = false;
+    let mut out_path: Option<PathBuf> = None;
+    let mut iter = arguments.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "用法: nncoss vision bench --model <路径> --image <路径> [--device cpu|gpu] [--approximate] [--warmup 3] [--iters 30] [--score 阈值] [--out 文件] [--json]"
+                );
+                return Ok(());
+            }
+            "--model" => model_path = Some(PathBuf::from(iter.next().ok_or("--model 缺少路径")?)),
+            "--image" => image_path = Some(PathBuf::from(iter.next().ok_or("--image 缺少路径")?)),
+            "--gpu" => device_opts.kind = DeviceKind::Gpu,
+            "--device" => {
+                let d = iter.next().ok_or("--device 缺少值")?;
+                device_opts.kind = match d.as_str() {
+                    "cpu" => DeviceKind::Cpu,
+                    "gpu" => DeviceKind::Gpu,
+                    other => return Err(format!("不支持的设备 {other}")),
+                };
+            }
+            "--gpu-preference" => {
+                device_opts.preference =
+                    GpuPreference::parse(&iter.next().ok_or("--gpu-preference 缺少值")?)?;
+            }
+            "--approximate" => device_opts.precision = GpuPrecision::Approximate,
+            "--warmup" => {
+                warmup = iter
+                    .next()
+                    .ok_or("--warmup 缺少值")?
+                    .parse()
+                    .map_err(|_| "--warmup 需为非负整数")?;
+            }
+            "--iters" => {
+                iters = iter
+                    .next()
+                    .ok_or("--iters 缺少值")?
+                    .parse()
+                    .map_err(|_| "--iters 需为正整数")?;
+            }
+            "--score" => {
+                score_override = Some(
+                    iter.next()
+                        .ok_or("--score 缺少值")?
+                        .parse()
+                        .map_err(|_| "--score 需为浮点数")?,
+                );
+            }
+            "--out" => out_path = Some(PathBuf::from(iter.next().ok_or("--out 缺少路径")?)),
+            "--json" => json_out = true,
+            other => return Err(format!("vision bench 未知选项：{other}")),
+        }
+    }
+    let model_path = model_path.ok_or("缺少 --model")?;
+    let image_path = image_path.ok_or("缺少 --image")?;
+    if iters == 0 {
+        return Err("--iters 必须大于 0".into());
+    }
+    let img_bytes = fs::read(&image_path).map_err(|e| format!("读取图像失败：{e}"))?;
+    let img = RgbImage::decode(&img_bytes)?;
+    let device_kind = match device_opts.kind {
+        DeviceKind::Cpu => "cpu",
+        DeviceKind::Gpu => "gpu",
+        DeviceKind::Hybrid => "hybrid",
+    };
+    let precision = match device_opts.precision {
+        GpuPrecision::Exact => "exact",
+        GpuPrecision::Approximate => "approximate",
+    };
+    let model = VisionModel::from_path(&model_path)?.on_device_options(&device_opts)?;
+    let device_name = model.device().name().to_string();
+    let model_name = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown");
+    let image_name = image_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown");
+    let threads = nncoss_core::pool::threads();
+
+    let total = 1 + warmup + iters;
+    let mut cold_ms = 0.0;
+    let mut steady = Vec::with_capacity(iters);
+    let mut objects = 0usize;
+    for i in 0..total {
+        let det = model.detect(&img, score_override)?;
+        if i == 0 {
+            cold_ms = det.inference_ms;
+            objects = det.observations.len();
+        } else if i > warmup {
+            steady.push(det.inference_ms);
+        }
+    }
+    let mut sorted = steady.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let pct = |p: f64| -> f64 {
+        let idx = (sorted.len() - 1) as f64 * (p / 100.0);
+        let lo = idx.floor() as usize;
+        let hi = idx.ceil() as usize;
+        let f = idx - lo as f64;
+        sorted[lo] * (1.0 - f) + sorted[hi] * f
+    };
+    let p50 = pct(50.0);
+    let p95 = pct(95.0);
+    let mean = steady.iter().sum::<f64>() / steady.len() as f64;
+    let var = if steady.len() > 1 {
+        steady.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (steady.len() - 1) as f64
+    } else {
+        0.0
+    };
+    let std = var.sqrt();
+    let cv = if mean > 0.0 { std / mean } else { 0.0 };
+    let rss_mb = nncoss_core::mem::peak_rss_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
+    let payload = serde_json::json!({
+        "kind": "vision",
+        "key": format!("vision|{model_name}|{image_name}|{device_kind}|{precision}|t{threads}"),
+        "model": model_name,
+        "image": image_name,
+        "device": device_kind,
+        "device_name": device_name,
+        "precision": precision,
+        "threads": threads,
+        "warmup": warmup,
+        "iters": iters,
+        "objects": objects,
+        "cold_ms": cold_ms,
+        "p50_ms": p50,
+        "p95_ms": p95,
+        "mean_ms": mean,
+        "std_ms": std,
+        "cv": cv,
+        "fps_p50": if p50 > 0.0 { 1000.0 / p50 } else { 0.0 },
+        "fps_mean": if mean > 0.0 { 1000.0 / mean } else { 0.0 },
+        "peak_rss_mb": rss_mb,
+        "samples_ms": steady,
+    });
+    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    if let Some(p) = out_path {
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+        }
+        fs::write(&p, format!("{text}\n")).map_err(|e| format!("写入结果失败：{e}"))?;
+    }
+    if json_out {
+        println!("{text}");
+    } else {
+        println!(
+            "[vision bench] 模型={model_name} | 图={image_name} ({objects} 颗) | 设备={device_name} ({precision}, {threads}T) | 首帧={cold_ms:.2}ms | P50={p50:.2}ms ({:.2} FPS) | P95={p95:.2}ms | 均值={mean:.2}ms (CV={:.1}%) | 峰值RSS={}",
+            if p50 > 0.0 { 1000.0 / p50 } else { 0.0 },
+            cv * 100.0,
+            rss_mb.map_or("-".into(), |m| format!("{m:.1} MiB")),
+        );
+    }
+    Ok(())
+}
+
 fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
     let mut model_path = None;
     let mut check_gpu = false;
     let mut save_vis: Option<PathBuf> = None;
+    let mut parity_images: Vec<PathBuf> = Vec::new();
+    let mut parity_dir: Option<PathBuf> = None;
+    let mut expect_min: usize = 1;
+    let mut score_override: Option<f32> = None;
     let mut iter = arguments.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -514,6 +689,27 @@ fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
             "--save-vis" => {
                 save_vis = Some(PathBuf::from(iter.next().ok_or("--save-vis 缺少目录")?));
             }
+            "--parity-dir" => {
+                parity_dir = Some(PathBuf::from(iter.next().ok_or("--parity-dir 缺少目录")?));
+            }
+            "--parity-image" => {
+                parity_images.push(PathBuf::from(iter.next().ok_or("--parity-image 缺少路径")?));
+            }
+            "--expect-min" => {
+                expect_min = iter
+                    .next()
+                    .ok_or("--expect-min 缺少数量")?
+                    .parse::<usize>()
+                    .map_err(|_| "--expect-min 需为非负整数")?;
+            }
+            "--score" => {
+                score_override = Some(
+                    iter.next()
+                        .ok_or("--score 缺少阈值")?
+                        .parse::<f32>()
+                        .map_err(|_| "--score 需为浮点阈值")?,
+                );
+            }
             other => return Err(format!("vision verify 未知选项：{other}")),
         }
     }
@@ -522,6 +718,96 @@ fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
         None => crate::find_model(Path::new("model"))
             .ok_or("未指定 --model，且 model/ 下未找到视觉模型包（kind=vision）")?,
     };
+    let model_name = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown");
+
+    if let Some(dir) = parity_dir {
+        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+            .map_err(|e| format!("读取对拍目录 {} 失败：{e}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "jpg" | "jpeg" | "png" | "bmp" | "ppm"
+                    )
+                })
+            })
+            .collect();
+        entries.sort();
+        parity_images.extend(entries);
+    }
+
+    if !parity_images.is_empty() {
+        let cpu_model = VisionModel::from_path(&model_path)?;
+        let gpu = Device::gpu()?;
+        let gpu_name = gpu.name().to_string();
+        let gpu_model = VisionModel::from_path(&model_path)?.on_device(gpu);
+        let mut total_objs = 0usize;
+        let mut non_empty_imgs = 0usize;
+        let mut total_fields = 0usize;
+        let mut total_ftz = 0usize;
+        let mut cpu_ms = Vec::with_capacity(parity_images.len());
+        let mut gpu_ms = Vec::with_capacity(parity_images.len());
+        for (idx, path) in parity_images.iter().enumerate() {
+            let bytes = fs::read(path)
+                .map_err(|e| format!("读取第 {} 张图 {} 失败：{e}", idx + 1, path.display()))?;
+            let img = RgbImage::decode(&bytes)
+                .map_err(|e| format!("解码第 {} 张图 {} 失败：{e}", idx + 1, path.display()))?;
+            let c = cpu_model.detect(&img, score_override)?;
+            let g = gpu_model.detect(&img, score_override)?;
+            let (fields, ftz) = verify_observations_bit_exact(0, &c.observations, &g.observations)
+                .map_err(|e| format!("图像 {} 对拍失败：{e}", path.display()))?;
+            if !c.observations.is_empty() {
+                non_empty_imgs += 1;
+            }
+            total_objs += c.observations.len();
+            total_fields += fields;
+            total_ftz += ftz;
+            cpu_ms.push(c.inference_ms);
+            gpu_ms.push(g.inference_ms);
+        }
+        if total_objs < expect_min {
+            return Err(format!(
+                "多图对拍总目标数不足：实际 {total_objs} 个，预期至少 {expect_min} 个"
+            ));
+        }
+        let summarize = |xs: &[f64]| -> (f64, f64, f64) {
+            let first = xs[0];
+            let mut rest = if xs.len() > 1 {
+                xs[1..].to_vec()
+            } else {
+                xs.to_vec()
+            };
+            rest.sort_by(|a, b| a.total_cmp(b));
+            let p50 = rest[rest.len() / 2];
+            let p95 = rest[((rest.len() - 1) * 95) / 100];
+            (first, p50, p95)
+        };
+        let (c_first, c_p50, c_p95) = summarize(&cpu_ms);
+        let (g_first, g_p50, g_p95) = summarize(&gpu_ms);
+        println!(
+            "[parity] 模型={model_name} | 图像={} 张（非空 {} 张）| 目标={} 颗 | 原始 f32 位核对={} 字段 | FTZ 次正规={} | CPU(Exact, {}T) 首帧={:.2}ms P50={:.2}ms P95={:.2}ms | GPU({}, Exact) 首帧={:.2}ms P50={:.2}ms P95={:.2}ms",
+            parity_images.len(),
+            non_empty_imgs,
+            total_objs,
+            total_fields,
+            total_ftz,
+            nncoss_core::pool::threads(),
+            c_first,
+            c_p50,
+            c_p95,
+            gpu_name,
+            g_first,
+            g_p50,
+            g_p95,
+        );
+        println!("ALL MULTI-IMAGE RAW-BIT PARITY CHECKS PASSED!");
+        return Ok(());
+    }
+
     let cpu_model = VisionModel::from_path(&model_path)?;
     let cfg = cpu_model.config().clone();
     let (seq, recheck_img) = build_verify_frames();
@@ -646,10 +932,19 @@ fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
         ));
     }
 
+    let first_ms = frames[0].inference_ms;
+    let steady_avg_ms = if frames.len() > 1 {
+        frames[1..].iter().map(|f| f.inference_ms).sum::<f64>() / (frames.len() - 1) as f64
+    } else {
+        first_ms
+    };
     println!(
-        "[verify] 6 帧平均 {:.2} ms ({:.1} FPS) | 大果 #{} F3=好 -> F5=由好变坏锁存(缺陷={:?}) -> F6=仍锁存 | 小果 #{} 全程好果",
+        "[verify] 模型={model_name} | 合成 6 帧 CPU（Exact, {}T）首帧 {:.2} ms，后 5 帧均值 {:.2} ms ({:.1} FPS)，全 6 帧均值 {:.2} ms | 大果 #{} F3=好 -> F5=由好变坏锁存(缺陷={:?}) -> F6=仍锁存 | 小果 #{} 全程好果",
+        nncoss_core::pool::threads(),
+        first_ms,
+        steady_avg_ms,
+        1000.0 / steady_avg_ms.max(0.01),
         avg_ms,
-        1000.0 / avg_ms.max(0.01),
         a_f3.id,
         detected_defects,
         b_f3.id
@@ -671,17 +966,35 @@ fn run_verify_cli(arguments: Vec<String>) -> Result<(), String> {
 
     if check_gpu {
         let gpu = Device::gpu()?;
+        let gpu_name = gpu.name().to_string();
         let gpu_model = VisionModel::from_path(&model_path)?.on_device(gpu);
         let lb = seq[0].letterbox(cpu_model.config().input_size);
         let c_out = cpu_model.forward_pyramid(&lb.tensor)?;
         let g_out = gpu_model.forward_pyramid(&lb.tensor)?;
-        if c_out.p3.into_vec()? != g_out.p3.into_vec()?
-            || c_out.pred_p3 != g_out.pred_p3
-            || c_out.pred_p4 != g_out.pred_p4
-        {
-            return Err("Vulkan GPU 与 CPU 金字塔输出存在逐位差异".into());
-        }
-        println!("[verify] Vulkan GPU === CPU（0-ULP 逐位完全一致）");
+        let c_p3 = c_out.p3.into_vec()?;
+        let g_p3 = g_out.p3.into_vec()?;
+        let mut ftz = 0usize;
+        ftz += verify_f32_slice_bit_exact("pyramid.p3", &c_p3, &g_p3, true)?;
+        ftz += verify_f32_slice_bit_exact("pyramid.pred_p3", &c_out.pred_p3, &g_out.pred_p3, true)?;
+        ftz += verify_f32_slice_bit_exact("pyramid.pred_p4", &c_out.pred_p4, &g_out.pred_p4, true)?;
+
+        let c_det = cpu_model.detect(&seq[0], None)?;
+        let g_det_cold = gpu_model.detect(&seq[0], None)?;
+        let g_det_warm = gpu_model.detect(&seq[0], None)?;
+        let (obs_fields, obs_ftz) =
+            verify_observations_bit_exact(2, &c_det.observations, &g_det_cold.observations)?;
+        let (_, warm_ftz) =
+            verify_observations_bit_exact(2, &c_det.observations, &g_det_warm.observations)?;
+        ftz += obs_ftz + warm_ftz;
+        println!(
+            "[verify] Vulkan GPU（{gpu_name}, Exact）vs CPU（Exact）逐位一致：金字塔 {} 浮点 + 端到端 {} 目标/{} 原始浮点字段（FTZ 次正规={}）| GPU 合成单帧冷态 {:.2} ms / 热态 {:.2} ms",
+            c_p3.len() + c_out.pred_p3.len() + c_out.pred_p4.len(),
+            c_det.observations.len(),
+            obs_fields,
+            ftz,
+            g_det_cold.inference_ms,
+            g_det_warm.inference_ms
+        );
     }
 
     println!("ALL PURE-RUST VISION CHECKS PASSED!");
@@ -1612,6 +1925,15 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("nncoss vision verify：{err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        if first == "bench" {
+            return match run_bench_cli(arguments.into_iter().skip(1).collect()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("nncoss vision bench：{err}");
                     ExitCode::from(2)
                 }
             };

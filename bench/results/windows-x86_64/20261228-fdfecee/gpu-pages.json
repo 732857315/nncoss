@@ -1,0 +1,834 @@
+{
+  "device": "RTX 4060 Laptop",
+  "builds": {
+    "w": "2 x 8 single page",
+    "x": "2 x 8 alternating pages for 32-code blocks, single page for 64-code blocks"
+  },
+  "notes": [
+    "Isolated kernel comparison using the same prototype host and prefill/decode regression harness. 6 host threads, Vulkan Exact. Timings are outside the CLI tests in gpu-gemm.json.",
+    "IDs are (i * 37 + 17) % (151936 - 16) + 16. Prefill n IDs, replay the next 63 IDs. Hash the two full logit vectors after prefill and the last decode. The hash is the wrapping sum h * 65537 + f32 bits in u64, starting at zero.",
+    "For each leg of a pair, grow one session across listed input lengths. At each length reset the session and KV position for one warmup then two measured runs. Medians over six measured runs. Trials alternate w/x, x/w, x/w."
+  ],
+  "cases": [
+    {
+      "block": 32,
+      "samples": [
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 256,
+          "trial": 0,
+          "prefill_tps": 2000.9,
+          "decode_tps": 153.82,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 256,
+          "trial": 1,
+          "prefill_tps": 9137.2,
+          "decode_tps": 200.76,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 256,
+          "trial": 2,
+          "prefill_tps": 9603.1,
+          "decode_tps": 219.69,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 1024,
+          "trial": 0,
+          "prefill_tps": 7566.8,
+          "decode_tps": 221.86,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 1024,
+          "trial": 1,
+          "prefill_tps": 7815.2,
+          "decode_tps": 225.7,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 1024,
+          "trial": 2,
+          "prefill_tps": 7822.4,
+          "decode_tps": 228.68,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 4032,
+          "trial": 0,
+          "prefill_tps": 3852.4,
+          "decode_tps": 165.05,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 4032,
+          "trial": 1,
+          "prefill_tps": 3883.6,
+          "decode_tps": 165.42,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 4032,
+          "trial": 2,
+          "prefill_tps": 3890.5,
+          "decode_tps": 162.53,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 256,
+          "trial": 0,
+          "prefill_tps": 8174.9,
+          "decode_tps": 228.34,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 256,
+          "trial": 1,
+          "prefill_tps": 9976.5,
+          "decode_tps": 243.38,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 256,
+          "trial": 2,
+          "prefill_tps": 9937.3,
+          "decode_tps": 232.92,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 1024,
+          "trial": 0,
+          "prefill_tps": 7694.7,
+          "decode_tps": 229.42,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 1024,
+          "trial": 1,
+          "prefill_tps": 7976.8,
+          "decode_tps": 217.41,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 1024,
+          "trial": 2,
+          "prefill_tps": 7973.4,
+          "decode_tps": 222.44,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 4032,
+          "trial": 0,
+          "prefill_tps": 3905.5,
+          "decode_tps": 164.88,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 4032,
+          "trial": 1,
+          "prefill_tps": 3928.2,
+          "decode_tps": 161.49,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 4032,
+          "trial": 2,
+          "prefill_tps": 3924.7,
+          "decode_tps": 165.63,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 256,
+          "trial": 0,
+          "prefill_tps": 8260.3,
+          "decode_tps": 237.86,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 256,
+          "trial": 1,
+          "prefill_tps": 9880.6,
+          "decode_tps": 236.2,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 256,
+          "trial": 2,
+          "prefill_tps": 9846.2,
+          "decode_tps": 237.84,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 1024,
+          "trial": 0,
+          "prefill_tps": 7741.5,
+          "decode_tps": 223.97,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 1024,
+          "trial": 1,
+          "prefill_tps": 7881.9,
+          "decode_tps": 212.71,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 1024,
+          "trial": 2,
+          "prefill_tps": 7967.7,
+          "decode_tps": 228.07,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 4032,
+          "trial": 0,
+          "prefill_tps": 3901.0,
+          "decode_tps": 162.63,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 4032,
+          "trial": 1,
+          "prefill_tps": 3929.8,
+          "decode_tps": 165.56,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 4032,
+          "trial": 2,
+          "prefill_tps": 3930.4,
+          "decode_tps": 165.77,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 256,
+          "trial": 0,
+          "prefill_tps": 7990.8,
+          "decode_tps": 240.72,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 256,
+          "trial": 1,
+          "prefill_tps": 9531.8,
+          "decode_tps": 241.88,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 256,
+          "trial": 2,
+          "prefill_tps": 9644.5,
+          "decode_tps": 242.02,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 1024,
+          "trial": 0,
+          "prefill_tps": 7577.7,
+          "decode_tps": 226.34,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 1024,
+          "trial": 1,
+          "prefill_tps": 7820.5,
+          "decode_tps": 228.72,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 1024,
+          "trial": 2,
+          "prefill_tps": 7797.1,
+          "decode_tps": 226.49,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 4032,
+          "trial": 0,
+          "prefill_tps": 3837.9,
+          "decode_tps": 165.67,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 4032,
+          "trial": 1,
+          "prefill_tps": 3870.9,
+          "decode_tps": 165.76,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 4032,
+          "trial": 2,
+          "prefill_tps": 3883.5,
+          "decode_tps": 167.21,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 256,
+          "trial": 0,
+          "prefill_tps": 8191.7,
+          "decode_tps": 239.74,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 256,
+          "trial": 1,
+          "prefill_tps": 9934.0,
+          "decode_tps": 234.42,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 256,
+          "trial": 2,
+          "prefill_tps": 9879.0,
+          "decode_tps": 238.92,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 1024,
+          "trial": 0,
+          "prefill_tps": 7630.1,
+          "decode_tps": 226.87,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 1024,
+          "trial": 1,
+          "prefill_tps": 7989.3,
+          "decode_tps": 226.86,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 1024,
+          "trial": 2,
+          "prefill_tps": 7987.1,
+          "decode_tps": 229.25,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 4032,
+          "trial": 0,
+          "prefill_tps": 3909.9,
+          "decode_tps": 165.78,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 4032,
+          "trial": 1,
+          "prefill_tps": 3926.5,
+          "decode_tps": 166.66,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 4032,
+          "trial": 2,
+          "prefill_tps": 3904.8,
+          "decode_tps": 163.97,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 256,
+          "trial": 0,
+          "prefill_tps": 8024.5,
+          "decode_tps": 235.23,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 256,
+          "trial": 1,
+          "prefill_tps": 9676.4,
+          "decode_tps": 242.75,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 256,
+          "trial": 2,
+          "prefill_tps": 9571.2,
+          "decode_tps": 232.62,
+          "logits_hash": "9122465966818821893"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 1024,
+          "trial": 0,
+          "prefill_tps": 7452.5,
+          "decode_tps": 219.89,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 1024,
+          "trial": 1,
+          "prefill_tps": 7799.7,
+          "decode_tps": 226.93,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 1024,
+          "trial": 2,
+          "prefill_tps": 7816.0,
+          "decode_tps": 224.56,
+          "logits_hash": "12791737864769045157"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 4032,
+          "trial": 0,
+          "prefill_tps": 3850.3,
+          "decode_tps": 165.76,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 4032,
+          "trial": 1,
+          "prefill_tps": 3879.3,
+          "decode_tps": 166.36,
+          "logits_hash": "4782434137528955973"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 4032,
+          "trial": 2,
+          "prefill_tps": 3869.6,
+          "decode_tps": 166.09,
+          "logits_hash": "4782434137528955973"
+        }
+      ]
+    },
+    {
+      "block": 64,
+      "samples": [
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 256,
+          "trial": 0,
+          "prefill_tps": 2059.6,
+          "decode_tps": 137.12,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 256,
+          "trial": 1,
+          "prefill_tps": 9590.1,
+          "decode_tps": 188.05,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 256,
+          "trial": 2,
+          "prefill_tps": 9773.4,
+          "decode_tps": 193.69,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 1024,
+          "trial": 0,
+          "prefill_tps": 7673.5,
+          "decode_tps": 208.23,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 1024,
+          "trial": 1,
+          "prefill_tps": 8028.5,
+          "decode_tps": 201.59,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "w",
+          "pair": 1,
+          "prompt_tokens": 1024,
+          "trial": 2,
+          "prefill_tps": 8035.0,
+          "decode_tps": 209.3,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 256,
+          "trial": 0,
+          "prefill_tps": 7978.0,
+          "decode_tps": 181.22,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 256,
+          "trial": 1,
+          "prefill_tps": 9828.3,
+          "decode_tps": 220.5,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 256,
+          "trial": 2,
+          "prefill_tps": 9793.8,
+          "decode_tps": 221.66,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 1024,
+          "trial": 0,
+          "prefill_tps": 7667.3,
+          "decode_tps": 206.49,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 1024,
+          "trial": 1,
+          "prefill_tps": 8029.8,
+          "decode_tps": 209.93,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "x",
+          "pair": 1,
+          "prompt_tokens": 1024,
+          "trial": 2,
+          "prefill_tps": 8035.9,
+          "decode_tps": 207.58,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 256,
+          "trial": 0,
+          "prefill_tps": 8161.6,
+          "decode_tps": 220.59,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 256,
+          "trial": 1,
+          "prefill_tps": 9826.6,
+          "decode_tps": 223.18,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 256,
+          "trial": 2,
+          "prefill_tps": 9877.2,
+          "decode_tps": 198.53,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 1024,
+          "trial": 0,
+          "prefill_tps": 7770.8,
+          "decode_tps": 207.56,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 1024,
+          "trial": 1,
+          "prefill_tps": 8028.4,
+          "decode_tps": 202.28,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "x",
+          "pair": 2,
+          "prompt_tokens": 1024,
+          "trial": 2,
+          "prefill_tps": 8047.3,
+          "decode_tps": 205.37,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 256,
+          "trial": 0,
+          "prefill_tps": 8259.6,
+          "decode_tps": 221.72,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 256,
+          "trial": 1,
+          "prefill_tps": 9874.7,
+          "decode_tps": 223.56,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 256,
+          "trial": 2,
+          "prefill_tps": 9844.0,
+          "decode_tps": 217.24,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 1024,
+          "trial": 0,
+          "prefill_tps": 7828.0,
+          "decode_tps": 207.28,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 1024,
+          "trial": 1,
+          "prefill_tps": 8032.0,
+          "decode_tps": 209.48,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "w",
+          "pair": 2,
+          "prompt_tokens": 1024,
+          "trial": 2,
+          "prefill_tps": 8028.7,
+          "decode_tps": 208.71,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 256,
+          "trial": 0,
+          "prefill_tps": 8099.1,
+          "decode_tps": 221.07,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 256,
+          "trial": 1,
+          "prefill_tps": 9824.6,
+          "decode_tps": 219.96,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 256,
+          "trial": 2,
+          "prefill_tps": 9815.1,
+          "decode_tps": 214.43,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 1024,
+          "trial": 0,
+          "prefill_tps": 7732.9,
+          "decode_tps": 207.85,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 1024,
+          "trial": 1,
+          "prefill_tps": 7998.2,
+          "decode_tps": 202.21,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "x",
+          "pair": 3,
+          "prompt_tokens": 1024,
+          "trial": 2,
+          "prefill_tps": 8011.3,
+          "decode_tps": 208.68,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 256,
+          "trial": 0,
+          "prefill_tps": 7889.5,
+          "decode_tps": 220.9,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 256,
+          "trial": 1,
+          "prefill_tps": 9819.9,
+          "decode_tps": 223.56,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 256,
+          "trial": 2,
+          "prefill_tps": 9865.8,
+          "decode_tps": 220.48,
+          "logits_hash": "3098713377159237901"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 1024,
+          "trial": 0,
+          "prefill_tps": 7763.9,
+          "decode_tps": 209.48,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 1024,
+          "trial": 1,
+          "prefill_tps": 8012.8,
+          "decode_tps": 204.83,
+          "logits_hash": "9041701185626175931"
+        },
+        {
+          "build": "w",
+          "pair": 3,
+          "prompt_tokens": 1024,
+          "trial": 2,
+          "prefill_tps": 7925.3,
+          "decode_tps": 204.16,
+          "logits_hash": "9041701185626175931"
+        }
+      ]
+    }
+  ]
+}

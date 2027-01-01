@@ -46,6 +46,12 @@ impl StreamChunk {
 
 /// 一个加载好的模型。
 pub trait Task: Send + Sync {
+    /// 可选进程内类型化直达钩子：仅限同进程内置或静态注册任务实现，供加载期一次性绑定
+    /// 零序列化热路径；外部动态库插件（跨 C ABI）始终返回 `None`，绝不跨库暴露 Rust 类型。
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     /// 模型的种类，与模型包清单中的 kind 相同（llm、asr、tts……）。
     fn kind(&self) -> &str;
 
@@ -54,6 +60,21 @@ pub trait Task: Send + Sync {
 
     /// 处理一次请求。
     fn run(&self, request: &Value, input: &[u8]) -> Result<Output, String>;
+
+    /// 零中间 JSON DOM 批处理入口：直接收发 UTF-8 JSON 字节与二进制输入输出，
+    /// 供注册表直达与外部原生插件 C ABI 消除每帧 `serde_json::Value` 树构造与重复编组。
+    /// 默认退化至 [`Self::run`]；具体任务与原生插件可覆写以直连强类型反序列化与流式写出。
+    fn run_bytes(&self, request_json: &[u8], input: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let req: Value = if request_json.iter().all(u8::is_ascii_whitespace) {
+            Value::Object(Default::default())
+        } else {
+            serde_json::from_slice(request_json).map_err(|e| format!("请求 JSON 无效：{e}"))?
+        };
+        let out = self.run(&req, input)?;
+        let json_bytes =
+            serde_json::to_vec(&out.json).map_err(|e| format!("序列化结果 JSON 失败：{e}"))?;
+        Ok((json_bytes, out.bytes))
+    }
 
     /// 流式处理一次请求：每产生一段增量结果回调 `on_chunk`，回调返回 false 时提前停止。
     /// 未覆写的模型退化为一次性 [`Self::run`]。

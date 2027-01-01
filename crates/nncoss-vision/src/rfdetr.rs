@@ -14,10 +14,10 @@ use nncoss_nn::math::{exp, tanh};
 use nncoss_nn::{Array, Device, Scope};
 
 use crate::config::{RfDetrConfig, VisionConfig};
-use crate::image::RgbImage;
+use crate::image::RgbView;
 use crate::jepa::{JepaWorldModel, TrackQueryPrior, fuse_anomaly_bad_prob};
 use crate::model::{
-    CropPrediction, crop_box_with_margin, letterbox_crop_for_classifier, sigmoid, softmax,
+    CropPrediction, crop_box_with_margin_view, letterbox_crop_for_classifier, sigmoid, softmax,
 };
 use crate::tracker::{BBox, l2_normalize};
 
@@ -568,7 +568,7 @@ impl DinoCropClassifier {
         &self,
         device: &Device,
         dino: &VitBackbone,
-        image: &RgbImage,
+        image: RgbView<'_>,
         boxes: &[BBox],
         config: &VisionConfig,
         jepa: Option<&JepaWorldModel>,
@@ -579,7 +579,7 @@ impl DinoCropClassifier {
         let csz = config.crop_size;
         let crops_norm: Vec<Vec<f32>> = if boxes.len() >= 2 {
             nncoss_core::pool::parallel_map(boxes.len(), csz * csz * 12, &|idx| {
-                let crop_img = crop_box_with_margin(image, boxes[idx], 0.03);
+                let crop_img = crop_box_with_margin_view(image, boxes[idx], 0.03);
                 let lb_rgb = letterbox_crop_for_classifier(&crop_img, csz);
                 normalize_imagenet_hwc(&lb_rgb)
             })
@@ -587,7 +587,7 @@ impl DinoCropClassifier {
             boxes
                 .iter()
                 .map(|&b| {
-                    let crop_img = crop_box_with_margin(image, b, 0.03);
+                    let crop_img = crop_box_with_margin_view(image, b, 0.03);
                     let lb_rgb = letterbox_crop_for_classifier(&crop_img, csz);
                     normalize_imagenet_hwc(&lb_rgb)
                 })

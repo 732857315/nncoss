@@ -34,8 +34,9 @@ pub mod source;
 pub mod storage;
 pub mod task;
 pub mod tensor;
+#[cfg(feature = "tokenizer")]
 pub mod tokenizer;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(feature = "tokenizer", target_arch = "wasm32", target_os = "unknown"))]
 mod wasm_random;
 pub mod weights;
 

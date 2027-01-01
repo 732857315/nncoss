@@ -1,0 +1,562 @@
+[
+  {
+    "round": 1,
+    "build": "e7bf54e",
+    "peak_wset": 770506752,
+    "results": [
+      {
+        "kind": "llm",
+        "key": "llm|Qwen3-0.6B-Q8_0.gguf|cpu|exact|t6|p256|g64",
+        "prompt_hash": "89b583bc50725302",
+        "model": "Qwen3-0.6B-Q8_0.gguf",
+        "device": "cpu",
+        "device_name": "CPU",
+        "precision": "exact",
+        "threads": 6,
+        "batch": 1,
+        "prompt_tokens": 256,
+        "gen_tokens": 64,
+        "warmup": 1,
+        "rounds": 1,
+        "load_ms": 1501.2984999999999,
+        "cold_ttft_ms": 347.4498,
+        "prefill_samples_ms": [
+          345.3937
+        ],
+        "ttft_samples_ms": [
+          345.4344
+        ],
+        "decode_samples_ms": [
+          1225.6501
+        ],
+        "decode_tokens": 63,
+        "decode_p50_ms": 1225.6501,
+        "decode_p95_ms": 1225.6501,
+        "prefill_p50_ms": 345.3937,
+        "prefill_p95_ms": 345.3937,
+        "ttft_p50_ms": 345.4344,
+        "ttft_p95_ms": 345.4344,
+        "ttft_mean_ms": 345.4344,
+        "ttft_cv": 0.0,
+        "prefill_tps": 741.1831773422618,
+        "prefill_p95_tps": 741.1831773422618,
+        "prefill_mean_tps": 741.1831773422618,
+        "prefill_cv": 0.0,
+        "decode_tps": 51.40129307703724,
+        "decode_p95_tps": 51.40129307703724,
+        "decode_mean_tps": 51.40129307703724,
+        "cv": 0.0,
+        "peak_rss_mb": 734.8125,
+        "tokens_hash": "0b51510c7a68c8ab",
+        "first_tokens": [
+          198,
+          522,
+          2282,
+          397,
+          522,
+          2599,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397
+        ]
+      }
+    ]
+  },
+  {
+    "round": 1,
+    "build": "discarded-q8-prototype",
+    "peak_wset": 772648960,
+    "results": [
+      {
+        "kind": "llm",
+        "key": "llm|Qwen3-0.6B-Q8_0.gguf|cpu|exact|t6|p256|g64",
+        "prompt_hash": "89b583bc50725302",
+        "model": "Qwen3-0.6B-Q8_0.gguf",
+        "device": "cpu",
+        "device_name": "CPU",
+        "precision": "exact",
+        "threads": 6,
+        "batch": 1,
+        "prompt_tokens": 256,
+        "gen_tokens": 64,
+        "warmup": 1,
+        "rounds": 1,
+        "load_ms": 1188.0608,
+        "cold_ttft_ms": 267.372,
+        "prefill_samples_ms": [
+          313.79220000000004
+        ],
+        "ttft_samples_ms": [
+          313.83230000000003
+        ],
+        "decode_samples_ms": [
+          1198.6953
+        ],
+        "decode_tokens": 63,
+        "decode_p50_ms": 1198.6953,
+        "decode_p95_ms": 1198.6953,
+        "prefill_p50_ms": 313.79220000000004,
+        "prefill_p95_ms": 313.79220000000004,
+        "ttft_p50_ms": 313.83230000000003,
+        "ttft_p95_ms": 313.83230000000003,
+        "ttft_mean_ms": 313.83230000000003,
+        "ttft_cv": 0.0,
+        "prefill_tps": 815.8265246873567,
+        "prefill_p95_tps": 815.8265246873567,
+        "prefill_mean_tps": 815.8265246873567,
+        "prefill_cv": 0.0,
+        "decode_tps": 52.55714275345869,
+        "decode_p95_tps": 52.55714275345869,
+        "decode_mean_tps": 52.55714275345869,
+        "cv": 0.0,
+        "peak_rss_mb": 736.85546875,
+        "tokens_hash": "0b51510c7a68c8ab",
+        "first_tokens": [
+          198,
+          522,
+          2282,
+          397,
+          522,
+          2599,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397
+        ]
+      }
+    ]
+  },
+  {
+    "round": 2,
+    "build": "discarded-q8-prototype",
+    "peak_wset": 771588096,
+    "results": [
+      {
+        "kind": "llm",
+        "key": "llm|Qwen3-0.6B-Q8_0.gguf|cpu|exact|t6|p256|g64",
+        "prompt_hash": "89b583bc50725302",
+        "model": "Qwen3-0.6B-Q8_0.gguf",
+        "device": "cpu",
+        "device_name": "CPU",
+        "precision": "exact",
+        "threads": 6,
+        "batch": 1,
+        "prompt_tokens": 256,
+        "gen_tokens": 64,
+        "warmup": 1,
+        "rounds": 1,
+        "load_ms": 1096.5768,
+        "cold_ttft_ms": 247.915,
+        "prefill_samples_ms": [
+          237.57410000000002
+        ],
+        "ttft_samples_ms": [
+          237.60580000000002
+        ],
+        "decode_samples_ms": [
+          1223.2974000000002
+        ],
+        "decode_tokens": 63,
+        "decode_p50_ms": 1223.2974000000002,
+        "decode_p95_ms": 1223.2974000000002,
+        "prefill_p50_ms": 237.57410000000002,
+        "prefill_p95_ms": 237.57410000000002,
+        "ttft_p50_ms": 237.60580000000002,
+        "ttft_p95_ms": 237.60580000000002,
+        "ttft_mean_ms": 237.60580000000002,
+        "ttft_cv": 0.0,
+        "prefill_tps": 1077.558538578069,
+        "prefill_p95_tps": 1077.558538578069,
+        "prefill_mean_tps": 1077.558538578069,
+        "prefill_cv": 0.0,
+        "decode_tps": 51.5001503313912,
+        "decode_p95_tps": 51.5001503313912,
+        "decode_mean_tps": 51.5001503313912,
+        "cv": 0.0,
+        "peak_rss_mb": 735.84375,
+        "tokens_hash": "0b51510c7a68c8ab",
+        "first_tokens": [
+          198,
+          522,
+          2282,
+          397,
+          522,
+          2599,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397
+        ]
+      }
+    ]
+  },
+  {
+    "round": 2,
+    "build": "e7bf54e",
+    "peak_wset": 771362816,
+    "results": [
+      {
+        "kind": "llm",
+        "key": "llm|Qwen3-0.6B-Q8_0.gguf|cpu|exact|t6|p256|g64",
+        "prompt_hash": "89b583bc50725302",
+        "model": "Qwen3-0.6B-Q8_0.gguf",
+        "device": "cpu",
+        "device_name": "CPU",
+        "precision": "exact",
+        "threads": 6,
+        "batch": 1,
+        "prompt_tokens": 256,
+        "gen_tokens": 64,
+        "warmup": 1,
+        "rounds": 1,
+        "load_ms": 1123.655,
+        "cold_ttft_ms": 307.076,
+        "prefill_samples_ms": [
+          256.7303
+        ],
+        "ttft_samples_ms": [
+          256.7638
+        ],
+        "decode_samples_ms": [
+          1175.0716
+        ],
+        "decode_tokens": 63,
+        "decode_p50_ms": 1175.0716,
+        "decode_p95_ms": 1175.0716,
+        "prefill_p50_ms": 256.7303,
+        "prefill_p95_ms": 256.7303,
+        "ttft_p50_ms": 256.7638,
+        "ttft_p95_ms": 256.7638,
+        "ttft_mean_ms": 256.7638,
+        "ttft_cv": 0.0,
+        "prefill_tps": 997.1553805686357,
+        "prefill_p95_tps": 997.1553805686357,
+        "prefill_mean_tps": 997.1553805686357,
+        "prefill_cv": 0.0,
+        "decode_tps": 53.613754259740425,
+        "decode_p95_tps": 53.613754259740425,
+        "decode_mean_tps": 53.613754259740425,
+        "cv": 0.0,
+        "peak_rss_mb": 735.62890625,
+        "tokens_hash": "0b51510c7a68c8ab",
+        "first_tokens": [
+          198,
+          522,
+          2282,
+          397,
+          522,
+          2599,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397
+        ]
+      }
+    ]
+  },
+  {
+    "round": 3,
+    "build": "e7bf54e",
+    "peak_wset": 771747840,
+    "results": [
+      {
+        "kind": "llm",
+        "key": "llm|Qwen3-0.6B-Q8_0.gguf|cpu|exact|t6|p256|g64",
+        "prompt_hash": "89b583bc50725302",
+        "model": "Qwen3-0.6B-Q8_0.gguf",
+        "device": "cpu",
+        "device_name": "CPU",
+        "precision": "exact",
+        "threads": 6,
+        "batch": 1,
+        "prompt_tokens": 256,
+        "gen_tokens": 64,
+        "warmup": 1,
+        "rounds": 1,
+        "load_ms": 1142.9574,
+        "cold_ttft_ms": 301.8544,
+        "prefill_samples_ms": [
+          244.17530000000002
+        ],
+        "ttft_samples_ms": [
+          244.2162
+        ],
+        "decode_samples_ms": [
+          1214.6761999999999
+        ],
+        "decode_tokens": 63,
+        "decode_p50_ms": 1214.6761999999999,
+        "decode_p95_ms": 1214.6761999999999,
+        "prefill_p50_ms": 244.17530000000002,
+        "prefill_p95_ms": 244.17530000000002,
+        "ttft_p50_ms": 244.2162,
+        "ttft_p95_ms": 244.2162,
+        "ttft_mean_ms": 244.2162,
+        "ttft_cv": 0.0,
+        "prefill_tps": 1048.427093158071,
+        "prefill_p95_tps": 1048.427093158071,
+        "prefill_mean_tps": 1048.427093158071,
+        "prefill_cv": 0.0,
+        "decode_tps": 51.86567416073519,
+        "decode_p95_tps": 51.86567416073519,
+        "decode_mean_tps": 51.86567416073519,
+        "cv": 0.0,
+        "peak_rss_mb": 735.99609375,
+        "tokens_hash": "0b51510c7a68c8ab",
+        "first_tokens": [
+          198,
+          522,
+          2282,
+          397,
+          522,
+          2599,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397
+        ]
+      }
+    ]
+  },
+  {
+    "round": 3,
+    "build": "discarded-q8-prototype",
+    "peak_wset": 771510272,
+    "results": [
+      {
+        "kind": "llm",
+        "key": "llm|Qwen3-0.6B-Q8_0.gguf|cpu|exact|t6|p256|g64",
+        "prompt_hash": "89b583bc50725302",
+        "model": "Qwen3-0.6B-Q8_0.gguf",
+        "device": "cpu",
+        "device_name": "CPU",
+        "precision": "exact",
+        "threads": 6,
+        "batch": 1,
+        "prompt_tokens": 256,
+        "gen_tokens": 64,
+        "warmup": 1,
+        "rounds": 1,
+        "load_ms": 1113.8790000000001,
+        "cold_ttft_ms": 242.9893,
+        "prefill_samples_ms": [
+          231.7783
+        ],
+        "ttft_samples_ms": [
+          231.8121
+        ],
+        "decode_samples_ms": [
+          1213.3697
+        ],
+        "decode_tokens": 63,
+        "decode_p50_ms": 1213.3697,
+        "decode_p95_ms": 1213.3697,
+        "prefill_p50_ms": 231.7783,
+        "prefill_p95_ms": 231.7783,
+        "ttft_p50_ms": 231.8121,
+        "ttft_p95_ms": 231.8121,
+        "ttft_mean_ms": 231.8121,
+        "ttft_cv": 0.0,
+        "prefill_tps": 1104.5037434479414,
+        "prefill_p95_tps": 1104.5037434479414,
+        "prefill_mean_tps": 1104.5037434479414,
+        "prefill_cv": 0.0,
+        "decode_tps": 51.92152070387121,
+        "decode_p95_tps": 51.92152070387121,
+        "decode_mean_tps": 51.92152070387121,
+        "cv": 0.0,
+        "peak_rss_mb": 735.76953125,
+        "tokens_hash": "0b51510c7a68c8ab",
+        "first_tokens": [
+          198,
+          522,
+          2282,
+          397,
+          522,
+          2599,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397
+        ]
+      }
+    ]
+  },
+  {
+    "round": 4,
+    "build": "discarded-q8-prototype",
+    "peak_wset": 771764224,
+    "results": [
+      {
+        "kind": "llm",
+        "key": "llm|Qwen3-0.6B-Q8_0.gguf|cpu|exact|t6|p256|g64",
+        "prompt_hash": "89b583bc50725302",
+        "model": "Qwen3-0.6B-Q8_0.gguf",
+        "device": "cpu",
+        "device_name": "CPU",
+        "precision": "exact",
+        "threads": 6,
+        "batch": 1,
+        "prompt_tokens": 256,
+        "gen_tokens": 64,
+        "warmup": 1,
+        "rounds": 1,
+        "load_ms": 1109.5981,
+        "cold_ttft_ms": 257.9745,
+        "prefill_samples_ms": [
+          245.59539999999998
+        ],
+        "ttft_samples_ms": [
+          245.6304
+        ],
+        "decode_samples_ms": [
+          1368.8908
+        ],
+        "decode_tokens": 63,
+        "decode_p50_ms": 1368.8908,
+        "decode_p95_ms": 1368.8908,
+        "prefill_p50_ms": 245.59539999999998,
+        "prefill_p95_ms": 245.59539999999998,
+        "ttft_p50_ms": 245.6304,
+        "ttft_p95_ms": 245.6304,
+        "ttft_mean_ms": 245.6304,
+        "ttft_cv": 0.0,
+        "prefill_tps": 1042.3647999921823,
+        "prefill_p95_tps": 1042.3647999921823,
+        "prefill_mean_tps": 1042.3647999921823,
+        "prefill_cv": 0.0,
+        "decode_tps": 46.02266302030812,
+        "decode_p95_tps": 46.02266302030812,
+        "decode_mean_tps": 46.02266302030812,
+        "cv": 0.0,
+        "peak_rss_mb": 736.01171875,
+        "tokens_hash": "0b51510c7a68c8ab",
+        "first_tokens": [
+          198,
+          522,
+          2282,
+          397,
+          522,
+          2599,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397
+        ]
+      }
+    ]
+  },
+  {
+    "round": 4,
+    "build": "e7bf54e",
+    "peak_wset": 771588096,
+    "results": [
+      {
+        "kind": "llm",
+        "key": "llm|Qwen3-0.6B-Q8_0.gguf|cpu|exact|t6|p256|g64",
+        "prompt_hash": "89b583bc50725302",
+        "model": "Qwen3-0.6B-Q8_0.gguf",
+        "device": "cpu",
+        "device_name": "CPU",
+        "precision": "exact",
+        "threads": 6,
+        "batch": 1,
+        "prompt_tokens": 256,
+        "gen_tokens": 64,
+        "warmup": 1,
+        "rounds": 1,
+        "load_ms": 1079.8165,
+        "cold_ttft_ms": 245.5145,
+        "prefill_samples_ms": [
+          257.8302
+        ],
+        "ttft_samples_ms": [
+          257.8719
+        ],
+        "decode_samples_ms": [
+          1072.5776
+        ],
+        "decode_tokens": 63,
+        "decode_p50_ms": 1072.5776,
+        "decode_p95_ms": 1072.5776,
+        "prefill_p50_ms": 257.8302,
+        "prefill_p95_ms": 257.8302,
+        "ttft_p50_ms": 257.8719,
+        "ttft_p95_ms": 257.8719,
+        "ttft_mean_ms": 257.8719,
+        "ttft_cv": 0.0,
+        "prefill_tps": 992.9015297664897,
+        "prefill_p95_tps": 992.9015297664897,
+        "prefill_mean_tps": 992.9015297664897,
+        "prefill_cv": 0.0,
+        "decode_tps": 58.73700886537254,
+        "decode_p95_tps": 58.73700886537254,
+        "decode_mean_tps": 58.73700886537254,
+        "cv": 0.0,
+        "peak_rss_mb": 735.84375,
+        "tokens_hash": "0b51510c7a68c8ab",
+        "first_tokens": [
+          198,
+          522,
+          2282,
+          397,
+          522,
+          2599,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397,
+          522,
+          1551,
+          397
+        ]
+      }
+    ]
+  }
+]

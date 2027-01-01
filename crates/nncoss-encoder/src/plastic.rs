@@ -1,4 +1,4 @@
-//! 对话投影。权重用有界整数表示，运行时使用框架的两层 f32 网络。
+//! 对话和探索策略分别持有的数值投影。权重用有界整数表示，运行时使用框架的两层 f32 网络。
 //! 一次反思只接纳一个改动。检查只含特征对，不含文字或读音串。
 use nncoss_nn::{
     Device,
@@ -62,6 +62,45 @@ pub enum Edit {
 }
 
 impl Brain {
+    /// 探索从单个分歧特征起步。策略不携带对话偏好或环境答案。
+    pub fn explorer() -> Self {
+        Self {
+            cells: vec![Cell {
+                w: [1, 0, 0, 0, 0, 0, 0, 0],
+                b: 0,
+                out: 2,
+            }],
+            ..Self::default()
+        }
+    }
+
+    /// 生成独立副本供外部环境对比，调用者决定是否接纳。
+    pub fn variants(&self) -> Result<Vec<(Edit, Self)>, String> {
+        self.validate()?;
+        let mut out = vec![];
+        let mut offer = |e| {
+            if let Some(n) = self.proposed(e) {
+                out.push((e, n));
+            }
+        };
+        for j in 0..D {
+            offer(Edit::Grow(j, 3));
+            for (i, c) in self.cells.iter().enumerate() {
+                offer(Edit::Split(i, j));
+                for delta in [-1, 1] {
+                    offer(Edit::Weight(i, j, c.w[j] + delta));
+                }
+            }
+        }
+        for i in 0..self.width() {
+            offer(Edit::Shrink(i));
+            for j in 0..i {
+                offer(Edit::Merge(j, i));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 1
             || !(1..=MAX).contains(&self.cells.len())
@@ -113,7 +152,7 @@ impl Brain {
     }
 
     // 反思在 CPU 上逐项计算同一组内积。最大绝对部分和 MAX*16*(8*16*32+512) <= 2^24。
-    fn score(&self, row: &Row) -> i32 {
+    pub(crate) fn score(&self, row: &Row) -> i32 {
         self.cells
             .iter()
             .map(|c| {

@@ -73,7 +73,33 @@ impl Wiring {
     }
 }
 
-fn plan(next: &[Option<usize>], states: usize, actions: usize, start: usize, goal: usize) -> Value {
+pub(super) fn plan(
+    next: &[Option<usize>],
+    states: usize,
+    actions: usize,
+    start: usize,
+    goal: usize,
+) -> Value {
+    match search(next, states, actions, start, goal) {
+        Search::Path(path) => json!({"status":"proven","steps":path}),
+        Search::Open(_) => json!({"status":"unknown"}),
+        Search::Unreachable => json!({"status":"unreachable"}),
+    }
+}
+
+pub(super) enum Search {
+    Path(Vec<[usize; 3]>),
+    Open(Vec<bool>),
+    Unreachable,
+}
+
+pub(super) fn search(
+    next: &[Option<usize>],
+    states: usize,
+    actions: usize,
+    start: usize,
+    goal: usize,
+) -> Search {
     let mut pred = vec![None; states];
     let mut pending = VecDeque::from([start]);
     let mut uncertain = false;
@@ -88,7 +114,7 @@ fn plan(next: &[Option<usize>], states: usize, actions: usize, start: usize, goa
                 at = p;
             }
             path.reverse();
-            return json!({"status":"proven","steps":path});
+            return Search::Path(path);
         }
         for a in 0..actions {
             if let Some(t) = next[s * actions + a] {
@@ -101,7 +127,11 @@ fn plan(next: &[Option<usize>], states: usize, actions: usize, start: usize, goa
             }
         }
     }
-    json!({"status":if uncertain{"unknown"}else{"unreachable"}})
+    if uncertain {
+        Search::Open(pred.iter().map(Option::is_some).collect())
+    } else {
+        Search::Unreachable
+    }
 }
 
 pub(super) fn run(model: &Encoder, request: &Value, input: &[u8]) -> Result<Output, String> {

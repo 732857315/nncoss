@@ -253,6 +253,60 @@ def check_thinking(compare):
     print("Active experiments, inferred transitions, multi-step plans and conflicts OK")
 
 
+def check_discovery(compare):
+    """只回答模型主动提出的实验，再用完整环境独立核验它合成的网络。"""
+    shape = {"state_bits": 3, "action_bits": 1, "max_inputs": 2}
+    query = {"shape": shape, "start": 0, "goal": 3}
+    # 三级移位寄存器，移出的最高位与新动作异或后写回最低位。
+    world = [((s & 3) << 1) | ((s >> 2) ^ a) for s in range(8) for a in range(2)]
+    blank = compare({"discover": query})
+    assert blank["predictions"] == [None] * len(world)
+    assert blank["plan"]["status"] == "unknown"
+    result = blank
+    observations = []
+    while result["ask"] is not None:
+        assert result["status"] == "exploring" and result["network"] is None
+        s, a = result["ask"]
+        assert 0 <= s < 8 and 0 <= a < 2 and result["predictions"][2 * s + a] is None
+        observations.append([s, a, world[2 * s + a]])
+        result = compare({"discover": {**query, "observe": observations}})
+        predictions = result["predictions"]
+        assert len(predictions) == len(world)
+        assert all(p is None or p == t for p, t in zip(predictions, world))
+        assert all(predictions[2 * s + a] == t for s, a, t in observations)
+    assert result["status"] == "identified" and result["predictions"] == world
+    steps = [[0, 1, 1], [1, 1, 3]]
+    assert result["plan"] == {"status": "proven", "steps": steps}
+
+    net = result["network"]
+    h = len(net["bias"])
+    assert net["shape"] == shape and h > 0
+    assert len(net["first"]) == 4 * h and len(net["second"]) == 3 * h
+    for x, target in enumerate(world):
+        # 合成网络按动作在低位、状态在高位排列输入。
+        hidden = [max(0, b + sum(net["first"][4 * i + j] * ((x >> j) & 1) for j in range(4)))
+                  for i, b in enumerate(net["bias"])]
+        for bit in range(3):
+            value = sum(net["second"][bit * h + i] * v for i, v in enumerate(hidden))
+            assert value == ((target >> bit) & 1)
+
+    with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+        history = Path(tmp) / "observations.json"
+        history.write_text(json.dumps(steps[:1]), encoding="utf8")
+        route = {**query, "route_only": True}
+        pending = compare({"discover": route}, history)
+        assert pending["ask"] is not None and pending["plan"]["status"] == "unknown"
+        early = compare({"discover": {**route, "observe": steps[1:]}}, history)
+        assert early["status"] == "decided" and early["ask"] is None
+        assert early["plan"] == result["plan"] and early["network"] is None
+        assert None in early["predictions"]
+    blocked = compare({"discover": {**route, "observe": [[0, 0, 0], [0, 1, 0]]}})
+    assert blocked["status"] == "decided" and blocked["ask"] is None
+    assert blocked["plan"]["status"] == "unreachable" and blocked["network"] is None
+    assert compare({"discover": query}) == blank
+    print(f"Discovery, network replay, early stopping and isolation OK ({len(observations)} probes)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nncoss", type=Path, default=ROOT / "target/release/nncoss")
@@ -321,6 +375,7 @@ def main():
         check_dialogue(compare, args.nncoss, model)
         check_adaptive_chat(compare, args.nncoss, model)
         check_thinking(compare)
+        check_discovery(compare)
         initial, rested = check_evolution(compare, args.nncoss, model)
         if wasm:
             check_rings(wasm, handle, initial, rested)

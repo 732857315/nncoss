@@ -1,9 +1,15 @@
 //! 原生持续运行宿主。学习者无文件系统、命令或网络操作接口。
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+#[path = "habitat/hypothesis.rs"]
+mod hypothesis;
 #[path = "habitat/mind.rs"]
 mod mind;
 #[path = "habitat/store.rs"]
 mod store;
+#[path = "habitat/survey.rs"]
+mod survey;
+#[path = "habitat/terrain.rs"]
+mod terrain;
 #[path = "habitat/world.rs"]
 mod world;
 
@@ -18,6 +24,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use store::Store;
+use survey::{Lab, Survey};
+use terrain::Terrain;
 use world::{LEVELS, World};
 
 #[derive(Serialize, Deserialize)]
@@ -25,71 +33,99 @@ struct State {
     version: u32,
     seed: u64,
     mind: Mind,
-    trip: Journey,
+    trip: Option<Journey>,
+    #[serde(default)]
+    survey: Option<Survey>,
+}
+
+enum Arena {
+    Classic(World, Inquiry),
+    Signals(Terrain, Lab),
 }
 
 impl State {
     fn new(policy: Brain, seed: u64) -> Self {
         Self {
-            version: 1,
+            version: 2,
             seed,
             mind: Mind::new(policy, seed ^ 0x96e177e6533d4c21),
-            trip: Journey::new(0, 0),
+            trip: None,
+            survey: Some(Survey::new(1, 0)),
         }
     }
 
-    fn restore(&self) -> Result<(World, Inquiry), String> {
-        if self.version != 1 {
-            return Err("存档版本不兼容".into());
-        }
+    fn restore(&self) -> Result<Arena, String> {
         self.mind.validate()?;
-        let q = self.trip.restore()?;
-        let world = world::new(self.trip.level, self.seed);
-        if self
-            .trip
-            .trace
-            .iter()
-            .any(|&[s, a, t]| world.step(s, a) != t)
-        {
-            return Err("存档与环境规则不一致".into());
+        match (self.version, &self.trip, &self.survey) {
+            (1, Some(trip), None) => {
+                // 原存档按原规则完成在途实验，直到复盘结束才迁移。
+                let q = trip.restore()?;
+                let world = world::new(trip.level, self.seed);
+                if trip.trace.iter().any(|&[s, a, t]| world.step(s, a) != t) {
+                    return Err("存档与环境规则不一致".into());
+                }
+                Ok(Arena::Classic(world, q))
+            }
+            (2, None, Some(survey)) => {
+                let world = terrain::new(survey.rank, self.seed);
+                let lab = survey.restore(|s, a| world.step(s, a))?;
+                Ok(Arena::Signals(world, lab))
+            }
+            _ => Err("存档版本或任务类型不兼容".into()),
         }
-        Ok((world, q))
     }
 
     fn position(&self) -> Value {
+        if let Some(s) = &self.survey {
+            return json!({"steps":self.mind.steps,"reviews":self.mind.reviews,
+                "rank":s.rank,"shape":terrain::shape(s.rank),"at":s.at,"local_steps":s.steps,
+                "width":self.mind.policy.width()});
+        }
+        let t = self.trip.as_ref().expect("validated classic state");
         json!({"steps":self.mind.steps,"reviews":self.mind.reviews,
-            "level":self.trip.level+1,"at":self.trip.at(),"local_steps":self.trip.trace.len(),
+            "level":t.level+1,"at":t.at(),"local_steps":t.trace.len(),
             "width":self.mind.policy.width()})
     }
 
-    fn advance(
-        &mut self,
-        world: &mut World,
-        q: &mut Inquiry,
-        device: &Device,
-    ) -> Result<bool, String> {
-        if let Some(a) = self.trip.choose(q, &self.mind.policy, device)? {
-            let to = world.step(self.trip.at(), a);
-            self.trip.observe(q, a, to)?;
-            self.mind.steps += 1;
-            return Ok(false);
-        }
-        // 仅在已无可达未知转移时复盘。环境端事后独立审计，绝不将答案填入记忆。
-        let shape = LEVELS[self.trip.level];
-        let k = 1 << shape.action_bits;
-        if q.predictions()
-            .iter()
-            .enumerate()
-            .any(|(i, &p)| p != Some(world.step(i / k, i % k)))
-        {
-            return Err("环境不符合依赖假设，保留上次存档".into());
-        }
-        let level = self.mind.reflect(&self.trip, q, device)?;
-        let start = self.trip.at() % (1 << LEVELS[level].state_bits);
+    fn advance(&mut self, arena: &mut Arena, device: &Device) -> Result<bool, String> {
+        let (rank, at) = match arena {
+            Arena::Classic(world, q) => {
+                let t = self.trip.as_mut().ok_or("旧行程缺失")?;
+                if let Some(a) = t.choose(q, &self.mind.policy, device)? {
+                    let to = world.step(t.at(), a);
+                    t.observe(q, a, to)?;
+                    self.mind.steps += 1;
+                    return Ok(false);
+                }
+                let k = 1 << LEVELS[t.level].action_bits;
+                if q.predictions()
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &p)| p != Some(world.step(i / k, i % k)))
+                {
+                    return Err("环境不符合旧依赖假设".into());
+                }
+                self.mind.reflect(t, q, device)?;
+                (1, t.at())
+            }
+            Arena::Signals(world, lab) => {
+                let s = self.survey.as_mut().ok_or("行程缺失")?;
+                if let Some(a) = s.choose(lab, &self.mind.policy, device)? {
+                    let prediction = lab.predict(s.at, a);
+                    let to = world.step(s.at, a);
+                    s.observe(lab, a, to, prediction)?;
+                    self.mind.steps += 1;
+                    return Ok(false);
+                }
+                (self.mind.reflect_survey(s, lab)?, s.at)
+            }
+        };
+        let (nodes, _, bits) = terrain::shape(rank);
         self.seed = self.seed.wrapping_add(0x9e3779b97f4a7c15);
-        self.trip = Journey::new(level, start);
-        *world = world::new(level, self.seed);
-        *q = Inquiry::new(LEVELS[level])?;
+        self.survey = Some(Survey::new(rank, at % (nodes << bits)));
+        self.trip = None;
+        self.version = 2;
+        *arena = Arena::Signals(terrain::new(rank, self.seed), Lab::new(rank));
         Ok(true)
     }
 }
@@ -126,7 +162,7 @@ fn run(opts: Options) -> Result<(), String> {
             State::new(policy, now())
         }
     };
-    let (mut world, mut q) = state.restore()?;
+    let mut arena = state.restore()?;
     let device = Device::open(DeviceKind::Cpu)?;
     let started = state.position();
     let first = state.mind.steps;
@@ -154,9 +190,18 @@ fn run(opts: Options) -> Result<(), String> {
             } else {
                 "running"
             };
+            let live = match &arena {
+                Arena::Classic(..) => Value::Null,
+                Arena::Signals(_, lab) => lab.info(),
+            };
+            let last = state
+                .survey
+                .as_ref()
+                .and_then(|s| s.last)
+                .or_else(|| state.trip.as_ref().and_then(|t| t.trace.last().copied()));
             let status = json!({"mode":mode,"unix_time":now(),"pid":std::process::id(),
                 "started_from":started,"position":state.position(),"saved_steps":saved_steps,
-                "learner":state.mind.summary(),"last_move":state.trip.trace.last(),"log_errors":log_errors});
+                "learner":state.mind.summary(),"last_move":last,"survey":live,"recoveries":state.survey.as_ref().map(|s|&s.recoveries),"log_errors":log_errors});
             if let Err(e) = store.status(&status) {
                 if changed {
                     return Err(e);
@@ -174,7 +219,7 @@ fn run(opts: Options) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(250));
             continue;
         }
-        if state.advance(&mut world, &mut q, &device)? && store.log(&state.mind.last).is_err() {
+        if state.advance(&mut arena, &device)? && store.log(&state.mind.last).is_err() {
             log_errors += 1;
         }
         std::thread::sleep(opts.interval);
@@ -248,15 +293,15 @@ mod tests {
     fn uninterrupted_and_resumed_journeys_match_including_edits() {
         let dev = Device::open(DeviceKind::Cpu).unwrap();
         let mut a = State::new(Brain::explorer(), 77);
-        let (mut wa, mut qa) = a.restore().unwrap();
+        let mut wa = a.restore().unwrap();
         for _ in 0..13 {
-            a.advance(&mut wa, &mut qa, &dev).unwrap();
+            a.advance(&mut wa, &dev).unwrap();
         }
         let mut b: State = serde_json::from_slice(&serde_json::to_vec(&a).unwrap()).unwrap();
-        let (mut wb, mut qb) = b.restore().unwrap();
+        let mut wb = b.restore().unwrap();
         for _ in 0..460 {
-            let review = a.advance(&mut wa, &mut qa, &dev).unwrap();
-            assert_eq!(review, b.advance(&mut wb, &mut qb, &dev).unwrap());
+            let review = a.advance(&mut wa, &dev).unwrap();
+            assert_eq!(review, b.advance(&mut wb, &dev).unwrap());
             assert_eq!(a.position(), b.position());
         }
         assert!(a.mind.reviews > 1);
@@ -266,11 +311,44 @@ mod tests {
     }
 
     #[test]
+    fn legacy_checkpoint_keeps_its_experience_and_finishes_in_flight_trip() {
+        let dev = Device::open(DeviceKind::Cpu).unwrap();
+        let mut state = State::new(Brain::explorer(), 33);
+        state.version = 1;
+        state.trip = Some(Journey::new(1, 3));
+        state.survey = None;
+        let mut arena = state.restore().unwrap();
+        state.advance(&mut arena, &dev).unwrap();
+        let mut old = json!(state);
+        old.as_object_mut().unwrap().remove("survey");
+        old["mind"].as_object_mut().unwrap().remove("archive");
+        old["mind"].as_object_mut().unwrap().remove("progress");
+        let mut restored: State = serde_json::from_value(old).unwrap();
+        let mut resumed = restored.restore().unwrap();
+        assert_eq!(state.position(), restored.position());
+        for _ in 0..200 {
+            let done = state.advance(&mut arena, &dev).unwrap();
+            assert_eq!(done, restored.advance(&mut resumed, &dev).unwrap());
+            if done {
+                break;
+            }
+        }
+        assert_eq!(restored.version, 2);
+        assert_eq!(restored.survey.as_ref().unwrap().rank, 1);
+        assert_eq!(restored.mind.summary()["stats"][1]["visits"], 1);
+        assert_eq!(json!(state), json!(restored));
+    }
+
+    #[test]
     fn invalid_position_and_discontinuous_history_do_not_resume() {
         let mut state = State::new(Brain::explorer(), 99);
-        state.trip.trace.push([1, 1, 1]);
+        state.version = 1;
+        state.survey = None;
+        let mut trip = Journey::new(0, 0);
+        trip.trace.push([1, 1, 1]);
+        state.trip = Some(trip);
         assert!(state.restore().is_err());
-        state.trip.level = usize::MAX;
+        state.trip.as_mut().unwrap().level = usize::MAX;
         assert!(state.restore().is_err());
     }
 }

@@ -297,17 +297,10 @@ impl Inquiry {
                 rows.push(row);
             }
         }
-        let scores = if let Some(d) = device {
-            policy.run(d, &rows)?
-        } else {
-            rows.iter().map(|row| policy.score(row) as f32).collect()
-        };
         let n = self.shape.state_bits;
-        Ok(scores
-            .iter()
-            .enumerate()
-            .max_by_key(|(i, s)| (**s as i32, std::cmp::Reverse(*i)))
-            .map(|(i, _)| [indices[i] & ((1 << n) - 1), indices[i] >> n]))
+        Ok(policy
+            .choose(device, &rows)?
+            .map(|i| [indices[i] & ((1 << n) - 1), indices[i] >> n]))
     }
 
     /// 仅返回全部可行接线一致支持的转移，状态为外层索引。

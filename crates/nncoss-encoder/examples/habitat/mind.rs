@@ -1,5 +1,9 @@
 //! 学习者只接收环境规格、当前位置和实际走过的转移。复盘接口没有环境句柄。
-use super::world::LEVELS;
+use super::{
+    survey::{Atlas, Lab, Survey},
+    terrain::shape,
+    world::LEVELS,
+};
 use nncoss_encoder::{Brain, discovery::Inquiry};
 use nncoss_nn::Device;
 use serde::{Deserialize, Serialize};
@@ -17,6 +21,7 @@ pub struct Journey {
 }
 
 impl Journey {
+    #[cfg(test)]
     pub fn new(level: usize, start: usize) -> Self {
         Self {
             level,
@@ -134,6 +139,21 @@ struct Stats {
     last_gain: usize,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct Progress {
+    regions: u64,
+    experiments: u64,
+    hits: u64,
+    surprises: u64,
+    retested: u64,
+    confirmed: u64,
+    arrived: u64,
+    multi_step: u64,
+    detour: Option<Value>,
+    max_rank: usize,
+    example: Option<Value>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Mind {
     pub policy: Brain,
@@ -146,6 +166,10 @@ pub struct Mind {
     proposals: u64,
     stats: [Stats; K],
     memory: [Option<Memory>; K],
+    #[serde(default)]
+    progress: Progress,
+    #[serde(default)]
+    archive: VecDeque<Atlas>,
     pub last: Option<Value>,
 }
 
@@ -162,6 +186,8 @@ impl Mind {
             proposals: 0,
             stats: Default::default(),
             memory: Default::default(),
+            archive: Default::default(),
+            progress: Default::default(),
             last: None,
         }
     }
@@ -169,6 +195,12 @@ impl Mind {
     pub fn validate(&self) -> Result<(), String> {
         self.policy.validate()?;
         self.frozen.validate()?;
+        if self.archive.len() > 3 {
+            return Err("近期区域存档超出容量".into());
+        }
+        for atlas in &self.archive {
+            atlas.validate()?;
+        }
         for memory in self.memory.iter().flatten() {
             memory.validate()?;
         }
@@ -179,7 +211,7 @@ impl Mind {
         json!({"steps":self.steps,"reviews":self.reviews,"edits":self.edits,
             "structural_edits":self.structural_edits,"proposals":self.proposals,
             "width":self.policy.width(),"initial_width":self.frozen.width(),
-            "stats":self.stats,"last_review":self.last})
+            "stats":self.stats,"progress":self.progress,"last_review":self.last})
     }
 
     fn draw(&mut self, n: usize) -> usize {
@@ -190,24 +222,7 @@ impl Mind {
         (((self.rng >> 32) * n as u64) >> 32) as usize
     }
 
-    // 由新鲜度和最近一次可改进程度在相邻区域间选择。随经历增多逐渐降低访问奖励。
-    fn destination(&mut self, level: usize) -> usize {
-        let mut best = (0, level);
-        for i in level.saturating_sub(1)..=(level + 1).min(K - 1) {
-            let noise = self.draw(64);
-            let s = &self.stats[i];
-            let curiosity = 512 / (s.visits + 1).isqrt() as usize;
-            best = best.max((curiosity + s.last_gain + noise, i));
-        }
-        best.1
-    }
-
-    pub fn reflect(
-        &mut self,
-        trip: &Journey,
-        q: &Inquiry,
-        device: &Device,
-    ) -> Result<usize, String> {
+    pub fn reflect(&mut self, trip: &Journey, q: &Inquiry, device: &Device) -> Result<(), String> {
         let level = trip.level;
         let net = q.compile()?;
         let map = net.run(device)?;
@@ -242,12 +257,71 @@ impl Mind {
         s.better += u64::from(live < frozen);
         s.worse += u64::from(live > frozen);
 
+        let (cost, decision) = self.revise(live, |b| home.replay(b))?;
+        self.stats[level].last_gain = (live - cost) * 256 / live.max(1);
+        self.memory[level] = Some(home);
+        self.last = Some(
+            json!({"review":self.reviews,"steps":self.steps,"mode":"classic","level":level+1,
+            "next_mode":"signals","live":live,"frozen":frozen,"revision":decision,
+            "inferred_units":net.width(),"inferred":inferred,"transitions":seen.len()}),
+        );
+        Ok(())
+    }
+
+    pub fn reflect_survey(&mut self, survey: &Survey, lab: &Lab) -> Result<usize, String> {
+        let home = survey.finish(lab, &self.policy)?;
+        let live = home.replay(&self.policy)?;
+        let frozen = home.replay(&self.frozen)?;
+        let (_, revision) = self.revise(live.cost(), |b| Ok(home.replay(b)?.cost()))?;
+        let rank = survey.rank;
+        let e = &lab.evidence;
+        let p = &mut self.progress;
+        p.regions += 1;
+        p.max_rank = p.max_rank.max(rank);
+        p.experiments += e.experiments as u64;
+        p.hits += e.hits as u64;
+        p.surprises += e.surprises as u64;
+        p.retested += e.retested as u64;
+        p.confirmed += e.confirmed as u64;
+        p.arrived += survey.recoveries.arrived as u64;
+        p.multi_step += survey.recoveries.multi_step as u64;
+        if survey.recoveries.multi_step > 0 {
+            p.detour = survey.recoveries.example.clone();
+        }
+        if e.confirmed > 0 {
+            p.example = e.example.clone();
+        }
+        // 按刚刚亲身取得的可验证预测和绕路代价调整难度。参照策略只记录，不干预。
+        let next = if e.hits > e.surprises && survey.steps <= 4 * e.experiments {
+            rank.saturating_add(1).min(super::terrain::MAX_RANK)
+        } else if e.hits < e.surprises || survey.steps > 6 * e.experiments {
+            rank.saturating_sub(1).max(1)
+        } else {
+            rank
+        };
+        self.last = Some(
+            json!({"review":self.reviews,"steps":self.steps,"mode":"signals","rank":rank,
+            "shape":shape(rank),"next_rank":next,"walk":survey.steps,"evidence":e,
+            "recoveries":survey.recoveries,"prefix":live,"frozen_prefix":frozen,"revision":revision}),
+        );
+        if self.archive.len() == 3 {
+            self.archive.pop_front();
+        }
+        self.archive.push_back(home);
+        Ok(next)
+    }
+
+    fn revise(
+        &mut self,
+        live: usize,
+        evaluate: impl Fn(&Brain) -> Result<usize, String>,
+    ) -> Result<(usize, Value), String> {
         let mut choices = self.policy.edits()?;
         let mut best = (live, self.policy.width());
         let mut selected = None;
         let mut tried = 0;
         let mut rejected = 0;
-        let mut old_cost = [None; K];
+        let mut old_cost = vec![None; K + self.archive.len()];
         // 限制每轮回放算量，不按编辑类别安排顺序。每个候选还要经自己的旧经历检验。
         for _ in 0..choices.len().min(12) {
             let i = self.draw(choices.len());
@@ -257,18 +331,25 @@ impl Mind {
                 continue;
             }
             tried += 1;
-            let score = (home.replay(&candidate)?, candidate.width());
+            let score = (evaluate(&candidate)?, candidate.width());
             if score >= best {
                 continue;
             }
             let mut retained = true;
-            for (m, old) in self.memory.iter().zip(&mut old_cost) {
-                let Some(m) = m else { continue };
-                let cost = match *old {
-                    Some(c) => c,
-                    None => *old.insert(m.replay(&self.policy)?),
+            // 最近地图用固定实验预算复盘，早期地图仍用原来完整的行走代价。
+            for (i, old) in old_cost.iter_mut().enumerate() {
+                let cost = |brain: &Brain| -> Result<usize, String> {
+                    if i < K {
+                        self.memory[i].as_ref().map_or(Ok(0), |m| m.replay(brain))
+                    } else {
+                        Ok(self.archive[i - K].replay(brain)?.cost())
+                    }
                 };
-                if m.replay(&candidate)? > cost {
+                let previous = match *old {
+                    Some(c) => c,
+                    None => *old.insert(cost(&self.policy)?),
+                };
+                if cost(&candidate)? > previous {
                     retained = false;
                     break;
                 }
@@ -287,17 +368,12 @@ impl Mind {
             self.policy = next;
             edit
         });
-        self.stats[level].last_gain = (live - best.0) * 256 / live.max(1);
-        self.memory[level] = Some(home);
         self.reviews += 1;
         self.proposals += tried;
-        let next = self.destination(level);
-        self.last = Some(
-            json!({"review":self.reviews,"steps":self.steps,"level":level+1,
-            "next_level":next+1,"live":live,"frozen":frozen,"replay_after":best.0,
-            "width":[before,self.policy.width()],"edit":edit,"tried":tried,"rejected":rejected,
-            "inferred_units":net.width(),"inferred":inferred,"transitions":seen.len()}),
-        );
-        Ok(next)
+        Ok((
+            best.0,
+            json!({"cost":[live,best.0],"width":[before,self.policy.width()],
+            "edit":edit,"tried":tried,"rejected":rejected}),
+        ))
     }
 }

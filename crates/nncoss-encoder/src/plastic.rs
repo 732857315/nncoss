@@ -131,6 +131,24 @@ impl Brain {
         self.cells.len()
     }
 
+    /// 用同一个策略选择实验，分数相同时按候选的原顺序选择。
+    /// 实际行动走设备网络，反事实回放可以使用数值等价的整数路径。
+    pub fn choose(
+        &self,
+        device: Option<&Device>,
+        rows: &[[i16; 8]],
+    ) -> Result<Option<usize>, String> {
+        self.validate()?;
+        if rows.iter().flatten().any(|v| !(0..=32).contains(v)) {
+            return Err("探索特征越界".into());
+        }
+        let scores = match device {
+            Some(d) => self.run(d, rows)?,
+            None => rows.iter().map(|row| self.score(row) as f32).collect(),
+        };
+        Ok((0..scores.len()).max_by_key(|&i| (scores[i] as i32, std::cmp::Reverse(i))))
+    }
+
     pub(crate) fn run(&self, device: &Device, rows: &[Row]) -> Result<Vec<f32>, String> {
         self.validate()?;
         if rows.is_empty() {

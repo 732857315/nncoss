@@ -304,7 +304,7 @@ impl Study {
 
     /// An isolated listener tries to recover the selected events from each proposed utterance.
     pub fn relay(&mut self, lines: &[String], device: &Device) -> Result<(), String> {
-        self.relay.run(&mut self.reader.voice, lines, device)
+        self.relay.run(&mut self.reader, lines, device)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -343,7 +343,7 @@ impl Study {
 
     pub fn summary(&self) -> Value {
         json!({"turns":self.turns,"dialogue":self.dialogue,"inquiry":self.inquiry,"edits":self.edits,"structural":self.structural,"width":self.reader.policy.width(),
-            "reflection":self.reflection.summary(),"coverage":self.coverage,"relay":self.relay.summary(&self.reader.voice),
+            "reflection":self.reflection.summary(),"coverage":self.coverage,"relay":self.relay.summary(&self.reader),
             "tried":self.evaluated,"no_candidate":self.missing,
             "pairs":self.experiments,"both_correct_before_edit":self.successes,"last":self.last})
     }

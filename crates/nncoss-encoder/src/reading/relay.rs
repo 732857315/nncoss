@@ -1,5 +1,6 @@
 //! Self-directed retelling. A second view of the same scene tests what can be
 //! recovered without the prompt. The speaker never saves a sentence or a rule.
+mod focus;
 use super::{Brain, Device, Line, Passage, Reader, Row, contains, strength};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,12 +31,13 @@ fn ratio(a: usize, b: usize) -> usize {
     (32 * a / b.max(1)).min(32)
 }
 
-fn bridge(a: &Keys, b: &Keys, known: &Keys) -> bool {
-    a.intersection(b).any(|term| !known.contains(term))
+fn bridge(a: &Keys, b: &Keys) -> bool {
+    a.intersection(b)
+        .any(|term| !term.is_ascii() || term.len() >= 5)
 }
 
 fn linked(a: &Keys, b: &Keys, q: &Keys) -> bool {
-    bridge(a, b, q)
+    bridge(a, b)
         && a.intersection(q).any(|t| !b.contains(t))
         && b.intersection(q).any(|t| !a.contains(t))
 }
@@ -245,6 +247,7 @@ struct Observations {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Lab {
+    focus: focus::Search,
     turns: u64,
     skipped: u64,
     practice: Observations,
@@ -280,15 +283,16 @@ fn scene_id(lines: &[String]) -> u64 {
 }
 
 impl Lab {
-    pub(super) fn summary(&self, voice: &Option<Brain>) -> Value {
+    pub(super) fn summary(&self, reader: &Reader) -> Value {
         let mut r = json!(self);
-        r["width"] = json!(voice.as_ref().map(Brain::width));
+        r["width"] = json!(reader.voice.as_ref().map(Brain::width));
+        r["focus"]["width"] = json!(reader.focus.as_ref().map(Brain::width));
         r
     }
 
     pub(super) fn run(
         &mut self,
-        voice: &mut Option<Brain>,
+        reader: &mut Reader,
         lines: &[String],
         device: &Device,
     ) -> Result<(), String> {
@@ -325,6 +329,9 @@ impl Lab {
         let holdout = id.is_multiple_of(5);
         // Stable offset per scene, independent of Study's random stream and any audit outcome.
         let t = self.turns.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(id);
+        let voice = &mut reader.voice;
+        self.focus
+            .explore(&mut reader.focus, &keysets, t, holdout, device)?;
         let ids = &tasks[((u128::from(t) * tasks.len() as u128) >> 64) as usize];
         let mut known = Keys::new();
         for &i in ids {
@@ -405,7 +412,7 @@ fn eligible(s: &Line) -> bool {
 }
 
 // Look for two distinct observations with independent anchors in the question,
-// plus a shared bridge missing from the question. Removing either observation
+// plus a shared bridge. Removing either observation
 // then loses at least one anchor. Never fill a missing link from a reply.
 fn trace(keys: &[Keys], query: &Keys) -> Option<[usize; 2]> {
     let mut plans = vec![];
@@ -418,7 +425,7 @@ fn trace(keys: &[Keys], query: &Keys) -> Option<[usize; 2]> {
                 .iter()
                 .filter(|w| a.contains(*w) || b.contains(*w))
                 .count();
-            let via = a.intersection(b).filter(|w| !query.contains(*w)).count();
+            let via = a.intersection(b).count();
             let alternatives = keys.iter().map(|set| count(set, query)).max().unwrap_or(0);
             if hits > alternatives && hits >= 2 {
                 plans.push(((hits, via), [i, j]));
@@ -433,6 +440,12 @@ fn trace(keys: &[Keys], query: &Keys) -> Option<[usize; 2]> {
     Some(best.1)
 }
 
+pub(super) struct Delivery {
+    pub text: String,
+    pub details: Value,
+    pub evidence: Vec<String>,
+}
+
 impl Reader {
     pub(super) fn retell(
         &self,
@@ -440,7 +453,7 @@ impl Reader {
         q: &Line,
         fragment: Option<&str>,
         device: &Device,
-    ) -> Result<Option<(String, Value)>, String> {
+    ) -> Result<Option<Delivery>, String> {
         let Some(brain) = &self.voice else {
             return Ok(None);
         };
@@ -460,6 +473,11 @@ impl Reader {
             })
             .collect::<Vec<_>>();
         let ids = if let Some(pair) = trace(&all, &query) {
+            if let Some(focus) = &self.focus
+                && !focus::connects(focus, &all[pair[0]], &all[pair[1]], &query, device)?
+            {
+                return Ok(None);
+            }
             pair.to_vec()
         } else {
             let mut ranking = all
@@ -471,7 +489,7 @@ impl Reader {
                         return None;
                     }
                     let short = fragment.is_some_and(|f| doc.lines[i].raw.contains(f));
-                    if !short && common < 2 {
+                    if !short || !super::exchange::supported(&doc.lines[i], q) {
                         return None;
                     }
                     Some(((common, short), i))
@@ -514,7 +532,7 @@ impl Reader {
         } else {
             "excerpt"
         };
-        let meta = json!({"mode":used,"sources":ids,"fragment":fragment,"drafts":drafts.len(),
+        let meta = json!({"mode":used,"sources":ids,"fragment":seed,"drafts":drafts.len(),
             "recovered":[evidence.recovered,status.recovered],"width":brain.width()});
         let text = if exact {
             message
@@ -527,7 +545,12 @@ impl Reader {
         } else {
             best.text.clone()
         };
-        Ok(Some((text, meta)))
+        let evidence = message.sources.iter().map(|s| s.raw.clone()).collect();
+        Ok(Some(Delivery {
+            text,
+            details: meta,
+            evidence,
+        }))
     }
 }
 
@@ -569,9 +592,11 @@ mod tests {
         let saved = serde_json::to_vec(&student).unwrap();
         let mut clone: Study = serde_json::from_slice(&saved).unwrap();
         let trace = student.summary();
-        eprintln!("relay={}", trace["relay"]);
+
         assert!(trace["relay"]["edits"].as_u64().unwrap() > 0);
         assert_eq!(json!(student.reader())["policy"], old["policy"]);
+        assert!(trace["relay"]["focus"]["tried_structure"].as_u64().unwrap() > 0);
+        assert!(trace["relay"]["focus"]["structural"].as_u64().unwrap() > 0);
         assert!(!json!(student.reader()).to_string().contains("蓝"));
         for s in &data {
             student.relay(s, &Device::Cpu).unwrap();
@@ -580,6 +605,43 @@ mod tests {
         assert_eq!(json!(student), json!(clone));
     }
 
+    #[test]
+    fn ungrounded_attributes_and_a_new_turn_do_not_leak_old_context() {
+        let reader = teach().reader().clone();
+        let mut chat = Exchange::new(reader.clone());
+        let t = chat
+            .hear(
+                "我的信箱密码是木棉花。我的信箱外面涂着哪一种颜色？",
+                &[],
+                &Device::Cpu,
+            )
+            .unwrap();
+        assert!(t.expression.is_none() && t.reply.is_none());
+        let mut chat = Exchange::new(reader);
+        let first = chat
+            .hear(
+                "黎明号停在银沙港。银沙港下午停电。黎明号下午会遇到什么？",
+                &[],
+                &Device::Cpu,
+            )
+            .unwrap();
+        assert!(first.expression.is_some(), "{first:?}");
+        let next = chat
+            .hear("银沙港今天改在午夜停电。", &[], &Device::Cpu)
+            .unwrap();
+        assert!(next.reply.is_none());
+        let question = next.question.unwrap();
+        assert!(
+            question.contains("下午") && question.contains("午夜"),
+            "{question}"
+        );
+        assert_eq!(
+            chat.hear("银沙港今天改在午夜停电。", &[], &Device::Cpu)
+                .unwrap()
+                .feedback,
+            Some("selected")
+        );
+    }
     #[test]
     fn linked_accounts_require_both_anchors_and_a_unique_bridge() {
         let reader = teach().reader().clone();
@@ -591,7 +653,7 @@ mod tests {
                 &Device::Cpu,
             )
             .unwrap();
-        eprintln!("{result:?}");
+
         let meta = result.expression.unwrap();
         assert_eq!(meta["sources"], json!([0, 2]));
         let text = result.reply.unwrap();
@@ -603,5 +665,10 @@ mod tests {
         let c = parts("杯子是妹妹的");
         assert!(trace(&[a.clone(), c], &q).is_none());
         assert!(trace(&[a.clone(), b.clone(), b], &q).is_none());
+        let unrelated = [
+            parts("I packed apples with honey."),
+            parts("Lena painted clouds with ink."),
+        ];
+        assert!(trace(&unrelated, &parts("apples and clouds")).is_none());
     }
 }

@@ -26,6 +26,8 @@ pub struct Reader {
     dialogue: Brain,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     voice: Option<Brain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    focus: Option<Brain>,
 }
 
 impl Default for Reader {
@@ -35,6 +37,7 @@ impl Default for Reader {
             policy: Brain::explorer(),
             dialogue: Brain::default(),
             voice: None,
+            focus: None,
         }
     }
 }
@@ -46,6 +49,9 @@ impl Reader {
         }
         self.dialogue.validate()?;
         if let Some(brain) = &self.voice {
+            brain.validate()?;
+        }
+        if let Some(brain) = &self.focus {
             brain.validate()?;
         }
         self.policy.validate()

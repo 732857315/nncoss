@@ -10,6 +10,7 @@ __pycache__/
 /modelbook/textbooks/
 /modelbook/sources/
 /modelbook/local/open-reading/
+/modelbook/local/relay/
 /modelbook/eval/code_contests/
 /modelbook/knowledge/textbooks.jsonl
 /modelbook/knowledge/chinese-reading.jsonl

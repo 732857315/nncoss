@@ -40,6 +40,7 @@ pub struct Exchange {
     asked: Vec<String>,
     associations: Vec<(String, String)>,
     just_asked: bool,
+    evidence: Vec<String>,
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -196,7 +197,7 @@ fn fork(doc: &Passage, query: Option<&Line>, incoming: bool) -> Option<Fork> {
 }
 
 // 单独的专名不能证明一个新关系。仅在会话抽取时检查覆盖率，冻结评测仍走原始投影。
-fn supported(s: &Line, q: &Line) -> bool {
+pub(super) fn supported(s: &Line, q: &Line) -> bool {
     let mut pos = 0;
     let mut matched = 0;
     for word in &q.words {
@@ -270,6 +271,49 @@ fn unfamiliar(line: &Line, context: &[String], book: &[Vec<String>]) -> Option<(
         }
     }
     best.map(|(_, s)| (s, false))
+}
+
+// A new assertion may qualify an earlier one even when their predicates
+// do not align. Reopen only a distinctive topic from the preceding account.
+// Reuse the ordinary choice and corroboration protocol, without picking a side.
+fn revisit(previous: &[String], clause: &str) -> Option<Fork> {
+    let new = Line::new(clause).ok()?;
+    let mut candidates = vec![];
+    for old in previous {
+        let old = Line::new(old).ok()?;
+        let n = old
+            .words
+            .iter()
+            .zip(&new.words)
+            .take_while(|(x, y)| x == y)
+            .count();
+        if n == 0 || n == old.words.len() || n == new.words.len() {
+            continue;
+        }
+        let shared = &old.words[..n];
+        if strength(shared) < 3 || (n == 1 && shared[0].is_ascii() && shared[0].len() < 5) {
+            continue;
+        }
+        let alternative = |s: &Line| Alternative {
+            key: excerpt(s).to_owned(),
+            answer: excerpt(s).to_owned(),
+            evidence: excerpt(s).to_owned(),
+        };
+        let pair = Fork {
+            choices: [alternative(&old), alternative(&new)],
+            shared: shared.to_vec(),
+            conflict: false,
+            query: None,
+        };
+        if pair.prompt().len() <= 1024 {
+            candidates.push(pair);
+        }
+    }
+    if candidates.len() == 1 {
+        candidates.pop()
+    } else {
+        None
+    }
 }
 
 fn retain_recent(history: &mut Vec<String>, text: &str) {
@@ -351,6 +395,7 @@ impl Exchange {
         self.pending = None;
         self.resolved = None;
         self.previous = None;
+        self.evidence.clear();
         if let Some(q) = self.reader.question(&lines, None)? {
             // A request for an observation is not an observation itself.
             self.ask(&mut turn, q, None);
@@ -385,6 +430,7 @@ impl Exchange {
             asked: vec![],
             associations: vec![],
             just_asked: false,
+            evidence: Vec::new(),
         }
     }
 
@@ -598,6 +644,7 @@ impl Exchange {
         for s in &parts {
             Line::new(s)?;
         }
+        let last_evidence = std::mem::take(&mut self.evidence);
         if !query && parts.is_empty() {
             if self.feedback(&line, &mut turn)? {
                 return Ok(turn);
@@ -648,12 +695,13 @@ impl Exchange {
                 }
             }
             self.follow_up(&doc, &line, &mut turn, device)?;
-            if let Some((text, details)) =
+            if let Some(delivery) =
                 self.reader
                     .retell(&doc, &line, turn.reply.as_deref(), device)?
             {
-                turn.reply = Some(text);
-                turn.expression = Some(details);
+                turn.reply = Some(delivery.text);
+                turn.expression = Some(delivery.details);
+                self.evidence = delivery.evidence;
             }
         }
         if turn.reply.is_none() && !book.is_empty() {
@@ -679,7 +727,9 @@ impl Exchange {
             let q = self.previous.as_deref().map(Line::new).transpose()?;
             // A short updated clause may contradict an earlier fact. Retain the whole
             // utterance for ordinary reading unless that specific clash is present.
-            if let Some(f) = fork(&doc, q.as_ref(), true) {
+            if let Some(f) =
+                fork(&doc, q.as_ref(), true).or_else(|| revisit(&last_evidence, clause))
+            {
                 turn.reply = None;
                 self.ask(&mut turn, f.prompt(), Some(Pending::Choose(f)));
                 self.context = recent;

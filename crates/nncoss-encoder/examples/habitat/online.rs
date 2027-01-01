@@ -34,6 +34,9 @@ impl History {
         study: &mut Study,
         device: &Device,
     ) -> Result<bool, String> {
+        if super::explore::blocked(&article.title) || super::explore::blocked(&article.text) {
+            return Err("跳过考试资料".into());
+        }
         let lane = usize::from(english);
         let domain = if english { "en" } else { "zh" };
         let url = format!("https://{domain}.wikipedia.org/?curid={}", article.id);
@@ -67,6 +70,7 @@ impl History {
         let mut choices = article
             .links
             .into_iter()
+            .filter(|(_, title)| !super::explore::blocked(title))
             .filter(|(id, _)| *id != 0 && !self.recent.contains(&(english, *id)))
             .take(48)
             .collect::<Vec<_>>();

@@ -13,6 +13,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use ureq::unversioned::{
+    resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
+    transport::{DefaultConnector, NextTimeout},
+};
 
 #[cfg(feature = "browser")]
 use crate::browser::{Browser, Page, find_browser, needs_verification};
@@ -494,6 +498,315 @@ fn resolve_redirect(base: &str, location: &str) -> Result<String, String> {
     Ok(format!("{prefix}{loc}"))
 }
 
+// 无人值守的读取由连接器检查实际要连接的全部地址，避免检查之后再次解析 DNS。
+#[derive(Debug)]
+struct ReadingResolver;
+
+fn reading_ip(ip: std::net::IpAddr) -> bool {
+    if !is_public_ip(ip) {
+        return false;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_documentation()
+                && !matches!(
+                    v4.octets(),
+                    [198, 18 | 19, ..] | [192, 0, 0, _] | [192, 88, 99, _]
+                )
+        }
+        std::net::IpAddr::V6(v6) => {
+            let [a, b, ..] = v6.segments();
+            // 全球单播，排除协议分配、文档及 6to4 地址。
+            a & 0xe000 == 0x2000
+                && a != 0x2002
+                && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
+                && !(a == 0x3fff && b < 0x1000)
+        }
+    }
+}
+
+impl Resolver for ReadingResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let addrs = DefaultResolver::default().resolve(uri, config, timeout)?;
+        if addrs.is_empty() || addrs.iter().any(|a| !reading_ip(a.ip()) || a.port() != 443) {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(addrs)
+    }
+}
+
+fn reading_url(url: &str) -> bool {
+    if url.len() > 2048 || !url.starts_with("https://") || !is_public_url(url) {
+        return false;
+    }
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    let Some(auth) = uri.authority() else {
+        return false;
+    };
+    let host = auth.host();
+    if auth.as_str().contains(['@', '%'])
+        || !auth.as_str().is_ascii()
+        || (auth.as_str() != host && auth.as_str().strip_suffix(":443") != Some(host))
+    {
+        return false;
+    }
+    match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(ip) => reading_ip(ip),
+        Err(_) => host.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }),
+    }
+}
+
+const READING_AGENT: &str = "nncoss-reading/0.1 (https://github.com/732857315/nncoss)";
+
+fn reading_get(
+    agent: &ureq::Agent,
+    url: &str,
+    redirects: usize,
+    json: bool,
+) -> Result<(String, String), String> {
+    let mut current = url.to_owned();
+    for hop in 0..=redirects {
+        if !reading_url(&current) {
+            return Err("只接受不含凭据的公网 HTTPS 地址".into());
+        }
+        let request = || {
+            agent
+                .get(&current)
+                .header("User-Agent", READING_AGENT)
+                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
+                .call()
+        };
+        // 只重试传输中断，不重试 HTTP 拒绝、验证码或超时。
+        let mut response = match request() {
+            Err(ureq::Error::Io(_)) => request(),
+            result => result,
+        }
+        .map_err(|e| e.to_string())?;
+        if response.status().is_redirection() && hop < redirects {
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or("跳转缺少位置")?;
+            current = resolve_redirect(&current, location)?;
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status().as_u16()));
+        }
+        let mime = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let accepted = if json {
+            mime == "application/json"
+        } else {
+            matches!(
+                mime.as_str(),
+                "text/html" | "application/xhtml+xml" | "text/plain"
+            )
+        };
+        if !accepted {
+            return Err("不是可读的网页或文本".into());
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(if json { 512 * 1024 } else { 1024 * 1024 })
+            .read_to_vec()
+            .map_err(|e| e.to_string())?;
+        let body = String::from_utf8(bytes).map_err(|_| "正文编码无效")?;
+        if body.contains('\0') {
+            return Err("不是文本".into());
+        }
+        return Ok((mime, body));
+    }
+    Err("跳转次数过多".into())
+}
+
+fn encode_query(query: &str) -> String {
+    query
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                (byte as char).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+fn parse_crossref(body: &str) -> Vec<Source> {
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(items) = data["message"]["items"].as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let url = item["URL"].as_str()?.strip_prefix("https://doi.org/10.")?;
+            let title = html_to_text(item["title"].as_array()?.first()?.as_str()?);
+            let snippet = html_to_text(item["abstract"].as_str()?);
+            if snippet.is_empty() {
+                return None;
+            }
+            Some(Source {
+                title,
+                url: format!("https://doi.org/10.{url}"),
+                snippet,
+            })
+        })
+        .collect()
+}
+
+fn relevant_sources(query: &str, sources: Vec<Source>) -> Vec<Source> {
+    let query = query.to_lowercase();
+    let terms: Vec<_> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut results = Vec::new();
+    for mut source in sources {
+        if source.title.trim().is_empty()
+            || !reading_url(&source.url)
+            || source.url.starts_with("https://www.sogou.com/link?")
+            || source.url.starts_with("https://www.bing.com/ck/")
+            || results.iter().any(|s: &Source| s.url == source.url)
+        {
+            continue;
+        }
+        source.title = prefix(source.title.trim(), 256).to_owned();
+        source.snippet = prefix(source.snippet.trim(), 1800).to_owned();
+        let text = format!("{} {}", source.title, source.snippet).to_lowercase();
+        let words: Vec<_> = text.split(|c: char| !c.is_alphanumeric()).collect();
+        let matches = terms
+            .iter()
+            .filter(|term| {
+                if term.is_ascii() {
+                    words.contains(term)
+                } else {
+                    text.contains(**term)
+                }
+            })
+            .count();
+        if matches == 0 || matches * 3 < terms.len() * 2 {
+            continue;
+        }
+        results.push(source);
+        if results.len() == RESULTS {
+            break;
+        }
+    }
+    results
+}
+
+fn search_for_reading(
+    query: &str,
+    mut get: impl FnMut(&str, bool) -> Result<String, String>,
+) -> Result<Vec<Source>, String> {
+    let query = query.trim();
+    if query.is_empty()
+        || query.chars().count() > 100
+        || query.chars().any(char::is_control)
+        || !query.chars().any(char::is_alphanumeric)
+    {
+        return Err("检索词应为 1..100 字的单行文字".into());
+    }
+    let encoded = encode_query(query);
+    let english = query.is_ascii();
+    let locale = if english { "en-US" } else { "zh-Hans" };
+    let bing = (
+        "Bing",
+        format!("https://www.bing.com/search?q={encoded}&setlang={locale}"),
+        false,
+        parse_bing as fn(&str) -> Vec<Source>,
+    );
+    let sogou = (
+        "搜狗",
+        format!("https://www.sogou.com/web?query={encoded}"),
+        false,
+        parse_sogou as fn(&str) -> Vec<Source>,
+    );
+    let crossref = (
+        "Crossref",
+        format!(
+            "https://api.crossref.org/works?query.title={encoded}&filter=has-abstract:true&rows=6&select=title,abstract,URL"
+        ),
+        true,
+        parse_crossref as fn(&str) -> Vec<Source>,
+    );
+    let engines = if english {
+        [bing, crossref, sogou]
+    } else {
+        [sogou, bing, crossref]
+    };
+    let mut failures = Vec::new();
+    for (engine, url, json, parse) in engines {
+        match get(&url, json) {
+            Ok(body) => {
+                let results = relevant_sources(query, parse(&body));
+                if !results.is_empty() {
+                    return Ok(results);
+                }
+                failures.push(format!("{engine} 无相关结果"));
+            }
+            Err(e) => failures.push(format!("{engine}：{e}")),
+        }
+    }
+    Err(failures.join("；"))
+}
+
+fn article_text(mime: &str, body: &str) -> Result<(String, String), String> {
+    let (title, text) = if mime == "text/plain" {
+        (String::new(), body.trim().to_owned())
+    } else {
+        let title = elements(body, "<title", "</title>")
+            .first()
+            .map(|t| html_to_text(t))
+            .unwrap_or_default();
+        let lower = title.to_ascii_lowercase();
+        if [
+            "captcha",
+            "验证码",
+            "安全验证",
+            "just a moment",
+            "verify you are human",
+        ]
+        .iter()
+        .any(|&s| lower.contains(s))
+        {
+            return Err("网站要求验证".into());
+        }
+        (title, page_text(body))
+    };
+    if text.chars().count() < 20 || text.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+        return Err("未获取到可读正文".into());
+    }
+    Ok((
+        prefix(&title, 200).to_owned(),
+        prefix(&text, 12000).to_owned(),
+    ))
+}
+
 /// 怎样取网页。
 enum Fetcher {
     /// 直接发 HTTP 请求（失败时重试几次：网络不稳时 TLS 握手常常中断）。
@@ -692,18 +1005,53 @@ impl Searcher {
         Ok(page.html)
     }
 
+    fn reading_agent(&self) -> Result<ureq::Agent, String> {
+        #[cfg(feature = "browser")]
+        if matches!(&self.fetcher, Fetcher::Browser(_)) {
+            return Err("后台阅读需要使用 HTTP 客户端".into());
+        }
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(9)))
+            .timeout_connect(Some(Duration::from_secs(4)))
+            .timeout_resolve(Some(Duration::from_secs(3)))
+            .https_only(true)
+            .proxy(None)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
+            .user_agent(READING_AGENT)
+            .build();
+        Ok(ureq::Agent::with_parts(
+            config,
+            DefaultConnector::default(),
+            ReadingResolver,
+        ))
+    }
+
+    /// 后台检索只取网页标题和摘要。无匹配时换用下一家，返回的链接仍须单独检查。
+    pub fn search_reading(&self, query: &str) -> Result<Vec<Source>, String> {
+        // 只向固定引擎提交编码后的查询，不跟随搜索站返回的跳转或结果链接。
+        let agent = match &self.fetcher {
+            Fetcher::Http(agent) => agent,
+            #[cfg(feature = "browser")]
+            Fetcher::Browser(_) => return Err("后台检索需要使用 HTTP 客户端".into()),
+        };
+        search_for_reading(query, |url, json| {
+            verify_public_dns(url)?;
+            reading_get(agent, url, 0, json).map(|(_, body)| body)
+        })
+    }
+
+    /// 只取公开 HTML 或纯文本，最多两次经检查的 HTTPS 跳转，不运行页面脚本。
+    pub fn read_public_article(&self, url: &str) -> Result<(String, String), String> {
+        let agent = self.reading_agent()?;
+        let (mime, body) = reading_get(&agent, url, 2, false)?;
+        article_text(&mime, &body)
+    }
+
     /// 搜索，返回前几条结果：先搜狗，失败或没有结果时用 Bing。
     pub fn search(&self, query: &str) -> Result<Vec<Source>, String> {
-        let encoded: String = query
-            .bytes()
-            .map(|byte| {
-                if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
-                    (byte as char).to_string()
-                } else {
-                    format!("%{byte:02X}")
-                }
-            })
-            .collect();
+        let encoded = encode_query(query);
         let bing = (
             "Bing",
             format!("https://www.bing.com/search?q={encoded}&setlang=zh-Hans"),
@@ -796,6 +1144,98 @@ impl Searcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_rejects_local_credentials_and_non_https_before_connecting() {
+        for url in [
+            "http://example.org/",
+            "https://user:pw@example.org/",
+            "https://@example.org/",
+            "https://example.org:8443/",
+            "https://[::1]/",
+            "https://127.0.0.1/admin",
+            "https://localhost/",
+            "https://192.0.2.3/",
+            "https://example.org\\@localhost/",
+        ] {
+            assert!(!reading_url(url), "{url}");
+        }
+        assert!(reading_url("https://example.org:443/a?q=x"));
+        assert!(reading_ip("8.8.8.8".parse().unwrap()));
+        assert!(!reading_ip("100.64.0.7".parse().unwrap()));
+        assert!(!reading_ip("2001:db8::1".parse().unwrap()));
+        let redirect = resolve_redirect("https://example.org/", "//10.0.0.2/data").unwrap();
+        assert!(!reading_url(&redirect));
+    }
+
+    #[test]
+    fn reading_rejects_irrelevant_engines_before_using_a_real_doi() {
+        let mut calls = 0;
+        let found=search_for_reading("语言", |url,json| {
+            calls+=1;
+            assert!(url.contains("%E8%AF%AD%E8%A8%80"));
+            match calls {
+                1 => Err("HTTP 302".into()),
+                2 => Ok(BING.into()),
+                3 => {
+                    assert!(json && url.starts_with("https://api.crossref.org/works?query.title="));
+                    Ok(serde_json::json!({"message":{"items":[
+                        {"title":["语言研究"],"abstract":"<jats:p>材料</jats:p>","URL":"https://doi.org/10.1234/test"},
+                        {"title":["语言"],"abstract":"本地","URL":"https://localhost/test"},
+                        {"title":["无关词"],"abstract":"无关","URL":"https://doi.org/10.1234/other"}
+                    ]}}).to_string())
+                }
+                _=>unreachable!(),
+            }
+        }).unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].url, "https://doi.org/10.1234/test");
+        assert_eq!(found[0].snippet, "材料");
+    }
+
+    #[test]
+    fn reading_never_invents_a_result_or_follows_injected_parameters() {
+        assert!(search_for_reading("\n", |_, _| unreachable!()).is_err());
+        assert!(
+            search_for_reading("one&extra=2", |url, _| {
+                assert!(url.contains("one%26extra%3D2"));
+                Ok(BING.into())
+            })
+            .is_err()
+        );
+        assert!(relevant_sources("ample", parse_bing(BING)).is_empty());
+        let mut calls = 0;
+        let result = search_for_reading("example", |_, _| {
+            calls += 1;
+            Ok(BING.into())
+        })
+        .unwrap();
+        assert_eq!((calls, result.len()), (1, 1));
+    }
+
+    #[test]
+    fn reading_article_ignores_scripts_and_bounds_text() {
+        let page = "<title>Title</title><script><p>This paragraph must never appear.</p></script><p>This is readable material for the reader.</p>";
+        let (title, text) = article_text("text/html", page).unwrap();
+        assert_eq!(title, "Title");
+        assert_eq!(text, "This is readable material for the reader.");
+        assert!(
+            article_text(
+                "text/html",
+                "<title>CAPTCHA</title><p>This paragraph is not an article.</p>"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            article_text("text/plain", &"汉".repeat(13000))
+                .unwrap()
+                .1
+                .chars()
+                .count(),
+            12000
+        );
+    }
 
     #[test]
     fn public_json_rejects_insecure_or_local_requests_before_fetch() {

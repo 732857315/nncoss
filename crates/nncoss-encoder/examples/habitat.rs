@@ -1,5 +1,7 @@
 //! 原生持续运行宿主。学习者无文件系统、命令或网络操作接口。
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+#[path = "habitat/explore.rs"]
+mod explore;
 #[path = "habitat/feed.rs"]
 mod feed;
 #[path = "habitat/hypothesis.rs"]
@@ -59,6 +61,8 @@ struct State {
     feed: Progress,
     #[serde(default)]
     web: online::History,
+    #[serde(default)]
+    explore: explore::Journal,
 }
 
 enum Arena {
@@ -78,6 +82,7 @@ impl State {
             mixed_ticks: 0,
             feed: Progress::default(),
             web: online::History::default(),
+            explore: explore::Journal::default(),
         }
     }
 
@@ -167,6 +172,7 @@ struct Options {
     feed: Option<PathBuf>,
     articles: Option<PathBuf>,
     web: bool,
+    explore: Option<PathBuf>,
     interval: Duration,
     limit: Option<u64>,
 }
@@ -227,6 +233,8 @@ fn run(opts: Options) -> Result<(), String> {
             State::new(policy, now())
         }
     };
+    let notes = opts.explore.as_deref().map(explore::notes).transpose()?;
+    let mut worker = explore::Worker::default();
     let mut web = online::Online::default();
     let mut arena = state.restore()?;
     let device = Device::open(DeviceKind::Cpu)?;
@@ -289,6 +297,7 @@ fn run(opts: Options) -> Result<(), String> {
             let status = json!({"mode":mode,"unix_time":now(),"pid":std::process::id(),
                 "started_from":started,"position":state.position(),"saved_steps":saved_steps,
                 "ticks":ticks,"export_errors":export_errors,"reading_enabled":cases.is_some(),"reading":state.reading.summary(),
+                "explore":state.explore.summary(notes.is_some(),&worker),
                 "web":state.web.summary(opts.web,&web),"conversations_enabled":feed.can_listen(),"feed":feed.summary(&state.feed),
                 "learner":state.mind.summary(),"last_move":last,"survey":live,"recoveries":state.survey.as_ref().map(|s|&s.recoveries),"log_errors":log_errors});
             if let Err(e) = store.status(&status) {
@@ -311,7 +320,15 @@ fn run(opts: Options) -> Result<(), String> {
         if let Some(book) = cases.as_deref().filter(|_| state.mixed_ticks % 4 != 3) {
             let used = match state.mixed_ticks % 4 {
                 0 => {
-                    (opts.web && web.tick(now(), &mut state.web, &mut state.reading, &device))
+                    notes.as_deref().is_some_and(|notes| {
+                        worker.tick(
+                            now(),
+                            &mut state.explore,
+                            notes,
+                            &mut state.reading,
+                            &device,
+                        )
+                    }) || (opts.web && web.tick(now(), &mut state.web, &mut state.reading, &device))
                         || feed.investigate(&mut state.feed, &mut state.reading, &device)
                 }
                 2 => feed.listen(&mut state.reading, &device)?,
@@ -342,7 +359,7 @@ fn clear(path: &Path) -> Result<(), String> {
     }
 }
 
-const USAGE: &str = "habitat run 目录 --records 日志目录 [--seed-policy 初始策略] [--reading 练习.json [--conversations 对话.json] [--feed 目录] [--articles 文章.jsonl] [--web]] [--interval-ms 毫秒] [--steps 步数] | habitat pause|resume|stop|status 目录";
+const USAGE: &str = "habitat run 目录 --records 日志目录 [--seed-policy 初始策略] [--reading 练习.json [--conversations 对话.json] [--feed 目录] [--articles 文章.jsonl] [--web] [--explore 公开笔记.json]] [--interval-ms 毫秒] [--steps 步数] | habitat pause|resume|stop|status 目录";
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
@@ -374,6 +391,7 @@ fn main() -> Result<(), String> {
     let mut feed = None;
     let mut articles = None;
     let mut web = false;
+    let mut explore = None;
     let mut delay = 25u64;
     let mut limit = None;
     let mut records = None;
@@ -390,6 +408,7 @@ fn main() -> Result<(), String> {
             Some("--conversations") if conversations.is_none() => {
                 conversations = Some(PathBuf::from(value));
             }
+            Some("--explore") if explore.is_none() => explore = Some(PathBuf::from(value)),
             Some("--feed") if feed.is_none() => feed = Some(PathBuf::from(value)),
             Some("--articles") if articles.is_none() => articles = Some(PathBuf::from(value)),
             Some("--interval-ms") => delay = value.to_string_lossy().parse().map_err(|_| USAGE)?,
@@ -399,7 +418,11 @@ fn main() -> Result<(), String> {
     }
     if delay > 1000
         || (delay == 0 && limit.is_none())
-        || ((web || conversations.is_some() || feed.is_some() || articles.is_some())
+        || ((web
+            || explore.is_some()
+            || conversations.is_some()
+            || feed.is_some()
+            || articles.is_some())
             && reading.is_none())
     {
         return Err(USAGE.into());
@@ -413,6 +436,7 @@ fn main() -> Result<(), String> {
         feed,
         articles,
         web,
+        explore,
         interval: Duration::from_millis(delay),
         limit,
     })
@@ -430,6 +454,7 @@ mod tests {
         old.as_object_mut().unwrap().remove("mixed_ticks");
         old.as_object_mut().unwrap().remove("feed");
         old.as_object_mut().unwrap().remove("web");
+        old.as_object_mut().unwrap().remove("explore");
         let restored: State = serde_json::from_value(old).unwrap();
         restored.restore().unwrap();
         assert_eq!(json!(state), json!(restored));

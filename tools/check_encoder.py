@@ -180,7 +180,7 @@ def check_dialogue(compare, nncoss, model):
     context = {}
     replies = []
     for line in lines:
-        result = compare({"chat": line, "context": context, "evolve": state})
+        result = compare({"structured": True, "chat": line, "context": context, "evolve": state})
         context = result["context"]
         state = result["evolution"]["state"]
         assert result["pronunciation"]["input"] and result["pronunciation"]["output"]
@@ -188,7 +188,7 @@ def check_dialogue(compare, nncoss, model):
     assert replies[1:3] == ["Your name is 小云.", "You like coffee."]
     assert replies[5] == "Yes. Luna is happy." and "Luna likes tea" in replies[6]
     assert "小云" not in replies[-1] and not context["facts"]
-    cmd = [nncoss, "chat", "--encoder", "--model", model]
+    cmd = [nncoss, "chat", "--encoder", "--structured", "--model", model]
     with tempfile.TemporaryDirectory(dir=WORK) as tmp:
         for opts in [[], ["--evolve", tmp]]:
             output = subprocess.check_output([*cmd, *opts], input="\n".join(lines) + "\n/quit\n",
@@ -196,6 +196,38 @@ def check_dialogue(compare, nncoss, model):
             assert output.splitlines() == replies
         assert not list(Path(tmp).rglob("link-*.json"))
     print("Bilingual chat, phonetic input/output, inference, reset and isolation OK")
+
+
+def check_adaptive_chat(compare, nncoss, model):
+    book = ROOT / "modelbook/knowledge/conversations.json"
+    args = {"adapt": True}
+    for line in ["我叫阿澄。", "我住在大理。", "用一句话介绍我吧。", "My name is Quinn.",
+                 "I live in San Luis Obispo.", "Introduce me in one sentence."]:
+        result = compare({"chat": line, **args}, book)
+        args.update(context=result["context"], brain=result["brain"])
+        if line.startswith("用一句话"):
+            assert result["reply"] == "阿澄住在大理。"
+    assert result["reply"] == "This is Quinn, who lives in San Luis Obispo."
+    assert compare({"chat": "你好"})["status"] == "abstain"
+    cmd = [nncoss, "chat", "--encoder", "--model", model, "--book", book, "--idle-ms", "0"]
+    with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+        def ask(lines):
+            return subprocess.run([*cmd, "--evolve", tmp], input=lines, encoding="utf8",
+                                  capture_output=True, timeout=60, check=True)
+        before = book.read_bytes()
+        guided = ask("我今天有点累但也很高兴。\n/prefer 2\n我今天有点累可我很高兴。\n")
+        assert guided.stdout.splitlines() == ["今天最消耗你精力的是哪件事？", "有什么好事发生了？"]
+        again = ask("我今天有点累可我很高兴。\n")
+        assert again.stdout.strip() == "有什么好事发生了？"
+        after = ask("/reset\n/self\n我跟搭档说实话之后，他很生气。\n"
+                    "/teach 搭档生气的时候，你心里是什么滋味？\n我跟朋友说实话之后，他很生气。\n")
+        assert "[探问]" in after.stderr and "[自言自语]" in after.stderr
+        assert after.stdout.splitlines() == ["[abstain]", "朋友生气的时候，你心里是什么滋味？"]
+        state = (Path(tmp) / "encoder-v1/brain.json").read_text(encoding="utf8")
+        assert json.loads(state)["current"]["generation"] > 0
+        assert not any(s in state for s in ("朋友", "搭档", "今天", "小彤"))
+        assert before == book.read_bytes()
+    print("Adaptive projections, external dialogue, self-talk, feedback and restart OK")
 
 
 def main():
@@ -264,6 +296,7 @@ def main():
         assert verified["probe"] == {"cases": 8, "viable": 3}
         assert verified["variables"] == {"x": True, "y": None, "z": None}
         check_dialogue(compare, args.nncoss, model)
+        check_adaptive_chat(compare, args.nncoss, model)
         initial, rested = check_evolution(compare, args.nncoss, model)
         if wasm:
             check_rings(wasm, handle, initial, rested)

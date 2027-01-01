@@ -14,7 +14,7 @@ fn open() -> Box<dyn Task> {
 fn say(model: &dyn Task, c: &mut Value, text: &str) -> String {
     let out = model
         .run(
-            &json!({"chat":text,"context":c,"evolve":{"version":1,"links":[]}}),
+            &json!({"structured":true,"chat":text,"context":c,"evolve":{"version":1,"links":[]}}),
             &[],
         )
         .unwrap();
@@ -122,7 +122,11 @@ fn user_defined_concepts_can_be_queried_in_either_language() {
 #[test]
 fn uses_pronunciation_and_rejects_mixed_protocols() {
     let m = open();
-    let req = |text: &str| m.run(&json!({"chat":text}), &[]).unwrap().json;
+    let req = |text: &str| {
+        m.run(&json!({"structured":true,"chat":text}), &[])
+            .unwrap()
+            .json
+    };
     let cn = req("你好");
     let py = req("ni3 hao3");
     assert_eq!(cn["pronunciation"]["input"], "ni3 hao3");
@@ -130,10 +134,10 @@ fn uses_pronunciation_and_rejects_mixed_protocols() {
     assert_eq!(py["reply"], cn["pronunciation"]["output"]);
     assert_eq!(req("Hello")["pronunciation"]["input"], "HH-AH0-L-OW1");
     for q in [
-        json!({"chat":"hello","verify":true}),
-        json!({"chat":"a\nb"}),
-        json!({"chat":"你","context":{"focus":"x".repeat(161)}}),
-        json!({"chat":"hello","evolve":{"version":1,"links":[[6,6,6]]}}),
+        json!({"structured":true,"chat":"hello","verify":true}),
+        json!({"structured":true,"chat":"a\nb"}),
+        json!({"structured":true,"chat":"你","context":{"focus":"x".repeat(161)}}),
+        json!({"structured":true,"chat":"hello","evolve":{"version":1,"links":[[6,6,6]]}}),
     ] {
         assert!(m.run(&q, &[]).is_err());
     }

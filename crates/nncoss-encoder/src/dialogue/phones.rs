@@ -3,9 +3,9 @@ use pinyin::ToPinyin;
 use std::{cell::RefCell, collections::BTreeMap, sync::OnceLock};
 use text_to_phonemes::G2p;
 
-pub(super) struct Word {
-    raw: String,
-    phone: String,
+pub(crate) struct Word {
+    pub(crate) raw: String,
+    pub(crate) phone: String,
     han: bool,
 }
 
@@ -20,7 +20,7 @@ fn english(s: &str) -> String {
     }
 }
 
-pub(super) fn read(text: &str) -> Vec<Word> {
+pub(crate) fn read(text: &str) -> Vec<Word> {
     let mut words: Vec<Word> = Vec::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -75,7 +75,7 @@ pub(super) fn read(text: &str) -> Vec<Word> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Span<'a>(pub &'a [Word]);
+pub(crate) struct Span<'a>(pub &'a [Word]);
 
 type Patterns = BTreeMap<&'static str, Vec<Vec<String>>>;
 thread_local! {
@@ -166,6 +166,6 @@ impl<'a> Span<'a> {
     }
 }
 
-pub(super) fn sound(text: &str) -> String {
+pub(crate) fn sound(text: &str) -> String {
     Span(&read(text)).phones()
 }

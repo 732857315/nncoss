@@ -1,4 +1,5 @@
-//! 原生宿主监督工作进程。只持久化独立可验证的关系合成式。
+//! 原生宿主监督工作进程。数字投影与布尔关系分别持久化。
+mod live;
 use super::Args;
 use nncoss_encoder::Structure;
 use serde_json::{Value, json};
@@ -180,14 +181,20 @@ pub(super) fn run(args: &Args, root: &Path) -> Result<(), String> {
     if args.repeat.is_some() {
         return Err("--repeat 需要指定请求".into());
     }
-    listen(Some(&dir), &mut state, |state, line| {
+    listen(Some(&dir), &mut state, None, |state, line| {
+        let line = line.unwrap();
         let result = infer(args, &dir, state, line).unwrap_or_else(|e| json!({"error":e}));
         println!("{result}");
         Ok(true)
     })
 }
 
-pub(super) fn chat(args: &Args, phones: bool) -> Result<(), String> {
+pub(super) fn chat(
+    args: &Args,
+    phones: bool,
+    structured: bool,
+    idle_ms: u64,
+) -> Result<(), String> {
     let dir = args.evolve.as_ref().map(|d| d.join("encoder-v1"));
     let mut state = dir.as_deref().map(restore).transpose()?.unwrap_or_default();
     let model = if dir.is_none() {
@@ -200,6 +207,16 @@ pub(super) fn chat(args: &Args, phones: bool) -> Result<(), String> {
     } else {
         None
     };
+    if !structured {
+        return live::chat(
+            args,
+            phones,
+            idle_ms,
+            dir.as_deref(),
+            &mut state,
+            model.as_deref(),
+        );
+    }
     let mut context = json!({});
     let mut turn = |state: &mut Structure, line: &str| -> Result<bool, String> {
         let line = line.trim();
@@ -210,7 +227,7 @@ pub(super) fn chat(args: &Args, phones: bool) -> Result<(), String> {
             return Ok(false);
         }
         let chat = if line == "/reset" { "reset" } else { line };
-        let mut request = json!({"chat":chat,"context":context});
+        let mut request = json!({"chat":chat,"context":context,"structured":true});
         let result = if let Some(dir) = dir.as_deref() {
             infer(args, dir, state, &request.to_string())?
         } else {
@@ -239,8 +256,8 @@ pub(super) fn chat(args: &Args, phones: bool) -> Result<(), String> {
     if io::stdin().is_terminal() {
         eprintln!("吻灵枢 · Ling    中文 / English    /reset 清空会话    /quit 退出");
     }
-    listen(dir.as_deref(), &mut state, |state, line| {
-        turn(state, line).or_else(|err| {
+    listen(dir.as_deref(), &mut state, None, |state, line| {
+        turn(state, line.unwrap()).or_else(|err| {
             eprintln!("{err}");
             Ok(true)
         })
@@ -250,7 +267,8 @@ pub(super) fn chat(args: &Args, phones: bool) -> Result<(), String> {
 fn listen(
     dir: Option<&Path>,
     state: &mut Structure,
-    mut turn: impl FnMut(&mut Structure, &str) -> Result<bool, String>,
+    autonomous: Option<Duration>,
+    mut turn: impl FnMut(&mut Structure, Option<&str>) -> Result<bool, String>,
 ) -> Result<(), String> {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
@@ -260,21 +278,24 @@ fn listen(
             }
         }
     });
-    let mut idle = true;
+    let mut idle = !autonomous.is_some_and(|t| t.is_zero());
     loop {
         let next = if idle {
-            rx.recv_timeout(Duration::from_secs(1))
+            rx.recv_timeout(autonomous.unwrap_or(Duration::from_secs(1)))
         } else {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         match next {
             Ok(line) => {
                 let line = line.map_err(|e| e.to_string())?;
-                if !turn(state, &line)? {
+                if !turn(state, Some(&line))? {
                     return Ok(());
                 }
                 io::stdout().flush().map_err(|e| e.to_string())?;
-                idle = true;
+                idle = !autonomous.is_some_and(|t| t.is_zero());
+            }
+            Err(RecvTimeoutError::Timeout) if autonomous.is_some() => {
+                idle = turn(state, None)?;
             }
             Err(RecvTimeoutError::Timeout) => {
                 let mut next = state.clone();

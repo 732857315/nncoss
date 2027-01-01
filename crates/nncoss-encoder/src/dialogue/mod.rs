@@ -1,6 +1,6 @@
 //! 有界文字会话。调用者持有会话记忆，模型不保留用户输入。
 mod grammar;
-mod phones;
+pub(crate) mod phones;
 
 use super::{Encoder, Session, Structure};
 use grammar::Turn;

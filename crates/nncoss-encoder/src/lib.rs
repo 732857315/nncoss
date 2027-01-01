@@ -1,9 +1,13 @@
 //! 共享权重的双向关系图编码器。模型只有结构和直接构造的投影，知识由调用方持有。
 //! 以有限集合的逐元素归属和程序中的布尔条件为两种输入，使用同一组隐元。
 //! 约束传播只保证局部一致性，未确定的节点保持未知。
+mod conversation;
 mod dialogue;
 mod evolve;
 mod network;
+mod plastic;
+pub use conversation::explorations;
+pub use plastic::{Brain, Edit};
 
 pub use evolve::Structure;
 
@@ -320,7 +324,7 @@ impl Task for Encoder {
 
     fn info(&self) -> Value {
         json!({"kind":KIND,"version":1,"device":self.device().name(),
-            "chat":{"chat":"中文或英文消息","context":"可选，上轮返回的会话状态","reply":"回复文字","pronunciation":"输入与输出的读音"},
+            "chat":{"chat":"中文或英文消息，input 为外部对话记录","brain":"独立数值投影，adapt 开启反思","structured":"true 使用旧版规则会话","context":"可选，上轮返回的会话状态","reply":"回复文字","pronunciation":"输入与输出的读音"},
             "architecture":"bidirectional-recurrent-graph","max_edges":MAX_EDGES,
             "request":{"study":"bool","evolve":"可选，结构状态 {version:1,links:[]}","reflect":"仅整理结构，不接收题目或知识","probe":"可选，检验一个变量的两种取值","verify":"完整检验小图的全部变量赋值","gates":"[[op,x,y,z]]","sets":"[{op,universe,left,right}]"},
             "input":"可选外部知识 JSON v1（rules、lessons）",
@@ -329,7 +333,12 @@ impl Task for Encoder {
 
     fn run(&self, request: &Value, input: &[u8]) -> Result<Output, String> {
         if request.get("chat").is_some() {
-            return dialogue::run(self, request, input);
+            if request.get("structured") == Some(&Value::Bool(true)) {
+                let mut req = request.clone();
+                req.as_object_mut().unwrap().remove("structured");
+                return dialogue::run(self, &req, input);
+            }
+            return conversation::run(self, request, input);
         }
         let req: Request =
             serde_json::from_value(request.clone()).map_err(|e| format!("编码请求无效：{e}"))?;

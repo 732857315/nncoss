@@ -251,10 +251,15 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
 pub(super) fn chat(arguments: Vec<String>) -> ExitCode {
     const HELP: &str =
         "nncoss chat --encoder [--model 路径] [--gpu] [--phones] [--evolve 目录] [--prompt 消息]
+    [--book 对话材料] [--idle-ms 空闲毫秒] [--structured]
 直接输入中文或英文，每行一轮。/reset 清空会话，/quit 退出。
-默认仅保存在内存，--evolve 持久化已核验的结构连接，--phones 显示双方读音。";
+默认使用外部对话经历，--structured 切换到旧版规则问答，--phones 显示读音。
+/teach 示范、/choices 查看候选、/prefer 序号、/brain、/edit JSON、/reflect、/undo、/self。
+--evolve 只持久化数字状态，--idle-ms 0 暂停主动探索。";
     let mut args = Args::default();
     let mut phones = false;
+    let mut structured = false;
+    let mut idle_ms = 2000u64;
     let mut it = arguments.into_iter().skip(1);
     while let Some(k) = it.next() {
         match k.as_str() {
@@ -267,16 +272,25 @@ pub(super) fn chat(arguments: Vec<String>) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--phones" => phones = true,
+            "--structured" => structured = true,
             "--gpu" => {
                 args.options
                     .insert("device".into(), Value::String("gpu".into()));
             }
-            "--model" | "--evolve" | "--prompt" => {
+            "--model" | "--evolve" | "--prompt" | "--book" | "--idle-ms" => {
                 let Some(v) = it.next() else {
                     eprintln!("{k} 需要参数");
                     return ExitCode::from(2);
                 };
                 match k.as_str() {
+                    "--book" => args.input = Some(PathBuf::from(v)),
+                    "--idle-ms" => match v.parse() {
+                        Ok(ms) => idle_ms = ms,
+                        Err(_) => {
+                            eprintln!("--idle-ms 需要非负整数");
+                            return ExitCode::from(2);
+                        }
+                    },
                     "--model" => args.model = Some(PathBuf::from(v)),
                     "--evolve" => args.evolve = Some(PathBuf::from(v)),
                     _ => args.request = Some(v),
@@ -296,7 +310,14 @@ pub(super) fn chat(arguments: Vec<String>) -> ExitCode {
             PathBuf::from("crates/nncoss-encoder/preset")
         }
     });
-    match encoder::chat(&args, phones) {
+    if !structured {
+        args.input
+            .get_or_insert_with(|| PathBuf::from("modelbook/knowledge/conversations.json"));
+    } else if args.input.is_some() {
+        eprintln!("--structured 不接收 --book");
+        return ExitCode::from(2);
+    }
+    match encoder::chat(&args, phones, structured, idle_ms) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("nncoss chat --encoder：{e}");

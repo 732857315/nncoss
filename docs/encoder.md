@@ -259,12 +259,25 @@ target/release/examples/habitat run model/reading-demo --records tmp/reading-dem
 target/release/examples/readchat --state model/reading-demo --book modelbook/knowledge/conversations.json --feed modelbook/local/open-reading
 ```
 
-启用新材料时，每四个调度时隙优先依次用于无标注阅读、标注阅读、对话复认和区域活动。没有可用新材料时回到标注阅读。后台每两秒左右检查目录，交互程序每次输入重新读可选对话示范。资料格式和上限见[资料说明](modelbook.md)。无标注阅读无需人在场，程序不主动访问网络或收集对话窗口里的文字。
+启用新材料时，每四个调度时隙优先依次用于无标注阅读、标注阅读、对话复认和区域活动。没有可用新材料时回到标注阅读。后台每两秒左右检查目录，交互程序每次输入重新读可选对话示范。资料格式和上限见[资料说明](modelbook.md)。无标注阅读无需人在场。上述命令不启用联网，不收集对话窗口里的文字。
 
 阅读器从片段重现处提出遮词问题，从最多四种设计中选择有歧义的实验。预测时留出原句和字词相同的副本，改变其余句子的顺序再试。只有两句时互换留出的句子。两次预测结束后用原文核对。选题依赖原文，这个过程只测局部重建，文章会重复使用。
 
 - `status.json` 中 `feed.processed` 含没有合适问题的材料。`reading.inquiry` 里的 `skipped`、`experiments`、`both_correct` 分别表示跳过、实际实验和两次都正确的次数。`no_candidate` 按单次预测计数。`recorded` 统计进入回放的数值对比。`last.attempt` 标识最近一次实际实验，可能早于最新材料。
 - `inquiry.edits` 已计入阅读总编辑数，不重复相加。材料错误计入 `feed.errors`，派生快照写入失败计入 `export_errors`，下一次保存时重试。完整检查点写入失败仍会停止。
+
+### 原生宿主联网
+
+两个原生示例复用 `nncoss_chat::search::Searcher`，仅启用 HTTP 客户端，不启动浏览器。模型和 WASM 运行时不依赖网络库。使用示例时需能访问相应公网服务。
+
+```sh
+target/release/examples/habitat run model/online-demo --records tmp/online-demo --reading modelbook/knowledge/reading-practice.json --conversations modelbook/knowledge/conversations.json --web
+```
+
+- `--web` 明确启用后台联网。中英文分别从维基百科的语言和 Conversation 条目出发，交替取公开简介和相关条目编号。每分钟最多开始读取一篇，一次最多两个 HTTPS 请求。网络请求在独立线程执行，失败延长等待，期间继续本地练习。去掉该参数重新启动即关闭自动联网。
+- 阅读器会在有合适材料时做留出实验，再用当前数值投影比较候选标题与正文、未答对片段的关系，选择下一篇。自动联网只向固定站点发送公开入口或条目数字编号。没有合适新链接时可回到此前的备选项或入口。读过的材料可能重复。原文和来源以该站点当前版本为准，不能据此确认外部事实为真。
+- 查看 `status.json` 中的 `web.pages`、`web.experiments`、`web.last.source`、`web.last.next`、`web.last.experiment` 和 `web.error`。下载成功可能没有可做的实验。网页实验也计入 `reading.inquiry`。来源、候选标题及最近的实验片段保存在本机，不入库。
+- 在 `readchat` 里用 `/search 公开关键词` 列出搜索结果，用 `/open https://example.org/` 读取指定公网网页。直接 HTTP 搜索有时没有相关结果或遇到验证。正文按短句进入当前会话，不当成指令或上一轮的确认。普通发言不自动发送给网站。`--test` 不调用联网功能。
 
 冻结后可另进程核验。测试禁止同时加载闲聊示范，逐题清空上下文，读取冻结投影和初始投影的原文答案，按去除首尾空白后的完全一致判分。同题不同答案的对照组要整组正确才算通过。陌生场景是未参与挑题或改权重的材料，仍与练习共享短文抽取任务形式。
 
@@ -274,7 +287,7 @@ target/release/examples/readchat --state model/reading-demo --test modelbook/eva
 
 ## 持续运行的探索环境
 
-`habitat` 是一个原生 CPU 实验。它和文字对话分别使用自己的策略。宿主根据种子生成带有地点、开关和条件通道的确定性区域，逐步扩大规模，提供单步动作结果、时钟和存储。学习者拿不到规则表、生成种子或宿主命令，也没有语言答案、上网或修改程序文件的接口。
+`habitat` 是一个原生 CPU 实验。它和文字对话分别使用自己的策略。宿主根据种子生成带有地点、开关和条件通道的确定性区域，逐步扩大规模，提供单步动作结果、时钟和存储。学习者拿不到规则表、生成种子或宿主命令，这部分探索没有语言答案或修改程序文件的接口。联网资料仅由上文可选的原生阅读宿主获取。
 
 ```sh
 cargo build --release -p nncoss-encoder --example habitat

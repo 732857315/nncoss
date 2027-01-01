@@ -273,7 +273,7 @@ fn article(
     Ok(None)
 }
 
-fn passages(text: &str) -> Vec<Vec<String>> {
+pub(super) fn passages(text: &str) -> Vec<Vec<String>> {
     if text
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))

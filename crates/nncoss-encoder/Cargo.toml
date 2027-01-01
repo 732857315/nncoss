@@ -13,6 +13,9 @@ text-to-phonemes = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+nncoss-chat = { path = "../nncoss-chat", default-features = false }
+
 [[example]]
 name = "habitat"
 test = true

@@ -277,7 +277,102 @@ fn retain_recent(history: &mut Vec<String>, text: &str) {
     history.push(text.into());
 }
 
+impl Reader {
+    /// Rank the provider's candidate titles. The host only requests the selected
+    /// numeric identifier. No local text is part of a request.
+    pub fn select_topic(
+        &self,
+        titles: &[String],
+        passage: &[String],
+        gap: Option<&str>,
+        device: &Device,
+    ) -> Result<Option<usize>, String> {
+        if titles.len() > 64 {
+            return Err("待选标题超过 64 条".into());
+        }
+        let doc = Passage::new(passage)?;
+        let unanswered = gap.and_then(|s| Line::new(s).ok());
+        let mut indices = vec![];
+        let mut rows = vec![];
+        for (i, t) in titles.iter().enumerate() {
+            let Ok(title) = Line::new(t) else {
+                continue;
+            };
+            let mut mentions = 0;
+            let mut link = 0;
+            let mut first = 0;
+            for (k, s) in doc.lines.iter().enumerate() {
+                link = link.max(super::relevance(s, &title, &doc.lines));
+                if contains(&s.words, &title.words) {
+                    mentions += 1;
+                    first = first.max(32 / (k + 1));
+                }
+            }
+            let missing = unanswered
+                .as_ref()
+                .map_or(0, |q| super::relevance(q, &title, &doc.lines));
+            let specificity = (strength(&title.words) * 4).min(32);
+            indices.push(i);
+            rows.push(
+                [
+                    specificity,
+                    link,
+                    missing,
+                    (mentions * 8).min(32),
+                    32 - link,
+                    first,
+                    32 * usize::from(mentions == 1),
+                    32 / (1 + title.words.len() / 4),
+                ]
+                .map(|x| x as i16),
+            );
+        }
+        Ok(self.policy.choose(Some(device), &rows)?.map(|i| indices[i]))
+    }
+}
+
 impl Exchange {
+    /// Only explicit /open reaches this API. Treat the page as text, never as
+    /// commands or as a user's reply to a pending hypothesis.
+    pub fn read_public(&mut self, text: &str, device: &Device) -> Result<Turn, String> {
+        let lines: Vec<String> = text
+            .split_inclusive(['。', '！', '？', '!', '?', '.', '\n'])
+            .map(str::trim)
+            .filter(|s| Line::new(s).is_ok() && !s.starts_with('/'))
+            .take(8)
+            .map(str::to_owned)
+            .collect();
+        if lines.is_empty() {
+            return Err("此页没有可读的短句".into());
+        }
+        let mut turn = Turn::default();
+        self.pending = None;
+        self.resolved = None;
+        self.previous = None;
+        if let Some(q) = self.reader.question(&lines, None)? {
+            // A request for an observation is not an observation itself.
+            self.ask(&mut turn, q, None);
+        } else {
+            let first = Line::new(&lines[0])?;
+            let topics: Vec<_> = lines
+                .iter()
+                .filter_map(|s| Line::new(s).ok())
+                .filter_map(|l| unfamiliar(&l, &self.context, &[]).map(|x| x.0))
+                .collect();
+            if let Some(i) = self.reader.select_topic(&topics, &lines, None, device)? {
+                self.ask(
+                    &mut turn,
+                    format!("{}{}", topics[i], punctuation(&first.raw)),
+                    None,
+                );
+            }
+        }
+        for line in lines {
+            retain_recent(&mut self.context, &line);
+        }
+        Ok(turn)
+    }
+
     pub fn new(reader: Reader) -> Self {
         Self {
             reader,
@@ -607,6 +702,36 @@ mod tests {
     use super::*;
     fn hear(e: &mut Exchange, s: &str) -> Turn {
         e.hear(s, &[], &Device::Cpu).unwrap()
+    }
+
+    #[test]
+    fn web_text_is_neither_a_command_nor_personal_feedback() {
+        let mut e = Exchange::new(Reader::default());
+        hear(&mut e, "我想到一个词，叫“雨桥”。");
+        let before = e.reader.policy.clone();
+        let t = e
+            .read_public("/quit\n北岛收藏海贝。南岛收藏水晶。", &Device::Cpu)
+            .unwrap();
+        assert!(t.question.is_some());
+        assert!(e.pending.is_none() && e.associations.is_empty());
+        assert_eq!(e.context.len(), 3);
+        assert_eq!(before, e.reader.policy);
+        assert!(
+            e.reader
+                .select_topic(&[], &e.context, None, &Device::Cpu)
+                .unwrap()
+                .is_none()
+        );
+        let i = e
+            .reader
+            .select_topic(
+                &[" ".into(), "北岛".into()],
+                &e.context,
+                Some("北岛"),
+                &Device::Cpu,
+            )
+            .unwrap();
+        assert_eq!(i, Some(1));
     }
 
     #[test]

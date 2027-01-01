@@ -541,6 +541,43 @@ impl Searcher {
         }
     }
 
+    /// 供无人值守的资料读取使用。只使用同一 HTTP 客户端，保留公网检查，
+    /// 不跟随跳转，不启动浏览器。交给调用方按来源校验 JSON 字段。
+    pub fn public_json(&self, url: &str) -> Result<String, String> {
+        if !url.starts_with("https://") {
+            return Err("公开数据接口需要 HTTPS".into());
+        }
+        verify_public_dns(url)?;
+        let agent = match &self.fetcher {
+            Fetcher::Http(agent) => agent,
+            #[cfg(feature = "browser")]
+            Fetcher::Browser(_) => return Err("资料接口需要使用 HTTP 客户端".into()),
+        };
+        let mut response = agent
+            .get(url)
+            .header(
+                "User-Agent",
+                "nncoss-reading/0.1 (https://github.com/732857315/nncoss)",
+            )
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|e| e.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status().as_u16()));
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(512 * 1024)
+            .read_to_vec()
+            .map_err(|e| e.to_string())?;
+        let body = String::from_utf8(bytes).map_err(|_| "资料编码无效".to_string())?;
+        if !body.trim_start().starts_with(['{', '[']) {
+            return Err("未收到 JSON 对象或数组".into());
+        }
+        Ok(body)
+    }
+
     #[cfg(feature = "browser")]
     pub fn with_browser() -> Self {
         Self {
@@ -750,6 +787,20 @@ impl Searcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_json_rejects_insecure_or_local_requests_before_fetch() {
+        let client = Searcher::with_http();
+        for url in [
+            "http://example.org/data",
+            "file:///data",
+            "https://localhost/data",
+            "https://127.0.0.1/data",
+            "https://[::1]/data",
+        ] {
+            assert!(client.public_json(url).is_err());
+        }
+    }
 
     const BING: &str = r#"<ol id="b_results"><li class="b_algo" data-x="1"><div><h2><a target="_blank" href="https://www.bing.com/ck/a?!&amp;&amp;p=abc&amp;u=a1aHR0cHM6Ly96aC53aWtpcGVkaWEub3JnL3dpa2kv6ZW_5Z-O&amp;ntb=1">长城 - <strong>维基百科</strong></a></h2></div><div class="b_caption"><p class="b_lineclamp2">长城，又称万里长城，是中国古代的军事防御工事&nbsp;&amp;…</p></div></li><li class="b_algo"><h2><a href="https://example.com/a?b=1&amp;c=2">Example</a></h2><p>摘要</p></li><li class="b_ad"><h2><a href="x">广告</a></h2></li></ol>"#;
 

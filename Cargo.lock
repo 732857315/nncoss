@@ -971,6 +971,7 @@ dependencies = [
 name = "nncoss-encoder"
 version = "0.1.0"
 dependencies = [
+ "nncoss-chat",
  "nncoss-nn",
  "pinyin",
  "serde",

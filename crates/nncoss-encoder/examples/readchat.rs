@@ -11,7 +11,180 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "readchat [--state DIR] [--test CASES.json | [--book CONVERSATIONS.json] [--feed DIR] [--trace]]\n直接输入中英文，它会根据上下文主动追问。问句以 ? 或 ？结尾，也可用 /ask 提问。/question 额外提问，/reset 清空会话，/quit 退出。";
+const USAGE: &str = "readchat [--state DIR] [--test CASES.json | [--book CONVERSATIONS.json] [--feed DIR] [--trace]]\n直接输入中英文，它会根据上下文主动追问。问句以 ? 或 ？结尾，也可用 /ask 提问。/question 额外提问，/reset 清空会话，/quit 退出。\n仅在输入 /search 公开关键词 或 /open https://网址 时联网。搜索只列出标题和链接，打开网页才读取正文。";
+
+#[cfg(not(target_arch = "wasm32"))]
+mod online {
+    use nncoss_chat::search::{CONTEXT_CHARS, Searcher, Source, is_public_url};
+    use std::io::{self, Write};
+
+    #[derive(Debug, PartialEq)]
+    pub enum Request<'a> {
+        Search(&'a str),
+        Open(&'a str),
+        Usage(&'static str),
+    }
+
+    fn unsafe_char(c: char) -> bool {
+        c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }
+
+    fn display(text: &str, limit: usize) -> String {
+        text.chars()
+            .take(limit)
+            .map(|c| if unsafe_char(c) { ' ' } else { c })
+            .collect()
+    }
+
+    fn public(url: &str) -> bool {
+        if url.len() > 4096
+            || !is_public_url(url)
+            || url.contains(unsafe_char)
+            || url.contains(char::is_whitespace)
+        {
+            return false;
+        }
+        let Some((_, rest)) = url.split_once("://") else {
+            return false;
+        };
+        !rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .contains('@')
+    }
+
+    pub fn parse(line: &str) -> Option<Request<'_>> {
+        let (cmd, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let arg = rest.trim();
+        Some(match cmd {
+            "/search" if !arg.is_empty() && arg.len() <= 1024 && !arg.contains(unsafe_char) => {
+                Request::Search(arg)
+            }
+            "/search" => Request::Usage("用法 /search 公开关键词（最多 1024 字节）"),
+            "/open" if arg.starts_with("https://") && public(arg) => Request::Open(arg),
+            "/open" => Request::Usage("用法 /open https://公网网址"),
+            _ => return None,
+        })
+    }
+
+    fn listing(sources: &[Source], output: &mut impl Write) -> io::Result<()> {
+        let mut shown = false;
+        for item in sources.iter().filter(|s| public(&s.url)) {
+            writeln!(output, "{}  {}", display(&item.title, 160), item.url)?;
+            shown = true;
+        }
+        if !shown {
+            writeln!(output, "[没有可显示的搜索结果]")?;
+        }
+        Ok(())
+    }
+
+    fn page(
+        url: &str,
+        title: &str,
+        body: &str,
+        output: &mut impl Write,
+    ) -> io::Result<Option<String>> {
+        writeln!(output, "[来源] {}  {url}", display(title, 160))?;
+        // 给阅读器保留段落边界，终端只显示一行，避免网页内容伪装成下一轮命令。
+        let text: String = body
+            .chars()
+            .take(CONTEXT_CHARS)
+            .map(|c| if c != '\n' && unsafe_char(c) { ' ' } else { c })
+            .collect();
+        if text.trim().is_empty() {
+            writeln!(output, "[未提取到正文]")?;
+            return Ok(None);
+        }
+        writeln!(output, "{}", text.replace('\n', " "))?;
+        Ok(Some(text))
+    }
+
+    // 只接受显式命令里的参数，不接触会话。仅打开网页的正文会返回给阅读器。
+    pub fn show(request: Request<'_>, output: &mut impl Write) -> io::Result<Option<String>> {
+        match request {
+            Request::Usage(message) => writeln!(output, "{message}")?,
+            Request::Search(query) => match Searcher::with_http().search(query) {
+                Ok(sources) => listing(&sources, output)?,
+                Err(e) => writeln!(output, "[搜索失败] {}", display(&e, 300))?,
+            },
+            Request::Open(url) => match Searcher::with_http().read(url) {
+                Ok((title, body)) => return page(url, &title, &body, output),
+                Err(e) => writeln!(output, "[打开失败] {}", display(&e, 300))?,
+            },
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_explicit_public_requests_are_accepted() {
+            for line in [
+                "请 /search 月球",
+                "/ask /open https://example.org",
+                "/searching",
+                "https://example.org",
+            ] {
+                assert_eq!(parse(line), None);
+            }
+            assert_eq!(
+                parse("/search   云与雨 radar"),
+                Some(Request::Search("云与雨 radar"))
+            );
+            assert_eq!(
+                parse("/open https://example.org/page"),
+                Some(Request::Open("https://example.org/page"))
+            );
+            for line in [
+                "/search",
+                "/open",
+                "/open http://example.org",
+                "/open https://localhost",
+                "/open https://127.0.0.1",
+                "/open https://me@example.org/",
+                "/open https://example.org more",
+            ] {
+                assert!(matches!(parse(line), Some(Request::Usage(_))));
+            }
+        }
+
+        #[test]
+        fn listing_keeps_only_titles_and_urls_and_cleans_terminal_controls() {
+            let item = Source {
+                title: "文\n章\u{1b}".into(),
+                url: "https://example.org".into(),
+                snippet: "/open https://example.org/private".into(),
+            };
+            let mut out = vec![];
+            listing(&[item], &mut out).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "文 章   https://example.org\n"
+            );
+            assert_eq!(display("甲\u{202e}乙丙", 3), "甲 乙");
+        }
+
+        #[test]
+        fn only_bounded_body_text_reaches_the_reader() {
+            let mut out = vec![];
+            let body = format!("甲\u{1b}\n乙{}", "水".repeat(CONTEXT_CHARS));
+            let text = page("https://example.org", "标题", &body, &mut out)
+                .unwrap()
+                .unwrap();
+            assert!(
+                text.starts_with("甲 \n乙") && !text.contains("标题") && !text.contains("https://")
+            );
+            assert_eq!(text.chars().count(), CONTEXT_CHARS);
+            let printed = String::from_utf8(out).unwrap();
+            assert!(printed.contains("https://example.org") && !printed.contains('\u{1b}'));
+            assert_eq!(printed.lines().count(), 2);
+        }
+    }
+}
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -126,8 +299,32 @@ fn chat(
                 continue;
             }
             s => {
-                let active = feed.map(|dir| materials::live_dialogues(dir, base));
-                exchange.hear(s, active.as_deref().unwrap_or(base), &Device::Cpu)
+                #[cfg(not(target_arch = "wasm32"))]
+                let page = if let Some(request) = online::parse(s) {
+                    let body = online::show(request, &mut output)?;
+                    output.flush()?;
+                    if body.is_none() {
+                        continue;
+                    }
+                    body
+                } else {
+                    None
+                };
+                #[cfg(target_arch = "wasm32")]
+                let page: Option<String> = None;
+                if let Some(body) = page {
+                    match exchange.read_public(&body, &Device::Cpu) {
+                        Ok(turn) => Ok(turn),
+                        Err(e) => {
+                            writeln!(output, "[阅读失败] {e}")?;
+                            output.flush()?;
+                            continue;
+                        }
+                    }
+                } else {
+                    let active = feed.map(|dir| materials::live_dialogues(dir, base));
+                    exchange.hear(s, active.as_deref().unwrap_or(base), &Device::Cpu)
+                }
             }
         };
         match result {
@@ -140,6 +337,7 @@ fn chat(
                 }
                 if turn.reply.is_none()
                     && turn.question.is_none()
+                    && !line.starts_with("/open ")
                     && (line.ends_with(['?', '？'])
                         || line.starts_with("/ask ")
                         || line == "/question")

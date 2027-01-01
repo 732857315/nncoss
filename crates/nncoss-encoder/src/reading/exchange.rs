@@ -21,6 +21,7 @@ struct Fork {
     choices: [Alternative; 2],
     shared: Vec<String>,
     conflict: bool,
+    revisiting: bool,
     query: Option<Vec<String>>,
 }
 enum Pending {
@@ -167,6 +168,7 @@ fn fork(doc: &Passage, query: Option<&Line>, incoming: bool) -> Option<Fork> {
             choices: [alternative(a, true), alternative(b, false)],
             shared: common,
             conflict,
+            revisiting: false,
             query: query.filter(|_| !incoming).map(|q| q.words.clone()),
         };
         let mut link = 0;
@@ -303,6 +305,7 @@ fn revisit(previous: &[String], clause: &str) -> Option<Fork> {
             choices: [alternative(&old), alternative(&new)],
             shared: shared.to_vec(),
             conflict: false,
+            revisiting: true,
             query: None,
         };
         if pair.prompt().len() <= 1024 {
@@ -314,6 +317,48 @@ fn revisit(previous: &[String], clause: &str) -> Option<Fork> {
     } else {
         None
     }
+}
+
+// Replacing only one of several aligned roles creates mixed questions.
+// Replace every referenced difference once, working from the original offsets.
+fn counterpart(a: &Line, b: &Line, q: &Line) -> Option<String> {
+    let mut changes = vec![];
+    for diff in super::contrasts(&a.words, &b.words) {
+        let old = &a.words[diff.left.clone()];
+        let new = &b.words[diff.right.clone()];
+        if contains(&b.words, old) {
+            continue;
+        }
+        let mut matches = q
+            .words
+            .windows(old.len())
+            .enumerate()
+            .filter(|(_, w)| *w == old);
+        let Some((i, _)) = matches.next() else {
+            continue;
+        };
+        if matches.next().is_some() || contains(&q.words, new) {
+            return None;
+        }
+        changes.push((
+            q.offsets[i].start..q.offsets[i + old.len() - 1].end,
+            b.fragment(&diff.right),
+        ));
+    }
+    if changes.is_empty() {
+        return None;
+    }
+    changes.sort_by_key(|(r, _)| r.start);
+    let mut text = q.raw.clone();
+    let mut prior = text.len();
+    for (r, value) in changes.into_iter().rev() {
+        if r.end > prior {
+            return None;
+        }
+        prior = r.start;
+        text.replace_range(r, value);
+    }
+    Some(text)
 }
 
 fn retain_recent(history: &mut Vec<String>, text: &str) {
@@ -590,7 +635,7 @@ impl Exchange {
         pairs.sort_unstable();
         for (_, i, j) in pairs.into_iter().rev().take(4) {
             let pair = [self.context[i].clone(), self.context[j].clone()];
-            if let Some(q) = self.reader.question(&pair, Some(&line.raw))?
+            if let Some(q) = counterpart(&doc.lines[i], &doc.lines[j], line)
                 && !q.contains('□')
                 && q.ends_with(['?', '？'])
                 && q != line.raw
@@ -695,9 +740,19 @@ impl Exchange {
                 }
             }
             self.follow_up(&doc, &line, &mut turn, device)?;
+            let amended = self
+                .resolved
+                .as_ref()
+                .filter(|(f, _)| f.revisiting)
+                .map(|(f, k)| {
+                    (
+                        f.choices[*k].evidence.as_str(),
+                        f.choices[1 - *k].evidence.as_str(),
+                    )
+                });
             if let Some(delivery) =
                 self.reader
-                    .retell(&doc, &line, turn.reply.as_deref(), device)?
+                    .retell(&doc, &line, turn.reply.as_deref(), amended, device)?
             {
                 turn.reply = Some(delivery.text);
                 turn.expression = Some(delivery.details);
@@ -887,6 +942,16 @@ mod tests {
         let mut e = Exchange::new(Reader::default());
         hear(&mut e, ask);
         assert_eq!(hear(&mut e, "不是码头。").feedback, Some("unresolved"));
+    }
+
+    #[test]
+    fn follow_up_carries_both_participants_together() {
+        let mut e = Exchange::new(Reader::default());
+        let t = hear(
+            &mut e,
+            "月明给安然寄了画册。初夏给圆圆寄了香包。月明给安然寄了什么？",
+        );
+        assert_eq!(t.question.as_deref(), Some("初夏给圆圆寄了什么？"));
     }
 
     #[test]

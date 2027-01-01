@@ -452,6 +452,7 @@ impl Reader {
         doc: &Passage,
         q: &Line,
         fragment: Option<&str>,
+        amended: Option<(&str, &str)>,
         device: &Device,
     ) -> Result<Option<Delivery>, String> {
         let Some(brain) = &self.voice else {
@@ -461,7 +462,7 @@ impl Reader {
         if query.is_empty() {
             return Ok(None);
         }
-        let all = doc
+        let mut all = doc
             .lines
             .iter()
             .map(|s| {
@@ -472,6 +473,22 @@ impl Reader {
                 }
             })
             .collect::<Vec<_>>();
+        // Keep both utterances in memory. Only resolve competing paths through
+        // the same third observation after the speaker corroborates a choice.
+        if let Some((current, superseded)) = amended {
+            let lookup = |text: &str| {
+                doc.lines
+                    .iter()
+                    .position(|s| s.fragment(&(0..s.words.len())) == text)
+            };
+            if let (Some(i), Some(j)) = (lookup(current), lookup(superseded))
+                && all
+                    .iter()
+                    .any(|k| linked(k, &all[i], &query) && linked(k, &all[j], &query))
+            {
+                all[j].clear();
+            }
+        }
         let ids = if let Some(pair) = trace(&all, &query) {
             if let Some(focus) = &self.focus
                 && !focus::connects(focus, &all[pair[0]], &all[pair[1]], &query, device)?
@@ -642,6 +659,25 @@ mod tests {
             Some("selected")
         );
     }
+    #[test]
+    fn a_checked_update_resolves_the_competing_path_only_in_context() {
+        let mut chat = Exchange::new(teach().reader().clone());
+        let mut say = |s| chat.hear(s, &[], &Device::Cpu).unwrap();
+        say("河岸剧团的道具寄存到木箱馆。木箱馆周日歇业。剧团周日取道具方便吗？");
+        let update = "木箱馆这个周日照常开门。";
+        assert!(say(update).question.is_some());
+        assert_eq!(say(update).feedback, Some("selected"));
+        assert_eq!(say(update).feedback, Some("corroborated"));
+        let result = say("剧团周日去取道具，知道哪些情况？");
+        assert!(
+            result
+                .reply
+                .as_deref()
+                .is_some_and(|s| s.contains("道具") && s.contains("开门") && !s.contains("歇业")),
+            "{result:?}"
+        );
+    }
+
     #[test]
     fn linked_accounts_require_both_anchors_and_a_unique_bridge() {
         let reader = teach().reader().clone();

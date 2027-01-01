@@ -259,7 +259,7 @@ target/release/examples/habitat run model/reading-demo --records tmp/reading-dem
 target/release/examples/readchat --state model/reading-demo --book modelbook/knowledge/conversations.json --feed modelbook/local/open-reading
 ```
 
-启用新材料时，每四个调度时隙优先依次用于无标注阅读、标注阅读、对话复认和区域活动。没有可用新材料时回到标注阅读。后台每两秒左右检查目录，交互程序每次输入重新读可选对话示范。资料格式和上限见[资料说明](modelbook.md)。无标注阅读无需人在场。上述命令不启用联网，不收集对话窗口里的文字。
+没有启用 `--listening` 时，每四个调度时隙优先依次用于无标注阅读、标注阅读、对话复认和区域活动。没有可用新材料时回到标注阅读。后台每两秒左右检查目录，交互程序每次输入重新读可选对话示范。资料格式和上限见[资料说明](modelbook.md)。无标注阅读无需人在场。上述命令不启用联网，不收集对话窗口里的文字。
 
 阅读器从片段重现处提出遮词问题，从最多四种设计中选择有歧义的实验。预测时留出原句和字词相同的副本，改变其余句子的顺序再试。只有两句时互换留出的句子。两次预测结束后用原文核对。选题依赖原文，这个过程只测局部重建，文章会重复使用。
 
@@ -288,6 +288,28 @@ target/release/examples/habitat run model/search-demo --records tmp/search-demo 
 `--explore` 需要 `--reading`。阅读器根据近期候选缺失、排序失误或遗忘风险，从[可公开的观察笔记](../modelbook/knowledge/inquiry-notes.json)以及上次读到的公开文字中选择短语。笔记中的 `issue` 从 0 到 3 依次表示一般兴趣、排序、遗忘与缺失。搜索词来自引号内的短语或多句重复片段。投影还会选择命中的标题。只把可对外发送的内容放进该文件，个人会话和教材原文不参与构造查询。
 
 原生客户端按查询语言尝试搜狗、Bing 或 Crossref。结果页可含误导和无关内容。检索线程一次处理一个问题，两次启动至少相隔 45 秒，失败后延长等待。读取文章时只请求通过公开地址检查的 HTTPS 链接，最多跟随两次重新检查的跳转。不执行脚本。原文不可用时可能只收到搜索摘要或论文摘要。查看 `status.json` 中 `explore` 的 `plan`、`recent`、`last.kind`、`last.verification` 和 `errors`。词语过滤无法排除所有考试网页。用于学习效果比较的课程运行在独立离线目录，不接收此进程的存档或内容。
+
+### 表达与证据选择
+
+```sh
+cargo build --release -p nncoss-encoder --example habitat --example readchat
+target/release/examples/habitat run model/voice-demo --records tmp/voice-demo --reading modelbook/knowledge/reading-practice.json --listening modelbook/knowledge/listening
+# 在另一个终端等到首次存档后启动，省略示范和热加载的应答材料
+target/release/examples/readchat --state model/voice-demo --trace
+```
+
+`--listening` 需要 `--reading`。独立的[倾听材料目录](modelbook.md#倾听材料)只用于生成自检。四个时隙的第二个用于这项练习，不提供有效材料时沿用原计划。用户会话不会自动写入此处。增加材料后约两秒重新扫描，轮转位置随常驻存档一起保存。交互窗口启动时读一次 `reader.json`，新版本须从新窗口载入。单次会话的反馈不覆盖后台进度。
+
+1. 阅读器在同一场景中选取一条陈述或两条有共同片段的陈述，提出短词、分句、完整原话和相连的陈述等多种说法。独立的核对程序看不到提示词，依据原始场景回查首尾、字词次序和其他相似陈述的干扰。它测量的是听者按字面认回事件的可能性。直接重复原句也能通过。
+2. 另一项练习从有关联的两段话中取出部分线索，隐藏来源，让 `focus` 在只选第一条、只选第二条、同时选择两条之间比较。在练习中尝试调整权重、增减、拆分和合并隐元。当候选能改善区分且保留先前已通过的数值偏好时才接受。变更由程序的目标和候选操作决定，不能修改 Rust 代码。
+3. 在实际提问中先检查问题和前文有没有独特的对应片段。两个来源必须各提供另一条没有的线索，还要共享一个连接片段，删除其中任何一条都会减少覆盖。投影参与判断是否合用两条。原有的冲突澄清优先。新陈述与上次用过的事实有明显相同的开头而后文不同，可能触发重新询问。明确选择并再次复述后，对同一件事存在两条竞争路径时优先采用已核对的说法，保留两条原始陈述。追问中的多个参与者若能对齐则一起替换，避免混用两件事中的人名。该方法不识别所有否定、代词、条件或时间关系。
+4. `readchat --trace` 中的 `expression.mode` 区分单句引用、片段与关联陈述，`fragment` 是原阅读器给出的片段，`sources` 是会话中的来源下标。关联两句话只说明找到了相关线索。它不能证明发生了因果推理。引用按原文保留说话者的人称。复述投影不参与 `Reader::answer` 或冻结测评。
+
+在 `status.json` 查看 `listening` 和 `reading.relay`。场景根据去空白、标点并忽略行序后的内容分桶，约五分之一整组只用于观察。背景改变可能导致相同句子跨组，新增资料应检查重句。材料可反复轮读，因此以下数字不能代表首次对话表现。
+
+- `practice` 与 `audit` 分别记录练习与保留场景。观察 `before_pass`、`lost_start`、`lost_end`、`lost_event` 与 `trials`。首尾缺失可能同时发生。`cold_pass` 使用偏好短片段的初始投影，不能当作先前版本的对话成绩。
+- `edits` 和 `structural` 记录表达投影接受的修改及其中改变宽度的次数。`focus` 下同名字段属于证据选择投影。`tried_weight`、`tried_structure` 是试过的操作数，`held_out_identified` 是在保留场景中认出提示来源的次数。
+- 这些投影及其数值偏好单独保存在阅读器里。旧存档默认不启用新投影。交互示例在原生 CPU 上运行。基础编码器的 WASM 和 GPU 对拍不包含宿主目录、学习调度或本例会话。
 
 ### 确认阅读中的失误
 

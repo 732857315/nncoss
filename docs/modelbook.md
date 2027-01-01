@@ -114,3 +114,9 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w7
 - 顶层 `subject` 为科目名，`sections` 为材料数组。每组含 `title`、`context` 与 `items`。独立作答必需的信息写入材料或题干，题目不跨组引用。
 - 每题提供 `ask`、`points`、`key`。选择题用 `choices` 存不带字母的选项，答案为升序大写字母，多选另设 `multi` 为真。填空接受用竖线分隔的等价答案，主观题另附 `rubric`。两卷每科各题型题数及总分应一致。
 - 封存前检查题目、材料和选项指纹，交换选项顺序也按重复处理。保留教师端的 `tmp/code-encoder/exam-history.json` 和作答端的 `tmp/code-encoder/used-papers/`，清除本地记录会丢失相应的跨次检查。不同措辞、替换数字和近义题还需人工复核。只传盲卷给作答端，阅卷资料、试卷和成绩不进入学习目录或 Git。
+
+## 倾听材料
+
+[生活对话](../modelbook/knowledge/listening/scenes.json)和[变化与歧义](../modelbook/knowledge/listening/changes.json)是原创中英文短场景。在[表达与证据选择](encoder.md#表达与证据选择)中只用于核对线索和复述，不加载到回答示范库。需要增加本地材料时可复制这两个文件到 `modelbook/local/relay/`，将该目录交给 `--listening`。该目录不入库，不与 `--feed`、`--conversations` 所在的目录共用。
+
+每个 JSON 文件为多个场景的数组，每个场景包含 2 至 8 个单行字符串。使用事先检查过的生活对话、观察与改口经历，保留来源和原话的不确定性。不要放入考试材料、个人对话日志或模型自己的猜测。热加载读取目录第一层，最多 64 个文件，每个文件最多 64 KiB，合计 512 KiB，最多 512 个场景。状态会显示材料文件名。已有的字词过滤不能代替对内容来源的核对。

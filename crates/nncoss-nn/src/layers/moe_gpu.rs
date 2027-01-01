@@ -1283,12 +1283,16 @@ mod tests {
         let moe = SparseMoe::new(K, true, gate, experts, None).unwrap();
         // Exactly K slots. Test replacement with the cold experts ordered
         // both before and after hits, then prefill between identical decodes.
+        let dot = ctx.gpu().integer_dot();
         for (rows, shift, expected_loads, task_batches) in [
-            (E, 0, E, 4),
+            (E, 0, E, if dot { 2 } else { 4 }),
             (1, 0, 0, 1),
             (1, 3, 3, 1),
             (1, 0, 3, 1),
-            (E, 0, E - K, 4),
+            (E, 0, E - K, if dot { 3 } else { 4 }),
+            // With the resident prefix, 192 / 384 / 48 rows must split
+            // within the second transfer even at the wider 256-row cap.
+            (3 * E, 0, E - K, if dot { 4 } else { 10 }),
             (1, 0, 0, 1),
         ] {
             let mut x = test_values(rows * H, 109);

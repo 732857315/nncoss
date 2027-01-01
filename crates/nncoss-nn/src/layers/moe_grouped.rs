@@ -671,47 +671,68 @@ fn stream_batches(
     })
 }
 
-// One descriptor per contiguous run of at most eight tasks on the same page.
-// A tile never crosses a transfer batch or a temporary gate/up output buffer.
+#[derive(Debug, PartialEq, Eq)]
+struct Batch {
+    rows: usize,
+    tiles: usize,
+}
+
+// Each descriptor covers up to eight consecutive rows on one page. Stop as
+// soon as a sparse run exceeds the tiled kernel's padding budget.
+fn pack_tiles(pages: &[u32], descriptors: &mut [u32]) -> Option<usize> {
+    let mut row = 0;
+    for (n, tile) in descriptors.iter_mut().take(pages.len() / 4).enumerate() {
+        let mut count = 1;
+        while count < 8 && row + count < pages.len() && pages[row] == pages[row + count] {
+            count += 1;
+        }
+        *tile = ((row as u32) << 8) | count as u32;
+        row += count;
+        if row == pages.len() {
+            return Some(n + 1);
+        }
+    }
+    None
+}
+
+// A batch never crosses a transfer boundary or the resident prefix. On
+// dot-product devices, try four times as many rows only if they still fit
+// within the original number of weight tiles. Sparse batches keep their cap.
 fn append_tiles(
     plan: &mut Schedule,
     warm: usize,
     per_batch: usize,
     tasks_per_batch: usize,
-) -> Vec<usize> {
+    integer_dot: bool,
+) -> Vec<Batch> {
     let slots = plan.order.len() / 4;
     plan.order.resize(5 * slots, 0);
     let (order, descriptors) = plan.order.split_at_mut(4 * slots);
     let pages = &order[3 * slots..];
-    let mut counts = vec![0; slots];
+    let mut batches = Vec::new();
     let mut first = 0;
     for groups in std::iter::once(&plan.groups[..warm]).chain(plan.groups[warm..].chunks(per_batch))
     {
         let end = first + groups.iter().map(|&(_, n)| n).sum::<usize>();
         while first < end {
-            let len = (end - first).min(tasks_per_batch);
-            let mut row = 0;
-            let mut n = 0;
-            while row < len {
-                let mut count = 1;
-                while count < 8
-                    && row + count < len
-                    && pages[first + row] == pages[first + row + count]
-                {
-                    count += 1;
-                }
-                descriptors[first + n] = ((row as u32) << 8) | count as u32;
-                row += count;
-                n += 1;
+            let mut rows = (end - first).min(if integer_dot {
+                4 * tasks_per_batch
+            } else {
+                tasks_per_batch
+            });
+            let mut tiles = pack_tiles(&pages[first..first + rows], &mut descriptors[first..]);
+            if tiles.is_none() && rows > tasks_per_batch {
+                rows = tasks_per_batch;
+                tiles = pack_tiles(&pages[first..first + rows], &mut descriptors[first..]);
             }
-            // For sparsely routed groups the single-row kernel avoids padding.
-            if n * 4 <= len {
-                counts[first] = n;
-            }
-            first += len;
+            batches.push(Batch {
+                rows,
+                tiles: tiles.unwrap_or(0),
+            });
+            first += rows;
         }
     }
-    counts
+    batches
 }
 
 struct Tasks<'a> {
@@ -833,11 +854,18 @@ pub(super) fn run(
         Some(slab) => slab.prefill(bank, spec.page_bytes, plan)?,
         None => 0,
     };
-    let tiles = if decode {
+    let mut batches = if decode {
         Vec::new()
     } else {
-        append_tiles(plan, warm, pages_per_batch, tasks_per_batch)
-    };
+        append_tiles(
+            plan,
+            warm,
+            pages_per_batch,
+            tasks_per_batch,
+            ctx.gpu().integer_dot(),
+        )
+    }
+    .into_iter();
     let groups = &plan.groups;
     let order = ctx.upload_u32(&plan.order);
     plan.order.truncate(slots * 4);
@@ -852,7 +880,17 @@ pub(super) fn run(
         }
         let mut remaining = chunk.iter().map(|(_, rows)| rows).sum::<usize>();
         while remaining > 0 {
-            let count = remaining.min(tasks_per_batch);
+            let Batch { rows: count, tiles } = if decode {
+                Batch {
+                    rows: remaining.min(tasks_per_batch),
+                    tiles: 0,
+                }
+            } else {
+                batches
+                    .next()
+                    .filter(|b| b.rows <= remaining)
+                    .ok_or("GPU 专家预填充分批越界")?
+            };
             let tasks = Tasks {
                 pages,
                 order: &order,
@@ -861,7 +899,7 @@ pub(super) fn run(
                 first_group,
                 first_task,
                 count,
-                tiles: tiles.get(first_task).copied().unwrap_or(0),
+                tiles,
             };
             let gu = ctx.workspace(count * 2 * i).map_err(gpu_error)?;
             tasks.project(input, false, &gu)?;
@@ -902,6 +940,43 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiled_batches_respect_page_boundaries_and_retry_sparse_tails() {
+        let mut ids = vec![0.; 9];
+        ids.extend([1.; 4]);
+        ids.extend([2., 3., 4., 5., 6.]);
+        for dot in [false, true] {
+            let mut plan = Schedule::from_ids(&ids, 7, 1).unwrap();
+            let before = plan.order.clone();
+            let batches = append_tiles(&mut plan, 1, 6, 4, dot);
+            let expected = if dot {
+                vec![(9, 2), (4, 1), (4, 0), (1, 0)]
+            } else {
+                vec![(4, 1), (4, 1), (1, 0), (4, 1), (4, 0), (1, 0)]
+            };
+            assert_eq!(&plan.order[..before.len()], before);
+            let mut first = 0;
+            assert_eq!(batches.len(), expected.len());
+            for (batch, (rows, tiles)) in batches.into_iter().zip(expected) {
+                assert_eq!(batch, Batch { rows, tiles });
+                let mut covered = 0;
+                for &desc in &plan.order[before.len() + first..][..tiles] {
+                    assert_eq!((desc >> 8) as usize, covered);
+                    let len = (desc & 255) as usize;
+                    assert!((1..=8).contains(&len));
+                    let start = first + covered;
+                    assert!(ids[start..start + len].iter().all(|&id| id == ids[start]));
+                    covered += len;
+                }
+                if tiles > 0 {
+                    assert_eq!(covered, rows);
+                }
+                first += rows;
+            }
+            assert_eq!(first, ids.len());
+        }
+    }
 
     #[test]
     fn small_cache_keeps_complete_selections_without_rotation() {

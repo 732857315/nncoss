@@ -230,6 +230,29 @@ def check_adaptive_chat(compare, nncoss, model):
     print("Adaptive projections, external dialogue, self-talk, feedback and restart OK")
 
 
+def check_thinking(compare):
+    observations = []
+    # 隐藏的两级延迟装置。动作依次经过两个开关，含不同的输入位序。
+    world = [((s & 1) << 1) | a for s in range(4) for a in range(2)]
+    while True:
+        q = {"state_bits": 2, "action_bits": 1, "start": 0, "goal": 3,
+             "observe": observations}
+        result = compare({"think": q})
+        for p, t in zip(result["predictions"], world):
+            assert p is None or p == t
+        if result["ask"] is None:
+            break
+        s, a = result["ask"]
+        step = [s, a, world[2 * s + a]]
+        assert step not in observations
+        observations.append(step)
+    assert result["status"] == "identified" and result["predictions"] == world
+    assert result["plan"]["steps"] == [[0, 1, 1], [1, 1, 3]]
+    q["observe"] = [[0, 0, 1], [0, 0, 3]]
+    assert compare({"think": q})["status"] == "conflict"
+    print("Active experiments, inferred transitions, multi-step plans and conflicts OK")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nncoss", type=Path, default=ROOT / "target/release/nncoss")
@@ -297,6 +320,7 @@ def main():
         assert verified["variables"] == {"x": True, "y": None, "z": None}
         check_dialogue(compare, args.nncoss, model)
         check_adaptive_chat(compare, args.nncoss, model)
+        check_thinking(compare)
         initial, rested = check_evolution(compare, args.nncoss, model)
         if wasm:
             check_rings(wasm, handle, initial, rested)

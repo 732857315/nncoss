@@ -1,6 +1,6 @@
 //! 每条边表示 z = f(x, y)，四个角色都可以未知。共享同一个无方向的消息函数。
 //! 所有投影系数由连接关系直接给出，无需随机初始化或梯度更新。
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 use nncoss_nn::{
     Device,
@@ -16,6 +16,8 @@ pub const MAX_EDGES: usize = 4096;
 pub struct Encoder {
     device: Device,
     messages: Mlp,
+    // 仅依赖当前设备和固定投影的八个常量行。不缓存环境或任何用户观察。
+    pub(super) full_support: OnceLock<[u16; 8]>,
     limit: usize,
 }
 
@@ -143,6 +145,7 @@ impl Encoder {
         Ok(Self {
             device,
             messages,
+            full_support: OnceLock::new(),
             limit,
         })
     }

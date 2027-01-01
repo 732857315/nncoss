@@ -79,6 +79,36 @@ target/release/nncoss chat --encoder --evolve model/encoder-live --idle-ms 2000
 
 原生与 WASM 宿主可直接发送 `{"chat":"我叫小云","structured":true}`。下一次请求将 `chat` 设为 `What's my name?`，同时传回上轮返回的 `context` 对象。返回的 `reply` 为文字，`pronunciation.input` 和 `pronunciation.output` 为读音。可附带 `evolve`，结构仍通过 `evolution.state` 单独传递。每轮最多 2048 字节、八个分句。会话最多 64 条事实和 32 条条件，每个成分最多 160 字节。宿主应为每位用户隔离 `context`，其中可能含姓名等私人信息。
 
+## 主动实验与多步规划
+
+`think` 使用可复位、确定性的有限环境。每次改变动作或原状态，观察下一状态。学习时只提供三元组，不提供接线或正确的计划。它与 `chat` 独立，尚不能从自由文字自动建立这样的环境。
+
+```sh
+# 从空白开始，由编码器建议第一组实验
+target/release/nncoss run --model model/encoder-v1.nncoss \
+  '{"think":{"state_bits":4,"action_bits":1,"start":9,"goal":1}}'
+
+# 盲测并将每个环境的主动观察单独保存到一个新目录
+cargo run --release -p nncoss-encoder --example think_lab -- --gpu --save tmp/think-run
+
+# 另启进程，只用保存的观察恢复推断，也可改用新的起点和目标
+target/release/nncoss run --model model/encoder-v1.nncoss --input tmp/think-run/world-000.json \
+  '{"think":{"state_bits":4,"action_bits":1,"start":9,"goal":1}}'
+```
+
+没有独显时去掉示例的 `--gpu`。在原生和 WASM 接口上，输入字节是可选的 JSON 数组，每项为 `[原状态, 动作, 下一状态]`。`think.observe` 可以追加同格式的观察。两个位数均大于零，合计最多 10 位。每个值从零开始，范围由对应位数决定。文件最多 1 MiB，合计最多 4096 项。用户保管观察，模型不跨环境记忆。
+
+[推断实现](../crates/nncoss-encoder/src/think.rs)假定下一状态的每一位最多依赖当前状态和动作中的两个位。它枚举输入位对和二元函数，合并等价的常量与一元函数，再用关系编码器投影排除不符合观察的候选。每个模型实例只缓存设备上计算的八行常量支持掩码。筛选、比较候选和路径搜索在 CPU 上执行。
+
+- `candidates` 列出每个输出位的候选数。`wiring` 给出各输出位的 `[左输入位, 右输入位, 函数集合位掩码]`。输入低位是状态，高位是动作。函数编号沿用下文的二元关系编码。
+- `ask` 给出下次可做的 `[状态, 动作]`。选择标准是让剩余候选的预测尽可能分散。`identified` 表示所有转移已确定，此时 `ask` 为空。`conflict` 表示存在无法解释的观察，可能是记录有误，也可能是环境超出假设范围。
+- `predictions` 按状态优先、动作次之排列，未确定的整项为 null。`masks` 同时给出 `[已知为真的位, 未确定的位]`。
+- `plan.steps` 在所有候选一致的边上找最短路径。`proven` 表示计划的每步有一致支持。尚未辨明的转移中可能另有捷径。若当前可达区域内的转移全已确定且仍无解，返回 `unreachable`，否则返回 `unknown`。
+
+[盲测宿主](../crates/nncoss-encoder/examples/think_lab.rs)使用固定种子生成 64 个带动作输入的置换环境和 64 个随机接线环境，每个环境有 16 个状态、2 个动作。每次只返回被选中的实验结果。对照组使用相同环境和停止条件，按随机排列依次观察。另用完整转移表独立核对预测、路径长度和不可达判定。
+
+Windows 实测主动选择共观察 923 次，随机顺序为 1585 次。主动组停止后剩余的 3173 项均预测正确。76 个目标可达，其中 65 个需要多步，计划中有 166 步没有直接观察过。第一个环境只观察了 7 项，规划得到 `9 → 14 → 7 → 1`，最后一步来自推断。这是已知假设范围内的验证，无法据此估计自然语言理解或开放环境表现。
+
 ## 从两道例题学规则
 
 在仓库根目录执行以下命令。初次生成时选择未占用的输出路径。

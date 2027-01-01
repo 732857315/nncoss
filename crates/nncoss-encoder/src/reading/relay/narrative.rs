@@ -165,9 +165,45 @@ pub(in crate::reading) struct Practice {
     changed_choice: u64,
     last_edit: Option<Value>,
     rejected: u64,
+    regressions: u64,
+    counterexamples: u64,
+    replay: std::collections::VecDeque<Trial>,
+}
+
+// Keep the alternatives, not just one preferred pair. An edit can preserve
+// every old pair and nevertheless promote an untested third option.
+#[derive(Default, Serialize, Deserialize)]
+struct Trial {
+    rows: Vec<Row>,
+    grades: Vec<(u8, bool)>,
+}
+impl Trial {
+    fn valid(&self) -> bool {
+        (2..=97).contains(&self.rows.len())
+            && self.grades.len() == self.rows.len()
+            && self.rows.iter().flatten().all(|n| (0..=32).contains(n))
+    }
+    fn winner(&self, brain: &Brain) -> usize {
+        (0..self.rows.len())
+            .max_by_key(|&i| (brain.score(&self.rows[i]), Reverse(i)))
+            .unwrap()
+    }
+    fn regression(&self, old: &Brain, new: &Brain) -> Option<(Row, Row)> {
+        let a = self.winner(old);
+        let b = self.winner(new);
+        if a == b {
+            return None;
+        }
+        let (prior, linked) = self.grades[a];
+        let (after, retained) = self.grades[b];
+        (after < prior || (linked && !retained)).then_some((self.rows[a], self.rows[b]))
+    }
 }
 
 impl Practice {
+    pub(super) fn valid(&self) -> bool {
+        self.replay.len() <= 48 && self.replay.iter().all(Trial::valid)
+    }
     pub(super) fn explore(
         &mut self,
         reader: &mut Reader,
@@ -266,19 +302,55 @@ impl Practice {
         let good = |i| quality(i).1 == possible.len() && drafts[i].sources >= 2;
         stats.matched += u64::from(good(pick));
         stats.initial_matched += u64::from(good(winner(&seed)));
-        if audit || quality(best) <= quality(pick) || rows[best] == rows[pick] {
+        if audit {
+            return Ok(());
+        }
+        let trial = Trial {
+            rows: rows.clone(),
+            grades: (0..rows.len())
+                .map(|i| (quality(i).0 as u8, good(i)))
+                .collect(),
+        };
+        if self.replay.len() >= 48 {
+            self.replay.pop_front();
+        }
+        self.replay.push_back(trial);
+        if quality(best) <= quality(pick) || rows[best] == rows[pick] {
             return Ok(());
         }
         let margin = |b: &Brain| b.score(&rows[best]) - b.score(&rows[pick]);
         let mut next = current.clone();
         next.prefer(rows[best], rows[pick])?;
         self.comparisons += 1;
+        // The independently scored feedback rules out the cue if the
+        // selected account captured more of the withheld observation.
+        let word = rows.len() - 1;
+        if quality(best) > quality(word) && rows[best] != rows[word] {
+            next.prefer(rows[best], rows[word])?;
+        }
         if let Some(edit) = next.reflect()? {
             let alternative = winner(&next);
             if margin(&next) > margin(current)
                 && quality(alternative) >= quality(pick)
                 && (!good(pick) || good(alternative))
             {
+                if let Some((yes, no)) = self
+                    .replay
+                    .iter()
+                    .find_map(|test| test.regression(current, &next))
+                {
+                    self.regressions += 1;
+                    self.rejected += 1;
+                    // The old projection supplies the counterexample. The
+                    // rejected weights never become visible to the reader.
+                    if current.score(&yes) > current.score(&no) {
+                        let mut saved = current.clone();
+                        saved.prefer(yes, no)?;
+                        reader.storyteller = Some(saved);
+                        self.counterexamples += 1;
+                    }
+                    return Ok(());
+                }
                 self.edits += 1;
                 self.changed_choice += u64::from(alternative != pick);
                 self.structural += u64::from(next.width() != current.width());
@@ -292,5 +364,77 @@ impl Practice {
         }
         self.rejected += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::scene_id;
+    use super::*;
+    use crate::reading::Study;
+
+    #[test]
+    fn one_quote_cannot_claim_a_second_event_through_overlap() {
+        let lines = ["雨停以后小林回家了。", "雨停以后小林没有回家。"];
+        let drafts = draft_set(&lines, &Keys::new(), None);
+        assert!(drafts.iter().any(|d| d.sources == 2));
+        for d in drafts {
+            if lines.contains(&d.text.as_str()) {
+                assert_eq!(d.sources, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn losing_to_a_third_option_supplies_a_counterexample() {
+        let old = Brain::explorer();
+        let mut next = old.clone();
+        let mut a = [0; 8];
+        a[0] = 8;
+        let mut b = [0; 8];
+        b[0] = 4;
+        let mut word = [0; 8];
+        word[1] = 32;
+        next.prefer(a, b).unwrap();
+        next.edit(crate::Edit::Weight(0, 1, 1)).unwrap();
+        assert!(next.score(&a) > next.score(&b));
+        let trial = Trial {
+            rows: vec![a, b, word],
+            grades: vec![(62, true), (8, false), (0, false)],
+        };
+        assert_eq!(trial.regression(&old, &next), Some((a, word)));
+        assert!(trial.regression(&next, &old).is_none());
+    }
+
+    #[test]
+    fn held_out_endings_do_not_edit_or_enter_replay() {
+        let groups = serde_json::from_str::<Vec<Vec<String>>>(include_str!(
+            "../../../../../modelbook/knowledge/listening/retellings.json"
+        ))
+        .unwrap();
+        let mut study = Study::default();
+        study
+            .set_scenes(&groups.iter().map(Vec::as_slice).collect::<Vec<_>>())
+            .unwrap();
+        let old = json!(study.reader());
+        for g in groups.iter().filter(|g| scene_id(g).is_multiple_of(5)) {
+            study.relay(g, &Device::Cpu).unwrap()
+        }
+        assert_eq!(old, json!(study.reader()));
+        assert_eq!(study.summary()["relay"]["stories"]["replay"], 0);
+        for g in &groups {
+            study.relay(g, &Device::Cpu).unwrap()
+        }
+        let state = serde_json::to_string(&study).unwrap();
+        assert!(!state.contains("车篮") && !state.contains("青菜"));
+        assert!(
+            study.summary()["relay"]["stories"]["replay"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        let restored: Study = serde_json::from_str(&state).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(json!(study), json!(restored));
     }
 }

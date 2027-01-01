@@ -313,7 +313,8 @@ impl Study {
 
     pub fn validate(&self) -> Result<(), String> {
         self.reader.validate()?;
-        if self.memory.len() > HISTORY
+        if !self.relay.valid()
+            || self.memory.len() > HISTORY
             || self.archive.len() > HISTORY
             || self.memory.iter().chain(&self.archive).any(|c| !c.valid())
             || !self.reflection.valid(&self.memory, &self.archive)

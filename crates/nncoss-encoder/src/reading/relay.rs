@@ -335,8 +335,12 @@ fn scene_id(lines: &[String]) -> u64 {
 }
 
 impl Lab {
+    pub(super) fn valid(&self) -> bool {
+        self.stories.valid()
+    }
     pub(super) fn summary(&self, reader: &Reader) -> Value {
         let mut r = json!(self);
+        r["stories"]["replay"] = json!(r["stories"]["replay"].as_array().map_or(0, Vec::len));
         r["stories"]["width"] = json!(reader.storyteller.as_ref().map(Brain::width));
         r["association"]["width"] = json!(reader.association.as_ref().map(Brain::width));
         r["association"]["ideas"] = json!(reader.library.ideas.len());

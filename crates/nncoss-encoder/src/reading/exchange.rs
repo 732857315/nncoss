@@ -349,7 +349,7 @@ impl Exchange {
                     if let Some(q) = &self.previous
                         && f.relevant(&Line::new(q)?)
                     {
-                        let rows = self.candidates(q)?;
+                        let rows = self.candidates(&self.context, q)?;
                         self.compare(turn, &rows, &f.choices[i].answer)?;
                     }
                     turn.reply = Some(f.choices[i].answer.clone());
@@ -406,11 +406,78 @@ impl Exchange {
         Ok(false)
     }
 
-    fn candidates(&self, q: &str) -> Result<Vec<(String, Row)>, String> {
-        let opts = Passage::new(&self.context)?.options(q)?;
+    fn candidates(&self, context: &[String], q: &str) -> Result<Vec<(String, Row)>, String> {
+        let opts = Passage::new(context)?.options(q)?;
         let mut rows: Vec<_> = opts.spans.into_iter().zip(opts.rows).collect();
         rows.sort_by_key(|(_, r)| std::cmp::Reverse(self.reader.policy.score(r)));
         Ok(rows)
+    }
+
+    // 追问只在能解释本次回答的平行句之间换对象。更早的话题即使有
+    // 恰好相同的单字，也不能借此把新问题里的词拆开或拿走反馈。
+    fn follow_up(
+        &mut self,
+        doc: &Passage,
+        line: &Line,
+        turn: &mut Turn,
+        device: &Device,
+    ) -> Result<(), String> {
+        let mut pairs = vec![];
+        for (a, b, parts) in &doc.pairs {
+            if parts.len() < 2 || parts[0].strength < 8 {
+                continue;
+            }
+            for (i, j) in [(*a, *b), (*b, *a)] {
+                let source = &doc.lines[i];
+                if !supported(source, line) {
+                    continue;
+                }
+                if parts.iter().any(|p| {
+                    let range = if i == *a {
+                        p.left.clone()
+                    } else {
+                        p.right.clone()
+                    };
+                    contains(&line.words, &source.words[range])
+                }) {
+                    pairs.push((parts[0].strength, i, j));
+                }
+            }
+        }
+        pairs.sort_unstable();
+        for (_, i, j) in pairs.into_iter().rev().take(4) {
+            let pair = [self.context[i].clone(), self.context[j].clone()];
+            if let Some(q) = self.reader.question(&pair, Some(&line.raw))?
+                && !q.contains('□')
+                && q.ends_with(['?', '？'])
+                && q != line.raw
+                && let Ok(follow) = Line::new(&q)
+                && supported(&doc.lines[j], &follow)
+            {
+                // Re-score only alternatives backed by the anchored side. A
+                // high-scoring span from an unrelated turn is not an answer.
+                let options = Passage::new(&pair)?.options(&line.raw)?;
+                let valid: Vec<_> = options
+                    .spans
+                    .iter()
+                    .zip(options.rows)
+                    .filter(|(s, _)| {
+                        let phrase = words(s);
+                        contains(&doc.lines[i].words, &phrase)
+                            && !contains(&doc.lines[j].words, &phrase)
+                    })
+                    .collect();
+                let rows: Vec<_> = valid.iter().map(|(_, r)| *r).collect();
+                let Some(choice) = self.reader.policy.choose(Some(device), &rows)? else {
+                    continue;
+                };
+                turn.reply = Some(valid[choice].0.clone());
+                let candidates = self.candidates(&pair, &q)?;
+                self.ask(turn, q, Some(Pending::Predict(candidates)));
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Call with one ordinary line. Questions generated here are never appended to context.
@@ -483,17 +550,7 @@ impl Exchange {
                     turn.reply = None;
                 }
             }
-            if turn.reply.is_some()
-                && let Some(q) = self.question()?
-                && !q.contains('□')
-                && q.ends_with(['?', '？'])
-                && q != last
-                && let Ok(follow) = Line::new(&q)
-                && doc.lines.iter().any(|s| supported(s, &follow))
-            {
-                let candidates = self.candidates(&q)?;
-                self.ask(&mut turn, q, Some(Pending::Predict(candidates)));
-            }
+            self.follow_up(&doc, &line, &mut turn, device)?;
         }
         if turn.reply.is_none() && !book.is_empty() {
             turn.reply = self.reader.chat(&self.context, last, book, device)?;
@@ -646,6 +703,27 @@ mod tests {
         let mut e = Exchange::new(Reader::default());
         hear(&mut e, ask);
         assert_eq!(hear(&mut e, "不是码头。").feedback, Some("unresolved"));
+    }
+
+    #[test]
+    fn earlier_topics_do_not_split_words_in_the_next_question() {
+        let mut e = Exchange::new(Reader::default());
+        for s in [
+            "我想给陌生人寄一张地图。",
+            "我希望每个人画出自己最愿意多走五分钟的那条路。",
+            "你的问题让我想到一件事，两个人可能对同一条路有完全不同的记忆。",
+            "我想听听两个人对同一条路的回忆。",
+            "我想先让他们分开讲，再让他们交换地图，找出彼此没注意到的东西。",
+        ] {
+            hear(&mut e, s);
+        }
+        let t = hear(&mut e, "小满记得钟楼。小寒记得戏台。小满记得什么？");
+        assert_eq!(t.reply.as_deref(), Some("钟楼"));
+        assert_eq!(t.question.as_deref(), Some("小寒记得什么？"));
+        assert!(matches!(
+            hear(&mut e, "戏台。").feedback,
+            Some("matched" | "corrected")
+        ));
     }
 
     #[test]

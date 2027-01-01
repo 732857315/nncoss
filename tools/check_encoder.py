@@ -95,6 +95,11 @@ def main():
             assert states == ["unknown", "correct"]
         reverse = {"gates": [["交", "x", True, "y"], ["并", "y", False, True]]}
         assert compare(reverse, book)["variables"] == {"x": True, "y": True}
+        hypothesis = {"gates": [["并", "x", "y", True], ["并", "x", "z", True],
+                                 ["交", "y", "z", False]]}
+        assert compare(hypothesis, book)["variables"]["x"] is None
+        hypothesis["probe"] = "x"
+        assert compare(hypothesis, book)["variables"] == {"x": True, "y": None, "z": None}
         print(f"CPU OK, GPU={args.gpu}, WASM={bool(args.wasm)}, model unchanged")
     finally:
         if wasm:

@@ -4,6 +4,10 @@
 
 测试机为 Intel Core i7-9750H（6 核 12 线程、16 GiB 内存、macOS），Python 3.11。模型打包、GPTQ 校准量化、Q4 蒸馏与视觉训练均已由纯 Rust `nncoss` 直接承担；仅在使用 `tools/` 中外部参考对拍或教材整理辅助脚本时，才需要按 [tools/knowledge_requirements.txt](../tools/knowledge_requirements.txt) 安装 Python 依赖。所有命令都从仓库根目录执行。
 
+## 双向关系编码器 v1
+
+从仓库根目录运行 `target/release/nncoss pack crates/nncoss-encoder/preset --out model/encoder-v1.nncoss`。包中仅含构造固定网络的配置。例题和归纳结果都保存在模型外，详见[实验步骤与能力边界](encoder.md)。
+
 ## 已发布模型与数据集
 
 | 仓库 | 内容 |

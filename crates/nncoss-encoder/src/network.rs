@@ -18,7 +18,7 @@ pub struct Encoder {
 
 pub type Edge = [usize; 4]; // x, y, z, f 的节点号
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Graph {
     pub domains: Vec<u16>,
     pub edges: Vec<Edge>,

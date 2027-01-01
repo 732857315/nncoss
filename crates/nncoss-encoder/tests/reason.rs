@@ -134,3 +134,28 @@ fn full_gpu_roundtrip_matches_cpu() {
     let q = json!({"gates":[["交","a",true,"b"],["并","b",false,"c"],["交","c",true,true],["?","a","c","z"]]});
     assert_eq!(gpu.run(&q, &book).unwrap(), cpu.run(&q, &book).unwrap());
 }
+
+#[test]
+fn tests_alternatives_without_committing_a_guess() {
+    let model = open(DeviceKind::Cpu).unwrap();
+    let book = study(&*model);
+    let mut q = json!({"gates":[["并","x","y",true],["并","x","z",true],["交","y","z",false]]});
+    let base = model.run(&q, &book).unwrap();
+    assert_eq!(base.json["variables"], json!({"x":null,"y":null,"z":null}));
+    q["probe"] = json!("x");
+    let result = model.run(&q, &book).unwrap();
+    assert_eq!(
+        result.json["variables"],
+        json!({"x":true,"y":null,"z":null})
+    );
+    assert_eq!(result.json["probe"]["branches"][0]["conflict_edge"], 2);
+    assert_eq!(result.json["status"], "partial");
+    assert!(result.bytes.is_empty());
+    // 同时要求 x 与 y 同值和异值。两个分支都会矛盾。
+    let impossible = json!({"gates":[["same","x","y",true],["same","x","y",false]],"probe":"x"});
+    let result = model
+        .run(&impossible, br#"{"version":1,"rules":{"same":[9]}}"#)
+        .unwrap();
+    assert_eq!(result.json["status"], "conflict");
+    assert!(result.json.get("variables").is_none());
+}

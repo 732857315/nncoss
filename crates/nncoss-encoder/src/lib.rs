@@ -96,6 +96,7 @@ struct Snapshot<'a> {
 #[serde(default, deny_unknown_fields)]
 struct Request {
     study: bool,
+    probe: Option<String>,
     gates: Vec<(String, Term, Term, Term)>,
     sets: Vec<SetProblem>,
 }
@@ -187,6 +188,37 @@ impl Session {
         Ok(output)
     }
 
+    // 对一个未决变量做两次相反的假设。只排除两个分支都无法支持的候选。
+    // 不递归枚举整张图，保留当前知识尚不能区分的可能性。
+    fn probe(&mut self, model: &Encoder, name: &str) -> Result<Value, String> {
+        let &node = self
+            .vars
+            .get(name)
+            .ok_or_else(|| format!("没有变量 {name}"))?;
+        if self.graph.domains[node] != 3 {
+            return Ok(json!({"variable":name,"already_known":true}));
+        }
+        let mut surviving = vec![0u16; self.graph.domains.len()];
+        let mut branches = Vec::new();
+        for value in [false, true] {
+            let mut branch = self.graph.clone();
+            branch.domains[node] = 1 << usize::from(value);
+            let report = model.encode(&mut branch)?;
+            if report.converged {
+                for (dst, src) in surviving.iter_mut().zip(branch.domains) {
+                    *dst |= src;
+                }
+            } else if report.conflict.is_none() {
+                return Err("假设检验达到轮数限制，未得出结论".into());
+            }
+            branches.push(
+                json!({"assume":value, "conflict_edge":report.conflict, "removed":report.removed}),
+            );
+        }
+        self.graph.domains = surviving;
+        Ok(json!({"variable":name,"branches":branches}))
+    }
+
     fn read(&mut self, input: &[u8]) -> Result<(), String> {
         if input.is_empty() {
             return Ok(());
@@ -259,7 +291,7 @@ impl Task for Encoder {
     fn info(&self) -> Value {
         json!({"kind":KIND,"version":1,"device":self.device().name(),
             "architecture":"bidirectional-recurrent-graph","max_edges":MAX_EDGES,
-            "request":{"study":"bool","gates":"[[op,x,y,z]]","sets":"[{op,universe,left,right}]"},
+            "request":{"study":"bool","probe":"可选，检验一个变量的两种取值","gates":"[[op,x,y,z]]","sets":"[{op,universe,left,right}]"},
             "input":"可选外部知识 JSON v1（rules、lessons）",
             "output":"规则候选、变量、集合及状态，study 时另输出知识 JSON 字节"})
     }
@@ -267,8 +299,8 @@ impl Task for Encoder {
     fn run(&self, request: &Value, input: &[u8]) -> Result<Output, String> {
         let req: Request =
             serde_json::from_value(request.clone()).map_err(|e| format!("编码请求无效：{e}"))?;
-        if req.study && !req.sets.is_empty() {
-            return Err("study 不接受待求解的集合".into());
+        if req.study && (!req.sets.is_empty() || req.probe.is_some()) {
+            return Err("study 不接受待求解的集合或假设".into());
         }
         let mut s = Session::new();
         s.read(input)?;
@@ -305,6 +337,16 @@ impl Task for Encoder {
             }
             return Ok(Output::json(
                 json!({"status":"limit","removed":report.removed}),
+            ));
+        }
+        let probe = req
+            .probe
+            .as_deref()
+            .map(|name| s.probe(self, name))
+            .transpose()?;
+        if s.graph.domains.contains(&0) {
+            return Ok(Output::json(
+                json!({"status":"conflict","probe":probe,"removed":report.removed}),
             ));
         }
         let state = |&id: &usize| s.graph.domains[id];
@@ -362,7 +404,14 @@ impl Task for Encoder {
             "partial"
         };
         Ok(Output {
-            json: json!({"status":status,"rules":info,"variables":vars,"sets":sets,"removed":report.removed}),
+            json: json!({
+                "status":status,
+                "rules":info,
+                "variables":vars,
+                "sets":sets,
+                "removed":report.removed,
+                "probe":probe
+            }),
             bytes,
         })
     }

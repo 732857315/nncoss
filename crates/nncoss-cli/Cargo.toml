@@ -17,6 +17,7 @@ nncoss-core = { path = "../nncoss-core" }
 nncoss-edit = { path = "../nncoss-edit" }
 nncoss-llm = { path = "../nncoss-llm" }
 nncoss-nn = { path = "../nncoss-nn" }
+nncoss-plugin = { path = "../nncoss-plugin" }
 nncoss-runtime = { path = "../nncoss-runtime" }
 nncoss-train = { path = "../nncoss-train" }
 nncoss-tts = { path = "../nncoss-tts" }

@@ -1,0 +1,5 @@
+{
+  "nncoss_cpu_exact": "{\"text\":\" Paris. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of China is Beijing. The\",\"tokens\":[12095,13,576,6722,315,15344,374,21718,13,576,6722,315,17689,374,24081,13,576,6722,315,5616,374,26549,13,576],\"prompt_tokens\":5,\"finish\":\"length\"}",
+  "nncoss_gpu_exact": "{\"text\":\" Paris. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of China is Beijing. The\",\"tokens\":[12095,13,576,6722,315,15344,374,21718,13,576,6722,315,17689,374,24081,13,576,6722,315,5616,374,26549,13,576],\"prompt_tokens\":5,\"finish\":\"length\"}",
+  "llama_cpp_cpu": "<think>\nOkay, the user is asking about the capital of France. Let me think. I know that France's capital\n> EOF by user"
+}

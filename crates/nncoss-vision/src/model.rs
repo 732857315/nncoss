@@ -4,6 +4,12 @@
 //! （`nn_gemm_conv2d`）与 WASM（`+simd128`）上严格逐位一致。
 
 use std::path::Path;
+use std::sync::OnceLock;
+
+fn cpu_profile_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NNCOSS_PROFILE_CPU").is_ok_and(|v| v == "1"))
+}
 
 use nncoss_core::pool::parallel_map;
 use nncoss_nn::clock::Stopwatch;
@@ -17,7 +23,7 @@ use nncoss_nn::{Array, Device, DeviceKind, DeviceOptions, GpuPrecision, Packed, 
 
 use crate::KIND;
 use crate::config::{CropArch, DetectorArch, VisionConfig};
-use crate::image::RgbImage;
+use crate::image::{RgbImage, RgbView};
 use crate::jepa::{JepaWorldModel, TrackQueryPrior, bbox_to_norm_cxcywh};
 use crate::rfdetr::{DinoCropClassifier, RfDetrDetector};
 use crate::tracker::{BBox, DetectionObservation, l2_normalize};
@@ -45,6 +51,22 @@ impl ResStage {
         let (h1, _, _) = self.res1.run(&h0, oh, ow)?;
         let h1 = Activation::Silu.run(h1)?;
         let (h2, _, _) = self.res2.run(&h1, oh, ow)?;
+        let out = Activation::Silu.run(h2.add(&h0)?)?;
+        Ok((out, oh, ow))
+    }
+
+    fn run_batch(
+        &self,
+        x: &Array,
+        batch: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<(Array, usize, usize), String> {
+        let (h0, oh, ow) = self.down.run_batch_flat(x, batch, h, w)?;
+        let h0 = Activation::Silu.run(h0)?;
+        let (h1, _, _) = self.res1.run_batch_flat(&h0, batch, oh, ow)?;
+        let h1 = Activation::Silu.run(h1)?;
+        let (h2, _, _) = self.res2.run_batch_flat(&h1, batch, oh, ow)?;
         let out = Activation::Silu.run(h2.add(&h0)?)?;
         Ok((out, oh, ow))
     }
@@ -161,47 +183,48 @@ impl CropClassifier {
             return Ok(Vec::new());
         }
         let c = self.out_channels;
-        let dual_vecs: Vec<Vec<f32>> = if !device.is_gpu() && crops_rgb.len() >= 2 {
+        let batch_dual = if !device.is_gpu() && crops_rgb.len() >= 2 {
             // CPU 多果并发：每线程独立完成单果 4 阶段残差卷积与双池化，消除跨层屏障并最大化 L1/L2 复用（0-ULP 逐位一致）。
-            let approx = nncoss_nn::gemm::cpu_approximate();
             let results: Vec<Result<Vec<f32>, String>> =
                 parallel_map(crops_rgb.len(), crop_size * crop_size * 64, &|idx| {
-                    with_cpu_approximate(approx, || {
-                        let x = Array::Host(crops_rgb[idx].clone());
-                        let (x1, h1, w1) = self.stages[0].run(&x, crop_size, crop_size)?;
-                        let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
-                        let (x3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
-                        let (feat, fh, fw) = self.stages[3].run(&x3, h3, w3)?;
-                        let avg = GlobalAvgPool2d::run(&feat, fh, fw, c)?;
-                        let (max, _, _) = MaxPool2d::new((fh, fw)).run(&feat, fh, fw, c)?;
-                        concat_channels(&[(&avg, c), (&max, c)], 1)?.into_vec()
-                    })
+                    let x = Array::Host(crops_rgb[idx].clone());
+                    let (x1, h1, w1) = self.stages[0].run(&x, crop_size, crop_size)?;
+                    let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
+                    let (x3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
+                    let (feat, fh, fw) = self.stages[3].run(&x3, h3, w3)?;
+                    let avg = GlobalAvgPool2d::run(&feat, fh, fw, c)?;
+                    let (max, _, _) = MaxPool2d::new((fh, fw)).run(&feat, fh, fw, c)?;
+                    concat_channels(&[(&avg, c), (&max, c)], 1)?.into_vec()
                 });
-            results.into_iter().collect::<Result<Vec<_>, _>>()?
+            let dual_vecs = results.into_iter().collect::<Result<Vec<_>, _>>()?;
+            let mut packed_dual = Vec::with_capacity(crops_rgb.len() * c * 2);
+            for v in dual_vecs {
+                packed_dual.extend_from_slice(&v);
+            }
+            device.array(packed_dual)?
         } else {
-            // GPU / 单图路径：一次性排队上传全部裁剪图，再连续派发卷积/池化并合并单次读回。
-            let inputs: Vec<Array> = crops_rgb
-                .iter()
-                .map(|crop_rgb| device.array(crop_rgb.clone()))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut dual_arrs = Vec::with_capacity(inputs.len());
-            for x in &inputs {
-                let (x1, h1, w1) = self.stages[0].run(x, crop_size, crop_size)?;
-                let (x2, h2, w2) = self.stages[1].run(&x1, h1, w1)?;
-                let (x3, h3, w3) = self.stages[2].run(&x2, h2, w2)?;
-                let (feat, fh, fw) = self.stages[3].run(&x3, h3, w3)?;
-                let avg = GlobalAvgPool2d::run(&feat, fh, fw, c)?;
-                let (max, _, _) = MaxPool2d::new((fh, fw)).run(&feat, fh, fw, c)?;
+            // GPU / 单图路径：整批拼装为单个连续显存张量，12 次批量 Conv2d 调度替代 168 次串行小调用，
+            // 并直接显存拼接双池化特征，彻底消除中间回读与二次上传（0-ULP 逐位一致）。
+            let batch = crops_rgb.len();
+            let mut packed_in = Vec::with_capacity(batch * crop_size * crop_size * 3);
+            for crop_rgb in crops_rgb {
+                packed_in.extend_from_slice(crop_rgb);
+            }
+            let x = device.array(packed_in)?;
+            let (x1, h1, w1) = self.stages[0].run_batch(&x, batch, crop_size, crop_size)?;
+            let (x2, h2, w2) = self.stages[1].run_batch(&x1, batch, h1, w1)?;
+            let (x3, h3, w3) = self.stages[2].run_batch(&x2, batch, h2, w2)?;
+            let (feat, fh, fw) = self.stages[3].run_batch(&x3, batch, h3, w3)?;
+            let per_img = fh * fw * c;
+            let mut dual_arrs = Vec::with_capacity(batch);
+            for i in 0..batch {
+                let fi = feat.slice(i * per_img, per_img)?;
+                let avg = GlobalAvgPool2d::run(&fi, fh, fw, c)?;
+                let (max, _, _) = MaxPool2d::new((fh, fw)).run(&fi, fh, fw, c)?;
                 dual_arrs.push(concat_channels(&[(&avg, c), (&max, c)], 1)?);
             }
-            let dual_refs: Vec<&Array> = dual_arrs.iter().collect();
-            Array::to_vecs(&dual_refs)?
+            Array::concat(&dual_arrs)?
         };
-        let mut packed_dual = Vec::with_capacity(crops_rgb.len() * c * 2);
-        for v in dual_vecs {
-            packed_dual.extend_from_slice(&v);
-        }
-        let batch_dual = device.array(packed_dual)?;
         let hidden = Activation::Silu.run(self.fc.run(&batch_dual)?)?;
         let qual_arr = self.quality.run(&hidden)?;
         let good_arr = match &self.good_types {
@@ -521,26 +544,28 @@ impl VisionModel {
 
     fn refine_with_crop_backend(
         &self,
-        image: &RgbImage,
+        image: RgbView<'_>,
         boxes: &[BBox],
         scores: &[f32],
     ) -> Result<Vec<DetectionObservation>, String> {
         let Some(crop_net) = &self.crop_net else {
             return Err("未配置二阶段精分类子网".into());
         };
+        let prof = cpu_profile_enabled();
+        let t_s2 = prof.then(Stopwatch::start);
         let preds: Vec<CropPrediction> = match crop_net {
             CropBackend::Cnn(net) => {
                 let csz = self.config.crop_size;
                 let crops_rgb: Vec<Vec<f32>> = if boxes.len() >= 2 {
                     parallel_map(boxes.len(), csz * csz * 8, &|idx| {
-                        let crop_img = crop_box_with_margin(image, boxes[idx], 0.02);
+                        let crop_img = crop_box_with_margin_view(image, boxes[idx], 0.02);
                         letterbox_crop_for_classifier(&crop_img, csz)
                     })
                 } else {
                     boxes
                         .iter()
                         .map(|&orig_box| {
-                            let crop_img = crop_box_with_margin(image, orig_box, 0.02);
+                            let crop_img = crop_box_with_margin_view(image, orig_box, 0.02);
                             letterbox_crop_for_classifier(&crop_img, csz)
                         })
                         .collect()
@@ -559,7 +584,9 @@ impl VisionModel {
                 )?
             }
         };
+        let s2_ms = t_s2.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
+        let t_geom = prof.then(Stopwatch::start);
         let geom_and_shell: Vec<_> = if boxes.len() >= 2 {
             parallel_map(boxes.len(), 4096, &|idx| {
                 let b = boxes[idx];
@@ -579,6 +606,7 @@ impl VisionModel {
                 })
                 .collect()
         };
+        let geom_ms = t_geom.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
         let mut observations = Vec::with_capacity(boxes.len());
         for (((&orig_box, &score), pred), (ellipse, shell)) in
@@ -604,6 +632,7 @@ impl VisionModel {
                 jepa_latent: Vec::new(),
             });
         }
+        let t_jepa = prof.then(Stopwatch::start);
         if let Some(jepa) = &self.jepa {
             let iw = image.width as f32;
             let ih = image.height as f32;
@@ -624,6 +653,13 @@ impl VisionModel {
                 obs.jepa_latent = lat;
             }
         }
+        if prof {
+            let jepa_ms = t_jepa.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            eprintln!(
+                "[vis-profile] refine obj={} s2={s2_ms:.2}ms geom={geom_ms:.2}ms jepa={jepa_ms:.2}ms",
+                observations.len()
+            );
+        }
         Ok(observations)
     }
 
@@ -643,6 +679,16 @@ impl VisionModel {
         score_override: Option<f32>,
         track_priors: &[TrackQueryPrior],
     ) -> Result<DetectOutput, String> {
+        self.detect_with_tracks_view(image.as_view(), score_override, track_priors)
+    }
+
+    /// 零拷贝只读 RGB24 视图整帧推理（供 `Task::run` 与流式热路径复用，免去整帧像素复制）。
+    pub fn detect_with_tracks_view(
+        &self,
+        image: RgbView<'_>,
+        score_override: Option<f32>,
+        track_priors: &[TrackQueryPrior],
+    ) -> Result<DetectOutput, String> {
         with_cpu_approximate(self.cpu_approximate, || {
             self.detect_with_tracks_inner(image, score_override, track_priors)
         })
@@ -650,14 +696,18 @@ impl VisionModel {
 
     fn detect_with_tracks_inner(
         &self,
-        image: &RgbImage,
+        image: RgbView<'_>,
         score_override: Option<f32>,
         track_priors: &[TrackQueryPrior],
     ) -> Result<DetectOutput, String> {
         let timer = Stopwatch::start();
+        let prof = cpu_profile_enabled();
+        let t_lb = prof.then(Stopwatch::start);
         let lb = image.letterbox(self.config.input_size);
+        let lb_ms = t_lb.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         let score_thr = score_override.unwrap_or(self.config.score_threshold);
 
+        let t_s1 = prof.then(Stopwatch::start);
         let observations = match &self.detector {
             DetectorBackend::RfDetr(det) => {
                 let dino = self.dino.as_ref().ok_or("RF-DETR 缺少共享 DINOv2 主干")?;
@@ -772,41 +822,37 @@ impl VisionModel {
                     let rs = self.config.roi_size;
                     let fpn_c = self.config.fpn_channels;
                     let pooled = roi_align2d_array(&p3, p3_h, p3_w, fpn_c, &rois, rs, rs, 2)?;
-                    let pooled_host = pooled.to_vec()?;
                     let per_roi = rs * rs * fpn_c;
 
-                    let gap_vecs: Vec<Vec<f32>> = if !self.device.is_gpu() && kept.len() >= 2 {
-                        let approx = nncoss_nn::gemm::cpu_approximate();
+                    let batch_feat = if !self.device.is_gpu() && kept.len() >= 2 {
+                        let pooled_host = pooled.to_vec()?;
                         let results: Vec<Result<Vec<f32>, String>> =
                             parallel_map(kept.len(), rs * rs * fpn_c * 32, &|i| {
-                                with_cpu_approximate(approx, || {
-                                    let slice = Array::Host(
-                                        pooled_host[i * per_roi..(i + 1) * per_roi].to_vec(),
-                                    );
-                                    let (conv_out, ch, cw) = cnn.roi_conv.run(&slice, rs, rs)?;
-                                    let conv_out = Activation::Silu.run(conv_out)?;
-                                    GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?.into_vec()
-                                })
+                                let slice = Array::Host(
+                                    pooled_host[i * per_roi..(i + 1) * per_roi].to_vec(),
+                                );
+                                let (conv_out, ch, cw) = cnn.roi_conv.run(&slice, rs, rs)?;
+                                let conv_out = Activation::Silu.run(conv_out)?;
+                                GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?.into_vec()
                             });
-                        results.into_iter().collect::<Result<Vec<_>, _>>()?
+                        let gap_vecs = results.into_iter().collect::<Result<Vec<_>, _>>()?;
+                        let mut roi_vecs = Vec::with_capacity(kept.len() * fpn_c);
+                        for g in gap_vecs {
+                            roi_vecs.extend_from_slice(&g);
+                        }
+                        self.device.array(roi_vecs)?
                     } else {
+                        let (conv_out, ch, cw) =
+                            cnn.roi_conv.run_batch_flat(&pooled, kept.len(), rs, rs)?;
+                        let conv_out = Activation::Silu.run(conv_out)?;
+                        let per_out = ch * cw * fpn_c;
                         let mut roi_gaps = Vec::with_capacity(kept.len());
                         for i in 0..kept.len() {
-                            let slice = self
-                                .device
-                                .array(pooled_host[i * per_roi..(i + 1) * per_roi].to_vec())?;
-                            let (conv_out, ch, cw) = cnn.roi_conv.run(&slice, rs, rs)?;
-                            let conv_out = Activation::Silu.run(conv_out)?;
-                            roi_gaps.push(GlobalAvgPool2d::run(&conv_out, ch, cw, fpn_c)?);
+                            let slice = conv_out.slice(i * per_out, per_out)?;
+                            roi_gaps.push(GlobalAvgPool2d::run(&slice, ch, cw, fpn_c)?);
                         }
-                        let gap_refs: Vec<&Array> = roi_gaps.iter().collect();
-                        Array::to_vecs(&gap_refs)?
+                        Array::concat(&roi_gaps)?
                     };
-                    let mut roi_vecs = Vec::with_capacity(kept.len() * fpn_c);
-                    for g in gap_vecs {
-                        roi_vecs.extend_from_slice(&g);
-                    }
-                    let batch_feat = self.device.array(roi_vecs)?;
                     let hidden = Activation::Silu.run(cnn.head_fc.run(&batch_feat)?)?;
 
                     let qual_arr = cnn.quality_head.run(&hidden)?;
@@ -916,9 +962,18 @@ impl VisionModel {
             }
         };
 
+        let total_ms = timer.elapsed().as_secs_f64() * 1000.0;
+        if prof {
+            let body_ms = t_s1.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            eprintln!(
+                "[vis-profile] frame obj={} lb={lb_ms:.2}ms body={body_ms:.2}ms total={total_ms:.2}ms",
+                observations.len()
+            );
+        }
+
         Ok(DetectOutput {
             observations,
-            inference_ms: timer.elapsed().as_secs_f64() * 1000.0,
+            inference_ms: total_ms,
         })
     }
 }
@@ -932,7 +987,12 @@ pub fn pack(
     nncoss_nn::pack(directory, output, KIND, VisionModel::from_source)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn crop_box_with_margin(image: &RgbImage, bbox: BBox, margin: f32) -> RgbImage {
+    crop_box_with_margin_view(image.as_view(), bbox, margin)
+}
+
+pub(crate) fn crop_box_with_margin_view(image: RgbView<'_>, bbox: BBox, margin: f32) -> RgbImage {
     let bw = bbox.width().max(2.0);
     let bh = bbox.height().max(2.0);
     let pad_x = bw * margin;
@@ -1109,4 +1169,251 @@ fn nms(candidates: &mut [Candidate], iou_thr: f32, max_det: usize) -> Vec<Candid
         }
     }
     kept
+}
+
+/// 原始 IEEE-754 位级逐项核对两个 `f32` 切片（拒绝非有限值、空张量与长度不一致）。
+/// 返回允许的次正规数 FTZ 归零计数（硬件未触发 FTZ 时恒为 0）。
+pub fn verify_f32_slice_bit_exact(
+    label: &str,
+    a: &[f32],
+    b: &[f32],
+    require_non_empty: bool,
+) -> Result<usize, String> {
+    if require_non_empty && a.is_empty() {
+        return Err(format!("{label}：结果为空（预期非空）"));
+    }
+    if a.len() != b.len() {
+        return Err(format!(
+            "{label}：长度不匹配（左 {} vs 右 {}）",
+            a.len(),
+            b.len()
+        ));
+    }
+    let mut ftz = 0usize;
+    for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(format!(
+                "{label}[{i}] 含非有限浮点值（左 {x:?} [0x{:08x}] vs 右 {y:?} [0x{:08x}]）",
+                x.to_bits(),
+                y.to_bits()
+            ));
+        }
+        if x.to_bits() != y.to_bits() {
+            if (x.is_subnormal() && y == 0.0) || (y.is_subnormal() && x == 0.0) {
+                ftz += 1;
+            } else {
+                return Err(format!(
+                    "{label}[{i}] 原始浮点位不一致：左 {x:e} (0x{:08x}) vs 右 {y:e} (0x{:08x})",
+                    x.to_bits(),
+                    y.to_bits()
+                ));
+            }
+        }
+    }
+    Ok(ftz)
+}
+
+fn verify_f32_scalar_bit_exact(label: &str, x: f32, y: f32) -> Result<usize, String> {
+    verify_f32_slice_bit_exact(label, &[x], &[y], true)
+}
+
+/// 对两份 `DetectionObservation` 列表执行严格非空、全字段、原始 `f32::to_bits()` 逐位一致性核对。
+/// 返回 `(核对的原始 f32 字段总数, 次正规数 FTZ 计数)`。
+pub fn verify_observations_bit_exact(
+    min_expected: usize,
+    cpu: &[DetectionObservation],
+    gpu: &[DetectionObservation],
+) -> Result<(usize, usize), String> {
+    if cpu.len() != gpu.len() {
+        return Err(format!(
+            "目标数不一致：CPU {} 个 vs GPU {} 个（拒绝截断比较）",
+            cpu.len(),
+            gpu.len()
+        ));
+    }
+    if cpu.len() < min_expected {
+        return Err(format!(
+            "目标数不足：实际 {} 个，预期至少 {} 个",
+            cpu.len(),
+            min_expected
+        ));
+    }
+    let mut fields = 0usize;
+    let mut ftz = 0usize;
+    for (i, (c, g)) in cpu.iter().zip(gpu.iter()).enumerate() {
+        let scalars: [(&str, f32, f32); 14] = [
+            ("bbox.x1", c.bbox.x1, g.bbox.x1),
+            ("bbox.y1", c.bbox.y1, g.bbox.y1),
+            ("bbox.x2", c.bbox.x2, g.bbox.x2),
+            ("bbox.y2", c.bbox.y2, g.bbox.y2),
+            ("det_score", c.det_score, g.det_score),
+            ("ellipse.cx", c.ellipse.cx, g.ellipse.cx),
+            ("ellipse.cy", c.ellipse.cy, g.ellipse.cy),
+            ("ellipse.major_px", c.ellipse.major_px, g.ellipse.major_px),
+            ("ellipse.minor_px", c.ellipse.minor_px, g.ellipse.minor_px),
+            (
+                "ellipse.angle_rad",
+                c.ellipse.angle_rad,
+                g.ellipse.angle_rad,
+            ),
+            ("ellipse.area_px2", c.ellipse.area_px2, g.ellipse.area_px2),
+            ("ellipse.solidity", c.ellipse.solidity, g.ellipse.solidity),
+            ("bad_prob", c.bad_prob, g.bad_prob),
+            ("patch_anomaly", c.patch_anomaly, g.patch_anomaly),
+        ];
+        for (name, x, y) in scalars {
+            ftz += verify_f32_scalar_bit_exact(&format!("obj[{i}].{name}"), x, y)?;
+            fields += 1;
+        }
+        if c.good_type_probs.len() != g.good_type_probs.len() {
+            return Err(format!(
+                "obj[{i}].good_type_probs 项数不一致：{} vs {}",
+                c.good_type_probs.len(),
+                g.good_type_probs.len()
+            ));
+        }
+        for (k, ((cl, cv), (gl, gv))) in
+            c.good_type_probs.iter().zip(&g.good_type_probs).enumerate()
+        {
+            if cl != gl {
+                return Err(format!(
+                    "obj[{i}].good_type_probs[{k}] 标签不一致：{cl} vs {gl}"
+                ));
+            }
+            ftz += verify_f32_scalar_bit_exact(&format!("obj[{i}].good[{cl}]"), *cv, *gv)?;
+            fields += 1;
+        }
+        if c.bad_type_probs.len() != g.bad_type_probs.len() {
+            return Err(format!(
+                "obj[{i}].bad_type_probs 项数不一致：{} vs {}",
+                c.bad_type_probs.len(),
+                g.bad_type_probs.len()
+            ));
+        }
+        for (k, ((cl, cv), (gl, gv))) in c.bad_type_probs.iter().zip(&g.bad_type_probs).enumerate()
+        {
+            if cl != gl {
+                return Err(format!(
+                    "obj[{i}].bad_type_probs[{k}] 标签不一致：{cl} vs {gl}"
+                ));
+            }
+            ftz += verify_f32_scalar_bit_exact(&format!("obj[{i}].bad[{cl}]"), *cv, *gv)?;
+            fields += 1;
+        }
+        ftz += verify_f32_slice_bit_exact(
+            &format!("obj[{i}].embedding"),
+            &c.embedding,
+            &g.embedding,
+            false,
+        )?;
+        fields += c.embedding.len();
+        ftz += verify_f32_slice_bit_exact(
+            &format!("obj[{i}].jepa_latent"),
+            &c.jepa_latent,
+            &g.jepa_latent,
+            false,
+        )?;
+        fields += c.jepa_latent.len();
+    }
+    Ok((fields, ftz))
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use crate::geometry::ContourEllipse;
+
+    fn sample_obs() -> DetectionObservation {
+        DetectionObservation {
+            bbox: BBox {
+                x1: 10.25,
+                y1: 20.5,
+                x2: 64.75,
+                y2: 80.0,
+            },
+            det_score: 0.9125,
+            ellipse: ContourEllipse {
+                cx: 37.5,
+                cy: 50.25,
+                major_px: 54.0,
+                minor_px: 48.0,
+                angle_rad: 0.25,
+                area_px2: 2035.0,
+                solidity: 0.94,
+            },
+            bad_prob: 0.125,
+            good_type_probs: vec![("普通圆果".into(), 0.75), ("优质大果".into(), 0.25)],
+            bad_type_probs: vec![("虫眼".into(), 0.05), ("霉变".into(), 0.02)],
+            embedding: vec![0.5, -0.5, 0.5, 0.5],
+            patch_anomaly: 0.375,
+            jepa_latent: vec![0.125, -0.25],
+        }
+    }
+
+    #[test]
+    fn parity_checker_rejects_empty_missing_extra_nonfinite_and_1ulp() {
+        let obs = sample_obs();
+        let (fields, ftz) = verify_observations_bit_exact(
+            1,
+            std::slice::from_ref(&obs),
+            std::slice::from_ref(&obs),
+        )
+        .expect("完全一致的非空观测应通过");
+        assert_eq!(fields, 24);
+        assert_eq!(ftz, 0);
+
+        // 1) 空结果在预期非空时必须失败
+        assert!(verify_observations_bit_exact(1, &[], &[]).is_err());
+        assert!(verify_f32_slice_bit_exact("empty", &[], &[], true).is_err());
+
+        // 2) 缺项 / 多项必须失败（禁止 zip 截短）
+        assert!(
+            verify_observations_bit_exact(
+                1,
+                &[obs.clone(), obs.clone()],
+                std::slice::from_ref(&obs)
+            )
+            .is_err()
+        );
+        assert!(
+            verify_observations_bit_exact(
+                1,
+                std::slice::from_ref(&obs),
+                &[obs.clone(), obs.clone()]
+            )
+            .is_err()
+        );
+
+        // 3) 非有限值（NaN / +Inf / -Inf）即使双边相同也必须失败
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut o_bad = obs.clone();
+            o_bad.bad_prob = bad_val;
+            assert!(verify_observations_bit_exact(1, &[o_bad.clone()], &[o_bad]).is_err());
+            let mut o_emb = obs.clone();
+            o_emb.embedding[2] = bad_val;
+            assert!(verify_observations_bit_exact(1, &[o_emb.clone()], &[o_emb]).is_err());
+        }
+
+        // 4) 1-ULP 原始浮点位差异必须失败（包含 bad_prob、bbox、embedding、jepa_latent）
+        let mut o_ulp = obs.clone();
+        o_ulp.bad_prob = f32::from_bits(o_ulp.bad_prob.to_bits() + 1);
+        assert!(verify_observations_bit_exact(1, std::slice::from_ref(&obs), &[o_ulp]).is_err());
+
+        let mut o_emb_ulp = obs.clone();
+        o_emb_ulp.embedding[0] = f32::from_bits(o_emb_ulp.embedding[0].to_bits() + 1);
+        assert!(
+            verify_observations_bit_exact(1, std::slice::from_ref(&obs), &[o_emb_ulp]).is_err()
+        );
+
+        let mut o_jepa_ulp = obs.clone();
+        o_jepa_ulp.jepa_latent[1] = f32::from_bits(o_jepa_ulp.jepa_latent[1].to_bits() + 1);
+        assert!(
+            verify_observations_bit_exact(1, std::slice::from_ref(&obs), &[o_jepa_ulp]).is_err()
+        );
+
+        // 5) 细类标签顺序/名称不一致必须失败
+        let mut o_lbl = obs.clone();
+        o_lbl.bad_type_probs[0].0 = "裂口".into();
+        assert!(verify_observations_bit_exact(1, &[obs], &[o_lbl]).is_err());
+    }
 }

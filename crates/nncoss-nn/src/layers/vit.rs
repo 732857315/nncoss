@@ -367,7 +367,7 @@ impl VitBackbone {
     /// 对一批同尺寸 ImageNet 归一化图像执行前向，返回 CLS、末层补丁以及全部 `out_indices` 多阶段特征。
     ///
     /// 当无窗口切分时，通过 `Mask::Blocks(vec![T; B])` 将多图打包进单次 Vulkan GPU 分发，
-    /// 在严格保持单图 0-ULP 逐位一致的前提下大幅提升密集多果 Stage-2 吞吐。
+    /// 在严格保持单图 0-ULP 逐位一致的前提下大幅提升密集多目标批量前向吞吐。
     pub fn forward_batch(
         &self,
         device: &Device,
@@ -379,7 +379,7 @@ impl VitBackbone {
     }
 
     /// 同 [`forward_batch`](Self::forward_batch)，但仅计算并读回最终层 `cls` 与 `patches`（跳过中间
-    /// `out_indices` 阶段归一化与 GPU→CPU 读回），专供 Stage-2 分类与 Patch-JEPA 消除无用管线停顿。
+    /// `out_indices` 阶段归一化与 GPU→CPU 读回），供仅需末层语义特征的下游分类或补丁预测消除无用管线停顿。
     pub fn forward_batch_final_only(
         &self,
         device: &Device,
@@ -430,7 +430,7 @@ impl VitBackbone {
             hidden,
         );
 
-        // 限制单次批大小以控制显存峰值，同时让 20~32 颗密集多果在单次前向中完成（32 × 105 = 3360 ≤ 4096）。
+        // 限制单次批大小以控制显存峰值，同时让常规批量切片（如 32 × 105 = 3360 ≤ 4096）在单次前向中完成。
         let max_batch = (4096 / seq_len.max(1)).clamp(1, 32);
         let use_windows = self.config.num_windows > 1
             && !self.config.window_block_indexes.is_empty()

@@ -1,0 +1,44 @@
+{
+  "status": "unverified",
+  "build": "llama.cpp b13550",
+  "model": "Qwen3-0.6B-Q8_0.gguf",
+  "args": "-ngl 0 -t 6 -p 256 -n 63 -d 0,256 -r 1 -o json",
+  "reason": "Automatic device selection and operation offloading were not explicitly disabled. Device attribution unverified. Not used for CPU-only comparison.",
+  "measured": {
+    "id": "llama_cpp_cpu",
+    "framework": "llama.cpp",
+    "precision": "q8_0",
+    "status": "ok",
+    "prompt_tokens": 256,
+    "decode_tokens": 63,
+    "prefill": {
+      "p50": 2221.100104,
+      "p95": 2241.892,
+      "mean": 2219.918,
+      "std": 24.897,
+      "cv": 0.0112,
+      "samples": [
+        2194.450612,
+        2221.100104,
+        2244.20255
+      ]
+    },
+    "decode": {
+      "p50": 52.51466,
+      "p95": 52.595,
+      "mean": 49.039,
+      "std": 6.097,
+      "cv": 0.1243,
+      "samples": [
+        52.51466,
+        52.603787,
+        42.000028
+      ]
+    },
+    "ttft_ms": null,
+    "peak_rss_mb": null,
+    "peak_vram_mb": null,
+    "greedy_hashes": [],
+    "prompt_hash": null
+  }
+}

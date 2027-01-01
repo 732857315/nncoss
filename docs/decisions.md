@@ -73,6 +73,65 @@
 
 ## 二、改动与原因
 
+### 2026-12-28　长上下文预填充的查询块顺序
+
+- 采用分条 f16 KV 且会话超过 16 段时，把预填充的工作组网格从（段、头、查询块）调整为（查询块、头、段），使相邻查询块有机会复用同一段 KV。保留每组 8 个查询和原有因果掩码。主机按段数、内核按缓存容量选择相同的轴序。短会话、f32 和旧式按行缓存保留原序。
+- 全部长度交换时，4032 档有小幅回退。单步解码另试过把共用 KV 的两个查询头排在相邻工作组。在相同的进程启动与扩容条件下未复现稳定收益，故保留原解码调度。见[8192 位置扩容](benchmarks.md#8192-位置扩容)。
+
+### 2026-12-28　Q4 单步解码四行归约
+
+- x86-64 的 AVX2 与 AVX-VNNI 路径一次为四行校验组码和打包权重的范围。单行八路浮点累加保持原顺序。先将每行高低四路相加，再合并第 0、2 路与第 1、3 路，最后水平相加，四行一起缩放和写回。无偏置时省去加法，保留负零。
+- 保留原有预取、批量分块和不足四行的尾部路径。按位测试覆盖非对齐起点、负零、带偏置、列尾和不足四行的输出。取舍依据是两次独立对测的单步解码中位数，短提示总耗时仍有波动。见[原生 Q4 单步解码](benchmarks.md#原生-q4-单步解码)。
+
+### 2026-12-28　稠密解码的 32 段注意力
+
+- 将 GPU 会话容量从 4096 提到 8192，保持每段 256 个位置以及段内、段间的累加次序。INT8 与 Q4 合并输出投影时，按段连续存放 32 个头的系数。第一段直接作为初值，其槽位用于存权重和。旧状态系数按位暂存到量化前空闲的共享码表，工作组读完后同步，随后量化才能覆盖码表。f32 仍单独合并。
+- 超过 16 段且 128 行的分段向量超过 16 MiB 时，预填充批量再减至 64 行。每层 KV 和两种注意力分段缓冲区在分配前都检查字节数乘法与设备的 `maxStorageBufferRange`。此检查不能保证整套模型常驻显存。
+- 用 32 个头在 4096、4097、7936、7937、8192 五处逐位核对 INT8 两种块长、Q4 与 f32 的合并投影。另跑最后一个合法位置，并确认超限解码不推进位置。
+
+### 2026-12-28　CPU Q8_0 系数保留原位宽
+
+- 在同时支持 AVX2、AVX-VNNI 和 F16C 的 x86-64 设备上，GGUF Q8_0 直接重排到 8 行面板。每 32 个码保留原始的 2 字节系数，计算时用 `vcvtph2ps` 无损展开，省去加载时的中转副本和每块两个字节的读取。原生 INT8 的 f32 系数仍保持原位宽。含非有限系数或 -128 码的矩阵沿用 GGUF 回退。
+- 两种系数路径共享整数点积代码，分别编译为独立的内核。紧凑布局只用 8、4、1 个 token 的分块，无法使用对应指令或缺少校正表时走标量参考。测试覆盖 1 到 13 个 token、带偏置的非整组范围、正负零和次正规系数。见[CPU 单步解码](benchmarks.md#cpu-单步解码)。
+
+### 2026-12-28　32-token 预填充 GEMM
+
+- 对带整数点积的 64 行 × 32 token 投影，比较了 4×4、交替两页共享内存的 4×4、连续行读取的 2×8 三种线程分工。2×8 让相邻 32 个线程处理不同的行，第二行相距 32，各线程共享同一组 8 个 token。每线程仍累加 16 个输出，沿用每块两次工作组同步，不依赖设备的子组宽度。
+- 同一 Q8_0 提示流中，双页 4×4 的预填充仅快约 1%，2×8 在各长度均较快。选用 2×8，保留原有缩放、偏置和残差顺序。非整数点积设备和小批量的内核选择不变。见[批量矩阵乘实测](benchmarks.md#gpu-批量矩阵乘)。
+- 在此基础上只为 32 码块启用双页。原有 512 个共享槽可放两组 32 × 8 个打包字，系数另增 128 字节。块号的最低位决定页号。慢线程读完当前页后才会参加下一块的写后同步，快线程通过该同步后才能再次写当前页。64 码块已占满 512 个槽，继续保留读后同步。
+
+### 2026-12-28　Vulkan 设备释放
+
+- 原先设备缓存强引用管线，每条管线又强引用设备。只要缓存过管线，最后一个外部句柄释放后也无法进入设备析构。现在由同一设备的所有 GPU 句柄、已录制命令和临时批次共享缓存。命令先等待执行结束、回收描述符池和命令池，再释放缓存。回归测试用弱引用核对克隆复用、录制命令保活和最终设备释放。
+
+### 2026-12-28　Vulkan INT8 投影权重共用
+
+- Qwen3-0.6B Q8_0 同时保留预填充与逐步解码两份投影时，每份占 472.5 MiB。改为每层只上传一份 64 行分组的投影。预填充沿用矩阵乘布局，解码在读取时逐字节翻转符号位，保持整数点积、缩放和按块累加的顺序。词嵌入、输出头与独立矩阵向量算子继续使用原分组。
+- 门控的两半连续存放。解码的每组线程分别定位 gate 和 up，超出尾行的线程读取本半区最后一行、参加同步并跳过写回。用奇数中间宽度、32／64／128 行解码组和两种点积实现对拍。真实中文输入的预填充和后续 63 步均与 CPU 逐位相同。
+- 直接建长会话和从短会话扩容会出现不同的性能退化。分别记录三种顺序与整卡占用，避免只选最快的启动方式。测量见[显存与长上下文对比](benchmarks.md#gpu-显存与长上下文)。
+
+### 2026-12-27　长上下文注意力、批量投影与 Q4 向量化分块
+
+- 稠密解码器只强引用最近使用的 GPU 权重。切换设备时为旧设备保留弱引用，只要活跃或空闲会话还持有这份权重，切回该设备就复用它。这样可避免再次上传和同卡两份权重并存。上传失败不替换当前缓存。用两个独立 Vulkan 逻辑设备验证切回时权重指针相同，最后一个会话释放后旧设备权重可回收。
+- 同卡空闲会话全部太小时，用其中容量最大的会话判断是否需要提前分配。若它用过批量预填充，且新容量触发了下述 128 行限制，就在逐层分配 KV 之前建立预填充工作区。预留失败时重试原先的按需分配路径。首次建会话和原先只逐步解码的会话继续按需分配。在这台显存紧张的 Windows 机器上，分配顺序显著影响长提示耗时，具体驱动原因尚未确定。针对 4032 个输入、64 个输出，按每次首 token 延迟与后续 63 步解码耗时之和评估，同时单列解码吞吐的变化。
+- 对头维为 16、32、64、128 的 f16 预填充，把 128 个线程分为两组，每组处理 4 个查询。每线程同时累加一个字中的相邻两维，复用解包结果，每个输出仍按位置顺序相加。旧的 4 查询布局和不足 5 行的尾批跳过第二组。f32 保持每线程一维、8 个查询。四轮交替测量中，4032 个输入的预填充中位数提高 2.9%。
+- f16 注意力预填充用 32 个线程处理相邻的一对查询。共用同一行 K 的读取和解包，两行各自按 CPU 的顺序累加点积，并各自按因果边界写入共享内存。同步后恢复每个查询 16 路求最大值，保留权重求和与 V 累加顺序。解码只用第一个点积，检查生成的 SPIR-V，浮点乘法和加法指令数量均未增加。
+- 长上下文先看分段注意力的中间向量工作集。按 256 行、每段 256 个位置估算，若 `256 × ceil(capacity / 256) × q_dim × 4` 超过 16 MiB，则普通预填充改为每批最多 128 行。这个阈值来自本机测量，不含每头的两个统计量，也不限制整个工作区的大小。显式性能分析仍可请求至多 256 行，扩容前先等待旧命令结束并回收工作区。分析后重置会话，常规推理继续按原批量运行。
+- 同卡有足够大的空闲会话时，仍取能容纳请求的最小会话。全部太小时，在创建更大上下文之前回收该卡的旧会话，避免同时驻留多份 KV 与临时缓冲区。锁内只摘除会话，锁外再等 GPU 和释放资源。代价是回到短请求时可能复用更大的容量，并发短请求也可能需要重新分配。保留其它设备和仍在使用的会话。
+- f16 缓存写入时把 K 按每 8 个维度一组排列。同一头、同一组维度的相邻位置在显存中连续，解码和批量注意力都能按 16 字节向量读取。V 保留位置优先的顺序。容量参数最高位标识这种布局，独立调用者不置位时仍使用旧的行布局和每组 4 个查询。头维度至多 128 时，新路径每组处理 8 个查询。256 维仍走通用注意力。
+- 32-token INT8 批量矩阵乘在生成激活时一次打包 4 个码，保持整数点积和逐块缩放次序。小批、无整数点积的设备和输出头保留原格式。无偏置时不读取占位缓冲，补齐的线程不写输出。只在残差投影有 8 个 token 块时调整行组与 token 块的遍历顺序。所有投影都重排的实验拖慢了 QKV 和门控投影，未采用。
+- 在 x86-64 上把 Q4 每组 32 个激活码与 8 个整数补偿相邻存放，AVX-VNNI 和 AVX2 共用相同的四项点积。稠密 Q4 复用 INT8 的预填充分块。16 MiB 估算只覆盖主要浮点工作区，激活和 KV 缓存另计。保留稀疏模型与 WASM 的原分块。
+- 在同一套 LLVM 23.1.9 工具下分别全量构建基线和修改版，127 个内核逐个通过 Vulkan 1.2 校验。只更新两次构建中不同的 22 个 SPIR-V 文件，其余保留 LLVM 23.1.6 产物。清单对源码按字节计算哈希，相关源码固定使用 LF，避免 Windows 检出后出现伪差异。
+- 单独试验了 Q8_0 单 token 的 8 行向量写回和固定块长展开。[四轮交替测试](../bench/results/windows-x86_64/20261227-e7bf54e/q8-experiment.json)中，256 token 预填充中位数从 995.0 提至 1060.0 tok/s，目标解码指标从 52.7 降至 51.7 tok/s。生成哈希一致，但解码收益无法复现，未合入该候选。
+
+### 2026-12-27　稠密推理与横评
+
+- Q8 的 32、64 元素块在支持 AVX2 和 AVX-VNNI 的 x86-64 处理器上复用现有面板。权重偏移 128 后用激活和抵消偏移，整数点积结束后按原顺序乘以缩放系数、累加。其余设备保留原路径。贪心生成仍取首个最大值并拒绝非有限数，历史横评仍按浮点全序取末个最大值。
+- 原生稠密 INT8 按九个主要浮点工作区的大小选择 32 至 256 行分块，估算目标为 16 MiB。注意力临时空间、激活量化和 KV 缓存另计。WASM 及启用稀疏输入的会话保留原分块。每层一次预留本批 K/V，最后一层写完所有行的 K/V 后，普通前向只为末行计算注意力输出与前馈层。推测验证仍保留所有待验证行。
+- 中间块只提交 KV 与历史，不覆盖调用前的隐藏态。后续块失败时可回滚并继续解码。预填充触发 KV 扩容时，在上下文上限内多留 16 个位置，减少首步解码的搬移。原生线程池在等待其他工作线程期间定期让出 CPU，保留原同步顺序。
+- Vulkan 按会话容量分配预填充缓冲，复用常量，合并末批与输出头的队列提交。保留 CPU 可见的 logits 副本，避免映射生命周期与异步写入重叠。重置栅栏后提交仍可能失败，因此只在队列接受命令后才记录待等待的工作。
+- 复测前核对提示 ID、生成步数、后端和计时边界。对照引擎早停、计数不匹配或样本不足时，不计算领先结论。复现方式见[重放相同的输入](benchmarks.md#重放相同的输入)。
+
 按时间顺序排列。括号中是对应的提交。
 
 | 时间 | 改动 | 原因 | 结果与验证 |
@@ -199,7 +258,7 @@
 | 12-19 | 双轨 JEPA 世界模型与产线实时自训练（分支 `feat/vision-jepa-selftrain`）：1）**零新增 GPU 内核的双轨 Object-Centric JEPA 世界模型**（`crates/nncoss-vision/src/jepa.rs`、`jepa_train.rs`，100% 复用 `nncoss-nn` `Linear`/`LayerNorm`/`Activation::Gelu`/`gemm::with_device`，保持 110 内核基线与 CPU/GPU/WASM 0-ULP 逐位一致且向后兼容旧版 `.nncoss`）：① 轨道 A 空间 `PatchJepaPredictor` 在共享 DINOv2 `10×10` 补丁网格上以严格留一 8 邻域上下文做 45% 块掩码预测与健康残差标定（仅零样本 AUROC 达标时施加正向增益，自动防背景噪声倒灌）；② 轨道 B 时序 `TemporalJepaWorldModel` 以在线编码器 + EMA Target Encoder（`stop-grad`）+ VICReg 防塌缩正则实现运动条件潜状态预测 `(ŝ_{t+1}, b̂_{t+1})` 与 `Temporal Gated-MIL` 多视角滚转分类聚合（可选 RF-DETR `TrackQueryPrior` 桥接，未受监督时自动保护不导出随机投影），并接入 `InspectionTracker::step_with_model`（`hungarian_assign` 融合 IoU + 外观/JEPA 预测余弦 + 正式验证的不可逆坏果锁存 `QualityVerdict`）；2）**100% 原生 Rust+GPU 离线/产线双轨自训练**：① 离线 `nncoss vision self-train`（`--jepa` / `--unlabeled-dir` / `--seq-dir`）提供水平翻转 TTA 伪标签筛选、好/坏均衡 50/50 锚定回放与严格不回退影子门控；② 产线实时 `ProductionSelfTrainer`（`crates/nncoss-vision/src/self_train.rs`）通过 `RwLock<Arc<VisionModel>>` 零停机热切换、非阻塞实时帧/滚转轨迹/锁存回传与 3× 权重人工纠偏采集、50/50 锚定回放、三道影子门控（NaN/Inf 健康 + 锚定集防退化 + JEPA 时序余弦保真）及宕机安全的不可变 `anchor.nncoss` + 原子 `champion.nncoss` + `self_train_ledger.jsonl` 账本，同步接入 CLI（`nncoss vision --self-train`）与零 JS 统一工作台 `nncoss Studio`（`/vision` 产线实时自训练开关、立即触发、逐果「纠偏：实为好果 / 实为坏果」按钮，`/train` 新增 `vision-jepa` 模式，`nncoss web` 新增 `--vision-model` / `--vision-self-train`）；3）**Windows `MSI2024`（RTX 4060 8 GB）全量实测**：① **`v9-dinocrop-jepa`**（94.63 MB，81.7 s 纯 Rust+GPU 训练，Temporal `valCos=0.950 / valTrackAcc=86.0%`，严格影子门控自动拦截 TTA `-0.1%` 波动实现零回退）：静态 93 图（1,205 颗 GT）保持 **`93-F1=82.0% / 92-F1=83.5% / mIoU=0.726 / Good/Bad=70.3% / DefHit=66.2% / WhiteAUC=0.980`**（`85.3 ms / 11.7 FPS`，相对 CPU `880.1 ms` 提速 **10.3×**），24 帧真实板栗传送带运动 + 翻面变坏（`bad_prob=0.973`）+ 3 帧遮挡 + 翻回好面视频基准达 **`29.2 ms（34.2 FPS）/ 66/66 检出 / 3/3 唯一 ID / 0 ID 切换 / 遮挡 100% 重连 / 翻回好面 100% 保持坏果锁存 / 对照好果 0% 误杀`**，Temporal-MIL 概率区分度 **`clean 0.100 vs bad 0.867`**；② **`v9-rfdetr-jepa`**（105.08 MB，80.8 s 训练，Temporal `valCos=0.963 / valTrackAcc=88.0%`）：静态 93 图 `@0.75` 保持 **`93-F1=71.8% / 92-F1=72.6% / mIoU=0.783 / szErr=10.0% / single 1-to-1=51/52 / DefHit=72.3% / WhiteAUC=0.985`**（`155.4 ms / 6.4 FPS`），视频 Temporal-MIL 区分度 **`clean 0.245 vs bad 0.886`**；③ **两款 `v9` 模型 CPU ↔ RTX 4060 全字段（含 `patch_anomaly`）均达 `0/8` 差异帧、`0.000e+00` 逐位一致**；④ **产线实时自训练端到端验证**：CLI 后台 2.14 s 完成第 1 轮影子门控热切换（JEPA 余弦 `0.992 → 0.997`），Windows 8765 端口 `nncoss Studio` 实时上传 27 颗真实板栗图并点击网页人工纠偏按钮后后台立即完成 Gen 1 晋升热切换（`promoted=1`） | 响应负责人“这个板栗模型也适合使用 JEPA 你看下怎么融合出新的模型，方便运动中视频追踪和分类预测”、“对了，板栗模型要支持自训练”、“要支持实时在生产环境中自己训练”三项需求，实现零停机、防退化、100% 纯 Rust+GPU 的世界模型追踪与产线实时在线学习闭环 | 本地 AMD 555X（MoltenVK）`nncoss-vision` 17/17（含 `jepa_patch_and_temporal_gradcheck`、`jepa_end_to_end_train_pack_and_gpu_parity` 0-ULP 对拍与 `production_self_trainer_harvests_adapts_gates_and_hot_swaps`）、`nncoss-web` 33+1 UI 验收、`nncoss-runtime` 6/6、全工作区与 9-crate WASM `clippy -D warnings`、`check_docs.py`、`check_verified_kernels.py` 全过；Windows RTX 4060 静态/动态/实时自训练与 8765 工作台实测全过；GitHub CI 验收见本 PR |
 
 | 12-20 | GPU 算子与执行管线提速 + DINOv2 顶层解冻原位微调与 `v10` 视觉精度升级（分支 `perf/gpu-ops-and-vision-accuracy`）：1）**Vulkan 运行时与视觉推理管线去停顿**：`nncoss-gpu` 新增可复用 `TransientBatch`（复建/重置 `vkCommandPool`、`vkCommandBuffer`、`vkFence` 与可增长 `vkDescriptorPool`）与批量读回 `Context::download_many` / `Array::to_vecs`；`VitBackbone` 实现整批垂直堆叠单次 `patch_proj`（`embed_tokens_batch`）与跳过中间阶段读回的 `forward_batch_final_only`（并开放 `forward_batch_up_to`）；`DinoCropClassifier`、`PatchJepaPredictor`、`RfDetrDetector`、`CnnFpn` 全面合批读回并将 18K–35K 小规模跟踪 MLP（`TemporalJepaWorldModel`）固驻 CPU，`nncoss-web` 上传改为懒编码 PNG，`extract_foreground_ellipse` 去 `sqrt` 与步长采样；2）**SPIR-V 内核升级至 115 个（110 严格 0-ULP + 5 个 `--approximate` 快速核）**：`nn_gemm`/`nn_gemm_conv1d`/`nn_gemm_conv2d` 引入共享内存防 bank 冲突步长 `TILE_STRIDE=65` 并外提 `conv2d` 行列坐标与 K 循环除法（除法骤降 6×，保持 0-ULP）；`nn_attention` 缓存 Q 向量、64 线程树状最大值归约与并行预归一化；统一泛型 `gemm::<MODE, FAST>` 新增零溢出 `64×64` 硬件 FMA 内核 `nn_gemm_fast`/`nn_gemm_conv2d_fast`（较实验性 `128×128` 消除寄存器溢出并提升 4× SM 占用率）及 `nn_layer_norm_fast`/`nn_rms_norm_fast`/`nn_attention_fast`（归约尾部补齐 `barrier()` 防多 warp 竞争）；3）**100% 原生 Rust+GPU 视觉精度升级**：新增可微 `TDinoBlock`/`TDinoTail`（`--unfreeze-dino <N>`，0.08× 差分学习率、EMA 与原生导出，零推理额外参数）、全卷积升分辨率续训、强光暗/高光裁剪增广、`is_duplicate_box`（IoMin + 中心重叠抑制消除 P3/P4 双重框）以及 `Patch-JEPA` 严格 `AUROC >= 0.72` 准入门控；4）**Windows RTX 4060 Laptop 实测**：① **`v10-dinocrop-jepa`**（448×448 检测 + DINOv2 顶层 2 块解冻 112×112 + JEPA，全纯 Rust+Vulkan 训练）：93 图坐标精确留出集均值 **`60.7 ms（16.5 FPS）`**（相对 `v9` 86.7 ms 提速 **1.43×**），白底单果 AUC **`0.9932`**（`white_single_good` 100%）、白盘多果准确率 **`68.6%`（+6.6%）**、整体误杀率 **`31.9%`（较 `v9` 40.8% 降 8.9%）**，真实 13 颗暗色大理石实拍图 **13/13 全部检出（含最右侧浅色果蒂朝上板栗）、0 重复框、0 误报、`43.3 ms（23.1 FPS）`**（相对旧 CPU 工作台提速 **30.5×**）；② **`v10b-dinocrop-jepa`**（复用 `v7` 416 检测头 + 112×112 均衡 DINOv2 + JEPA）：93 图检测 **`F1=83.6% / 单果 44/52 / 58.0 ms（17.2 FPS）`**，27 颗白盘图 **`72.1 ms（13.9 FPS）`**（较旧 `v9` 165 ms 提速 **2.29×**），实拍图 **`39.4 ms（25.4 FPS）`** | 响应负责人实拍图反馈“速度太慢，准确率太低，是不是算子没做好”，同时解决 Vulkan 每帧数百次小刷盘/管线停顿、SPIR-V 访存与除法瓶颈、CPU 误启动工作台、DINOv2 域偏移、Patch-JEPA 负向残差倒灌与 P3/P4 重复框六大主因 | AMD Radeon Pro 555X（MoltenVK）`nncoss-gpu` 8+14、`nncoss-nn` 66（含 `approximate_fast_kernels_match_cpu` 9/9 GPU 测试）、`nncoss-vision` 18/18（含 `tdino_tail_unfreeze_gradcheck_and_export_parity`）全过；RTX 4060 实测 GPU 单元测试、93 图对比、实拍图叠加核验与 8765 GPU 工作台上线全过；全工作区/WASM/GPU `clippy -D warnings`、`fmt`、`nncoss-gpuc build --check`（115 内核）、`check_docs.py`、`check_verified_kernels.py` 全过；GitHub CI 验收见本 PR |
-| 12-21 | 通用 CPU 推理与算子性能深度重构（分支 `perf/cpu-simd-and-gemm`）：1）**`nncoss-nn::gemm` 预打包与零溢出 AVX2 微核**：新增零 GPU 额外开销的惰性 `PackedB`/`PackedBCache`（`OnceLock<Box<PackedB>>`）挂接至 `Linear`/`Conv1d`/`ConvTranspose1d`/`Conv2d`，消除静态权重每次前向重复标量打包；新增每 `KC=256` 切片并行复用的 `SHARED_PACKED_A`、`gemm_packed_b_many` 融合多投影、`panel_column` 外层 + `MC=96` 内层 L1/L2 分块与 AVX2 6×8 / 16×8 转置打包；重写零寄存器溢出（`objdump` 实证）AVX2 6×16 / 1×16 微核（4× K 展开、预取、直接读写与 `StoreMode::Bias` 融合偏置初始化），默认严格保持 0-ULP 逐位一致；新增作用域 `with_cpu_approximate` 与 `vfmadd231ps` 硬件 FMA 微核（仅显式 `--approximate` 启用并打通 `VisionModel::on_device_options`）；动态 `gemm()` 多行复用时同步并行预打包 `B`；2）**0-ULP 逐位一致 AVX2 / WASM-SIMD128 算子与多线程调度**：`nncoss-core::math` 统一 `exp_avx2`/`erf_avx2`/`tanh_avx2`/`exp_wasm` 与 `relu`/`silu`/`sigmoid`/`gelu`/`gelu_tanh`/`swiglu`（消除 `nncoss-llm/ops.rs` 144 行重复代码）；`nncoss-core::pool` 扩展至 `MAX_THREADS=64`/`DEFAULT_THREADS=16` 并以 64 字节对齐 `CacheAlignedUsize` 消除跨核伪共享；`nncoss-core::q4` 将 AVX2 prefill 升级至 8 token 同载；`Attention` 经 `forward_triple` 融合 Q/K/V、`thread_local!` 消除每帧约 6.5 万次 `Vec` 堆分配并实现 0-ULP `attend_head_avx2`（8-key 8×8 转置点积 + 8 路 `exp_avx2` + 8-YMM 64 维 V 累加）；`LayerNorm` 新增 0-ULP 8 行转置 `layer_norm_8rows_avx2` 与 AVX2 仿射缩放；`Conv2d` 新增 MR=6 对齐自适应 `4×threads` 分片、去零填去除/模的快速内部 `im2col` 与 AVX2 `depthwise_add_avx2`；`nncoss-vision` 将 `CropClassifier::run_batch`、`roi_conv`、`letterbox`（预计算查表）与前景椭圆/果壳提取全链路并行化并融合 `mil_v`/`mil_u`；3）**Windows `MSI2024`（`i7-13700H` 14C/20T + RTX 4060）实测**：① **0-ULP 逐位一致**：实拍 14 颗板栗图 `v10-dinocrop-jepa`（94.6 MB）CPU Exact 与 RTX 4060 Exact `max_diff = 0.000e+00`（且 CPU Exact `144.3 ms` 反超 RTX 4060 Exact `240.2 ms`），`nncoss vision verify --gpu` 全过（`7.88 ms / 126.9 FPS`）；② **视觉 CPU 热态提速**：`v10-cnn448`（448×448）`114.1 ms (8.76 FPS)` → 0-ULP Exact **`29.9 ms (33.39 FPS)` [3.82×]** / `t=16` **`27.7 ms (36.09 FPS)` [3.89×]** / FMA `t=14` **`25.1 ms (39.88 FPS)` [4.30×]**；`v7-cnn`（416×416）`89.2 ms (11.21 FPS)` → 0-ULP Exact **`28.4 ms (35.24 FPS)` [3.14×]** / `t=16` **`24.9 ms (40.19 FPS)` [3.95×]** / FMA `t=16` **`23.0 ms (43.55 FPS)` [4.28×]**；`v10-dinocrop-jepa`（14 颗 ~45.5 GFLOP）`265.9 ms (3.76 FPS)` → 0-ULP Exact **`156.6 ms (6.38 FPS)` [1.70×]** / `t=16` **`140.5 ms (7.12 FPS)` [1.74×]** / FMA `t=14` **`122.9 ms (8.14 FPS)` [2.16×]**（单核 69.2 GFLOP/s 达 1 P-core Exact 峰值 92%，14 核触及 45 W TDP 物理上限）；29 颗白盘图 `518.1 ms` → 0-ULP Exact **`261.5 ms` [1.98×]** / FMA **`228.5 ms` [2.27×]**；27 颗图 `v10b-dinocrop-jepa` `441.5 ms` → Exact **`244.3 ms` [1.81×]** / FMA **`207.2 ms` [2.13×]**；③ **LLM CPU**：`Qwen3-0.6B-Q4` 318-tok prefill `0.71 s → 0.57 s`、decode 达 `168–170 tok/s`；`Qwen3-0.6B-Q8_0` decode `76.3 → 79.7 tok/s`（`t=8`）、端到端耗时 `2650 → 1799 ms`（`t=14`）；`Qwen3-1.7B-Q4` decode `47.9 → 48.8 tok/s` | 响应负责人“cpu 性能太差了”反馈，系统性根治静态权重反复重打包、小特征图卷积并行不足、Attention 巨量堆分配与标量路径、线程池伪共享及标量激活/归一化五大瓶颈，在不破坏默认 0-ULP 跨端一致性的前提下压榨多核 AVX2 极限并开放 `--approximate` FMA 快路径 | 本地全工作区与 9-crate WASM `clippy -D warnings`、`fmt`、`nncoss-core`/`nncoss-nn`/`nncoss-llm`/`nncoss-vision` 单测（含 AVX2/WASM-SIMD128 位级一致与 `PackedB` 融合投影测试）、AMD 555X（MoltenVK）与 RTX 4060 0-ULP GPU 对拍、`check_docs.py`、`check_verified_kernels.py` 与 WASM 验证全过；GitHub CI 验收见本 PR |
+| 12-21 | 通用 CPU 推理与算子性能深度重构（分支 `perf/cpu-simd-and-gemm`，PR #65 合入 `main` `e7ebc25`）：1）`nncoss-nn::gemm` 预打包与零溢出 AVX2 微核（`PackedB`/`SHARED_PACKED_A`/`gemm_packed_b_many`/硬件 FMA `--approximate`）；2）0-ULP AVX2/WASM-SIMD128 算子、`pool` 64B 对齐、`q4` 8-token prefill、`Attention`/`LayerNorm`/`Conv2d` 向量化与视觉多果并行；3）**勘误（12-21 复核）**：原表存在两处口径错误：① 混用基线默认 8T 与新版 t=16/t=14 计算倍率（正确比值：`114.1/27.7=4.12×`、`89.2/24.9=3.58×`、`265.9/140.5=1.89×`），将于本轮补齐同条件 P50/P95 四列口径（默认线程变化/同线程优化/峰值选优/近似模式）；② 原称“CPU Exact 144.3 ms 反超 RTX 4060 Exact 240.2 ms”系误将 RTX 4060 冷启动首帧（含 82.8 MB 上传与管线编译）对比 CPU 热态，经 `0e51e7a` `NNCOSS_GPU_PROFILE=1` 实测 `v10-dinocrop-jepa` RTX 4060 Exact 热态为 **`51.10 ms`（19.6 FPS）**（冷态 `147.98 ms`）；③ 原称 `vision verify --gpu` 的 `7.88 ms / 126.9 FPS` 实为 `v1` 合成图 **CPU 六帧均值**，GPU 仅随后比对金字塔 | 响应负责人“cpu 性能太差了”及后续代码审查与口径复核；同步确立[长期性能目标](performance-goals.md)与插件化零回退验收准则 | 修复 `CPU_APPROXIMATE` 未向线程池工作线程传播的漏洞（`0e51e7a`，RTX 4060 与 Mac 555X 均验证 0 失配）；完整同条件 P50/P95 矩阵与 RTX 4060 Exact 内核优化进行中 |
 
 ## 三、当前基线
 
@@ -284,3 +343,9 @@ GPU 将半精度 K 缓存按八个维度分条，预填充按分段数和查询�
 长提示会把许多输入行路由到同一专家。原有调度每批最多处理 64 行，即使同一工作组能共用权重计算 8 行，也需要为每个小批分别提交两次投影、一次激活和一次量化。现在启用整数点积的设备可尝试合并最多四批。只有平均每个瓦片能处理至少 4 行时才采用合并结果，因此每批瓦片数仍受原行数上限约束。此时单批的运算量和临时激活最多增至原上限的四倍。
 
 若候选批次过于稀疏，就按原上限重新划分，必要时用单行内核。驻留区、不同传输批次和单步解码保持各自的边界。两次投影使用同一份分批记录，保留各行的权重块累加顺序与路由归约顺序。[调度测试](../crates/nncoss-nn/src/layers/moe_grouped.rs)检查稀疏尾批和瓦片覆盖，[设备测试](../crates/nncoss-nn/src/layers/moe_gpu.rs)核对跨批输出、上传页数和实际调度次数。
+
+## 合并插件宿主与分页推理
+
+插件分支与主分支都修改了稠密推理、基准命令和 GPU 调度。合并时沿用主分支已验收的 CPU 量化、分页 MoE、设备提交与 WGSL 校验，保留插件分支的任务注册、视觉批量卷积、分块注意力与跨框架对照工具。`bench task` 与 `bench llm --gpu-resident` 共用命令入口。历史测试用的 Vulkan 时间戳分支已从主线删除，避免恢复旧的提交和等待逻辑。
+
+Rust 内核清单包含 128 个入口，另有独立的 WGSL 校验流程。合并时重建了 11 个新增或内容有变化的视觉算子模块，核对其产物与原分支一致。Windows 和 Unix 检出时统一内核源码与清单的行尾，既有基准原始文件保留各自的字节内容。

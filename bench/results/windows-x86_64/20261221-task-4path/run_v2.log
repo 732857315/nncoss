@@ -1,0 +1,110 @@
+[05:53:00] === Starting win_task4_bench_v2 ===
+[05:53:00] Building same-commit release nncoss-cli...
+[05:53:00] + cmd /c D:\prj2026\MyPrj2026\nncoss\tmp\win_env.cmd cargo build --release -p nncoss-cli
+[05:53:01] Building same-commit release example-vision-passthrough DLL...
+[05:53:02] + cmd /c D:\prj2026\MyPrj2026\nncoss\tmp\win_env.cmd C:\Python314\python.exe D:\prj2026\MyPrj2026\nncoss\tools\build_plugins.py --only example-vision-passthrough --out D:\prj2026\MyPrj2026\nncoss\tmp\plugins-dist-win-v2
+[05:53:33] build_plugins output:
+[build_plugins] + cargo build --manifest-path D:\prj2026\MyPrj2026\nncoss\plugins\example-vision-passthrough\Cargo.toml --release
+[build_plugins] OK nncoss.vision-passthrough@1.0.0 -> D:\prj2026\MyPrj2026\nncoss\tmp\plugins-dist-win-v2\example-vision-passthrough (sha256=5e2956daef6a...)
+{
+  "built": [
+    {
+      "id": "nncoss.vision-passthrough",
+      "bundle": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\plugins-dist-win-v2\\example-vision-passthrough",
+      "entry": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\plugins-dist-win-v2\\example-vision-passthrough\\nncoss_vision_passthrough.dll",
+      "sha256": "5e2956daef6ad03deb58467a1b37084a563ec34c2c48a230cbaa507dbe535504"
+    }
+  ]
+}
+
+[05:53:33] Binary metadata: {"nncoss_exe_bytes": 25795584, "nncoss_exe_mtime": 1797803338.7794964, "plugin_dll_bytes": 3865088, "plugin_dll_mtime": 1797803613.076604, "build_profile": {"opt_level": "3", "lto": "thin", "codegen_units": "16", "strip": "symbols"}, "model": "chestnut-vision-v10-cnn448.nncoss", "image": "0003_multi_white_tray_c0f6a11b.jpg"}
+[05:53:33] + D:\prj2026\MyPrj2026\nncoss\target\release\nncoss.exe plugin install D:\prj2026\MyPrj2026\nncoss\tmp\plugins-dist-win-v2\example-vision-passthrough --enable --plugin-dir D:\prj2026\MyPrj2026\nncoss\tmp\win-plugin-store-v2
+[05:53:33] install output: 已安装插件 nncoss.vision-passthrough@1.0.0（native，已启用）
+  SHA-256: 5e2956daef6ad03deb58467a1b37084a563ec34c2c48a230cbaa507dbe535504
+  任务: vision-plugin-bench  算子: -
+[05:53:33] Running tools/check_bench_task.py on Windows...
+[05:53:33] + C:\Python314\python.exe D:\prj2026\MyPrj2026\nncoss\tools\check_bench_task.py --nncoss D:\prj2026\MyPrj2026\nncoss\target\release\nncoss.exe --plugin-dir D:\prj2026\MyPrj2026\nncoss\tmp\win-plugin-store-v2 --model D:\prj2026\MyPrj2026\nncoss\model\chestnut-vision\chestnut-vision-v10-cnn448.nncoss --image D:\prj2026\MyPrj2026\nncoss\tmp\chestnut_v4_clean\yolo_val\images\0003_multi_white_tray_c0f6a11b.jpg --cycles 3
+[05:53:48] check_bench_task.py PASSED (12 rows, objects=160, hash=56571233fa38a79b)
+[05:53:48] Running bench_ab.py for direct vs registry...
+[05:53:48] + C:\Python314\python.exe D:\prj2026\MyPrj2026\nncoss\tools\bench_ab.py --config D:\prj2026\MyPrj2026\nncoss\tmp\win_task4_out\cfg_direct_vs_registry.json --out D:\prj2026\MyPrj2026\nncoss\tmp\win_task4_out\ab_direct_vs_registry.json --md D:\prj2026\MyPrj2026\nncoss\tmp\win_task4_out\ab_direct_vs_registry.md --step 8
+[05:55:33] FAILED rc=2
+[05:55:33] STDOUT:
+stry | p95_ms | 36 | 14.358 | 14.697 | 15.033 | 15.689 | 4.36409% | ±6.91606% | 0.2086/0.2225 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_registry | fps | 36 | 77.675 | 76.432 | 76.068 | 75.207 | -1.13232% | ±2.82925% | 0.4220/0.4036 | 一致 | **INCONCLUSIVE(NOISY)** |
+| v10_cnn448_rtx4060_direct_vs_registry | load_ms | 36 | 178.643 | 175.887 | 184.794 | 178.642 | -3.3287% | ±5.36026% | 0.2158/0.2146 | 一致 | **INCONCLUSIVE(NOISY)** |
+| v10_cnn448_rtx4060_direct_vs_registry | load_discover_ms | 36 | 0.000 | 0.003 | 0.000 | 0.003 | N/A | ±N/A | 0.0000/0.0000 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_registry | load_integrity_ms | 36 | 0.000 | 0.000 | 0.000 | 0.000 | N/A | ±N/A | 1.0000/1.0000 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_registry | load_dlopen_ms | 36 | 0.000 | 0.000 | 0.000 | 0.000 | N/A | ±N/A | 1.0000/1.0000 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_registry | load_model_open_ms | 36 | 178.643 | 175.883 | 184.794 | 178.637 | -3.33163% | ±5.36027% | 0.2154/0.2142 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_registry | first_frame_ms | 36 | 54.429 | 53.151 | 55.690 | 55.016 | -1.20892% | ±4.38781% | 0.5795/0.5905 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_registry | peak_rss_mb | 36 | 115.300 | 115.600 | 115.328 | 115.608 | 0.243268% | ±0.0528644% | 0.0000/0.0000 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_registry | peak_vram_mb | 36 | 621.000 | 621.000 | 621.000 | 621.000 | 0% | ±0% | 1.0000/1.0000 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_registry | p50_ms | 36 | 37.395 | 37.613 | 37.474 | 37.645 | 0.454973% | ±0.548835% | 0.1013/0.0955 | 一致 | **INCONCLUSIVE(NOISY)** |
+| v10_cnn448_cpu10_direct_vs_registry | p95_ms | 36 | 38.985 | 39.041 | 39.113 | 39.063 | -0.126393% | ±0.718655% | 0.7232/0.7161 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_registry | fps | 36 | 26.742 | 26.587 | 26.689 | 26.567 | -0.455922% | ±0.542793% | 0.0970/0.0913 | 一致 | **INCONCLUSIVE(NOISY)** |
+| v10_cnn448_cpu10_direct_vs_registry | load_ms | 36 | 7.641 | 7.642 | 8.219 | 8.058 | -1.95416% | ±8.20069% | 0.6316/0.6015 | 一致 | **INCONCLUSIVE(NOISY)** |
+| v10_cnn448_cpu10_direct_vs_registry | load_discover_ms | 36 | 0.000 | 0.003 | 0.000 | 0.003 | N/A | ±N/A | 0.0000/0.0000 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_registry | load_integrity_ms | 36 | 0.000 | 0.000 | 0.000 | 0.000 | N/A | ±N/A | 1.0000/1.0000 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_registry | load_dlopen_ms | 36 | 0.000 | 0.000 | 0.000 | 0.000 | N/A | ±N/A | 1.0000/1.0000 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_registry | load_model_open_ms | 36 | 7.641 | 7.636 | 8.219 | 8.053 | -2.01932% | ±8.19835% | 0.6202/0.5893 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_registry | first_frame_ms | 36 | 41.134 | 41.396 | 41.222 | 41.914 | 1.67743% | ±1.97412% | 0.0933/0.0874 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_registry | peak_rss_mb | 36 | 54.700 | 54.900 | 54.725 | 55.014 | 0.527892% | ±0.29477% | 0.0009/0.0013 | 一致 | **INFO** |
+
+
+[05:55:33] direct vs registry finished: rc=2 status=INCONCLUSIVE
+[05:55:33] Running bench_ab.py for direct vs static...
+[05:55:33] + C:\Python314\python.exe D:\prj2026\MyPrj2026\nncoss\tools\bench_ab.py --config D:\prj2026\MyPrj2026\nncoss\tmp\win_task4_out\cfg_direct_vs_static.json --out D:\prj2026\MyPrj2026\nncoss\tmp\win_task4_out\ab_direct_vs_static.json --md D:\prj2026\MyPrj2026\nncoss\tmp\win_task4_out\ab_direct_vs_static.md --step 8
+[05:57:18] FAILED rc=1
+[05:57:18] STDOUT:
+RESSION)** |
+| v10_cnn448_rtx4060_direct_vs_static | p95_ms | 36 | 14.046 | 14.084 | 14.466 | 14.872 | 2.80961% | ±5.8619% | 0.3372/0.3159 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_static | fps | 36 | 78.299 | 76.471 | 77.477 | 75.584 | -2.44335% | ±2.32395% | 0.0399/0.0374 | 一致 | **FAIL(REGRESSION)** |
+| v10_cnn448_rtx4060_direct_vs_static | load_ms | 36 | 174.927 | 177.848 | 178.318 | 180.457 | 1.19958% | ±2.71875% | 0.3765/0.3829 | 一致 | **INCONCLUSIVE(NOISY)** |
+| v10_cnn448_rtx4060_direct_vs_static | load_discover_ms | 36 | 0.000 | 0.007 | 0.000 | 0.007 | N/A | ±N/A | 0.0000/0.0000 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_static | load_integrity_ms | 36 | 0.000 | 0.000 | 0.000 | 0.000 | N/A | ±N/A | 1.0000/1.0000 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_static | load_dlopen_ms | 36 | 0.000 | 0.000 | 0.000 | 0.000 | N/A | ±N/A | 1.0000/1.0000 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_static | load_model_open_ms | 36 | 174.927 | 177.837 | 178.318 | 180.448 | 1.19423% | ±2.71868% | 0.3786/0.3850 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_static | first_frame_ms | 36 | 53.492 | 53.655 | 54.381 | 54.694 | 0.574302% | ±3.13256% | 0.7120/0.7251 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_static | peak_rss_mb | 36 | 115.300 | 115.600 | 115.336 | 115.633 | 0.257701% | ±0.0522367% | 0.0000/0.0000 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_static | peak_vram_mb | 36 | 621.000 | 621.000 | 621.000 | 621.000 | 0% | ±0% | 1.0000/1.0000 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_static | p50_ms | 36 | 37.412 | 37.561 | 37.920 | 37.959 | 0.101273% | ±0.68345% | 0.7653/0.8886 | 一致 | **INCONCLUSIVE(NOISY)** |
+| v10_cnn448_cpu10_direct_vs_static | p95_ms | 36 | 38.826 | 39.194 | 39.426 | 39.531 | 0.267112% | ±1.04637% | 0.6076/0.7400 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_static | fps | 36 | 26.729 | 26.623 | 26.401 | 26.361 | -0.151164% | ±0.656346% | 0.6430/0.8274 | 一致 | **INCONCLUSIVE(NOISY)** |
+| v10_cnn448_cpu10_direct_vs_static | load_ms | 36 | 7.719 | 7.653 | 8.007 | 8.317 | 3.87411% | ±7.05379% | 0.2725/0.2522 | 一致 | **INCONCLUSIVE(NOISY)** |
+| v10_cnn448_cpu10_direct_vs_static | load_discover_ms | 36 | 0.000 | 0.007 | 0.000 | 0.008 | N/A | ±N/A | 0.0000/0.0000 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_static | load_integrity_ms | 36 | 0.000 | 0.000 | 0.000 | 0.000 | N/A | ±N/A | 1.0000/1.0000 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_static | load_dlopen_ms | 36 | 0.000 | 0.000 | 0.000 | 0.000 | N/A | ±N/A | 1.0000/1.0000 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_static | load_model_open_ms | 36 | 7.719 | 7.645 | 8.007 | 8.307 | 3.75043% | ±7.04733% | 0.2874/0.2670 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_static | first_frame_ms | 36 | 40.709 | 41.100 | 41.630 | 41.488 | -0.342414% | ±3.56648% | 0.8466/0.8355 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_static | peak_rss_mb | 36 | 54.800 | 54.900 | 54.811 | 54.997 | 0.33955% | ±0.361201% | 0.0646/0.0903 | 一致 | **INFO** |
+
+
+[05:57:18] direct vs static finished: rc=1 status=FAIL
+[05:57:18] Running bench_ab.py for direct vs plugin...
+[05:57:18] + C:\Python314\python.exe D:\prj2026\MyPrj2026\nncoss\tools\bench_ab.py --config D:\prj2026\MyPrj2026\nncoss\tmp\win_task4_out\cfg_direct_vs_plugin.json --out D:\prj2026\MyPrj2026\nncoss\tmp\win_task4_out\ab_direct_vs_plugin.json --md D:\prj2026\MyPrj2026\nncoss\tmp\win_task4_out\ab_direct_vs_plugin.md --step 8
+[05:58:39] FAILED rc=1
+[05:58:39] STDOUT:
+E(NOISY)** |
+| v10_cnn448_rtx4060_direct_vs_plugin | p95_ms | 36 | 14.841 | 14.636 | 15.798 | 15.256 | -3.43406% | ±9.28557% | 0.4578/0.4351 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_plugin | fps | 36 | 76.997 | 75.117 | 74.950 | 74.246 | -0.938199% | ±2.65985% | 0.4787/0.4870 | 一致 | **INCONCLUSIVE(NOISY)** |
+| v10_cnn448_rtx4060_direct_vs_plugin | load_ms | 36 | 179.827 | 195.219 | 180.631 | 196.355 | 8.70505% | ±2.37606% | 0.0000/0.0000 | 一致 | **FAIL(REGRESSION)** |
+| v10_cnn448_rtx4060_direct_vs_plugin | load_discover_ms | 36 | 0.000 | 0.202 | 0.000 | 0.219 | N/A | ±N/A | 0.0000/0.0000 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_plugin | load_integrity_ms | 36 | 0.000 | 11.974 | 0.000 | 12.177 | N/A | ±N/A | 0.0000/0.0000 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_plugin | load_dlopen_ms | 36 | 0.000 | 0.414 | 0.000 | 0.446 | N/A | ±N/A | 0.0000/0.0000 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_plugin | load_model_open_ms | 36 | 179.827 | 182.514 | 180.631 | 183.491 | 1.58359% | ±2.37711% | 0.1849/0.1631 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_plugin | first_frame_ms | 36 | 55.078 | 54.796 | 57.131 | 56.197 | -1.63339% | ±5.59848% | 0.5575/0.5456 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_plugin | peak_rss_mb | 36 | 115.300 | 116.000 | 115.347 | 116.014 | 0.577965% | ±0.0475577% | 0.0000/0.0000 | 一致 | **INFO** |
+| v10_cnn448_rtx4060_direct_vs_plugin | peak_vram_mb | 36 | 621.000 | 621.000 | 621.000 | 621.000 | 0% | ±0% | 1.0000/1.0000 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_plugin | p50_ms | 20 | 37.272 | 37.588 | 37.303 | 37.656 | 0.946038% | ±0.772546% | 0.0190/0.0227 | 一致 | **FAIL(REGRESSION)** |
+| v10_cnn448_cpu10_direct_vs_plugin | p95_ms | 20 | 39.135 | 39.370 | 39.160 | 39.366 | 0.526364% | ±1.06228% | 0.3127/0.3960 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_plugin | fps | 20 | 26.830 | 26.604 | 26.811 | 26.561 | -0.929934% | ±0.757861% | 0.0188/0.0228 | 一致 | **FAIL(REGRESSION)** |
+| v10_cnn448_cpu10_direct_vs_plugin | load_ms | 20 | 7.855 | 20.701 | 8.586 | 21.735 | 153.157% | ±11.8724% | 0.0000/0.0000 | 一致 | **FAIL(REGRESSION)** |
+| v10_cnn448_cpu10_direct_vs_plugin | load_discover_ms | 20 | 0.000 | 0.197 | 0.000 | 0.215 | N/A | ±N/A | 0.0000/0.0000 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_plugin | load_integrity_ms | 20 | 0.000 | 11.839 | 0.000 | 12.638 | N/A | ±N/A | 0.0000/0.0000 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_plugin | load_dlopen_ms | 20 | 0.000 | 0.391 | 0.000 | 0.408 | N/A | ±N/A | 0.0000/0.0000 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_plugin | load_model_open_ms | 20 | 7.855 | 8.279 | 8.586 | 8.453 | -1.54384% | ±9.07626% | 0.7258/0.7511 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_plugin | first_frame_ms | 20 | 41.077 | 42.032 | 41.372 | 41.876 | 1.21749% | ±2.67735% | 0.3532/0.3517 | 一致 | **INFO** |
+| v10_cnn448_cpu10_direct_vs_plugin | peak_rss_mb | 20 | 54.700 | 55.350 | 54.660 | 55.380 | 1.31723% | ±0.465341% | 0.0000/0.0000 | 一致 | **INFO** |
+
+
+[05:58:39] direct vs plugin finished: rc=1 status=FAIL

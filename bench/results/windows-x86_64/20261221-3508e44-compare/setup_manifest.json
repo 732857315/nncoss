@@ -1,0 +1,72 @@
+{
+  "llama.cpp": {
+    "repo": "https://github.com/ggml-org/llama.cpp",
+    "branch": "master (release b13550)",
+    "commit": "60623daf329e0ff7e0071527b31086a345944f6c",
+    "build_flags": "official Win x64 Vulkan+CPU release (b13550)",
+    "exe": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\llama-cpp-b13550\\llama-bench.exe",
+    "cwd": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\llama-cpp-b13550",
+    "runner": "llama.cpp",
+    "status": "ok",
+    "devices": "Available devices:\n  Vulkan0: Intel(R) Iris(R) Xe Graphics (8043 MiB, 7385 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 4060 Laptop GPU (7956 MiB, 7180 MiB free)"
+  },
+  "models": {
+    "mnn_0.3b_q8_0": {
+      "gguf": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\models\\MNN-Pocket-0.3B-Instruct-Q8_0.gguf",
+      "nncoss": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\models\\mnn-pocket-0.3b-q8_0.nncoss"
+    },
+    "qwen3_0.6b_q8_0": {
+      "gguf": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\models\\Qwen3-0.6B-Q8_0.gguf",
+      "nncoss": "D:\\prj2026\\MyPrj2026\\nncoss\\model\\Qwen3-0.6B\\qwen3-0.6b-q8_0.nncoss"
+    },
+    "qwen3_0.6b_ncnn_int8": {
+      "nncoss": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\models\\qwen3-0.6b-ncnn-int8.nncoss"
+    }
+  },
+  "ncnn": {
+    "repo": "https://github.com/Tencent/ncnn",
+    "branch": "master",
+    "commit": "ca64aee9ac658bb0a30a4b8fa2631aef1e5b354b",
+    "build_flags": "-G Ninja -DCMAKE_MAKE_PROGRAM=C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\Ninja\\ninja.exe -DCMAKE_BUILD_TYPE=Release -DNCNN_VULKAN=OFF -DNCNN_BUILD_BENCHMARK=ON -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TOOLS=OFF -DNCNN_OPENMP=ON -DNCNN_AVX2=ON",
+    "vulkan": false,
+    "benchncnn": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn\\build\\benchmark\\benchncnn.exe",
+    "ncnn_opbench": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn_opbench_v4.exe",
+    "status": "ok"
+  },
+  "ncnn-MoE-Runtime": {
+    "repo": "https://github.com/crafcat7/ncnn-MoE-Runtime",
+    "branch": "main",
+    "commit": "00991959a23f137d61d8e7627fdfef0b392e0520",
+    "build_flags": "-G Ninja -DCMAKE_BUILD_TYPE=Release -DNCNN_VULKAN=OFF",
+    "status": "ok",
+    "exes": [
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_attention_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_format_quant_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_gguf_tokenizer_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_linear_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_memory_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_models_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_multimodal_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_public_api_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_qwen3_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_qwen_dense_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_session_alloc_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_session_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_storage_cache_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_tokenizer_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_vulkan_numerics_test.exe",
+      "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_worker.exe"
+    ],
+    "exe": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_attention_test.exe",
+    "reason": ""
+  },
+  "ncnn_llm": {
+    "repo": "https://github.com/futz12/ncnn_llm",
+    "branch": "main",
+    "commit": "0538ae8b9e2d47f597ba3491e35d2f610c3a3114",
+    "status": "ok",
+    "exe": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn_llm\\build\\benchllm.exe",
+    "run_exe": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn_llm\\build\\llm_ncnn_run.exe",
+    "build_flags": "-G Ninja -DCMAKE_BUILD_TYPE=Release -DNCNN_VULKAN=OFF"
+  }
+}

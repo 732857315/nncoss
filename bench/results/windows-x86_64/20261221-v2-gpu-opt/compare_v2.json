@@ -1,0 +1,3394 @@
+{
+  "schema_version": 2,
+  "title": "Windows Schema v2 Cross-Framework Benchmark (i7-13700H + RTX 4060, 0-ULP GPU Opt v3)",
+  "rounds": 3,
+  "metadata": {
+    "platform": "windows-x86_64",
+    "cpu": "Intel Core i7-13700H (14C/20T, AVX2)",
+    "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU (8GB, Vulkan 1.4)",
+    "ram_gb": 16,
+    "schema_version": 2,
+    "nncoss_base_commit": "c1cd302",
+    "notes": "Aligned decode_tokens = gen - 1 = 63 across nncoss, llama.cpp (-d 0,p), ncnn_llm (tg63), and ncnn-MoE-Runtime; unmeasured TTFT left null."
+  },
+  "frameworks": {
+    "nncoss": {
+      "repo": "https://github.com/732857315/nncoss",
+      "commit": "c1cd302+working-tree-gpu-opt-v3",
+      "build_flags": "cargo build --release (thin LTO, CGU=16, AVX2, Vulkan 0-ULP attention_prefill QT4xKT32 + gemm_dot32 + batched setup)",
+      "exe": "D:\\prj2026\\MyPrj2026\\nncoss\\target\\release\\nncoss.exe",
+      "runner": "nncoss",
+      "status": "ok"
+    },
+    "llama.cpp": {
+      "repo": "https://github.com/ggml-org/llama.cpp",
+      "commit": "b13550 (60623daf32)",
+      "build_flags": "official Win x64 Vulkan+CPU release (b13550)",
+      "exe": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\llama-cpp-b13550\\llama-bench.exe",
+      "cwd": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\llama-cpp-b13550",
+      "runner": "llama.cpp",
+      "status": "ok"
+    },
+    "ncnn-MoE-Runtime": {
+      "repo": "https://github.com/crafcat7/ncnn-MoE-Runtime",
+      "commit": "00991959a2",
+      "build_flags": "MSVC 19.44 Ninja Release (CPU+Vulkan CooperativeMatrix)",
+      "exe": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime\\build\\ncnn_moe_worker.exe",
+      "cwd": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn-MoE-Runtime",
+      "runner": "ncnn-MoE-Runtime",
+      "status": "ok",
+      "reason": ""
+    },
+    "ncnn_llm": {
+      "repo": "https://github.com/futz12/ncnn_llm",
+      "commit": "0538ae8b9e",
+      "build_flags": "-G Ninja -DCMAKE_BUILD_TYPE=Release -DNCNN_VULKAN=OFF",
+      "exe": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn_llm\\build\\benchllm.exe",
+      "cwd": "D:\\prj2026\\MyPrj2026\\nncoss\\tmp\\ext\\ncnn_llm",
+      "args_template": [
+        "1",
+        "{threads}",
+        "0",
+        "-1",
+        "0",
+        "{prompt}",
+        "{gen}"
+      ],
+      "runner": "ncnn_llm",
+      "status": "ok",
+      "reason": ""
+    }
+  },
+  "tasks": [
+    {
+      "label": "MNN-Pocket-0.3B Q8_0 | RTX 4060 Vulkan p=24 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 2162.1816412760477,
+            "p95": 2260.666,
+            "mean": 2191.859,
+            "std": 69.814,
+            "cv": 0.0319,
+            "samples": [
+              2162.1816412760477,
+              2271.608677545148,
+              2141.7862497322767
+            ]
+          },
+          "decode": {
+            "p50": 412.9146597157181,
+            "p95": 422.155,
+            "mean": 410.631,
+            "std": 13.834,
+            "cv": 0.0337,
+            "samples": [
+              423.18176261249573,
+              412.9146597157181,
+              395.79750999388716
+            ]
+          },
+          "ttft_ms": {
+            "p50": 11.1711,
+            "p95": 11.282,
+            "mean": 11.028,
+            "std": 0.36,
+            "cv": 0.0327,
+            "samples": [
+              11.1711,
+              10.618300000000001,
+              11.2946
+            ]
+          },
+          "peak_rss_mb": 860.6,
+          "peak_vram_mb": 1069.0,
+          "greedy_hashes": [
+            "e3d60c8ff5d5a67a",
+            "e3d60c8ff5d5a67a",
+            "e3d60c8ff5d5a67a"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 2248.5595165597038,
+            "p95": 2291.941,
+            "mean": 2246.408,
+            "std": 51.462,
+            "cv": 0.0229,
+            "samples": [
+              2193.904601714902,
+              2248.5595165597038,
+              2296.7606105555287
+            ]
+          },
+          "decode": {
+            "p50": 415.9277896540933,
+            "p95": 431.236,
+            "mean": 418.766,
+            "std": 12.986,
+            "cv": 0.031,
+            "samples": [
+              432.93702415582436,
+              415.9277896540933,
+              407.4344499408574
+            ]
+          },
+          "ttft_ms": {
+            "p50": 10.8574,
+            "p95": 10.98,
+            "mean": 10.785,
+            "std": 0.253,
+            "cv": 0.0235,
+            "samples": [
+              10.9935,
+              10.8574,
+              10.503
+            ]
+          },
+          "peak_rss_mb": 859.6,
+          "peak_vram_mb": 1069.0,
+          "greedy_hashes": [
+            "e3d60c8ff5d5a67a",
+            "e3d60c8ff5d5a67a",
+            "e3d60c8ff5d5a67a"
+          ]
+        },
+        {
+          "id": "llama_cpp_vulkan",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 6244.146113,
+            "p95": 6804.495,
+            "mean": 5224.801,
+            "std": 2325.683,
+            "cv": 0.4451,
+            "samples": [
+              2563.500032,
+              6244.146113,
+              6866.756316
+            ]
+          },
+          "decode": {
+            "p50": 465.1204,
+            "p95": 470.307,
+            "mean": 456.924,
+            "std": 19.403,
+            "cv": 0.0425,
+            "samples": [
+              434.768206,
+              470.883692,
+              465.1204
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": 774.0,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_vulkan",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=24, got None",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "MNN-Pocket-0.3B Q8_0 | RTX 4060 Vulkan p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 11407.284620663226,
+            "p95": 11511.772,
+            "mean": 11379.086,
+            "std": 160.267,
+            "cv": 0.0141,
+            "samples": [
+              11206.590876259099,
+              11523.382112650062,
+              11407.284620663226
+            ]
+          },
+          "decode": {
+            "p50": 383.810974922522,
+            "p95": 386.149,
+            "mean": 383.657,
+            "std": 2.831,
+            "cv": 0.0074,
+            "samples": [
+              383.810974922522,
+              386.4082433758587,
+              380.75322658141016
+            ]
+          },
+          "ttft_ms": {
+            "p50": 22.771900000000002,
+            "p95": 22.936,
+            "mean": 22.667,
+            "std": 0.351,
+            "cv": 0.0155,
+            "samples": [
+              22.9542,
+              22.2754,
+              22.771900000000002
+            ]
+          },
+          "peak_rss_mb": 855.1,
+          "peak_vram_mb": 1073.0,
+          "greedy_hashes": [
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 11881.500596395636,
+            "p95": 12530.696,
+            "mean": 12113.14,
+            "std": 424.289,
+            "cv": 0.035,
+            "samples": [
+              11855.090047744523,
+              12602.828744295497,
+              11881.500596395636
+            ]
+          },
+          "decode": {
+            "p50": 388.65857269766065,
+            "p95": 391.638,
+            "mean": 388.52,
+            "std": 3.52,
+            "cv": 0.0091,
+            "samples": [
+              384.9333423762119,
+              388.65857269766065,
+              391.9687470252372
+            ]
+          },
+          "ttft_ms": {
+            "p50": 21.59,
+            "p95": 21.642,
+            "mean": 21.202,
+            "std": 0.722,
+            "cv": 0.034,
+            "samples": [
+              21.6475,
+              20.369600000000002,
+              21.59
+            ]
+          },
+          "peak_rss_mb": 854.7,
+          "peak_vram_mb": 1073.0,
+          "greedy_hashes": [
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2"
+          ]
+        },
+        {
+          "id": "llama_cpp_vulkan",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 22708.322245,
+            "p95": 23914.187,
+            "mean": 16314.91,
+            "std": 12252.387,
+            "cv": 0.751,
+            "samples": [
+              2188.236179,
+              22708.322245,
+              24048.171494
+            ]
+          },
+          "decode": {
+            "p50": 461.05815,
+            "p95": 464.984,
+            "mean": 457.186,
+            "std": 10.708,
+            "cv": 0.0234,
+            "samples": [
+              445.081217,
+              465.42003,
+              461.05815
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": 891.0,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_vulkan",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=256, got None",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "MNN-Pocket-0.3B Q8_0 | RTX 4060 Vulkan p=1024 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 8850.574811990109,
+            "p95": 8869.428,
+            "mean": 8855.086,
+            "std": 14.71,
+            "cv": 0.0017,
+            "samples": [
+              8843.160842760137,
+              8871.52319028291,
+              8850.574811990109
+            ]
+          },
+          "decode": {
+            "p50": 380.51750380517507,
+            "p95": 380.792,
+            "mean": 377.758,
+            "std": 5.046,
+            "cv": 0.0134,
+            "samples": [
+              371.934199526758,
+              380.51750380517507,
+              380.8227342709632
+            ]
+          },
+          "ttft_ms": {
+            "p50": 115.75489999999999,
+            "p95": 115.881,
+            "mean": 115.709,
+            "std": 0.212,
+            "cv": 0.0018,
+            "samples": [
+              115.8946,
+              115.4786,
+              115.75489999999999
+            ]
+          },
+          "peak_rss_mb": 857.0,
+          "peak_vram_mb": 1087.0,
+          "greedy_hashes": [
+            "2a28354d532cbe8d",
+            "2a28354d532cbe8d",
+            "2a28354d532cbe8d"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 9400.463413469837,
+            "p95": 9442.472,
+            "mean": 9375.681,
+            "std": 86.553,
+            "cv": 0.0092,
+            "samples": [
+              9279.438883929986,
+              9447.139380363604,
+              9400.463413469837
+            ]
+          },
+          "decode": {
+            "p50": 385.38002752714476,
+            "p95": 386.305,
+            "mean": 385.525,
+            "std": 0.821,
+            "cv": 0.0021,
+            "samples": [
+              384.78546072867374,
+              386.4082433758587,
+              385.38002752714476
+            ]
+          },
+          "ttft_ms": {
+            "p50": 108.9935,
+            "p95": 110.266,
+            "mean": 109.281,
+            "std": 1.014,
+            "cv": 0.0093,
+            "samples": [
+              110.4071,
+              108.4412,
+              108.9935
+            ]
+          },
+          "peak_rss_mb": 854.3,
+          "peak_vram_mb": 1087.0,
+          "greedy_hashes": [
+            "0b69cb3a3f07189a",
+            "0b69cb3a3f07189a",
+            "0b69cb3a3f07189a"
+          ]
+        },
+        {
+          "id": "llama_cpp_vulkan",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 28727.328835,
+            "p95": 30275.94,
+            "mean": 22822.252,
+            "std": 11749.585,
+            "cv": 0.5148,
+            "samples": [
+              9291.420317,
+              28727.328835,
+              30448.007945
+            ]
+          },
+          "decode": {
+            "p50": 448.86917,
+            "p95": 449.728,
+            "mean": 442.121,
+            "std": 12.523,
+            "cv": 0.0283,
+            "samples": [
+              427.671282,
+              449.823284,
+              448.86917
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": 913.0,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_vulkan",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=1024, got None",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "Qwen3-0.6B Q8_0 | RTX 4060 Vulkan p=24 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 1478.469783773794,
+            "p95": 1517.762,
+            "mean": 1491.048,
+            "std": 27.078,
+            "cv": 0.0182,
+            "samples": [
+              1478.469783773794,
+              1472.546216476565,
+              1522.1279348529245
+            ]
+          },
+          "decode": {
+            "p50": 227.88881630208073,
+            "p95": 247.039,
+            "mean": 234.495,
+            "std": 12.726,
+            "cv": 0.0543,
+            "samples": [
+              227.88881630208073,
+              226.43080005189935,
+              249.16647880305172
+            ]
+          },
+          "ttft_ms": {
+            "p50": 16.337600000000002,
+            "p95": 16.403,
+            "mean": 16.289,
+            "std": 0.153,
+            "cv": 0.0094,
+            "samples": [
+              16.337600000000002,
+              16.4108,
+              16.1174
+            ]
+          },
+          "peak_rss_mb": 1534.5,
+          "peak_vram_mb": 1616.0,
+          "greedy_hashes": [
+            "445f2a4fda427bb6",
+            "445f2a4fda427bb6",
+            "445f2a4fda427bb6"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 1615.7372811180903,
+            "p95": 1616.815,
+            "mean": 1577.917,
+            "std": 66.546,
+            "cv": 0.0422,
+            "samples": [
+              1615.7372811180903,
+              1501.0789004597057,
+              1616.9346960499633
+            ]
+          },
+          "decode": {
+            "p50": 244.29200106557843,
+            "p95": 251.703,
+            "mean": 241.538,
+            "std": 12.593,
+            "cv": 0.0521,
+            "samples": [
+              244.29200106557843,
+              227.79669253665722,
+              252.5264671787743
+            ]
+          },
+          "ttft_ms": {
+            "p50": 14.9715,
+            "p95": 16.028,
+            "mean": 15.359,
+            "std": 0.68,
+            "cv": 0.0443,
+            "samples": [
+              14.9618,
+              16.1449,
+              14.9715
+            ]
+          },
+          "peak_rss_mb": 1528.0,
+          "peak_vram_mb": 1616.0,
+          "greedy_hashes": [
+            "445f2a4fda427bb6",
+            "445f2a4fda427bb6",
+            "445f2a4fda427bb6"
+          ]
+        },
+        {
+          "id": "llama_cpp_vulkan",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 4961.445434,
+            "p95": 4975.149,
+            "mean": 4957.443,
+            "std": 21.512,
+            "cv": 0.0043,
+            "samples": [
+              4934.210526,
+              4961.445434,
+              4976.671851
+            ]
+          },
+          "decode": {
+            "p50": 268.893962,
+            "p95": 286.574,
+            "mean": 275.352,
+            "std": 11.42,
+            "cv": 0.0415,
+            "samples": [
+              288.538165,
+              268.893962,
+              268.624756
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": 1125.0,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_vulkan",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=24, got None",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "Qwen3-0.6B Q8_0 | RTX 4060 Vulkan p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 7236.667288567762,
+            "p95": 7254.149,
+            "mean": 7226.779,
+            "std": 35.311,
+            "cv": 0.0049,
+            "samples": [
+              7187.578965100934,
+              7236.667288567762,
+              7256.09185758786
+            ]
+          },
+          "decode": {
+            "p50": 232.32118736039988,
+            "p95": 235.41,
+            "mean": 227.06,
+            "std": 12.206,
+            "cv": 0.0538,
+            "samples": [
+              213.10616441715635,
+              232.32118736039988,
+              235.7536501587969
+            ]
+          },
+          "ttft_ms": {
+            "p50": 35.6327,
+            "p95": 35.734,
+            "mean": 35.607,
+            "std": 0.152,
+            "cv": 0.0043,
+            "samples": [
+              35.7448,
+              35.6327,
+              35.4448
+            ]
+          },
+          "peak_rss_mb": 1526.4,
+          "peak_vram_mb": 1646.0,
+          "greedy_hashes": [
+            "b26d8b15094e7560",
+            "b26d8b15094e7560",
+            "b26d8b15094e7560"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 7352.561046361343,
+            "p95": 7520.847,
+            "mean": 7403.602,
+            "std": 118.942,
+            "cv": 0.0161,
+            "samples": [
+              7352.561046361343,
+              7539.545801268176,
+              7318.697843557115
+            ]
+          },
+          "decode": {
+            "p50": 211.4027985032682,
+            "p95": 228.333,
+            "mean": 213.537,
+            "std": 15.718,
+            "cv": 0.0736,
+            "samples": [
+              198.9952320110679,
+              230.21393452057947,
+              211.4027985032682
+            ]
+          },
+          "ttft_ms": {
+            "p50": 34.9483,
+            "p95": 35.075,
+            "mean": 34.745,
+            "std": 0.479,
+            "cv": 0.0138,
+            "samples": [
+              34.9483,
+              34.197900000000004,
+              35.089299999999994
+            ]
+          },
+          "peak_rss_mb": 1519.7,
+          "peak_vram_mb": 1646.0,
+          "greedy_hashes": [
+            "b26d8b15094e7560",
+            "b26d8b15094e7560",
+            "b26d8b15094e7560"
+          ]
+        },
+        {
+          "id": "llama_cpp_vulkan",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 17699.237412,
+            "p95": 17727.039,
+            "mean": 17708.392,
+            "std": 18.901,
+            "cv": 0.0011,
+            "samples": [
+              17730.128059,
+              17695.811761,
+              17699.237412
+            ]
+          },
+          "decode": {
+            "p50": 290.436212,
+            "p95": 290.585,
+            "mean": 289.959,
+            "std": 0.972,
+            "cv": 0.0034,
+            "samples": [
+              290.600995,
+              288.84084,
+              290.436212
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": 1290.0,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_vulkan",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=256, got None",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "Qwen3-0.6B Q8_0 | RTX 4060 Vulkan p=1024 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 5211.776783264903,
+            "p95": 5212.035,
+            "mean": 5204.046,
+            "std": 13.638,
+            "cv": 0.0026,
+            "samples": [
+              5211.776783264903,
+              5212.063279741717,
+              5188.298764941693
+            ]
+          },
+          "decode": {
+            "p50": 223.29791166830833,
+            "p95": 223.811,
+            "mean": 222.849,
+            "std": 1.304,
+            "cv": 0.0058,
+            "samples": [
+              223.29791166830833,
+              221.37980763148906,
+              223.86802731047794
+            ]
+          },
+          "ttft_ms": {
+            "p50": 196.6462,
+            "p95": 197.405,
+            "mean": 196.91,
+            "std": 0.502,
+            "cv": 0.0025,
+            "samples": [
+              196.6462,
+              196.5961,
+              197.4892
+            ]
+          },
+          "peak_rss_mb": 1530.4,
+          "peak_vram_mb": 1737.0,
+          "greedy_hashes": [
+            "af11fbdb3eea4cd4",
+            "af11fbdb3eea4cd4",
+            "af11fbdb3eea4cd4"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 5419.609565822587,
+            "p95": 5422.74,
+            "mean": 5406.011,
+            "std": 26.622,
+            "cv": 0.0049,
+            "samples": [
+              5419.609565822587,
+              5375.336549086429,
+              5423.088268705551
+            ]
+          },
+          "decode": {
+            "p50": 224.68343708596282,
+            "p95": 224.722,
+            "mean": 223.863,
+            "std": 1.459,
+            "cv": 0.0065,
+            "samples": [
+              224.7262352897952,
+              222.17841349800867,
+              224.68343708596282
+            ]
+          },
+          "ttft_ms": {
+            "p50": 189.0745,
+            "p95": 190.471,
+            "mean": 189.549,
+            "std": 0.935,
+            "cv": 0.0049,
+            "samples": [
+              189.0745,
+              190.62599999999998,
+              188.9463
+            ]
+          },
+          "peak_rss_mb": 1520.3,
+          "peak_vram_mb": 1737.0,
+          "greedy_hashes": [
+            "af11fbdb3eea4cd4",
+            "af11fbdb3eea4cd4",
+            "af11fbdb3eea4cd4"
+          ]
+        },
+        {
+          "id": "llama_cpp_vulkan",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 18598.568782,
+            "p95": 18759.623,
+            "mean": 15183.661,
+            "std": 6070.427,
+            "cv": 0.3998,
+            "samples": [
+              8174.898113,
+              18598.568782,
+              18777.51759
+            ]
+          },
+          "decode": {
+            "p50": 259.084937,
+            "p95": 263.056,
+            "mean": 257.797,
+            "std": 6.44,
+            "cv": 0.025,
+            "samples": [
+              259.084937,
+              250.810356,
+              263.496786
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": 1580.0,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_vulkan",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=1024, got None",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "MNN-Pocket-0.3B Q8_0 | CPU t=1 p=24 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 289.68503994032494,
+            "p95": 292.474,
+            "mean": 288.375,
+            "std": 5.19,
+            "cv": 0.018,
+            "samples": [
+              282.6548830986513,
+              289.68503994032494,
+              292.7839730053177
+            ]
+          },
+          "decode": {
+            "p50": 71.59007116166708,
+            "p95": 74.953,
+            "mean": 72.717,
+            "std": 2.267,
+            "cv": 0.0312,
+            "samples": [
+              71.59007116166708,
+              75.32654055329856,
+              71.23300372051109
+            ]
+          },
+          "ttft_ms": {
+            "p50": 82.8938,
+            "p95": 84.782,
+            "mean": 83.3,
+            "std": 1.531,
+            "cv": 0.0184,
+            "samples": [
+              84.9923,
+              82.8938,
+              82.0127
+            ]
+          },
+          "peak_rss_mb": 346.5,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "e3d60c8ff5d5a67a",
+            "e3d60c8ff5d5a67a",
+            "e3d60c8ff5d5a67a"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 287.77392480467347,
+            "p95": 288.879,
+            "mean": 287.642,
+            "std": 1.43,
+            "cv": 0.005,
+            "samples": [
+              286.1513478324632,
+              289.00167982226395,
+              287.77392480467347
+            ]
+          },
+          "decode": {
+            "p50": 74.35699786099704,
+            "p95": 74.732,
+            "mean": 73.929,
+            "std": 1.122,
+            "cv": 0.0152,
+            "samples": [
+              74.77419084533648,
+              72.656021598444,
+              74.35699786099704
+            ]
+          },
+          "ttft_ms": {
+            "p50": 83.4464,
+            "p95": 83.866,
+            "mean": 83.481,
+            "std": 0.414,
+            "cv": 0.005,
+            "samples": [
+              83.9123,
+              83.0857,
+              83.4464
+            ]
+          },
+          "peak_rss_mb": 346.5,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "e3d60c8ff5d5a67a",
+            "e3d60c8ff5d5a67a",
+            "e3d60c8ff5d5a67a"
+          ]
+        },
+        {
+          "id": "llama_cpp_cpu",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 161.61725,
+            "p95": 161.664,
+            "mean": 160.976,
+            "std": 1.156,
+            "cv": 0.0072,
+            "samples": [
+              159.640914,
+              161.669616,
+              161.61725
+            ]
+          },
+          "decode": {
+            "p50": 50.513125,
+            "p95": 50.974,
+            "mean": 50.502,
+            "std": 0.528,
+            "cv": 0.0105,
+            "samples": [
+              49.968254,
+              51.024995,
+              50.513125
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_cpu",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=24, got None",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "MNN-Pocket-0.3B Q8_0 | CPU t=1 p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 272.84405502113526,
+            "p95": 273.252,
+            "mean": 272.254,
+            "std": 1.432,
+            "cv": 0.0053,
+            "samples": [
+              272.84405502113526,
+              273.29696490909674,
+              270.6215754742432
+            ]
+          },
+          "decode": {
+            "p50": 68.52575964883485,
+            "p95": 68.677,
+            "mean": 68.485,
+            "std": 0.231,
+            "cv": 0.0034,
+            "samples": [
+              68.52575964883485,
+              68.23631122733188,
+              68.6939823744326
+            ]
+          },
+          "ttft_ms": {
+            "p50": 938.3302,
+            "p95": 945.243,
+            "mean": 940.37,
+            "std": 4.948,
+            "cv": 0.0053,
+            "samples": [
+              938.3302,
+              936.7689,
+              946.0115999999999
+            ]
+          },
+          "peak_rss_mb": 346.5,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 276.5053013410939,
+            "p95": 276.613,
+            "mean": 275.381,
+            "std": 2.051,
+            "cv": 0.0074,
+            "samples": [
+              273.0133453402328,
+              276.5053013410939,
+              276.6246049589931
+            ]
+          },
+          "decode": {
+            "p50": 67.66963811566481,
+            "p95": 68.687,
+            "mean": 66.542,
+            "std": 2.986,
+            "cv": 0.0449,
+            "samples": [
+              67.66963811566481,
+              68.79956981703901,
+              63.15607761460898
+            ]
+          },
+          "ttft_ms": {
+            "p50": 925.8823000000001,
+            "p95": 936.543,
+            "mean": 929.699,
+            "std": 6.956,
+            "cv": 0.0075,
+            "samples": [
+              937.7279,
+              925.8823000000001,
+              925.4879999999999
+            ]
+          },
+          "peak_rss_mb": 346.5,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2"
+          ]
+        },
+        {
+          "id": "llama_cpp_cpu",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 3476.768127,
+            "p95": 3483.774,
+            "mean": 3479.04,
+            "std": 4.798,
+            "cv": 0.0014,
+            "samples": [
+              3484.55295,
+              3476.768127,
+              3475.800418
+            ]
+          },
+          "decode": {
+            "p50": 43.982539,
+            "p95": 45.315,
+            "mean": 43.864,
+            "std": 1.662,
+            "cv": 0.0379,
+            "samples": [
+              45.462805,
+              43.982539,
+              42.145932
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        }
+      ],
+      "summary": {
+        "status": "compared",
+        "nncoss_prefill": 272.84405502113526,
+        "best_comp_prefill": 3476.768127,
+        "best_comp_prefill_name": "llama_cpp_cpu",
+        "prefill_ratio": 0.078,
+        "nncoss_decode": 68.52575964883485,
+        "best_comp_decode": 43.982539,
+        "best_comp_decode_name": "llama_cpp_cpu",
+        "decode_ratio": 1.558
+      }
+    },
+    {
+      "label": "MNN-Pocket-0.3B Q8_0 | CPU t=6 p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 1224.438061848471,
+            "p95": 1263.357,
+            "mean": 1200.181,
+            "std": 82.354,
+            "cv": 0.0686,
+            "samples": [
+              1108.4223210276807,
+              1224.438061848471,
+              1267.6813069001973
+            ]
+          },
+          "decode": {
+            "p50": 149.9347070049733,
+            "p95": 152.95,
+            "mean": 151.013,
+            "std": 1.969,
+            "cv": 0.013,
+            "samples": [
+              153.28534285551615,
+              149.81882623370453,
+              149.9347070049733
+            ]
+          },
+          "ttft_ms": {
+            "p50": 209.1166,
+            "p95": 228.812,
+            "mean": 214.034,
+            "std": 15.12,
+            "cv": 0.0706,
+            "samples": [
+              231.00019999999998,
+              209.1166,
+              201.9854
+            ]
+          },
+          "peak_rss_mb": 346.5,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 1159.784823671933,
+            "p95": 1190.19,
+            "mean": 1157.292,
+            "std": 37.585,
+            "cv": 0.0325,
+            "samples": [
+              1118.5232696532403,
+              1159.784823671933,
+              1193.5689015622697
+            ]
+          },
+          "decode": {
+            "p50": 157.7143337796065,
+            "p95": 158.965,
+            "mean": 156.975,
+            "std": 2.579,
+            "cv": 0.0164,
+            "samples": [
+              157.7143337796065,
+              154.10762876793154,
+              159.1036454180802
+            ]
+          },
+          "ttft_ms": {
+            "p50": 220.7713,
+            "p95": 228.1,
+            "mean": 221.403,
+            "std": 7.216,
+            "cv": 0.0326,
+            "samples": [
+              228.91400000000002,
+              220.7713,
+              214.52450000000002
+            ]
+          },
+          "peak_rss_mb": 346.5,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2"
+          ]
+        },
+        {
+          "id": "llama_cpp_cpu",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 3735.372224,
+            "p95": 3808.032,
+            "mean": 3747.768,
+            "std": 63.061,
+            "cv": 0.0168,
+            "samples": [
+              3816.105456,
+              3735.372224,
+              3691.824915
+            ]
+          },
+          "decode": {
+            "p50": 126.761686,
+            "p95": 131.769,
+            "mean": 125.313,
+            "std": 7.838,
+            "cv": 0.0625,
+            "samples": [
+              126.761686,
+              132.32542,
+              116.852462
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_cpu",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=256, got None",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "MNN-Pocket-0.3B Q8_0 | CPU t=14 p=24 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 1211.809079479528,
+            "p95": 1330.005,
+            "mean": 1246.939,
+            "std": 84.314,
+            "cv": 0.0676,
+            "samples": [
+              1185.8703547234697,
+              1211.809079479528,
+              1343.13824250361
+            ]
+          },
+          "decode": {
+            "p50": 163.99805388976048,
+            "p95": 167.893,
+            "mean": 163.471,
+            "std": 5.139,
+            "cv": 0.0314,
+            "samples": [
+              158.08939679359574,
+              163.99805388976048,
+              168.32596884954276
+            ]
+          },
+          "ttft_ms": {
+            "p50": 19.8499,
+            "p95": 20.238,
+            "mean": 19.349,
+            "std": 1.26,
+            "cv": 0.0651,
+            "samples": [
+              20.280900000000003,
+              19.8499,
+              17.914800000000003
+            ]
+          },
+          "peak_rss_mb": 346.5,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "e3d60c8ff5d5a67a",
+            "e3d60c8ff5d5a67a",
+            "e3d60c8ff5d5a67a"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 1318.7465314218837,
+            "p95": 1384.172,
+            "mean": 1310.448,
+            "std": 85.445,
+            "cv": 0.0652,
+            "samples": [
+              1318.7465314218837,
+              1221.1565370035871,
+              1391.4414753917777
+            ]
+          },
+          "decode": {
+            "p50": 158.3778488215557,
+            "p95": 161.868,
+            "mean": 159.178,
+            "std": 2.766,
+            "cv": 0.0174,
+            "samples": [
+              158.3778488215557,
+              156.90063955689266,
+              162.25604931759742
+            ]
+          },
+          "ttft_ms": {
+            "p50": 18.2677,
+            "p95": 19.553,
+            "mean": 18.418,
+            "std": 1.21,
+            "cv": 0.0657,
+            "samples": [
+              18.2677,
+              19.6961,
+              17.2895
+            ]
+          },
+          "peak_rss_mb": 346.5,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "e3d60c8ff5d5a67a",
+            "e3d60c8ff5d5a67a",
+            "e3d60c8ff5d5a67a"
+          ]
+        },
+        {
+          "id": "llama_cpp_cpu",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 418.092973,
+            "p95": 425.289,
+            "mean": 405.357,
+            "std": 29.258,
+            "cv": 0.0722,
+            "samples": [
+              371.890069,
+              426.088701,
+              418.092973
+            ]
+          },
+          "decode": {
+            "p50": 131.306872,
+            "p95": 133.752,
+            "mean": 130.147,
+            "std": 4.569,
+            "cv": 0.0351,
+            "samples": [
+              131.306872,
+              134.024018,
+              125.109843
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_cpu",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=24, got None",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "MNN-Pocket-0.3B Q8_0 | CPU t=14 p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 1312.6253018781822,
+            "p95": 1374.196,
+            "mean": 1315.131,
+            "std": 64.69,
+            "cv": 0.0492,
+            "samples": [
+              1312.6253018781822,
+              1251.7296850628554,
+              1381.0373856530716
+            ]
+          },
+          "decode": {
+            "p50": 142.90568542330251,
+            "p95": 153.922,
+            "mean": 146.749,
+            "std": 7.281,
+            "cv": 0.0496,
+            "samples": [
+              142.90568542330251,
+              142.19379750655276,
+              155.14650509102177
+            ]
+          },
+          "ttft_ms": {
+            "p50": 195.0719,
+            "p95": 203.634,
+            "mean": 195.022,
+            "std": 9.588,
+            "cv": 0.0492,
+            "samples": [
+              195.0719,
+              204.58509999999998,
+              185.4087
+            ]
+          },
+          "peak_rss_mb": 346.5,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 1278.849035867719,
+            "p95": 1313.018,
+            "mean": 1272.048,
+            "std": 48.526,
+            "cv": 0.0381,
+            "samples": [
+              1220.4796485018612,
+              1278.849035867719,
+              1316.8148512024936
+            ]
+          },
+          "decode": {
+            "p50": 145.8051173430327,
+            "p95": 148.601,
+            "mean": 145.669,
+            "std": 3.312,
+            "cv": 0.0227,
+            "samples": [
+              142.29072253196176,
+              145.8051173430327,
+              148.91142204971607
+            ]
+          },
+          "ttft_ms": {
+            "p50": 200.2486,
+            "p95": 208.852,
+            "mean": 201.502,
+            "std": 7.756,
+            "cv": 0.0385,
+            "samples": [
+              209.8081,
+              200.2486,
+              194.4495
+            ]
+          },
+          "peak_rss_mb": 346.5,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2",
+            "27aa42ed5d7796c2"
+          ]
+        },
+        {
+          "id": "llama_cpp_cpu",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 3649.125208,
+            "p95": 3734.028,
+            "mean": 3634.836,
+            "std": 116.43,
+            "cv": 0.032,
+            "samples": [
+              3511.91995,
+              3743.461737,
+              3649.125208
+            ]
+          },
+          "decode": {
+            "p50": 124.672685,
+            "p95": 125.043,
+            "mean": 124.727,
+            "std": 0.334,
+            "cv": 0.0027,
+            "samples": [
+              125.084482,
+              124.672685,
+              124.424094
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_cpu",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=256, got None",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "MNN-Pocket-0.3B Q8_0 | CPU t=14 p=1024 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 749.2846672941926,
+            "p95": 752.086,
+            "mean": 736.676,
+            "std": 24.583,
+            "cv": 0.0334,
+            "samples": [
+              752.3967952599003,
+              749.2846672941926,
+              708.3464447752982
+            ]
+          },
+          "decode": {
+            "p50": 133.32052327670525,
+            "p95": 135.218,
+            "mean": 133.926,
+            "std": 1.31,
+            "cv": 0.0098,
+            "samples": [
+              133.0293507090781,
+              135.42934973275274,
+              133.32052327670525
+            ]
+          },
+          "ttft_ms": {
+            "p50": 1366.6799,
+            "p95": 1437.764,
+            "mean": 1391.123,
+            "std": 47.317,
+            "cv": 0.034,
+            "samples": [
+              1361.0273,
+              1366.6799,
+              1445.6624
+            ]
+          },
+          "peak_rss_mb": 357.0,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "2a28354d532cbe8d",
+            "2a28354d532cbe8d",
+            "2a28354d532cbe8d"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 749.1019737739691,
+            "p95": 765.475,
+            "mean": 753.796,
+            "std": 11.869,
+            "cv": 0.0157,
+            "samples": [
+              744.9918938479675,
+              767.2942619202423,
+              749.1019737739691
+            ]
+          },
+          "decode": {
+            "p50": 132.34454452679682,
+            "p95": 134.757,
+            "mean": 132.304,
+            "std": 2.742,
+            "cv": 0.0207,
+            "samples": [
+              129.54079023583208,
+              135.0252207823104,
+              132.34454452679682
+            ]
+          },
+          "ttft_ms": {
+            "p50": 1367.0372,
+            "p95": 1373.827,
+            "mean": 1358.748,
+            "std": 21.228,
+            "cv": 0.0156,
+            "samples": [
+              1374.5810000000001,
+              1334.6268,
+              1367.0372
+            ]
+          },
+          "peak_rss_mb": 357.0,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "2a28354d532cbe8d",
+            "2a28354d532cbe8d",
+            "2a28354d532cbe8d"
+          ]
+        },
+        {
+          "id": "llama_cpp_cpu",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 6180.641314,
+            "p95": 6242.683,
+            "mean": 6114.542,
+            "std": 177.565,
+            "cv": 0.029,
+            "samples": [
+              6180.641314,
+              6249.576597,
+              5913.407844
+            ]
+          },
+          "decode": {
+            "p50": 97.615063,
+            "p95": 98.079,
+            "mean": 93.313,
+            "std": 7.902,
+            "cv": 0.0847,
+            "samples": [
+              97.615063,
+              84.193454,
+              98.130749
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_cpu",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=1024, got None",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "Qwen3-0.6B Q8_0 | CPU t=1 p=24 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 150.9417823834588,
+            "p95": 152.459,
+            "mean": 149.132,
+            "std": 4.671,
+            "cv": 0.0313,
+            "samples": [
+              150.9417823834588,
+              152.62728797843886,
+              143.82608549741653
+            ]
+          },
+          "decode": {
+            "p50": 33.276808536441585,
+            "p95": 33.772,
+            "mean": 32.56,
+            "std": 1.741,
+            "cv": 0.0535,
+            "samples": [
+              30.575140227056817,
+              33.276808536441585,
+              33.82700173296267
+            ]
+          },
+          "ttft_ms": {
+            "p50": 159.1072,
+            "p95": 166.182,
+            "mean": 161.147,
+            "std": 5.117,
+            "cv": 0.0318,
+            "samples": [
+              159.1072,
+              157.36430000000001,
+              166.9685
+            ]
+          },
+          "peak_rss_mb": 662.9,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "445f2a4fda427bb6",
+            "445f2a4fda427bb6",
+            "445f2a4fda427bb6"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 151.14463723082872,
+            "p95": 154.826,
+            "mean": 150.84,
+            "std": 4.555,
+            "cv": 0.0302,
+            "samples": [
+              155.23490922638683,
+              151.14463723082872,
+              146.14025323670216
+            ]
+          },
+          "decode": {
+            "p50": 33.379059112141405,
+            "p95": 34.153,
+            "mean": 33.212,
+            "std": 1.121,
+            "cv": 0.0337,
+            "samples": [
+              34.23916579044294,
+              32.01636310580676,
+              33.379059112141405
+            ]
+          },
+          "ttft_ms": {
+            "p50": 158.8841,
+            "p95": 163.799,
+            "mean": 159.31,
+            "std": 4.837,
+            "cv": 0.0304,
+            "samples": [
+              154.6996,
+              158.8841,
+              164.34560000000002
+            ]
+          },
+          "peak_rss_mb": 662.8,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "445f2a4fda427bb6",
+            "445f2a4fda427bb6",
+            "445f2a4fda427bb6"
+          ]
+        },
+        {
+          "id": "llama_cpp_cpu",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 89.685093,
+            "p95": 91.165,
+            "mean": 89.146,
+            "std": 2.497,
+            "cv": 0.028,
+            "samples": [
+              89.685093,
+              86.423265,
+              91.329553
+            ]
+          },
+          "decode": {
+            "p50": 21.0609,
+            "p95": 23.009,
+            "mean": 19.889,
+            "std": 4.052,
+            "cv": 0.2037,
+            "samples": [
+              15.380345,
+              21.0609,
+              23.224919
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_cpu",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=24, got None",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "Qwen3-0.6B Q8_0 | CPU t=1 p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 148.63226096898828,
+            "p95": 149.713,
+            "mean": 146.164,
+            "std": 5.35,
+            "cv": 0.0366,
+            "samples": [
+              140.02568596176863,
+              148.63226096898828,
+              149.83348875631356
+            ]
+          },
+          "decode": {
+            "p50": 34.656908161503836,
+            "p95": 34.771,
+            "mean": 33.606,
+            "std": 1.931,
+            "cv": 0.0575,
+            "samples": [
+              31.376947456313204,
+              34.783805124118274,
+              34.656908161503836
+            ]
+          },
+          "ttft_ms": {
+            "p50": 1722.4789999999998,
+            "p95": 1817.745,
+            "mean": 1753.156,
+            "std": 65.469,
+            "cv": 0.0373,
+            "samples": [
+              1828.3306000000002,
+              1722.4789999999998,
+              1708.6576
+            ]
+          },
+          "peak_rss_mb": 693.1,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "b26d8b15094e7560",
+            "b26d8b15094e7560",
+            "b26d8b15094e7560"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 149.90258088913077,
+            "p95": 150.291,
+            "mean": 149.598,
+            "std": 0.926,
+            "cv": 0.0062,
+            "samples": [
+              148.55745488582838,
+              150.3336761645839,
+              149.90258088913077
+            ]
+          },
+          "decode": {
+            "p50": 33.14453225699534,
+            "p95": 33.27,
+            "mean": 32.971,
+            "std": 0.427,
+            "cv": 0.013,
+            "samples": [
+              33.28421006584251,
+              32.48403899322167,
+              33.14453225699534
+            ]
+          },
+          "ttft_ms": {
+            "p50": 1707.8706000000002,
+            "p95": 1721.798,
+            "mean": 1711.396,
+            "std": 10.634,
+            "cv": 0.0062,
+            "samples": [
+              1723.345,
+              1702.9732,
+              1707.8706000000002
+            ]
+          },
+          "peak_rss_mb": 692.9,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "b26d8b15094e7560",
+            "b26d8b15094e7560",
+            "b26d8b15094e7560"
+          ]
+        },
+        {
+          "id": "llama_cpp_cpu",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 2208.928385,
+            "p95": 2241.462,
+            "mean": 2217.732,
+            "std": 24.176,
+            "cv": 0.0109,
+            "samples": [
+              2199.191797,
+              2208.928385,
+              2245.076398
+            ]
+          },
+          "decode": {
+            "p50": 21.260574,
+            "p95": 21.548,
+            "mean": 21.221,
+            "std": 0.38,
+            "cv": 0.0179,
+            "samples": [
+              21.260574,
+              21.579393,
+              20.821919
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        }
+      ],
+      "summary": {
+        "status": "compared",
+        "nncoss_prefill": 148.63226096898828,
+        "best_comp_prefill": 2208.928385,
+        "best_comp_prefill_name": "llama_cpp_cpu",
+        "prefill_ratio": 0.067,
+        "nncoss_decode": 34.656908161503836,
+        "best_comp_decode": 21.260574,
+        "best_comp_decode_name": "llama_cpp_cpu",
+        "decode_ratio": 1.63
+      }
+    },
+    {
+      "label": "Qwen3-0.6B Q8_0 | CPU t=6 p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 652.841223659068,
+            "p95": 665.882,
+            "mean": 656.777,
+            "std": 9.238,
+            "cv": 0.0141,
+            "samples": [
+              650.1582348000751,
+              652.841223659068,
+              667.3305215083756
+            ]
+          },
+          "decode": {
+            "p50": 75.77462413681577,
+            "p95": 77.594,
+            "mean": 75.86,
+            "std": 1.894,
+            "cv": 0.025,
+            "samples": [
+              75.77462413681577,
+              74.00997560490234,
+              77.79568999528904
+            ]
+          },
+          "ttft_ms": {
+            "p50": 392.2276,
+            "p95": 393.736,
+            "mean": 389.948,
+            "std": 5.464,
+            "cv": 0.014,
+            "samples": [
+              393.90360000000004,
+              392.2276,
+              383.7139
+            ]
+          },
+          "peak_rss_mb": 693.4,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "b26d8b15094e7560",
+            "b26d8b15094e7560",
+            "b26d8b15094e7560"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 664.7237345841219,
+            "p95": 686.858,
+            "mean": 665.266,
+            "std": 23.785,
+            "cv": 0.0358,
+            "samples": [
+              664.7237345841219,
+              641.7572919045576,
+              689.3175702201885
+            ]
+          },
+          "decode": {
+            "p50": 73.94085881485948,
+            "p95": 75.93,
+            "mean": 74.376,
+            "std": 1.602,
+            "cv": 0.0215,
+            "samples": [
+              73.03704253306375,
+              73.94085881485948,
+              76.15102270823498
+            ]
+          },
+          "ttft_ms": {
+            "p50": 385.21689999999995,
+            "p95": 397.623,
+            "mean": 385.231,
+            "std": 13.763,
+            "cv": 0.0357,
+            "samples": [
+              385.21689999999995,
+              399.0012,
+              371.476
+            ]
+          },
+          "peak_rss_mb": 693.4,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "b26d8b15094e7560",
+            "b26d8b15094e7560",
+            "b26d8b15094e7560"
+          ]
+        },
+        {
+          "id": "llama_cpp_cpu",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 2457.613369,
+            "p95": 2468.138,
+            "mean": 2433.533,
+            "std": 52.164,
+            "cv": 0.0214,
+            "samples": [
+              2373.678135,
+              2457.613369,
+              2469.307282
+            ]
+          },
+          "decode": {
+            "p50": 64.86781,
+            "p95": 65.619,
+            "mean": 64.536,
+            "std": 1.364,
+            "cv": 0.0211,
+            "samples": [
+              65.702714,
+              64.86781,
+              63.03699
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_cpu",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=256, got None",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "Qwen3-0.6B Q8_0 | CPU t=14 p=24 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 699.800265340934,
+            "p95": 700.661,
+            "mean": 696.24,
+            "std": 7.012,
+            "cv": 0.0101,
+            "samples": [
+              699.800265340934,
+              688.162176886353,
+              700.756525065185
+            ]
+          },
+          "decode": {
+            "p50": 84.40300748011606,
+            "p95": 85.046,
+            "mean": 84.371,
+            "std": 0.763,
+            "cv": 0.009,
+            "samples": [
+              83.59320204158483,
+              84.40300748011606,
+              85.11745600947478
+            ]
+          },
+          "ttft_ms": {
+            "p50": 34.4038,
+            "p95": 34.917,
+            "mean": 34.591,
+            "std": 0.332,
+            "cv": 0.0096,
+            "samples": [
+              34.394,
+              34.974199999999996,
+              34.4038
+            ]
+          },
+          "peak_rss_mb": 663.7,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "445f2a4fda427bb6",
+            "445f2a4fda427bb6",
+            "445f2a4fda427bb6"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 656.8090573969016,
+            "p95": 677.735,
+            "mean": 663.486,
+            "std": 14.443,
+            "cv": 0.0218,
+            "samples": [
+              656.8090573969016,
+              653.5894314588934,
+              680.0600719730243
+            ]
+          },
+          "decode": {
+            "p50": 80.58050708929395,
+            "p95": 84.88,
+            "mean": 74.974,
+            "std": 14.052,
+            "cv": 0.1874,
+            "samples": [
+              85.35717914846052,
+              80.58050708929395,
+              58.98383767947472
+            ]
+          },
+          "ttft_ms": {
+            "p50": 36.699299999999994,
+            "p95": 36.809,
+            "mean": 36.323,
+            "std": 0.76,
+            "cv": 0.0209,
+            "samples": [
+              36.699299999999994,
+              36.8212,
+              35.448
+            ]
+          },
+          "peak_rss_mb": 664.0,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "445f2a4fda427bb6",
+            "445f2a4fda427bb6",
+            "445f2a4fda427bb6"
+          ]
+        },
+        {
+          "id": "llama_cpp_cpu",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 179.619611,
+            "p95": 240.808,
+            "mean": 194.778,
+            "std": 47.115,
+            "cv": 0.2419,
+            "samples": [
+              247.606215,
+              179.619611,
+              157.106928
+            ]
+          },
+          "decode": {
+            "p50": 74.881233,
+            "p95": 75.506,
+            "mean": 73.31,
+            "std": 3.341,
+            "cv": 0.0456,
+            "samples": [
+              74.881233,
+              75.574918,
+              69.472526
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_cpu",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=24, got None",
+          "prompt_tokens": 24,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "Qwen3-0.6B Q8_0 | CPU t=14 p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 776.4323660684498,
+            "p95": 789.594,
+            "mean": 778.868,
+            "std": 11.172,
+            "cv": 0.0143,
+            "samples": [
+              776.4323660684498,
+              769.1138306495467,
+              791.0563661651595
+            ]
+          },
+          "decode": {
+            "p50": 78.80753935467133,
+            "p95": 80.642,
+            "mean": 79.436,
+            "std": 1.223,
+            "cv": 0.0154,
+            "samples": [
+              78.65544632159066,
+              78.80753935467133,
+              80.84559876560319
+            ]
+          },
+          "ttft_ms": {
+            "p50": 329.80969999999996,
+            "p95": 332.633,
+            "mean": 328.823,
+            "std": 4.695,
+            "cv": 0.0143,
+            "samples": [
+              329.80969999999996,
+              332.9471,
+              323.7135
+            ]
+          },
+          "peak_rss_mb": 694.1,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "b26d8b15094e7560",
+            "b26d8b15094e7560",
+            "b26d8b15094e7560"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 769.8391457191229,
+            "p95": 789.489,
+            "mean": 776.098,
+            "std": 13.574,
+            "cv": 0.0175,
+            "samples": [
+              769.8391457191229,
+              766.7825027421461,
+              791.6718594361873
+            ]
+          },
+          "decode": {
+            "p50": 78.71890603211732,
+            "p95": 80.138,
+            "mean": 79.024,
+            "std": 1.151,
+            "cv": 0.0146,
+            "samples": [
+              78.71890603211732,
+              78.05660367540051,
+              80.29621400801867
+            ]
+          },
+          "ttft_ms": {
+            "p50": 332.6398,
+            "p95": 333.83,
+            "mean": 330.021,
+            "std": 5.719,
+            "cv": 0.0173,
+            "samples": [
+              332.6398,
+              333.9626,
+              323.4617
+            ]
+          },
+          "peak_rss_mb": 694.4,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "b26d8b15094e7560",
+            "b26d8b15094e7560",
+            "b26d8b15094e7560"
+          ]
+        },
+        {
+          "id": "llama_cpp_cpu",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 2304.429546,
+            "p95": 2396.038,
+            "mean": 2198.869,
+            "std": 275.723,
+            "cv": 0.1254,
+            "samples": [
+              2304.429546,
+              2406.216309,
+              1885.962618
+            ]
+          },
+          "decode": {
+            "p50": 65.460211,
+            "p95": 67.063,
+            "mean": 65.448,
+            "std": 1.799,
+            "cv": 0.0275,
+            "samples": [
+              63.642027,
+              65.460211,
+              67.240775
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_cpu",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=256, got None",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "Qwen3-0.6B Q8_0 | CPU t=14 p=1024 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 481.9637764685893,
+            "p95": 547.294,
+            "mean": 500.278,
+            "std": 47.824,
+            "cv": 0.0956,
+            "samples": [
+              554.5527153262124,
+              464.3178531393464,
+              481.9637764685893
+            ]
+          },
+          "decode": {
+            "p50": 63.3797014534374,
+            "p95": 64.791,
+            "mean": 62.628,
+            "std": 2.773,
+            "cv": 0.0443,
+            "samples": [
+              64.94728187893517,
+              59.556812235805275,
+              63.3797014534374
+            ]
+          },
+          "ttft_ms": {
+            "p50": 2124.9012000000002,
+            "p95": 2197.444,
+            "mean": 2059.012,
+            "std": 188.292,
+            "cv": 0.0914,
+            "samples": [
+              1846.6292,
+              2205.5047,
+              2124.9012000000002
+            ]
+          },
+          "peak_rss_mb": 779.3,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "af11fbdb3eea4cd4",
+            "af11fbdb3eea4cd4",
+            "af11fbdb3eea4cd4"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 531.5119084620226,
+            "p95": 553.061,
+            "mean": 524.167,
+            "std": 35.535,
+            "cv": 0.0678,
+            "samples": [
+              555.4557471009983,
+              531.5119084620226,
+              485.53282865736134
+            ]
+          },
+          "decode": {
+            "p50": 63.921803544555324,
+            "p95": 64.121,
+            "mean": 63.901,
+            "std": 0.253,
+            "cv": 0.004,
+            "samples": [
+              64.1426761179712,
+              63.63888347902261,
+              63.921803544555324
+            ]
+          },
+          "ttft_ms": {
+            "p50": 1926.6997,
+            "p95": 2090.895,
+            "mean": 1959.822,
+            "std": 135.819,
+            "cv": 0.0693,
+            "samples": [
+              1843.6273,
+              1926.6997,
+              2109.1386
+            ]
+          },
+          "peak_rss_mb": 778.3,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "af11fbdb3eea4cd4",
+            "af11fbdb3eea4cd4",
+            "af11fbdb3eea4cd4"
+          ]
+        },
+        {
+          "id": "llama_cpp_cpu",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 3732.600033,
+            "p95": 3803.032,
+            "mean": 3755.387,
+            "std": 48.294,
+            "cv": 0.0129,
+            "samples": [
+              3732.600033,
+              3810.857893,
+              3722.702304
+            ]
+          },
+          "decode": {
+            "p50": 53.102541,
+            "p95": 53.908,
+            "mean": 52.196,
+            "std": 2.387,
+            "cv": 0.0457,
+            "samples": [
+              53.102541,
+              53.997647,
+              49.488641
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        },
+        {
+          "id": "ncnn_moe_cpu",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "failed",
+          "reason": "expected measured prompt_tokens=1024, got None",
+          "prompt_tokens": 1024,
+          "decode_tokens": 63,
+          "pf": [],
+          "dc": [],
+          "ttft": [],
+          "hashes": []
+        }
+      ],
+      "summary": {
+        "status": "unverified",
+        "reason": "need one stable Exact nncoss result and complete competitors with matching prompt/decode counts"
+      }
+    },
+    {
+      "label": "Qwen3-0.6B ncnn INT8 | CPU t=1 p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 155.93273816974556,
+            "p95": 158.503,
+            "mean": 156.57,
+            "std": 1.978,
+            "cv": 0.0126,
+            "samples": [
+              154.99005308954204,
+              155.93273816974556,
+              158.78856236061029
+            ]
+          },
+          "decode": {
+            "p50": 23.5152692294901,
+            "p95": 24.185,
+            "mean": 23.286,
+            "std": 1.105,
+            "cv": 0.0475,
+            "samples": [
+              24.25918887053106,
+              22.084443339521183,
+              23.5152692294901
+            ]
+          },
+          "ttft_ms": {
+            "p50": 1641.8284,
+            "p95": 1650.815,
+            "mean": 1635.315,
+            "std": 20.545,
+            "cv": 0.0126,
+            "samples": [
+              1651.8137,
+              1641.8284,
+              1612.3033
+            ]
+          },
+          "peak_rss_mb": 795.7,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 153.85669450911902,
+            "p95": 160.809,
+            "mean": 153.61,
+            "std": 8.098,
+            "cv": 0.0527,
+            "samples": [
+              161.58097899011761,
+              145.39092040517266,
+              153.85669450911902
+            ]
+          },
+          "decode": {
+            "p50": 24.275614694206826,
+            "p95": 24.41,
+            "mean": 24.247,
+            "std": 0.194,
+            "cv": 0.008,
+            "samples": [
+              24.424778061152587,
+              24.275614694206826,
+              24.040685999066994
+            ]
+          },
+          "ttft_ms": {
+            "p50": 1663.9808,
+            "p95": 1751.177,
+            "mean": 1669.762,
+            "std": 88.354,
+            "cv": 0.0529,
+            "samples": [
+              1584.4407999999999,
+              1760.8653,
+              1663.9808
+            ]
+          },
+          "peak_rss_mb": 794.6,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab"
+          ]
+        },
+        {
+          "id": "ncnn_llm_cpu",
+          "framework": "ncnn_llm",
+          "precision": "int8",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 258.7,
+            "p95": 260.32,
+            "mean": 252.867,
+            "std": 11.697,
+            "cv": 0.0463,
+            "samples": [
+              239.4,
+              258.7,
+              260.5
+            ]
+          },
+          "decode": {
+            "p50": 21.6,
+            "p95": 21.69,
+            "mean": 20.933,
+            "std": 1.242,
+            "cv": 0.0593,
+            "samples": [
+              19.5,
+              21.7,
+              21.6
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        }
+      ],
+      "summary": {
+        "status": "compared",
+        "nncoss_prefill": 155.93273816974556,
+        "best_comp_prefill": 258.7,
+        "best_comp_prefill_name": "ncnn_llm_cpu",
+        "prefill_ratio": 0.603,
+        "nncoss_decode": 23.5152692294901,
+        "best_comp_decode": 21.6,
+        "best_comp_decode_name": "ncnn_llm_cpu",
+        "decode_ratio": 1.089
+      }
+    },
+    {
+      "label": "Qwen3-0.6B ncnn INT8 | CPU t=6 p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 717.8374473924695,
+            "p95": 730.976,
+            "mean": 710.79,
+            "std": 25.898,
+            "cv": 0.0364,
+            "samples": [
+              717.8374473924695,
+              732.43598480882,
+              682.097887974481
+            ]
+          },
+          "decode": {
+            "p50": 56.185211428072016,
+            "p95": 56.191,
+            "mean": 56.05,
+            "std": 0.239,
+            "cv": 0.0043,
+            "samples": [
+              56.185211428072016,
+              55.77399386149653,
+              56.19200182668603
+            ]
+          },
+          "ttft_ms": {
+            "p50": 356.7216,
+            "p95": 373.54,
+            "mean": 360.581,
+            "std": 13.324,
+            "cv": 0.037,
+            "samples": [
+              356.7216,
+              349.61330000000004,
+              375.409
+            ]
+          },
+          "peak_rss_mb": 797.1,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 696.6765534866621,
+            "p95": 713.401,
+            "mean": 700.23,
+            "std": 13.604,
+            "cv": 0.0194,
+            "samples": [
+              696.6765534866621,
+              715.2590173626332,
+              688.7558191122745
+            ]
+          },
+          "decode": {
+            "p50": 56.828678312877415,
+            "p95": 58.357,
+            "mean": 57.061,
+            "std": 1.364,
+            "cv": 0.0239,
+            "samples": [
+              58.526459812481214,
+              55.827965503988736,
+              56.828678312877415
+            ]
+          },
+          "ttft_ms": {
+            "p50": 367.5553,
+            "p95": 371.359,
+            "mean": 365.781,
+            "std": 7.056,
+            "cv": 0.0193,
+            "samples": [
+              367.5553,
+              358.00710000000004,
+              371.7813
+            ]
+          },
+          "peak_rss_mb": 796.8,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab"
+          ]
+        },
+        {
+          "id": "ncnn_llm_cpu",
+          "framework": "ncnn_llm",
+          "precision": "int8",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 378.5,
+            "p95": 478.4,
+            "mean": 404.433,
+            "std": 75.517,
+            "cv": 0.1867,
+            "samples": [
+              345.3,
+              378.5,
+              489.5
+            ]
+          },
+          "decode": {
+            "p50": 28.8,
+            "p95": 29.61,
+            "mean": 28.8,
+            "std": 0.9,
+            "cv": 0.0313,
+            "samples": [
+              28.8,
+              29.7,
+              27.9
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        }
+      ],
+      "summary": {
+        "status": "compared",
+        "nncoss_prefill": 717.8374473924695,
+        "best_comp_prefill": 378.5,
+        "best_comp_prefill_name": "ncnn_llm_cpu",
+        "prefill_ratio": 1.897,
+        "nncoss_decode": 56.185211428072016,
+        "best_comp_decode": 28.8,
+        "best_comp_decode_name": "ncnn_llm_cpu",
+        "decode_ratio": 1.951
+      }
+    },
+    {
+      "label": "Qwen3-0.6B ncnn INT8 | CPU t=14 p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 846.8041907545521,
+            "p95": 848.648,
+            "mean": 833.657,
+            "std": 24.567,
+            "cv": 0.0295,
+            "samples": [
+              848.8530867415117,
+              805.3140661942997,
+              846.8041907545521
+            ]
+          },
+          "decode": {
+            "p50": 67.80740973542194,
+            "p95": 68.74,
+            "mean": 67.989,
+            "std": 0.779,
+            "cv": 0.0115,
+            "samples": [
+              68.8433250495508,
+              67.31693400215735,
+              67.80740973542194
+            ]
+          },
+          "ttft_ms": {
+            "p50": 302.4106,
+            "p95": 316.482,
+            "mean": 307.378,
+            "std": 9.245,
+            "cv": 0.0301,
+            "samples": [
+              301.679,
+              318.0457,
+              302.4106
+            ]
+          },
+          "peak_rss_mb": 797.4,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab"
+          ]
+        },
+        {
+          "id": "nncoss_approx",
+          "framework": "nncoss",
+          "precision": "approximate",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 844.1236627976566,
+            "p95": 860.743,
+            "mean": 843.514,
+            "std": 19.388,
+            "cv": 0.023,
+            "samples": [
+              862.5897843087505,
+              844.1236627976566,
+              823.8287311557222
+            ]
+          },
+          "decode": {
+            "p50": 67.45528678133351,
+            "p95": 68.318,
+            "mean": 67.618,
+            "std": 0.728,
+            "cv": 0.0108,
+            "samples": [
+              67.45528678133351,
+              68.41349856966922,
+              66.98524708412155
+            ]
+          },
+          "ttft_ms": {
+            "p50": 303.36809999999997,
+            "p95": 310.093,
+            "mean": 303.715,
+            "std": 6.959,
+            "cv": 0.0229,
+            "samples": [
+              296.93589999999995,
+              303.36809999999997,
+              310.8406
+            ]
+          },
+          "peak_rss_mb": 797.9,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab"
+          ]
+        },
+        {
+          "id": "ncnn_llm_cpu",
+          "framework": "ncnn_llm",
+          "precision": "int8",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 648.7,
+            "p95": 699.28,
+            "mean": 658.567,
+            "std": 42.273,
+            "cv": 0.0642,
+            "samples": [
+              622.1,
+              648.7,
+              704.9
+            ]
+          },
+          "decode": {
+            "p50": 15.3,
+            "p95": 15.39,
+            "mean": 15.333,
+            "std": 0.058,
+            "cv": 0.0038,
+            "samples": [
+              15.3,
+              15.3,
+              15.4
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": []
+        }
+      ],
+      "summary": {
+        "status": "compared",
+        "nncoss_prefill": 846.8041907545521,
+        "best_comp_prefill": 648.7,
+        "best_comp_prefill_name": "ncnn_llm_cpu",
+        "prefill_ratio": 1.305,
+        "nncoss_decode": 67.80740973542194,
+        "best_comp_decode": 15.3,
+        "best_comp_decode_name": "ncnn_llm_cpu",
+        "decode_ratio": 4.432
+      }
+    }
+  ]
+}

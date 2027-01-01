@@ -1,4 +1,6 @@
 /target/
+/target-base/
+.agents
 __pycache__/
 *.pyc
 .DS_Store
@@ -13,3 +15,7 @@ __pycache__/
 # 临时数据：实验输出、日志与中间文件
 /tmp/
 /runs
+# 外部独立插件构建产物与本地插件安装状态
+/plugins/*/target/
+/plugins/*/Cargo.lock
+/.nncoss/

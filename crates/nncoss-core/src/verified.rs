@@ -3,7 +3,7 @@
 //! 对应关系（由 `tools/check_verified_kernels.py` 纳入 CI 自动核对）：
 //! - `verified/nncoss-spec-latch/src/lib.rt`（+ `specs/Lib.antt` + Bazel）：
 //!   - [`LatchPolicyBp`] / [`LatchKernelState`] / [`step_latch`] / [`merge_archived_latch`]：
-//!     不可逆坏果锁存单调状态机（`BadLocked` 终态永不回退，`latched_at_frame` 与 `degraded_from_good` 永不篡改）；
+//!     不可逆缺陷/异常锁存单调状态机（`BadLocked` 终态永不回退，`latched_at_frame` 与 `degraded_from_good` 永不篡改）；
 //!   - [`RecoveryRing`] / [`commit_generation`] / [`rollback_to_safe_point`]：
 //!     自治进化宕机复原锚点环（`anchor_id` 永不可变，`champion_score_bp` 单调非减，故障回滚必落安全点）。
 //! - `verified/nncoss-spec-pkg/src/lib.rt`（+ `specs/Lib.antt` + Bazel）：
@@ -29,7 +29,7 @@ pub fn prob_to_bp(p: f32) -> u16 {
     ((p * f32::from(BP_SCALE)).round() as u16).min(BP_SCALE)
 }
 
-/// 定点万分比（`0..=10_000`）坏果锁存策略（对应 `verified/nncoss-spec-latch/src/lib.rt`）。
+/// 定点万分比（`0..=10_000`）不可逆锁存策略（对应 `verified/nncoss-spec-latch/src/lib.rt`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LatchPolicyBp {
     pub bad_threshold_bp: u16,
@@ -38,7 +38,7 @@ pub struct LatchPolicyBp {
     pub good_confirm_frames: u32,
 }
 
-/// 不可逆坏果锁存内核态（零浮点、零 NaN、零堆分配）。
+/// 不可逆缺陷锁存内核态（零浮点、零 NaN、零堆分配）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LatchKernelState {
     pub phase: u8,

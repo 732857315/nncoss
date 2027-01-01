@@ -58,6 +58,12 @@ impl ExtensionRegistry {
         Ok(())
     }
 
+    /// 按调用时使用的注册名查询，不复制所有算子的元数据。
+    pub fn contains(&self, name: &str) -> bool {
+        let guard = self.ops.read().unwrap_or_else(|e| e.into_inner());
+        guard.contains_key(name)
+    }
+
     pub fn list(&self) -> Vec<OpSpec> {
         let guard = self.ops.read().unwrap_or_else(|e| e.into_inner());
         guard.values().map(|op| op.spec().clone()).collect()
@@ -144,6 +150,7 @@ mod tests {
             description: String::new(),
         });
         assert!(reg.register(Arc::new(bad)).is_err());
+        assert!(!reg.contains("bad"));
 
         let good = ScaleOp(OpSpec {
             name: "custom.scale".into(),
@@ -155,6 +162,8 @@ mod tests {
             description: "逐元素缩放".into(),
         });
         reg.register(Arc::new(good)).unwrap();
+        assert!(reg.contains("custom.scale"));
+        assert!(!reg.contains("custom"));
         let x = Array::Host(vec![1.0, -3.0, 2.5]);
         let y = reg.invoke("custom.scale", &[&x], "3.0").unwrap();
         assert_eq!(y[0].to_vec().unwrap(), vec![3.0, -9.0, 7.5]);

@@ -689,7 +689,7 @@ fn retry_and_export_work_without_javascript() {
 #[test]
 fn unified_studio_routes_share_shell_security_and_zero_js() {
     let app = app();
-    for route in ["/", "/vision", "/audio", "/train", "/models"] {
+    for route in ["/", "/vision", "/audio", "/train", "/models", "/plugins"] {
         let resp = call(&app, "GET", route, None, "");
         assert_eq!(resp.status, 200, "route {route}");
         assert!(!resp.body.contains("<script"), "zero JS on {route}");
@@ -700,6 +700,7 @@ fn unified_studio_routes_share_shell_security_and_zero_js() {
         assert!(resp.body.contains("href=\"/audio\""));
         assert!(resp.body.contains("href=\"/train\""));
         assert!(resp.body.contains("href=\"/models\""));
+        assert!(resp.body.contains("href=\"/plugins\""));
     }
 
     // /vision 主页原生渲染遥测，彻底消除闪烁 iframe 与 meta refresh，含 7 步时间轴与批量多图上传。

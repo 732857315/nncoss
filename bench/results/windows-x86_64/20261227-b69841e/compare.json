@@ -1,0 +1,611 @@
+{
+  "schema_version": 2,
+  "title": "Qwen3-0.6B · Windows x86-64 · CPU / RTX 4060 Laptop",
+  "rounds": 3,
+  "metadata": {
+    "platform": "windows-x86_64",
+    "cpu": "Intel Core i7-13700H (14C/20T, AVX2)",
+    "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU (8GB, Vulkan 1.4)",
+    "ram_gb": 16,
+    "schema_version": 2,
+    "nncoss_base_commit": "7e8604a",
+    "notes": "6 threads, batch 1, p256, gen64 including first token. Shared GGUF for Q8_0. llama-bench uses its own IDs, -dev none -nopo 1 -nkvo 1 on CPU. MoE GPU is hybrid. INT8 uses benchllm prompt IDs."
+  },
+  "frameworks": {
+    "nncoss": {
+      "repo": "https://github.com/732857315/nncoss",
+      "commit": "b69841e460e109d5ca8673d6eba780e27965a8cd",
+      "build_flags": "Rust release opt=3, ThinLTO, CGU=16, Exact",
+      "runner": "nncoss",
+      "status": "ok"
+    },
+    "llama.cpp": {
+      "repo": "https://github.com/ggml-org/llama.cpp",
+      "commit": "b13550 (60623daf32)",
+      "build_flags": "official Win x64 Vulkan+CPU release (b13550)",
+      "runner": "llama.cpp",
+      "status": "ok"
+    },
+    "ncnn-MoE-Runtime": {
+      "repo": "https://github.com/crafcat7/ncnn-MoE-Runtime",
+      "commit": "00991959a2",
+      "build_flags": "MSVC 19.44 Ninja Release (CPU+Vulkan CooperativeMatrix)",
+      "runner": "ncnn-MoE-Runtime",
+      "status": "ok",
+      "reason": ""
+    },
+    "ncnn_llm": {
+      "repo": "https://github.com/futz12/ncnn_llm",
+      "commit": "0538ae8b9e",
+      "build_flags": "MSVC Release, NCNN_VULKAN=ON",
+      "args_template": [
+        "1",
+        "{threads}",
+        "0",
+        "-1",
+        "0",
+        "{prompt}",
+        "{gen}"
+      ],
+      "runner": "ncnn_llm",
+      "status": "ok",
+      "reason": ""
+    }
+  },
+  "tasks": [
+    {
+      "label": "Qwen3-0.6B Q8_0 | RTX 4060 Vulkan p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 7069.499253007989,
+            "p95": 7210.905,
+            "mean": 7032.626,
+            "std": 214.813,
+            "cv": 0.0305,
+            "samples": [
+              7069.499253007989,
+              6801.763144540125,
+              7226.616532014476
+            ]
+          },
+          "decode": {
+            "p50": 211.92527044019232,
+            "p95": 219.587,
+            "mean": 209.481,
+            "std": 12.363,
+            "cv": 0.059,
+            "samples": [
+              196.0777600823651,
+              220.4387290552591,
+              211.92527044019232
+            ]
+          },
+          "ttft_ms": {
+            "p50": 36.246100000000006,
+            "p95": 37.575,
+            "mean": 36.473,
+            "std": 1.153,
+            "cv": 0.0316,
+            "samples": [
+              36.246100000000006,
+              37.7228,
+              35.4501
+            ]
+          },
+          "peak_rss_mb": 1589.9,
+          "peak_vram_mb": 6263.0,
+          "greedy_hashes": [
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab"
+          ],
+          "prompt_hash": "89b583bc50725302"
+        },
+        {
+          "id": "llama_cpp_vulkan",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 17561.912602,
+            "p95": 17695.313,
+            "mean": 12801.294,
+            "std": 8374.325,
+            "cv": 0.6542,
+            "samples": [
+              3131.835598,
+              17561.912602,
+              17710.134901
+            ]
+          },
+          "decode": {
+            "p50": 273.493409,
+            "p95": 275.203,
+            "mean": 270.542,
+            "std": 6.825,
+            "cv": 0.0252,
+            "samples": [
+              262.737668,
+              275.393463,
+              273.493409
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": 5997.0,
+          "greedy_hashes": [],
+          "prompt_hash": null
+        },
+        {
+          "id": "moe_hybrid",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 4260.418054,
+            "p95": 4541.209,
+            "mean": 4104.247,
+            "std": 562.741,
+            "cv": 0.1371,
+            "samples": [
+              3479.915721,
+              4572.408373,
+              4260.418054
+            ]
+          },
+          "decode": {
+            "p50": 197.68427,
+            "p95": 207.39,
+            "mean": 199.28,
+            "std": 8.503,
+            "cv": 0.0427,
+            "samples": [
+              197.68427,
+              208.4684518,
+              191.6886246
+            ]
+          },
+          "ttft_ms": {
+            "p50": 60.088,
+            "p95": 72.217,
+            "mean": 63.214,
+            "std": 9.196,
+            "cv": 0.1455,
+            "samples": [
+              73.565,
+              55.988,
+              60.088
+            ]
+          },
+          "peak_rss_mb": null,
+          "peak_vram_mb": 6575.0,
+          "greedy_hashes": [],
+          "prompt_hash": "89b583bc50725302"
+        }
+      ],
+      "summary": {
+        "status": "separate",
+        "comparisons": [
+          {
+            "status": "compared",
+            "prefill_basis": "prefill",
+            "nncoss_prefill": 7069.499253007989,
+            "best_comp_prefill": 17561.912602,
+            "best_comp_prefill_name": "llama_cpp_vulkan",
+            "prefill_ratio": 0.403,
+            "nncoss_decode": 211.92527044019232,
+            "best_comp_decode": 273.493409,
+            "best_comp_decode_name": "llama_cpp_vulkan",
+            "decode_ratio": 0.775
+          },
+          {
+            "status": "compared",
+            "prefill_basis": "through_first_token",
+            "nncoss_prefill": 7062.828828480856,
+            "best_comp_prefill": 4260.418054,
+            "best_comp_prefill_name": "moe_hybrid",
+            "prefill_ratio": 1.658,
+            "nncoss_decode": 211.92527044019232,
+            "best_comp_decode": 197.68427,
+            "best_comp_decode_name": "moe_hybrid",
+            "decode_ratio": 1.072
+          }
+        ]
+      }
+    },
+    {
+      "label": "Qwen3-0.6B Q8_0 | CPU t=6 p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 1016.0137257104258,
+            "p95": 1050.686,
+            "mean": 1010.583,
+            "std": 46.907,
+            "cv": 0.0464,
+            "samples": [
+              1054.53902844825,
+              1016.0137257104258,
+              961.1969304776775
+            ]
+          },
+          "decode": {
+            "p50": 50.56357924649192,
+            "p95": 54.642,
+            "mean": 51.902,
+            "std": 2.777,
+            "cv": 0.0535,
+            "samples": [
+              55.09519487695144,
+              50.04806202782037,
+              50.56357924649192
+            ]
+          },
+          "ttft_ms": {
+            "p50": 252.00679999999997,
+            "p95": 264.945,
+            "mean": 253.73,
+            "std": 11.885,
+            "cv": 0.0468,
+            "samples": [
+              242.8012,
+              252.00679999999997,
+              266.38230000000004
+            ]
+          },
+          "peak_rss_mb": 736.2,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab",
+            "0b51510c7a68c8ab"
+          ],
+          "prompt_hash": "89b583bc50725302"
+        },
+        {
+          "id": "llama_cpp_cpu",
+          "framework": "llama.cpp",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 335.154163,
+            "p95": 350.153,
+            "mean": 340.241,
+            "std": 10.052,
+            "cv": 0.0295,
+            "samples": [
+              333.748389,
+              351.819622,
+              335.154163
+            ]
+          },
+          "decode": {
+            "p50": 52.223485,
+            "p95": 52.568,
+            "mean": 51.812,
+            "std": 1.061,
+            "cv": 0.0205,
+            "samples": [
+              52.223485,
+              52.606717,
+              50.607149
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": [],
+          "prompt_hash": null
+        },
+        {
+          "id": "moe_cpu",
+          "framework": "ncnn-MoE-Runtime",
+          "precision": "q8_0",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 124.5782709,
+            "p95": 130.37,
+            "mean": 126.511,
+            "std": 3.913,
+            "cv": 0.0309,
+            "samples": [
+              123.9408744,
+              124.5782709,
+              131.0140436
+            ]
+          },
+          "decode": {
+            "p50": 8.014748154,
+            "p95": 8.537,
+            "mean": 8.094,
+            "std": 0.466,
+            "cv": 0.0576,
+            "samples": [
+              8.014748154,
+              7.673097778,
+              8.594712642
+            ]
+          },
+          "ttft_ms": {
+            "p50": 2054.933,
+            "p95": 2064.444,
+            "mean": 2024.808,
+            "std": 61.558,
+            "cv": 0.0304,
+            "samples": [
+              2065.501,
+              2054.933,
+              1953.989
+            ]
+          },
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": [],
+          "prompt_hash": "89b583bc50725302"
+        }
+      ],
+      "summary": {
+        "status": "separate",
+        "comparisons": [
+          {
+            "status": "compared",
+            "prefill_basis": "prefill",
+            "nncoss_prefill": 1016.0137257104258,
+            "best_comp_prefill": 335.154163,
+            "best_comp_prefill_name": "llama_cpp_cpu",
+            "prefill_ratio": 3.031,
+            "nncoss_decode": 50.56357924649192,
+            "best_comp_decode": 52.223485,
+            "best_comp_decode_name": "llama_cpp_cpu",
+            "decode_ratio": 0.968
+          },
+          {
+            "status": "compared",
+            "prefill_basis": "through_first_token",
+            "nncoss_prefill": 1015.8456041662369,
+            "best_comp_prefill": 124.5782709,
+            "best_comp_prefill_name": "moe_cpu",
+            "prefill_ratio": 8.154,
+            "nncoss_decode": 50.56357924649192,
+            "best_comp_decode": 8.014748154,
+            "best_comp_decode_name": "moe_cpu",
+            "decode_ratio": 6.309
+          }
+        ]
+      }
+    },
+    {
+      "label": "Qwen3-0.6B ncnn INT8 | CPU t=6 p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 1147.1158103028924,
+            "p95": 1187.545,
+            "mean": 1117.755,
+            "std": 92.525,
+            "cv": 0.0828,
+            "samples": [
+              1147.1158103028924,
+              1192.0371915603766,
+              1014.1116006048226
+            ]
+          },
+          "decode": {
+            "p50": 44.27457375883963,
+            "p95": 44.356,
+            "mean": 43.128,
+            "std": 2.065,
+            "cv": 0.0479,
+            "samples": [
+              44.36532862243965,
+              44.27457375883963,
+              40.744620222628605
+            ]
+          },
+          "ttft_ms": {
+            "p50": 223.2221,
+            "p95": 249.645,
+            "mean": 230.199,
+            "std": 19.836,
+            "cv": 0.0862,
+            "samples": [
+              223.2221,
+              214.7941,
+              252.5814
+            ]
+          },
+          "peak_rss_mb": 820.6,
+          "peak_vram_mb": null,
+          "greedy_hashes": [
+            "3587067018455177",
+            "3587067018455177",
+            "3587067018455177"
+          ],
+          "prompt_hash": "d83fdb12ed784a67"
+        },
+        {
+          "id": "ncnn_llm_cpu",
+          "framework": "ncnn_llm",
+          "precision": "int8",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 398.2,
+            "p95": 431.05,
+            "mean": 408.3,
+            "std": 23.072,
+            "cv": 0.0565,
+            "samples": [
+              392.0,
+              398.2,
+              434.7
+            ]
+          },
+          "decode": {
+            "p50": 25.2,
+            "p95": 26.1,
+            "mean": 25.167,
+            "std": 1.05,
+            "cv": 0.0417,
+            "samples": [
+              24.1,
+              26.2,
+              25.2
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": null,
+          "greedy_hashes": [],
+          "prompt_hash": null
+        }
+      ],
+      "summary": {
+        "status": "compared",
+        "prefill_basis": "through_first_token",
+        "nncoss_prefill": 1146.839851430481,
+        "best_comp_prefill": 398.2,
+        "best_comp_prefill_name": "ncnn_llm_cpu",
+        "prefill_ratio": 2.88,
+        "nncoss_decode": 44.27457375883963,
+        "best_comp_decode": 25.2,
+        "best_comp_decode_name": "ncnn_llm_cpu",
+        "decode_ratio": 1.757
+      }
+    },
+    {
+      "label": "Qwen3-0.6B ncnn INT8 | RTX 4060 Vulkan t=6 p=256 gen=64 (decode=63)",
+      "entries": [
+        {
+          "id": "nncoss_exact",
+          "framework": "nncoss",
+          "precision": "exact",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 8044.470840364389,
+            "p95": 8066.149,
+            "mean": 8043.137,
+            "std": 26.113,
+            "cv": 0.0032,
+            "samples": [
+              8044.470840364389,
+              8068.557524717837,
+              8016.383483744904
+            ]
+          },
+          "decode": {
+            "p50": 218.87007455479048,
+            "p95": 219.493,
+            "mean": 217.0,
+            "std": 3.853,
+            "cv": 0.0178,
+            "samples": [
+              212.5686082053507,
+              218.87007455479048,
+              219.56184516986596
+            ]
+          },
+          "ttft_ms": {
+            "p50": 31.861,
+            "p95": 31.952,
+            "mean": 31.861,
+            "std": 0.101,
+            "cv": 0.0032,
+            "samples": [
+              31.861,
+              31.760099999999998,
+              31.9618
+            ]
+          },
+          "peak_rss_mb": 1470.3,
+          "peak_vram_mb": 6973.0,
+          "greedy_hashes": [
+            "3587067018455177",
+            "3587067018455177",
+            "3587067018455177"
+          ],
+          "prompt_hash": "d83fdb12ed784a67"
+        },
+        {
+          "id": "ncnn_llm_vulkan",
+          "framework": "ncnn_llm",
+          "precision": "int8",
+          "status": "ok",
+          "prompt_tokens": 256,
+          "decode_tokens": 63,
+          "prefill": {
+            "p50": 196.7,
+            "p95": 197.06,
+            "mean": 194.033,
+            "std": 4.969,
+            "cv": 0.0256,
+            "samples": [
+              197.1,
+              188.3,
+              196.7
+            ]
+          },
+          "decode": {
+            "p50": 21.4,
+            "p95": 21.58,
+            "mean": 21.433,
+            "std": 0.153,
+            "cv": 0.0071,
+            "samples": [
+              21.6,
+              21.3,
+              21.4
+            ]
+          },
+          "ttft_ms": null,
+          "peak_rss_mb": null,
+          "peak_vram_mb": 5782.0,
+          "greedy_hashes": [],
+          "prompt_hash": null
+        }
+      ],
+      "summary": {
+        "status": "compared",
+        "prefill_basis": "through_first_token",
+        "nncoss_prefill": 8034.901603841688,
+        "best_comp_prefill": 196.7,
+        "best_comp_prefill_name": "ncnn_llm_vulkan",
+        "prefill_ratio": 40.849,
+        "nncoss_decode": 218.87007455479048,
+        "best_comp_decode": 21.4,
+        "best_comp_decode_name": "ncnn_llm_vulkan",
+        "decode_ratio": 10.228
+      }
+    }
+  ]
+}

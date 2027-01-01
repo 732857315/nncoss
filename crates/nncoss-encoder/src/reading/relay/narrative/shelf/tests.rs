@@ -165,3 +165,26 @@ fn a_common_extension_needs_more_than_accidental_cooccurrence() {
     assert!(!v.associated("常见", &topic));
     assert!(!v.associated("偶遇", &topic));
 }
+
+#[test]
+fn keep_competing_interpretations_but_not_a_strict_loss_of_query_evidence() {
+    let mut choices = vec![
+        (0, tokens("纸船")),
+        (1, tokens("纸船。春雨。")),
+        (2, tokens("纸船。晚霞。")),
+        (3, tokens("春雨。纸船。")),
+        (4, tokens("晚霞。小河。纸船。")),
+    ];
+    preserve_evidence(&mut choices);
+    assert_eq!(choices.iter().map(|c| c.0).collect::<Vec<_>>(), [1, 3, 4]);
+    let mut tied = vec![(0, Keys::new()), (1, Keys::new())];
+    preserve_evidence(&mut tied);
+    assert_eq!(tied.len(), 2);
+}
+
+#[test]
+fn the_edge_of_a_name_does_not_establish_a_topic() {
+    let extra = residual("屋里小春雨担心什么", &tokens("小春雨"), &tokens("什么"));
+    assert!(extra.contains("担心"));
+    assert!(!extra.contains("里小") && !extra.contains("雨担"));
+}

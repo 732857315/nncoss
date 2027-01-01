@@ -169,6 +169,63 @@ pub(in crate::reading) struct Practice {
     regressions: u64,
     counterexamples: u64,
     replay: std::collections::VecDeque<Trial>,
+    search: Option<Brain>,
+    preview: Option<Preview>,
+    evaluated: u64,
+    promoted: u64,
+    last_preview: Option<Value>,
+}
+
+// The explorer can keep editing while a frozen copy faces later scenes.
+// Neither the triggering case nor any audit result votes on publication.
+const WINDOW: usize = 48;
+#[derive(Serialize, Deserialize)]
+struct Preview {
+    candidate: Brain,
+    origin: u64,
+    cases: std::collections::BTreeSet<u64>,
+    quality: i32,
+    matched: i32,
+    fragments: i32,
+}
+
+impl Preview {
+    fn new(candidate: Brain, origin: u64) -> Self {
+        Self {
+            candidate,
+            origin,
+            cases: Default::default(),
+            quality: 0,
+            matched: 0,
+            fragments: 0,
+        }
+    }
+    fn observe(&mut self, id: u64, trial: &Trial, serving: &Brain) -> Option<bool> {
+        if id == self.origin || id.is_multiple_of(5) || !self.cases.insert(id) {
+            return None;
+        }
+        let old = trial.winner(serving);
+        let new = trial.winner(&self.candidate);
+        let (a, linked) = trial.grades[old];
+        let (b, kept) = trial.grades[new];
+        self.quality += i32::from(b) - i32::from(a);
+        self.matched += i32::from(kept) - i32::from(linked);
+        self.fragments +=
+            i32::from(new + 1 == trial.rows.len()) - i32::from(old + 1 == trial.rows.len());
+        (self.cases.len() == WINDOW)
+            .then_some(self.quality > 0 && self.matched >= 0 && self.fragments <= 0)
+    }
+    fn valid(&self) -> bool {
+        let n = self.cases.len();
+        n < WINDOW
+            && !self.cases.contains(&self.origin)
+            && !self.origin.is_multiple_of(5)
+            && !self.cases.iter().any(|id| id.is_multiple_of(5))
+            && self.quality.unsigned_abs() as usize <= n * 255
+            && self.matched.unsigned_abs() as usize <= n
+            && self.fragments.unsigned_abs() as usize <= n
+            && self.candidate.validate().is_ok()
+    }
 }
 
 // Keep the alternatives, not just one preferred pair. An edit can preserve
@@ -203,7 +260,15 @@ impl Trial {
 
 impl Practice {
     pub(super) fn valid(&self) -> bool {
-        self.replay.len() <= 48 && self.replay.iter().all(Trial::valid)
+        self.replay.len() <= WINDOW
+            && self.replay.iter().all(Trial::valid)
+            && self.search.as_ref().is_none_or(|b| b.validate().is_ok())
+            && self.preview.as_ref().is_none_or(Preview::valid)
+    }
+    pub(super) fn summarize(&self, r: &mut Value) {
+        r["replay"] = json!(self.replay.len());
+        r["search"] = json!(self.search.as_ref().map(Brain::width));
+        r["preview"] = json!(self.preview.as_ref().map(|p| p.cases.len()));
     }
     pub(super) fn explore(
         &mut self,
@@ -253,13 +318,13 @@ impl Practice {
         });
         let rows = drafts.iter().map(|d| d.row).collect::<Vec<_>>();
         let seed = Brain::storyteller();
-        let current = reader.storyteller.as_ref().unwrap_or(&seed);
+        let serving = reader.storyteller.as_ref().unwrap_or(&seed);
         let winner = |b: &Brain| {
             (0..rows.len())
                 .max_by_key(|&i| (b.score(&rows[i]), Reverse(i)))
                 .unwrap()
         };
-        let pick = current.choose(Some(device), &rows)?.unwrap();
+        let pick = serving.choose(Some(device), &rows)?.unwrap();
         let audit = id.is_multiple_of(5);
         let stats = if audit {
             &mut self.audit
@@ -312,7 +377,28 @@ impl Practice {
                 .map(|i| (quality(i).0 as u8, good(i)))
                 .collect(),
         };
-        if self.replay.len() >= 48 {
+        if let Some(preview) = &mut self.preview
+            && let Some(pass) = preview.observe(id, &trial, serving)
+        {
+            self.evaluated += 1;
+            self.last_preview = Some(
+                json!({"width":preview.candidate.width(),"cases":preview.cases.len(),
+                "quality_delta":preview.quality,"matched_delta":preview.matched,
+                "fragment_delta":preview.fragments,"published":pass}),
+            );
+            if pass {
+                self.promoted += 1;
+                reader.storyteller = Some(preview.candidate.clone());
+            }
+            self.preview = None;
+        }
+        let serving = reader.storyteller.as_ref().unwrap_or(&seed);
+        let current = self.search.as_ref().unwrap_or(serving);
+        if self.preview.is_none() && current != serving {
+            self.preview = Some(Preview::new(current.clone(), id));
+        }
+        let pick = trial.winner(current);
+        if self.replay.len() >= WINDOW {
             self.replay.pop_front();
         }
         self.replay.push_back(trial);
@@ -347,7 +433,7 @@ impl Practice {
                     if current.score(&yes) > current.score(&no) {
                         let mut saved = current.clone();
                         saved.prefer(yes, no)?;
-                        reader.storyteller = Some(saved);
+                        self.search = Some(saved);
                         self.counterexamples += 1;
                     }
                     return Ok(());
@@ -359,7 +445,7 @@ impl Practice {
                 self.last_edit = Some(
                     json!({"edit":edit,"width":[current.width(),next.width()],"margin":[margin(current),margin(&next)],"details":[quality(pick).1,quality(alternative).1],"sources":[drafts[pick].sources,drafts[alternative].sources]}),
                 );
-                reader.storyteller = Some(next);
+                self.search = Some(next);
                 return Ok(());
             }
         }
@@ -405,6 +491,42 @@ mod tests {
         };
         assert_eq!(trial.regression(&old, &next), Some((a, word)));
         assert!(trial.regression(&next, &old).is_none());
+    }
+
+    #[test]
+    fn future_comparison_ignores_duplicates_origin_and_audit_and_survives_reload() {
+        let old = Brain::explorer();
+        let mut changed = old.clone();
+        changed.edit(crate::Edit::Weight(0, 1, 1)).unwrap();
+        let mut a = [0; 8];
+        a[0] = 8;
+        let mut b = [0; 8];
+        b[1] = 32;
+        let trial = Trial {
+            rows: vec![a, b, [0; 8]],
+            grades: vec![(8, false), (62, true), (0, false)],
+        };
+        assert_eq!(trial.winner(&old), 0);
+        assert_eq!(trial.winner(&changed), 1);
+        let mut p = Preview::new(changed.clone(), 1);
+        let mut r = Preview::new(old.clone(), 1);
+        for id in [1, 5, 10] {
+            assert_eq!(p.observe(id, &trial, &old), None);
+        }
+        assert!(p.cases.is_empty());
+        for i in 1..=WINDOW {
+            let id = i as u64 * 5 + 1;
+            let end = i == WINDOW;
+            assert_eq!(p.observe(id, &trial, &old), end.then_some(true));
+            assert_eq!(r.observe(id, &trial, &changed), end.then_some(false));
+            if !end {
+                assert_eq!(p.observe(id, &trial, &old), None);
+                assert_eq!(p.cases.len(), i);
+                assert!(p.valid());
+                p = serde_json::from_value(json!(p)).unwrap();
+            }
+        }
+        assert!(!p.valid());
     }
 
     #[test]

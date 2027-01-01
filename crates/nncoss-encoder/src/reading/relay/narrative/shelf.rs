@@ -266,6 +266,42 @@ fn witnessed(shelf: &Shelf, rendered: &str, original: &Keys) -> bool {
         .all(|term| shelf.0.iter().map(|v| v.frequency(term)).sum::<usize>() >= 2)
 }
 
+// A network that prefers a shorter telling can otherwise drop the only
+// piece of evidence for the question. Preserve incomparable readings:
+// discard only a strict subset of another candidate's query evidence.
+fn preserve_evidence<T>(choices: &mut Vec<(T, Keys)>) {
+    let mut frontier: Vec<&Keys> = Vec::new();
+    for (_, evidence) in choices.iter() {
+        if frontier.iter().any(|other| evidence.is_subset(other)) {
+            continue;
+        }
+        frontier.retain(|other| !other.is_subset(evidence));
+        frontier.push(evidence);
+    }
+    let keep = choices
+        .iter()
+        .map(|(_, e)| frontier.contains(&e))
+        .collect::<Vec<_>>();
+    let mut mask = keep.into_iter();
+    choices.retain(|_| mask.next().unwrap());
+}
+
+// A character shared with the end of a name is not independent evidence.
+// Mask all mentions together so overlapping bigrams in a name do not leave
+// an accidental match at either edge.
+fn residual(input: &str, topic: &Keys, discussion: &Keys) -> Keys {
+    let mut masked = input.as_bytes().to_vec();
+    for word in topic {
+        for (i, s) in input.match_indices(word) {
+            masked[i..i + s.len()].fill(b' ');
+        }
+    }
+    tokens(std::str::from_utf8(&masked).unwrap())
+        .difference(discussion)
+        .cloned()
+        .collect()
+}
+
 impl Thread {
     pub(in crate::reading) fn discuss(
         &mut self,
@@ -355,6 +391,11 @@ impl Thread {
                 shortlist.entry(i).or_default();
             }
         }
+        let extra = residual(
+            &input.replace(&v.title, " "),
+            &topic,
+            &reader.library.discussion,
+        );
         let mut ranked = shortlist
             .into_iter()
             .filter(|(i, _)| !self.visited.contains(i) || (resume && *i == self.scene))
@@ -378,14 +419,12 @@ impl Thread {
                 } else {
                     0
                 };
-                let relevant = terms
+                let relevant = extra
                     .iter()
                     .filter(|t| {
-                        !topic.contains(*t)
-                            && !reader.library.discussion.contains(*t)
-                            && v.terms
-                                .get(*t)
-                                .is_some_and(|ids| ids.binary_search(&i).is_ok())
+                        v.terms
+                            .get(*t)
+                            .is_some_and(|ids| ids.binary_search(&i).is_ok())
                     })
                     .count();
                 (
@@ -451,16 +490,23 @@ impl Thread {
                         choices.clear();
                         coverage = Some(relevance)
                     }
-                    choices.push((i, draft));
+                    let evidence = extra
+                        .union(&topic)
+                        .filter(|t| rendered.contains(*t))
+                        .cloned()
+                        .collect();
+                    choices.push(((i, draft), evidence));
                 }
             }
         }
         if choices.is_empty() {
             return Ok(None);
         }
-        let rows = choices.iter().map(|(_, d)| d.row).collect::<Vec<_>>();
+        let before = choices.len();
+        preserve_evidence(&mut choices);
+        let rows = choices.iter().map(|((_, d), _)| d.row).collect::<Vec<_>>();
         let selected = net.choose(Some(device), &rows)?.unwrap();
-        let (i, draft) = choices.swap_remove(selected);
+        let ((i, draft), evidence) = choices.swap_remove(selected);
         self.book = Some(b);
         if !resume || i != self.scene {
             self.read.clear();
@@ -490,6 +536,7 @@ impl Thread {
         });
         let meta = json!({"mode":"story","title":v.title,"group":v.positions[i],"kind":draft.kind,
             "sources":draft.sources,"alternatives":rows.len(),"width":net.width(),
+            "covered":evidence.len(),"subsets":before-rows.len(),
             "comparison":question.as_ref().map(|_|"listening")});
         Ok(Some(Turn {
             reply: Some(draft.text),

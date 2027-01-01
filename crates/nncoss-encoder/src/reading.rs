@@ -44,6 +44,15 @@ impl Reader {
         self.policy.validate()
     }
 
+    /// Project host evidence features with the frozen reader. No labels or updates.
+    pub fn evidence_scores(&self, rows: &[[i16; 8]], device: &Device) -> Result<Vec<f32>, String> {
+        self.validate()?;
+        if rows.iter().flatten().any(|x| !(0..=32).contains(x)) {
+            return Err("候选特征越界".into());
+        }
+        self.policy.run(device, rows)
+    }
+
     pub fn answer(
         &self,
         context: &[String],

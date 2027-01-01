@@ -854,6 +854,14 @@ impl Searcher {
         }
     }
 
+    fn http_client(&self) -> Result<&ureq::Agent, String> {
+        match &self.fetcher {
+            Fetcher::Http(agent) => Ok(agent),
+            #[cfg(feature = "browser")]
+            Fetcher::Browser(_) => Err("后台检索需要使用 HTTP 客户端".into()),
+        }
+    }
+
     /// 供无人值守的资料读取使用。只使用同一 HTTP 客户端，保留公网检查，
     /// 不跟随跳转，不启动浏览器。交给调用方按来源校验 JSON 字段。
     pub fn public_json(&self, url: &str) -> Result<String, String> {
@@ -861,11 +869,7 @@ impl Searcher {
             return Err("公开数据接口需要 HTTPS".into());
         }
         verify_public_dns(url)?;
-        let agent = match &self.fetcher {
-            Fetcher::Http(agent) => agent,
-            #[cfg(feature = "browser")]
-            Fetcher::Browser(_) => return Err("资料接口需要使用 HTTP 客户端".into()),
-        };
+        let agent = self.http_client()?;
         // 和网页读取一样，重试建立连接时的暂时失败。已收到状态码时交给宿主退避。
         let mut attempts = 0;
         let mut response = loop {
@@ -1031,11 +1035,7 @@ impl Searcher {
     /// 后台检索只取网页标题和摘要。无匹配时换用下一家，返回的链接仍须单独检查。
     pub fn search_reading(&self, query: &str) -> Result<Vec<Source>, String> {
         // 只向固定引擎提交编码后的查询，不跟随搜索站返回的跳转或结果链接。
-        let agent = match &self.fetcher {
-            Fetcher::Http(agent) => agent,
-            #[cfg(feature = "browser")]
-            Fetcher::Browser(_) => return Err("后台检索需要使用 HTTP 客户端".into()),
-        };
+        let agent = self.http_client()?;
         search_for_reading(query, |url, json| {
             verify_public_dns(url)?;
             reading_get(agent, url, 0, json).map(|(_, body)| body)

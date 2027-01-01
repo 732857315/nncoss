@@ -4,7 +4,9 @@ use nncoss_nn::Device;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Range};
 
+mod exchange;
 mod study;
+pub use exchange::{Exchange, Turn};
 pub use study::Study;
 
 #[derive(Clone, Serialize, Deserialize)]

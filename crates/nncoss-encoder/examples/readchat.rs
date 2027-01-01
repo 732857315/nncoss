@@ -1,5 +1,7 @@
-//! Read-only contextual Q&A and paired evaluation against an unmodified reader.
-use nncoss_encoder::reading::{Case, Reader};
+//! Session-local questions and feedback. The paired evaluation remains frozen.
+#[path = "habitat/materials.rs"]
+mod materials;
+use nncoss_encoder::reading::{Case, Exchange, Reader, Turn};
 use nncoss_nn::Device;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -9,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "readchat [--state DIR] [--test CASES.json | --book CONVERSATIONS.json]\n每行输入一句事实，保留最近 16 句。以 ? 或 ？结尾提问，或使用 /ask 问题。/question 让阅读器提出对比问题，/reset 清空，/quit 退出。";
+const USAGE: &str = "readchat [--state DIR] [--test CASES.json | [--book CONVERSATIONS.json] [--feed DIR] [--trace]]\n直接输入中英文，它会根据上下文主动追问。问句以 ? 或 ？结尾，也可用 /ask 提问。/question 额外提问，/reset 清空会话，/quit 退出。";
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -99,62 +101,52 @@ fn evaluate(
 fn chat(
     input: impl BufRead,
     mut output: impl Write,
-    answer: impl Fn(&[String], &str) -> Prediction,
-    fallback: impl Fn(&[String], &str) -> Prediction,
-    propose: impl Fn(&[String], Option<&str>) -> Prediction,
+    reader: Reader,
+    base: &[Vec<String>],
+    feed: Option<&Path>,
+    trace: bool,
 ) -> io::Result<()> {
-    let mut context = Vec::new();
-    let mut previous = None;
+    let mut exchange = Exchange::new(reader.clone());
     for line in input.lines() {
         let line = line?;
-        let mut line = line.trim();
-        // 同行的多句事实与逐行输入共享同一段历史。指令整行处理。
-        if !line.starts_with('/') {
-            let mut clauses = line
-                .split_inclusive(['。', '！', '!', '.'])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .peekable();
-            while let Some(part) = clauses.next() {
-                if clauses.peek().is_none() {
-                    line = part;
-                    break;
-                }
-                remember(&mut context, part);
-            }
-        }
-        let (reply, show_abstain) = match line {
+        let line = line.trim();
+        let result = match line {
             "" => continue,
             "/quit" => break,
             "/reset" => {
-                context.clear();
-                previous = None;
+                exchange = Exchange::new(reader.clone());
                 continue;
             }
-            "/question" => (propose(&context, previous.as_deref()), true),
+            "/question" => exchange.question().map(|question| Turn {
+                question,
+                ..Turn::default()
+            }),
             "/ask" => {
                 eprintln!("用法 /ask 问题");
                 continue;
             }
-            s if s.starts_with("/ask ") || s.ends_with(['?', '？']) => {
-                let query = s.strip_prefix("/ask ").unwrap_or(s).trim();
-                previous = Some(query.to_owned());
-                let reply = match answer(&context, query) {
-                    Ok(None) => fallback(&context, query),
-                    other => other,
-                };
-                (reply, true)
-            }
-            fact => {
-                let reply = fallback(&context, fact);
-                remember(&mut context, fact);
-                (reply, false)
+            s => {
+                let active = feed.map(|dir| materials::live_dialogues(dir, base));
+                exchange.hear(s, active.as_deref().unwrap_or(base), &Device::Cpu)
             }
         };
-        match reply {
-            Ok(Some(text)) => writeln!(output, "{text}")?,
-            Ok(None) if show_abstain => writeln!(output, "[abstain]")?,
-            Ok(None) => continue,
+        match result {
+            Ok(turn) => {
+                if trace {
+                    eprintln!("{}", serde_json::to_string(&turn)?);
+                }
+                for text in turn.reply.iter().chain(&turn.question) {
+                    writeln!(output, "{text}")?;
+                }
+                if turn.reply.is_none()
+                    && turn.question.is_none()
+                    && (line.ends_with(['?', '？'])
+                        || line.starts_with("/ask ")
+                        || line == "/question")
+                {
+                    writeln!(output, "[abstain]")?;
+                }
+            }
             Err(e) => eprintln!("readchat: {e}"),
         }
         output.flush()?;
@@ -162,23 +154,22 @@ fn chat(
     Ok(())
 }
 
-fn remember(context: &mut Vec<String>, line: &str) {
-    if nncoss_encoder::validate_turn(line).is_err() {
-        return;
-    }
-    if context.len() == 16 {
-        context.remove(0);
-    }
-    context.push(line.to_owned());
-}
-
 fn main() -> Result<(), String> {
     let (mut state, mut test, mut book) = (None, None, None);
+    let mut feed = None;
+    let mut trace = false;
     let mut args = env::args_os().skip(1);
     while let Some(flag) = args.next() {
         let slot = match flag.to_str() {
             Some("--state") if state.is_none() => &mut state,
-            Some("--test") if test.is_none() && book.is_none() => &mut test,
+            Some("--trace") if !trace && test.is_none() => {
+                trace = true;
+                continue;
+            }
+            Some("--feed") if feed.is_none() && test.is_none() => &mut feed,
+            Some("--test") if test.is_none() && book.is_none() && !trace && feed.is_none() => {
+                &mut test
+            }
             Some("--book") if book.is_none() && test.is_none() => &mut book,
             Some("--help" | "-h") => {
                 println!("{USAGE}");
@@ -216,12 +207,10 @@ fn main() -> Result<(), String> {
         chat(
             io::stdin().lock(),
             io::stdout().lock(),
-            answer,
-            |context, query| match &examples {
-                Some(book) => reader.chat(context, query, book, &device),
-                None => Ok(None),
-            },
-            |context, previous| reader.question(context, previous),
+            reader,
+            examples.as_deref().unwrap_or_default(),
+            feed.as_deref(),
+            trace,
         )
         .map_err(|e| e.to_string())
     }
@@ -272,76 +261,39 @@ mod tests {
     }
 
     #[test]
-    fn chat_only_remembers_recent_facts() {
-        let mut input = String::new();
-        for n in 0..17 {
-            input.push_str(&format!("{n}\n"));
-        }
-        input.push_str("问？\nQ?\n/ask last\n/reset\nQ?\n/quit\nignored?\n");
+    fn ordinary_input_can_prompt_and_reset_ends_the_inquiry() {
+        let input = "蓝信封是给舒言的。红信封是给小芮的。那封信给谁？\n红信封\n/reset\n那封信给谁？\n/quit\nignored?\n";
         let mut output = Vec::new();
         chat(
             input.as_bytes(),
             &mut output,
-            |context, question| {
-                if context.is_empty() {
-                    return Ok(None);
-                }
-                assert_eq!(context.len(), 16);
-                assert_eq!(context[0], "1");
-                assert_eq!(context[15], "16");
-                Ok(Some(question.to_owned()))
-            },
-            |_, _| Ok(None),
-            |_, _| unreachable!(),
+            Reader::default(),
+            &[],
+            None,
+            false,
         )
         .unwrap();
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "问？\nQ?\nlast\n[abstain]\n"
+            "蓝信封 / 红信封？\n红信封是给小芮的？\n[abstain]\n"
         );
     }
 
     #[test]
-    fn fallback_sees_only_prior_facts_and_never_overrides_answers() {
-        let mut output = Vec::new();
-        chat(
-            b"fact\nknown?\nother?\n".as_slice(),
-            &mut output,
-            |context, query| {
-                assert_eq!(context, ["fact"]);
-                Ok((query == "known?").then(|| "learned".into()))
-            },
-            |context, query| {
-                assert_ne!(query, "known?");
-                assert_eq!(context.len(), usize::from(query != "fact"));
-                Ok(Some("book".into()))
-            },
-            |_, _| unreachable!(),
-        )
-        .unwrap();
-        assert_eq!(output, b"book\nlearned\nbook\n");
-    }
-
-    #[test]
-    fn only_user_questions_update_the_previous_question() {
-        let input = "A\n谁？\nB\n/question\n/question\n/ask next\n/question\nQ?\n/question\n/reset\n/question\n";
+    fn manual_questions_are_still_available() {
+        let input = "Ava carries pears. Quin carries grapes.\n/ask What does Ava carry?\n/question\n/reset\n/question\n";
         let mut output = Vec::new();
         chat(
             input.as_bytes(),
             &mut output,
-            |_, _| Ok(Some("ok".into())),
-            |_, _| Ok(None),
-            |context, previous| {
-                if previous.is_none() {
-                    assert!(context.is_empty());
-                }
-                Ok(previous.map(|q| format!("{}|{q}", context.join(","))))
-            },
+            Reader::default(),
+            &[],
+            None,
+            false,
         )
         .unwrap();
-        assert_eq!(
-            String::from_utf8(output).unwrap(),
-            "ok\nA,B|谁？\nA,B|谁？\nok\nA,B|next\nok\nA,B|Q?\n[abstain]\n"
-        );
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("What does Quin carry?"), "{text}");
+        assert!(text.ends_with("[abstain]\n"));
     }
 }

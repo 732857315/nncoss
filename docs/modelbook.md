@@ -94,3 +94,13 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w7
 ## 原创中英文阅读材料
 
 [阅读练习](../modelbook/knowledge/reading-practice.json)包含 40 段人工构造的短对话情境，中英文各 20 段。每段提供前文、问题和原文片段。运行时可以用它和[对话示范](../modelbook/knowledge/conversations.json)做数值权重和结构的无梯度试改。[迁移核验](../modelbook/eval/reading-transfer.json)单独编写，中英文各 12 段，含 6 组问题相同、事实不同的对照。核验文件仅用于冻结后计分，不能加入练习册或作为对话示范。详见[文字实验说明](encoder.md)。
+
+### 临时扩充对话和阅读材料
+
+将自行整理、有权使用的 UTF-8 资料放进 `modelbook/local/open-reading/`，此目录不入库。不要放入冻结核验题、私人聊天记录或敏感文字。目录只读取第一层，限制为 256 个目录项中最多 64 个材料文件，单文件最多 64 KiB，合计最多 512 KiB。可先写成其他扩展名，再改名发布。
+
+- `.txt` 为无标注短文，用换行或句末标点分隔。程序过滤代码等内容，每组使用 2 至 8 句。新文件或改动会加入待阅读队列，队列上限 512 组。重启会重新读取目录里的文本。
+- `.json` 为与[对话示范](../modelbook/knowledge/conversations.json)相同的二维字符串数组，每段 2 至 5 句，按时间顺序排列，最后一句为应答。合并后最多 512 段。程序会跳过不合规文件。
+- `--articles` 单独指定每行包含 `text` 字符串的 JSONL，例如本库的 `knowledge/oiwiki.jsonl`。逐段读取，保存文章字节位置和段号，文件读完后循环。单条记录上限 64 KiB。
+
+后台保存的检查点、状态和阅读日志可能含有材料片段。交互窗口只加载已导出的阅读器和对话示范，普通输入不加入材料目录。运行参数见[使用新材料](encoder.md#使用新材料)。

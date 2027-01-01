@@ -1,0 +1,681 @@
+//! 会话私有的证据、待验证问题和投影副本。只有对方说过的话能进入上下文。
+use super::{Contrast, Device, Line, Passage, Reader, Row, contains, strength};
+use serde::Serialize;
+
+#[derive(Default, Serialize, Debug)]
+pub struct Turn {
+    pub reply: Option<String>,
+    pub question: Option<String>,
+    pub feedback: Option<&'static str>,
+    pub edited: bool,
+}
+
+struct Alternative {
+    key: String,
+    answer: String,
+    evidence: String,
+}
+struct Fork {
+    choices: [Alternative; 2],
+    shared: Vec<String>,
+    conflict: bool,
+    query: Option<Vec<String>>,
+}
+enum Pending {
+    Choose(Fork),
+    Check(Fork, usize),
+    Predict(Vec<(String, Row)>),
+    Explain(String),
+    Associate(String, String),
+}
+
+pub struct Exchange {
+    reader: Reader,
+    context: Vec<String>,
+    previous: Option<String>,
+    pending: Option<Pending>,
+    resolved: Option<(Fork, usize)>,
+    asked: Vec<String>,
+    associations: Vec<(String, String)>,
+    just_asked: bool,
+}
+
+fn words(text: &str) -> Vec<String> {
+    Line::new(text).map(|s| s.words).unwrap_or_default()
+}
+
+fn punctuation(text: &str) -> char {
+    if text.is_ascii() { '?' } else { '？' }
+}
+
+fn excerpt(line: &Line) -> &str {
+    line.fragment(&(0..line.words.len()))
+}
+
+impl Fork {
+    fn relevant(&self, q: &Line) -> bool {
+        self.query.as_deref() == Some(&q.words)
+            || self.conflict
+                && contains(&q.words, &self.shared)
+                && self
+                    .choices
+                    .iter()
+                    .all(|alt| !contains(&q.words, &words(&alt.key)))
+    }
+
+    fn prompt(&self) -> String {
+        let [a, b] = &self.choices;
+        format!("{} / {}{}", a.key, b.key, punctuation(&a.key))
+    }
+
+    fn select(&self, line: &Line) -> Option<usize> {
+        // Only an unambiguous choice. Mere mention (including negation) does not count.
+        let [a, b] = self.choices.each_ref().map(|c| {
+            let key = words(&c.key);
+            if line.words == key || line.words == words(&c.evidence) {
+                return true;
+            }
+            // An elliptical reply may carry a contiguous fragment of the question
+            // before/after the chosen name. Extra, unseen qualifiers stay unresolved.
+            let Some(query) = &self.query else {
+                return false;
+            };
+            let rest = line
+                .words
+                .strip_prefix(key.as_slice())
+                .or_else(|| line.words.strip_suffix(key.as_slice()));
+            rest.is_some_and(|v| contains(query, v))
+        });
+        (a != b).then_some(usize::from(b))
+    }
+}
+
+// 对齐相同部分，比较双方都改变的槽位。跨句没有共同证据时保留未知。
+// 只有一个槽发生变化时检测冲突；两个槽时，以未指明的首个槽澄清指代。
+fn fork(doc: &Passage, query: Option<&Line>, incoming: bool) -> Option<Fork> {
+    let mut best = None;
+    for (i, j, parts) in &doc.pairs {
+        if incoming && *j + 1 != doc.lines.len() {
+            continue;
+        }
+        let [a, b] = [&doc.lines[*i], &doc.lines[*j]];
+        let (first, last) = match &parts[..] {
+            [one] => (one, one),
+            [x, y] if !incoming => (x, y),
+            _ => continue,
+        };
+        if first.strength < if parts.len() == 1 { 16 } else { 10 } {
+            continue;
+        }
+        let shared = |s: &Line, left: bool| {
+            let side = |p: &Contrast| {
+                if left {
+                    p.left.clone()
+                } else {
+                    p.right.clone()
+                }
+            };
+            let mut rest = vec![];
+            let mut start = 0;
+            for change in parts {
+                let r = side(change);
+                rest.extend_from_slice(&s.words[start..r.start]);
+                start = r.end;
+            }
+            rest.extend_from_slice(&s.words[start..]);
+            rest
+        };
+        let common = shared(a, true);
+        if strength(&common) < 3 || common != shared(b, false) {
+            continue;
+        }
+        let conflict = parts.len() == 1;
+        if conflict
+            && !contains(&a.words, &common)
+            && !contains(&b.words, &common)
+            && (first.left.len() > 3 || first.right.len() > 3)
+        {
+            continue;
+        }
+        let alternative = |s: &Line, left: bool| {
+            let key = if left {
+                first.left.clone()
+            } else {
+                first.right.clone()
+            };
+            let out = if left {
+                last.left.clone()
+            } else {
+                last.right.clone()
+            };
+            // 单个字常不足以辨认对象，连同下一变化之前的相邻文字显示。
+            let end = if !conflict && strength(&s.words[key.clone()]) == 1 {
+                out.start.min(key.end + 2)
+            } else {
+                key.end
+            };
+            Alternative {
+                key: s.fragment(&(key.start..end)).to_owned(),
+                answer: s.fragment(&out).to_owned(),
+                evidence: excerpt(s).to_owned(),
+            }
+        };
+        let item = Fork {
+            choices: [alternative(a, true), alternative(b, false)],
+            shared: common,
+            conflict,
+            query: query.filter(|_| !incoming).map(|q| q.words.clone()),
+        };
+        let mut link = 0;
+        if let Some(q) = query {
+            if parts.iter().any(|p| {
+                contains(&q.words, &a.words[p.left.clone()])
+                    || contains(&q.words, &b.words[p.right.clone()])
+            }) {
+                continue;
+            }
+            let overlap = q
+                .words
+                .iter()
+                .filter(|w| item.shared.contains(w))
+                .cloned()
+                .collect::<Vec<_>>();
+            link = strength(&overlap);
+            if !incoming && (link < 2 || (conflict && !contains(&q.words, &item.shared))) {
+                continue;
+            }
+        }
+        let priority = (link, first.strength, *j);
+        if best.as_ref().is_none_or(|(p, _)| priority > *p) {
+            best = Some((priority, item));
+        }
+    }
+    best.map(|(_, f)| f)
+}
+
+// 单独的专名不能证明一个新关系。仅在会话抽取时检查覆盖率，冻结评测仍走原始投影。
+fn supported(s: &Line, q: &Line) -> bool {
+    let mut pos = 0;
+    let mut matched = 0;
+    for word in &q.words {
+        if let Some(i) = s.words[pos..].iter().position(|v| {
+            v == word
+                || (word.is_ascii()
+                    && word.len() >= 4
+                    && v.len() >= 4
+                    && word
+                        .bytes()
+                        .zip(v.bytes())
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                        >= 4)
+        }) {
+            pos += i + 1;
+            matched += 1;
+        }
+    }
+    matched >= 2 && matched * 2 >= q.words.len()
+}
+
+// 先找明确标出的新表达，再找谈话和示范中少见、边界清晰的片段。
+// 空白、标点、重复字词和材料频率提供边界，不使用主题或问句词表。
+fn unfamiliar(line: &Line, context: &[String], book: &[Vec<String>]) -> Option<(String, bool)> {
+    let mut frequencies = std::collections::BTreeMap::<String, usize>::new();
+    for s in context.iter().chain(book.iter().flatten()) {
+        for word in words(s) {
+            *frequencies.entry(word).or_default() += 1;
+        }
+    }
+    for (l, r) in [('“', '”'), ('《', '》'), ('"', '"'), ('「', '」')] {
+        if let Some((_, rest)) = line.raw.split_once(l)
+            && let Some((name, _)) = rest.split_once(r)
+            && let Ok(phrase) = Line::new(name)
+            && strength(&phrase.words) <= 16
+            && !context.iter().any(|s| contains(&words(s), &phrase.words))
+        {
+            return Some((name.to_string(), true));
+        }
+    }
+    let mut best = None;
+    for fragment in line
+        .raw
+        .split(|ch: char| !ch.is_alphanumeric() && ch != ' ' && ch != '\'')
+    {
+        let Ok(part) = Line::new(fragment) else {
+            continue;
+        };
+        let mut start = 0;
+        for i in 0..=part.words.len() {
+            if i < part.words.len() && !frequencies.contains_key(&part.words[i]) {
+                continue;
+            }
+            let phrase = &part.words[start..i];
+            if (2..=10).contains(&strength(phrase))
+                && phrase.len() <= 3
+                && phrase != line.words
+                && (!phrase[0].is_ascii() || phrase[0].len() >= 3)
+            {
+                let quality = (
+                    usize::from(i == part.words.len()),
+                    strength(phrase).abs_diff(3).min(6),
+                );
+                let priority = (quality.0, std::cmp::Reverse(quality.1));
+                if best.as_ref().is_none_or(|(p, _)| priority >= *p) {
+                    best = Some((priority, part.fragment(&(start..i)).to_owned()));
+                }
+            }
+            start = i + 1;
+        }
+    }
+    best.map(|(_, s)| (s, false))
+}
+
+fn retain_recent(history: &mut Vec<String>, text: &str) {
+    if history.len() == 16 {
+        history.remove(0);
+    }
+    history.push(text.into());
+}
+
+impl Exchange {
+    pub fn new(reader: Reader) -> Self {
+        Self {
+            reader,
+            context: vec![],
+            previous: None,
+            pending: None,
+            resolved: None,
+            asked: vec![],
+            associations: vec![],
+            just_asked: false,
+        }
+    }
+
+    pub fn question(&self) -> Result<Option<String>, String> {
+        self.reader
+            .question(&self.context, self.previous.as_deref())
+    }
+
+    fn ask(&mut self, turn: &mut Turn, text: String, pending: Option<Pending>) {
+        if self.asked.contains(&text) {
+            return;
+        }
+        retain_recent(&mut self.asked, &text);
+        turn.question = Some(text);
+        self.just_asked = true;
+        self.pending = pending;
+    }
+
+    fn compare(
+        &mut self,
+        turn: &mut Turn,
+        candidates: &[(String, Row)],
+        correct: &str,
+    ) -> Result<(), String> {
+        let Some((_, yes)) = candidates.iter().find(|(s, _)| words(s) == words(correct)) else {
+            return Ok(());
+        };
+        if let Some((_, no)) = candidates
+            .iter()
+            .find(|(s, r)| *r != *yes && words(s) != words(correct))
+        {
+            self.reader.policy.prefer(*yes, *no)?;
+            turn.edited = self.reader.policy.reflect()?.is_some();
+        }
+        Ok(())
+    }
+
+    fn feedback(&mut self, line: &Line, turn: &mut Turn) -> Result<bool, String> {
+        let Some(pending) = self.pending.take() else {
+            return Ok(false);
+        };
+        turn.feedback = Some("unresolved");
+        match pending {
+            Pending::Choose(f) => {
+                if let Some(i) = f.select(line) {
+                    let fact = &f.choices[i].evidence;
+                    turn.feedback = Some("selected");
+                    self.ask(
+                        turn,
+                        format!("{fact}{}", punctuation(fact)),
+                        Some(Pending::Check(f, i)),
+                    );
+                    return Ok(turn.question.is_some());
+                }
+            }
+            Pending::Check(f, i) => {
+                if line.words == words(&f.choices[i].evidence) {
+                    turn.feedback = Some("corroborated");
+                    if let Some(q) = &self.previous
+                        && f.relevant(&Line::new(q)?)
+                    {
+                        let rows = self.candidates(q)?;
+                        self.compare(turn, &rows, &f.choices[i].answer)?;
+                    }
+                    turn.reply = Some(f.choices[i].answer.clone());
+                    self.resolved = Some((f, i));
+                    return Ok(true);
+                }
+                if f.select(line) == Some(1 - i) {
+                    turn.feedback = Some("disputed");
+                    let fact = &f.choices[1 - i].evidence;
+                    self.ask(
+                        turn,
+                        format!("{fact}{}", punctuation(fact)),
+                        Some(Pending::Check(f, 1 - i)),
+                    );
+                    return Ok(true);
+                }
+            }
+            Pending::Explain(term) => {
+                let explanation = excerpt(line);
+                if !contains(&line.words, &words(&term))
+                    && (2..=42).contains(&strength(&line.words))
+                {
+                    let proposal = format!("{term} — {explanation}{}", punctuation(&term));
+                    turn.feedback = Some("hypothesis");
+                    self.ask(
+                        turn,
+                        proposal,
+                        Some(Pending::Associate(term, explanation.into())),
+                    );
+                    return Ok(true);
+                }
+            }
+            Pending::Associate(term, explanation) => {
+                // Require an independent utterance connecting both sides, with no extra tokens.
+                let joined = [words(&term), words(&explanation)].concat();
+                if line.words == joined {
+                    turn.feedback = Some("corroborated");
+                    if self.associations.len() == 16 {
+                        self.associations.remove(0);
+                    }
+                    self.associations.retain(|(s, _)| s != &term);
+                    self.associations.push((term, explanation));
+                    return Ok(true);
+                }
+            }
+            Pending::Predict(rows) => {
+                if let Some(i) = rows.iter().position(|(s, _)| words(s) == line.words) {
+                    turn.feedback = Some(if i == 0 { "matched" } else { "corrected" });
+                    self.compare(turn, &rows, &rows[i].0)?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn candidates(&self, q: &str) -> Result<Vec<(String, Row)>, String> {
+        let opts = Passage::new(&self.context)?.options(q)?;
+        let mut rows: Vec<_> = opts.spans.into_iter().zip(opts.rows).collect();
+        rows.sort_by_key(|(_, r)| std::cmp::Reverse(self.reader.policy.score(r)));
+        Ok(rows)
+    }
+
+    /// Call with one ordinary line. Questions generated here are never appended to context.
+    pub fn hear(
+        &mut self,
+        text: &str,
+        book: &[Vec<String>],
+        device: &Device,
+    ) -> Result<Turn, String> {
+        let mut turn = Turn::default();
+        let just_asked = std::mem::take(&mut self.just_asked);
+        let mut parts = text
+            .split_inclusive(['。', '！', '!', '.', '?', '？'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        let last = parts.pop().ok_or("输入为空")?;
+        let query = last.starts_with("/ask ") || last.ends_with(['?', '？']);
+        let last = last.strip_prefix("/ask ").unwrap_or(last).trim();
+        let line = Line::new(last)?;
+        for s in &parts {
+            Line::new(s)?;
+        }
+        if !query && parts.is_empty() {
+            if self.feedback(&line, &mut turn)? {
+                return Ok(turn);
+            }
+        } else if self.pending.take().is_some() {
+            turn.feedback = Some("unresolved");
+        }
+        if !parts.is_empty() {
+            self.resolved = None;
+        }
+        for s in parts {
+            if !s.ends_with(['?', '？']) {
+                retain_recent(&mut self.context, s);
+            }
+        }
+        if query {
+            self.previous = Some(last.to_owned());
+            if let Some((f, i)) = &self.resolved
+                && f.relevant(&line)
+            {
+                turn.reply = Some(f.choices[*i].answer.clone());
+                return Ok(turn);
+            }
+            let doc = Passage::new(&self.context)?;
+            let mut known = self
+                .associations
+                .iter()
+                .filter(|(name, _)| contains(&line.words, &words(name)));
+            if let Some((_, meaning)) = known.next()
+                && known.next().is_none()
+            {
+                turn.reply = Some(meaning.clone());
+                return Ok(turn);
+            }
+            if let Some(f) = fork(&doc, Some(&line), false) {
+                self.ask(&mut turn, f.prompt(), Some(Pending::Choose(f)));
+                return Ok(turn);
+            }
+            if doc.lines.iter().any(|s| supported(s, &line)) {
+                turn.reply = self.reader.answer(&self.context, last, device)?;
+                if let Some(answer) = &turn.reply
+                    && !doc
+                        .lines
+                        .iter()
+                        .any(|s| s.raw.contains(answer) && supported(s, &line))
+                {
+                    turn.reply = None;
+                }
+            }
+            if turn.reply.is_some()
+                && let Some(q) = self.question()?
+                && !q.contains('□')
+                && q.ends_with(['?', '？'])
+                && q != last
+                && let Ok(follow) = Line::new(&q)
+                && doc.lines.iter().any(|s| supported(s, &follow))
+            {
+                let candidates = self.candidates(&q)?;
+                self.ask(&mut turn, q, Some(Pending::Predict(candidates)));
+            }
+        }
+        if turn.reply.is_none() && !book.is_empty() {
+            turn.reply = self.reader.chat(&self.context, last, book, device)?;
+            if turn
+                .reply
+                .as_deref()
+                .is_some_and(|r| r.ends_with(['?', '？']))
+            {
+                let q = turn.reply.take().unwrap();
+                self.ask(&mut turn, q, None);
+            }
+        }
+        if !query {
+            let clause = last
+                .rsplit(['，', ','])
+                .find(|s| Line::new(s.trim()).is_ok())
+                .unwrap_or(last)
+                .trim();
+            let mut recent = self.context.clone();
+            retain_recent(&mut recent, clause);
+            let doc = Passage::new(&recent)?;
+            let q = self.previous.as_deref().map(Line::new).transpose()?;
+            // A short updated clause may contradict an earlier fact. Retain the whole
+            // utterance for ordinary reading unless that specific clash is present.
+            if let Some(f) = fork(&doc, q.as_ref(), true) {
+                turn.reply = None;
+                self.ask(&mut turn, f.prompt(), Some(Pending::Choose(f)));
+                self.context = recent;
+                self.resolved = None;
+                return Ok(turn);
+            }
+        }
+        if turn.reply.is_none()
+            && turn.question.is_none()
+            && let Some((term, explicit)) = unfamiliar(&line, &self.context, book)
+            && (!just_asked || query || explicit)
+        {
+            self.ask(
+                &mut turn,
+                format!("{term}{}", punctuation(&term)),
+                explicit.then_some(Pending::Explain(term)),
+            );
+        }
+        if !query {
+            retain_recent(&mut self.context, last);
+            self.resolved = None;
+        }
+        Ok(turn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn hear(e: &mut Exchange, s: &str) -> Turn {
+        e.hear(s, &[], &Device::Cpu).unwrap()
+    }
+
+    #[test]
+    fn active_clarification_requires_new_evidence() {
+        let mut e = Exchange::new(Reader::default());
+        let before = e.reader.policy.clone();
+        let t = hear(&mut e, "蓝信封是给舒言的。红信封是给小芮的。那封信给谁？");
+        assert_eq!(t.question.as_deref(), Some("蓝信封 / 红信封？"));
+        assert_eq!(hear(&mut e, "红信封").feedback, Some("selected"));
+        assert_eq!(e.reader.policy, before);
+        assert_eq!(e.context.len(), 2);
+        let t = hear(&mut e, "红信封是给小芮的。");
+        assert_eq!(t.feedback, Some("corroborated"));
+        assert_eq!(t.reply.as_deref(), Some("小芮"));
+        assert_eq!(hear(&mut e, "那封信给谁？").reply.as_deref(), Some("小芮"));
+        assert!(hear(&mut e, "小芮收到信了吗？").reply.is_none());
+    }
+
+    #[test]
+    fn corrections_are_scoped_and_dont_silently_teach_a_guess() {
+        let mut e = Exchange::new(Reader::default());
+        let t = hear(&mut e, "麦穗负责拟音。秋禾负责灯光。谁负责拟音？");
+        assert_eq!(t.question.as_deref(), Some("谁负责灯光？"));
+        assert_eq!(
+            hear(&mut e, "今晚改了，秋禾负责拟音。").question.as_deref(),
+            Some("麦穗 / 秋禾？")
+        );
+        assert_eq!(
+            hear(&mut e, "秋禾。").question.as_deref(),
+            Some("秋禾负责拟音？")
+        );
+        assert_eq!(
+            hear(&mut e, "秋禾负责拟音。").feedback,
+            Some("corroborated")
+        );
+        assert_eq!(
+            hear(&mut e, "那现在谁负责拟音？").reply.as_deref(),
+            Some("秋禾")
+        );
+        assert!(hear(&mut e, "那灯光怎么办？").reply.is_none());
+        let mut e = Exchange::new(Reader::default());
+        let old = e.reader.policy.clone();
+        hear(&mut e, "麦穗负责拟音。秋禾负责拟音。谁负责拟音？");
+        assert_eq!(hear(&mut e, "不是秋禾。").feedback, Some("unresolved"));
+        assert_eq!(e.reader.policy, old);
+        assert!(e.resolved.is_none());
+    }
+
+    #[test]
+    fn new_expression_is_tentative_until_repeated_in_context() {
+        let mut e = Exchange::new(Reader::default());
+        assert_eq!(
+            hear(&mut e, "我刚想到一个词，叫“霜笛”。")
+                .question
+                .as_deref(),
+            Some("霜笛？")
+        );
+        let t = hear(&mut e, "冬天风吹过栏杆的声音。");
+        assert_eq!(t.feedback, Some("hypothesis"));
+        assert!(e.associations.is_empty());
+        assert_eq!(
+            hear(&mut e, "霜笛，冬天风吹过栏杆的声音。").feedback,
+            Some("corroborated")
+        );
+        assert_eq!(
+            hear(&mut e, "霜笛是什么意思？").reply.as_deref(),
+            Some("冬天风吹过栏杆的声音")
+        );
+        let mut e = Exchange::new(Reader::default());
+        hear(&mut e, "My new word is “flyleaf”.");
+        hear(&mut e, "The first page of a diary.");
+        assert_eq!(
+            hear(&mut e, "I am changing the subject.").feedback,
+            Some("unresolved")
+        );
+        assert!(e.associations.is_empty());
+    }
+
+    #[test]
+    fn short_reference_uses_the_question_and_allows_a_correction() {
+        let mut e = Exchange::new(Reader::default());
+        let ask = "山顶照片拍在冬至。码头照片拍在立秋。那张照片拍在哪一天？";
+        hear(&mut e, ask);
+        let t = hear(&mut e, "码头那张。");
+        assert_eq!(t.feedback, Some("selected"));
+        assert_eq!(t.question.as_deref(), Some("码头照片拍在立秋？"));
+        let t = hear(&mut e, "山顶那张。");
+        assert_eq!(t.feedback, Some("disputed"));
+        assert!(!t.edited);
+        assert_eq!(
+            hear(&mut e, "山顶照片拍在冬至。").reply.as_deref(),
+            Some("冬至")
+        );
+        let mut e = Exchange::new(Reader::default());
+        hear(&mut e, ask);
+        assert_eq!(hear(&mut e, "不是码头。").feedback, Some("unresolved"));
+    }
+
+    #[test]
+    fn bilingual_probes_never_enter_the_history() {
+        let mut e = Exchange::new(Reader::default());
+        let q = "What does the ferry remind me of?";
+        hear(&mut e, "The attic reminds me of cedar.");
+        hear(&mut e, "The ferry reminds me of oranges.");
+        let t = hear(&mut e, q);
+        assert_eq!(
+            t.question.as_deref(),
+            Some("What does the attic remind me of?")
+        );
+        let t = hear(&mut e, "Cedar.");
+        assert!(matches!(t.feedback, Some("matched" | "corrected")));
+        assert!(hear(&mut e, q).question.is_none());
+        assert_eq!(e.context.len(), 2);
+        assert!(
+            hear(
+                &mut e,
+                "Would I still recognize the ferry with my eyes closed?"
+            )
+            .reply
+            .is_none()
+        );
+        for n in 0..17 {
+            hear(&mut e, &n.to_string());
+        }
+        assert_eq!(e.context.len(), 16);
+        assert_eq!(e.context[0], "1");
+        assert_eq!(e.context[15], "16");
+    }
+}

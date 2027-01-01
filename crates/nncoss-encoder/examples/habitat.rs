@@ -1,7 +1,11 @@
 //! 原生持续运行宿主。学习者无文件系统、命令或网络操作接口。
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+#[path = "habitat/feed.rs"]
+mod feed;
 #[path = "habitat/hypothesis.rs"]
 mod hypothesis;
+#[path = "habitat/materials.rs"]
+pub mod materials;
 #[path = "habitat/mind.rs"]
 mod mind;
 #[path = "habitat/store.rs"]
@@ -13,6 +17,7 @@ mod terrain;
 #[path = "habitat/world.rs"]
 mod world;
 
+use feed::{Feed, Progress};
 use mind::{Journey, Mind};
 use nncoss_encoder::{
     Brain,
@@ -46,6 +51,8 @@ struct State {
     // Retain the next activity across restarts, even for repeated one-tick runs.
     #[serde(default)]
     mixed_ticks: u64,
+    #[serde(default)]
+    feed: Progress,
 }
 
 enum Arena {
@@ -63,6 +70,7 @@ impl State {
             survey: Some(Survey::new(1, 0)),
             reading: Study::default(),
             mixed_ticks: 0,
+            feed: Progress::default(),
         }
     }
 
@@ -149,6 +157,8 @@ struct Options {
     policy: Option<PathBuf>,
     reading: Option<PathBuf>,
     conversations: Option<PathBuf>,
+    feed: Option<PathBuf>,
+    articles: Option<PathBuf>,
     interval: Duration,
     limit: Option<u64>,
 }
@@ -198,6 +208,7 @@ fn run(opts: Options) -> Result<(), String> {
         .as_deref()
         .map(conversations)
         .transpose()?;
+    let mut feed = Feed::new(opts.feed, opts.articles, dialogues.unwrap_or_default());
     let mut state = match store.load::<State>()? {
         Some(saved) => saved,
         None => {
@@ -218,6 +229,7 @@ fn run(opts: Options) -> Result<(), String> {
     let mut heartbeat = Instant::now();
     let mut saved_steps = first;
     let mut log_errors = 0u64;
+    let mut export_errors = 0u64;
     let flag = |name: &str| opts.dir.join(name).try_exists().map_err(|e| e.to_string());
     let mut initial = true;
     loop {
@@ -229,10 +241,22 @@ fn run(opts: Options) -> Result<(), String> {
         };
         let stop = flag("stop")? || opts.limit.is_some_and(|n| progress >= n);
         let pause = flag("pause")?;
+        if initial || (!pause && !stop) {
+            feed.refresh();
+        }
         let changed = initial || stop || paused != pause;
         if changed || (!pause && saved.elapsed() >= Duration::from_secs(10)) {
             store.save(&state)?;
-            store.reader(state.reading.reader())?;
+            // reader.json is derived from the committed checkpoint. A sharing violation
+            // on Windows must not interrupt the host or discard further progress.
+            if cases.is_some()
+                && let Err(e) = store.reader(state.reading.reader())
+            {
+                export_errors += 1;
+                if export_errors.is_power_of_two() {
+                    eprintln!("reader export: {e}");
+                }
+            }
             saved_steps = state.mind.steps;
             saved = Instant::now();
         }
@@ -255,8 +279,8 @@ fn run(opts: Options) -> Result<(), String> {
                 .or_else(|| state.trip.as_ref().and_then(|t| t.trace.last().copied()));
             let status = json!({"mode":mode,"unix_time":now(),"pid":std::process::id(),
                 "started_from":started,"position":state.position(),"saved_steps":saved_steps,
-                "ticks":ticks,"reading_enabled":cases.is_some(),"reading":state.reading.summary(),
-                "conversations_enabled":dialogues.is_some(),
+                "ticks":ticks,"export_errors":export_errors,"reading_enabled":cases.is_some(),"reading":state.reading.summary(),
+                "conversations_enabled":feed.can_listen(),"feed":feed.summary(&state.feed),
                 "learner":state.mind.summary(),"last_move":last,"survey":live,"recoveries":state.survey.as_ref().map(|s|&s.recoveries),"log_errors":log_errors});
             if let Err(e) = store.status(&status) {
                 if changed {
@@ -276,9 +300,12 @@ fn run(opts: Options) -> Result<(), String> {
             continue;
         }
         if let Some(book) = cases.as_deref().filter(|_| state.mixed_ticks % 4 != 3) {
-            if let Some(records) = dialogues.as_deref().filter(|_| state.mixed_ticks % 4 == 2) {
-                state.reading.listen(records, &device)?;
-            } else {
+            let used = match state.mixed_ticks % 4 {
+                0 => feed.investigate(&mut state.feed, &mut state.reading, &device),
+                2 => feed.listen(&mut state.reading, &device)?,
+                _ => false,
+            };
+            if !used {
                 state.reading.step(book, &device)?;
             }
             let readings = state.mixed_ticks - state.mixed_ticks / 4 + 1;
@@ -303,7 +330,7 @@ fn clear(path: &Path) -> Result<(), String> {
     }
 }
 
-const USAGE: &str = "habitat run 目录 --records 日志目录 [--seed-policy 初始策略] [--reading 练习.json [--conversations 对话.json]] [--interval-ms 毫秒] [--steps 步数] | habitat pause|resume|stop|status 目录";
+const USAGE: &str = "habitat run 目录 --records 日志目录 [--seed-policy 初始策略] [--reading 练习.json [--conversations 对话.json] [--feed 目录] [--articles 文章.jsonl]] [--interval-ms 毫秒] [--steps 步数] | habitat pause|resume|stop|status 目录";
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
@@ -332,6 +359,8 @@ fn main() -> Result<(), String> {
     let mut policy = None;
     let mut reading = None;
     let mut conversations = None;
+    let mut feed = None;
+    let mut articles = None;
     let mut delay = 25u64;
     let mut limit = None;
     let mut records = None;
@@ -344,6 +373,8 @@ fn main() -> Result<(), String> {
             Some("--conversations") if conversations.is_none() => {
                 conversations = Some(PathBuf::from(value));
             }
+            Some("--feed") if feed.is_none() => feed = Some(PathBuf::from(value)),
+            Some("--articles") if articles.is_none() => articles = Some(PathBuf::from(value)),
             Some("--interval-ms") => delay = value.to_string_lossy().parse().map_err(|_| USAGE)?,
             Some("--steps") => limit = Some(value.to_string_lossy().parse().map_err(|_| USAGE)?),
             _ => return Err(USAGE.into()),
@@ -351,7 +382,7 @@ fn main() -> Result<(), String> {
     }
     if delay > 1000
         || (delay == 0 && limit.is_none())
-        || (conversations.is_some() && reading.is_none())
+        || ((conversations.is_some() || feed.is_some() || articles.is_some()) && reading.is_none())
     {
         return Err(USAGE.into());
     }
@@ -361,6 +392,8 @@ fn main() -> Result<(), String> {
         policy,
         reading,
         conversations,
+        feed,
+        articles,
         interval: Duration::from_millis(delay),
         limit,
     })
@@ -376,6 +409,7 @@ mod tests {
         let mut old = json!(state);
         old.as_object_mut().unwrap().remove("reading");
         old.as_object_mut().unwrap().remove("mixed_ticks");
+        old.as_object_mut().unwrap().remove("feed");
         let restored: State = serde_json::from_value(old).unwrap();
         restored.restore().unwrap();
         assert_eq!(json!(state), json!(restored));

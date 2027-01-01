@@ -7,6 +7,9 @@ use std::{
     ops::Range,
 };
 
+mod reflection;
+use reflection::{Material, Reflection};
+
 const HISTORY: usize = 64;
 const CANDIDATES: usize = 48;
 
@@ -17,10 +20,15 @@ struct Check {
 }
 
 impl Check {
+    fn valid(&self) -> bool {
+        self.rows.len() == self.correct.len()
+            && self.rows.len() <= CANDIDATES
+            && self.correct.contains(&true)
+            && self.rows.iter().flatten().all(|v| (0..=32).contains(v))
+    }
+
     fn passes(&self, brain: &Brain) -> bool {
-        let best = (0..self.rows.len())
-            .max_by_key(|&i| (brain.score(&self.rows[i]), std::cmp::Reverse(i)));
-        best.is_some_and(|i| self.correct[i])
+        reflection::winner(&self.rows, brain).is_some_and(|i| self.correct[i])
     }
 }
 
@@ -42,6 +50,8 @@ pub struct Study {
     dialogue: Dialogue,
     #[serde(default)]
     inquiry: Inquiry,
+    #[serde(default)]
+    reflection: Reflection,
     last: Option<Value>,
 }
 
@@ -97,6 +107,7 @@ impl Default for Study {
             archive: VecDeque::new(),
             dialogue: Dialogue::default(),
             inquiry: Inquiry::default(),
+            reflection: Reflection::default(),
             last: None,
         }
     }
@@ -287,12 +298,8 @@ impl Study {
         self.reader.validate()?;
         if self.memory.len() > HISTORY
             || self.archive.len() > HISTORY
-            || self.memory.iter().chain(&self.archive).any(|c| {
-                c.rows.len() != c.correct.len()
-                    || c.rows.len() > CANDIDATES
-                    || !c.correct.contains(&true)
-                    || c.rows.iter().flatten().any(|v| !(0..=32).contains(v))
-            })
+            || self.memory.iter().chain(&self.archive).any(|c| !c.valid())
+            || !self.reflection.valid(&self.memory, &self.archive)
         {
             return Err("无效的文字实验记录".into());
         }
@@ -323,6 +330,7 @@ impl Study {
 
     pub fn summary(&self) -> Value {
         json!({"turns":self.turns,"dialogue":self.dialogue,"inquiry":self.inquiry,"edits":self.edits,"structural":self.structural,"width":self.reader.policy.width(),
+            "reflection":self.reflection.summary(),
             "tried":self.evaluated,"no_candidate":self.missing,
             "pairs":self.experiments,"both_correct_before_edit":self.successes,"last":self.last})
     }
@@ -466,29 +474,48 @@ impl Study {
         Ok([predict(&tests[0])?, predict(&tests[1])?])
     }
 
-    // 返回找不到证据的次数和可用于回放的对比数。单一候选不能检验排序。
-    fn remember(&mut self, tests: &[Options; 2], expected: &[String; 2]) -> (u64, u64) {
+    // 缺失次数、入池数、更新池失误。留出样本不参与决定何时发起修订。
+    fn remember(
+        &mut self,
+        tests: &[Options; 2],
+        expected: &[String; 2],
+        source: Material,
+    ) -> (u64, u64, bool) {
+        self.reflection.start(&self.memory, &self.archive);
         let (mut missing, mut recorded) = (0, 0);
+        let mut failed = false;
         for (test, answer) in tests.iter().zip(expected) {
             let correct: Vec<_> = test.spans.iter().map(|s| s == answer).collect();
             if !correct.contains(&true) {
                 missing += 1;
             } else if test.rows.len() <= CANDIDATES && correct.contains(&false) {
-                if self.memory.len() == HISTORY {
-                    self.memory.pop_front();
-                }
                 let check = Check {
                     rows: test.rows.clone(),
                     correct,
                 };
+                if self.reflection.reserve(source, &check) {
+                    continue;
+                }
+                failed |= self.reflection.observe(
+                    source,
+                    &check.rows,
+                    &check.correct,
+                    &self.reader.policy,
+                );
+                if self.memory.len() == HISTORY {
+                    self.memory.pop_front();
+                }
                 if self.archive.len() < HISTORY && !self.archive.contains(&check) {
                     self.archive.push_back(check.clone());
                 }
                 self.memory.push_back(check);
                 recorded += 1;
+                continue;
             }
+            self.reflection
+                .observe(source, &test.rows, &correct, &self.reader.policy);
         }
-        (missing, recorded)
+        (missing, recorded, failed)
     }
 
     fn cloze(
@@ -589,9 +616,9 @@ impl Study {
             .iter()
             .zip(&expected)
             .all(|(a, b)| a.as_ref() == Some(b));
-        let (missing, recorded) = self.remember(&p.tests, &expected);
+        let (missing, recorded, failed) = self.remember(&p.tests, &expected, Material::Unlabelled);
         let width = self.reader.policy.width();
-        let edit = if recorded > 0 && (!pass || (self.inquiry.experiments + 1).is_multiple_of(8)) {
+        let edit = if recorded > 0 && (failed || (self.inquiry.experiments + 1).is_multiple_of(8)) {
             self.revise()?
         } else {
             Value::Null
@@ -665,9 +692,10 @@ impl Study {
             .iter()
             .zip(&expected)
             .all(|(a, b)| a.as_ref() == Some(b));
-        self.missing += self.remember(&p.tests, &expected).0;
+        let (missing, recorded, failed) = self.remember(&p.tests, &expected, Material::Practice);
+        self.missing += missing;
         self.successes[kind] += u64::from(pass);
-        let edit = if !pass || self.turns.is_multiple_of(8) {
+        let edit = if recorded > 0 && (failed || self.turns.is_multiple_of(8)) {
             self.revise()?
         } else {
             Value::Null
@@ -677,50 +705,6 @@ impl Study {
             "predictions":answers,"evidence":expected,"both_correct":pass,"edit":edit}),
         );
         Ok(())
-    }
-
-    fn revise(&mut self) -> Result<Value, String> {
-        if self.memory.is_empty() {
-            return Ok(Value::Null);
-        }
-        let score = |brain: &Brain, checks: &VecDeque<Check>| {
-            checks.iter().filter(|c| c.passes(brain)).count()
-        };
-        let before = score(&self.reader.policy, &self.memory);
-        let old = score(&self.reader.policy, &self.archive);
-        let width = self.reader.policy.width();
-        let mut best = (before, std::cmp::Reverse(width));
-        let mut change = None;
-        let mut edits = self.reader.policy.edits()?;
-        for _ in 0..edits.len().min(10) {
-            let i = self.draw(edits.len());
-            let edit = edits.swap_remove(i);
-            let mut n = self.reader.policy.clone();
-            if n.edit(edit).is_err() {
-                continue;
-            }
-            self.evaluated += 1;
-            let quality = (score(&n, &self.memory), std::cmp::Reverse(n.width()));
-            if quality > best
-                && score(&n, &self.archive) >= old
-                && self
-                    .memory
-                    .iter()
-                    .rev()
-                    .take(2)
-                    .all(|c| !c.passes(&self.reader.policy) || c.passes(&n))
-            {
-                best = quality;
-                change = Some((edit, n));
-            }
-        }
-        if let Some((e, next)) = change {
-            self.structural += u64::from(width != next.width());
-            self.reader.policy = next;
-            self.edits += 1;
-            return Ok(json!({"edit":e,"replay":[before,best.0]}));
-        }
-        Ok(Value::Null)
     }
 }
 

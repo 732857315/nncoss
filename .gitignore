@@ -12,6 +12,8 @@ __pycache__/
 /modelbook/local/open-reading/
 /modelbook/eval/code_contests/
 /modelbook/knowledge/textbooks.jsonl
+/modelbook/knowledge/chinese-reading.jsonl
+/modelbook/knowledge/school-reading.jsonl
 /modelbook/knowledge/store-*/
 # 临时数据：实验输出、日志与中间文件
 /tmp/

@@ -170,6 +170,7 @@ pub(in crate::reading) struct Practice {
     counterexamples: u64,
     replay: std::collections::VecDeque<Trial>,
     search: Option<Brain>,
+    pending_origin: Option<u64>,
     preview: Option<Preview>,
     evaluated: u64,
     promoted: u64,
@@ -221,7 +222,7 @@ impl Preview {
             && !self.cases.contains(&self.origin)
             && !self.origin.is_multiple_of(5)
             && !self.cases.iter().any(|id| id.is_multiple_of(5))
-            && self.quality.unsigned_abs() as usize <= n * 255
+            && self.quality.unsigned_abs() as usize <= n * 104
             && self.matched.unsigned_abs() as usize <= n
             && self.fragments.unsigned_abs() as usize <= n
             && self.candidate.validate().is_ok()
@@ -239,6 +240,7 @@ impl Trial {
     fn valid(&self) -> bool {
         (2..=97).contains(&self.rows.len())
             && self.grades.len() == self.rows.len()
+            && self.grades.iter().all(|g| g.0 <= 104)
             && self.rows.iter().flatten().all(|n| (0..=32).contains(n))
     }
     fn winner(&self, brain: &Brain) -> usize {
@@ -259,15 +261,29 @@ impl Trial {
 }
 
 impl Practice {
+    // A changed preference log is not a new set of weights. Consume one
+    // pending edit once, even across a restart or a failed preview.
+    fn begin_preview(&mut self) {
+        if self.preview.is_none()
+            && let Some(origin) = self.pending_origin.take()
+            && let Some(candidate) = &self.search
+        {
+            self.preview = Some(Preview::new(candidate.clone(), origin));
+        }
+    }
     pub(super) fn valid(&self) -> bool {
         self.replay.len() <= WINDOW
             && self.replay.iter().all(Trial::valid)
             && self.search.as_ref().is_none_or(|b| b.validate().is_ok())
+            && self
+                .pending_origin
+                .is_none_or(|id| self.search.is_some() && !id.is_multiple_of(5))
             && self.preview.as_ref().is_none_or(Preview::valid)
     }
     pub(super) fn summarize(&self, r: &mut Value) {
         r["replay"] = json!(self.replay.len());
         r["search"] = json!(self.search.as_ref().map(Brain::width));
+        r["pending_origin"] = json!(self.pending_origin.is_some());
         r["preview"] = json!(self.preview.as_ref().map(|p| p.cases.len()));
     }
     pub(super) fn explore(
@@ -377,6 +393,7 @@ impl Practice {
                 .map(|i| (quality(i).0 as u8, good(i)))
                 .collect(),
         };
+        self.begin_preview();
         if let Some(preview) = &mut self.preview
             && let Some(pass) = preview.observe(id, &trial, serving)
         {
@@ -394,9 +411,6 @@ impl Practice {
         }
         let serving = reader.storyteller.as_ref().unwrap_or(&seed);
         let current = self.search.as_ref().unwrap_or(serving);
-        if self.preview.is_none() && current != serving {
-            self.preview = Some(Preview::new(current.clone(), id));
-        }
         let pick = trial.winner(current);
         if self.replay.len() >= WINDOW {
             self.replay.pop_front();
@@ -446,6 +460,7 @@ impl Practice {
                     json!({"edit":edit,"width":[current.width(),next.width()],"margin":[margin(current),margin(&next)],"details":[quality(pick).1,quality(alternative).1],"sources":[drafts[pick].sources,drafts[alternative].sources]}),
                 );
                 self.search = Some(next);
+                self.pending_origin = Some(id);
                 return Ok(());
             }
         }
@@ -491,6 +506,25 @@ mod tests {
         };
         assert_eq!(trial.regression(&old, &next), Some((a, word)));
         assert!(trial.regression(&next, &old).is_none());
+    }
+
+    #[test]
+    fn one_preview_per_edit_and_the_actual_origin_survives_queueing() {
+        let mut p = Practice {
+            search: Some(Brain::storyteller()),
+            pending_origin: Some(11),
+            ..Default::default()
+        };
+        p.begin_preview();
+        p.pending_origin = Some(12);
+        p.begin_preview();
+        assert_eq!(p.preview.take().unwrap().origin, 11);
+        let mut restored: Practice = serde_json::from_value(json!(p)).unwrap();
+        restored.begin_preview();
+        assert_eq!(restored.preview.take().unwrap().origin, 12);
+        restored.begin_preview();
+        assert!(restored.preview.is_none());
+        assert!(restored.valid());
     }
 
     #[test]

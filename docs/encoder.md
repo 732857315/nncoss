@@ -314,11 +314,11 @@ target/release/examples/readchat --state model/voice-demo --listening modelbook/
 
 ### 环境声与联想
 
-使用[已整理的本地材料](modelbook.md#日常对话和小说)可以复现有限轮读。保持目录不变，先用 `--steps 0` 检查 `status.json` 的 `listening.segments` 与两个材料目录的 `errors`。下例的 530 是一次本地快照的组数，需按实际值调整，步数取组数的四倍。
+使用[已整理的本地材料](modelbook.md#日常对话和小说)可以复现有限轮读。保持目录不变，先用 `--steps 0` 检查 `status.json` 的 `listening.segments` 与两个材料目录的 `errors`。下例的 758 是一次本地快照的组数，需按实际值调整，步数取组数的四倍。
 
 ```sh
 cargo build --release -p nncoss-encoder --example habitat --example readchat
-target/release/examples/habitat run model/mixed-demo --records tmp/mixed-demo --reading modelbook/knowledge/reading-practice.json --listening modelbook/local/relay --ambient modelbook/local/ambient --steps 2120 --interval-ms 0
+target/release/examples/habitat run model/mixed-demo --records tmp/mixed-demo --reading modelbook/knowledge/reading-practice.json --listening modelbook/local/relay --ambient modelbook/local/ambient --steps 3032 --interval-ms 0
 target/release/examples/readchat --state model/mixed-demo --listening modelbook/local/relay --trace
 ```
 
@@ -344,6 +344,27 @@ target/release/examples/readchat --state model/mixed-demo --listening modelbook/
 学习与交互两个进程都要指定 `--listening`。常驻进程重建变动过的材料目录索引，交互进程只在启动时读取。外部索引、词句和问题都不写进 `reader.json`。移除材料会失去相应的语言依据，已经接受的数值改变保留。冻结抽取不加载索引。
 
 在 `reading.relay.revision` 查看可用表达对数 `phrases` 和关系种类 `relations`。`practice` 与 `audit` 中的 `copies` 含原句与拼接，`predicted` 是修改前命中唯一隐藏陈述的次数，`missing` 是没有唯一目标的次数。`structural` 已计入 `edits`。可反复轮读的内容与即时交谈分开统计。
+
+### 讨论读过的小说
+
+准备[本地小说索引](modelbook.md#本地小说索引)后，用上面的学习存档启动对话。窗口加载打开时的存档。输入《书名》和想聊的事，继续追问时可以省略书名。`/reset` 清空本次会话。交谈不会直接改变后台权重。
+
+```sh
+target/release/examples/readchat --state model/mixed-demo --listening modelbook/local/relay --novels modelbook/sources/fiction-cn --trace
+```
+
+[书架](../crates/nncoss-encoder/src/reading/relay/narrative/shelf.rs)按作品区分反复出现的词，记录刚读到的位置和已经说过的内容。追问时仍可使用同组未讲的句子。多条与原话题经常一同出现的新线索可以引导换场。候选覆盖的提问线索若严格少于另一个候选且完全包含在其中，就不再参与排序。互有不同线索的候选仍可竞争。仅凭词语重叠会混淆动作主体、作者和角色，也可能选中题记或后记。
+
+`expression.mode=story` 中的 `group` 是作品内从 1 开始的材料组号，`sources` 是保留了独有线索和至少一半词项的原句数。界面区分摘引和局部改述。引用内的措辞不改写。改述要在两个独立例子中看到相同的短语互换和相同的左右边界类型，新增相邻字组合还要在书架里有旁证。这些检查不能保证语义等价。若小说与日常材料共享被反复标出的表达和另一条线索，可以并列两处不同的上下文发问。右侧来自日常材料，不能充当人物经历。问句不会成为新的事实。
+
+[叙述实验](../crates/nncoss-encoder/src/reading/relay/narrative.rs)用倾听目录中至少三句的场景，遮住末句。初始投影由三个隐元和八项输入组成。原句、连续几句、合并相邻重复、可逆改述和单个提示词竞争，选定后才通过末句检查遗漏。实际谈书没有隐藏末句可核对，也不把单个提示词当作叙述候选。
+
+在 `reading.relay.stories` 中分别看练习 `practice` 与观察 `audit`。按整组划分，不能保证每个短句都未在其他地方出现。观察组不更新权重、不进回放，也不参与候选发布。
+
+- `trials` 统计实验次数，其中 `fragment` 为单词胜出次数，`exact` 为连续原文胜出次数，`linked` 为覆盖至少两句的次数。
+- `possible` 统计候选与末句有可核对的非提示词细节的次数，其他计入 `no_overlap`。在可核对的实验中，`matched` 要求保留所有可找回的细节且覆盖至少两句，`initial_matched` 用相同候选和初始投影重算，`paraphrases` 统计局部改述。这个指标只测字词和句子覆盖。
+- 探索中的网络可以改权重、增减、拆分和合并隐元。用最近至多 48 个练习的数值特征和各候选得分回放，检测第三种说法意外胜出的退化。`edits` 与 `structural` 统计探索进度。可见输出使用另一份已发布的投影，`width` 为其宽度，`search` 为探索宽度。
+- 冻结探索副本后，在后续 48 个不同且可核对的练习组里与当前对话投影比较。综合得分考虑覆盖、紧凑程度和保留的句子数。总分须提高，完整命中次数不能减少，单词胜出次数不能增加。`evaluated`、`promoted` 和 `last_preview` 分别记录完成对照、采用副本的次数和上次差值。轮读可能再见到以往的材料，不能当成独立盲测。
 
 ### 确认阅读中的失误
 

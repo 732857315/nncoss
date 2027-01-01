@@ -125,6 +125,8 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w7
 
 倾听、背景交谈、试卷各用独立目录。倾听里增加了[看法和感受](../modelbook/knowledge/listening/perspectives.json)、[观察与想象](../modelbook/knowledge/listening/possibilities.json)、[临时假设](../modelbook/knowledge/listening/alternatives.json)和[有引号的表达](../modelbook/knowledge/listening/noticing.json)。[原创闲聊](../modelbook/knowledge/ambient/everyday.json)另放在背景里。生活叙事可以提及高考。不要引入试题、答案、解析、考卷或题库。宿主会拦截一部分明确标识，仍需检查来源和实际内容。
 
+四份原创材料补充了叙事和表达练习。[阅读讨论](../modelbook/knowledge/listening/book_circle.json)用虚构书名引出 24 组关于情节和人物的对话。[复述](../modelbook/knowledge/listening/retellings.json)用 56 个生活片段展示怎样把经过讲短。[情绪线索](../modelbook/knowledge/listening/perspective_pairs.json)把 36 个场景中的言行和感受联系起来。[近义表达](../modelbook/knowledge/listening/wording.json)给出 28 对短语，每对出现在 4 种语境里，供阅读器观察哪些说法可以互换。
+
 本地获取和清洗使用 Python 3.10 及以上版本。以下外部材料都保存在被忽略的 `modelbook/sources/` 中。原文、选段、署名、授权与清单留在本地，不将数据集页面的标签解释为原作的再发布许可。
 
 - 运行 `python3 tools/prepare_ambient.py` 获取 [ChatterBot 固定版本](https://github.com/gunthercox/chatterbot-corpus/tree/eec45b284424c9784a5baab78368b1a9ff3b656f) 中六份中文或英文对话，依赖 PyYAML。保留 BSD 三条款许可和审核过的 44 组。
@@ -134,4 +136,14 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w7
 - 中文小说来自 [qhchina 固定快照](https://huggingface.co/datasets/qhchina/100_top_chinese_novels/tree/f5b27715a970cef23f8974dd939d2d8b139a3b4a/data) 的《活着》《白鹿原》《长恨歌》《马桥词典》和 [NovelStory 固定快照](https://huggingface.co/datasets/NovelStory/NovelStory/tree/1159658565a5d70fef36e160e2d8e65e96a47a58) 的《九州缥缈录》《哑舍》。年代按作品发表或系列早期出版年份核对。源站文件完整性由 SHA-256 核对，不保证与纸书逐字等同。按[本地整理脚本](../tools/prepare_novel_txt.py)的文件名将有权使用的 TXT 放到 `fiction-cn/`，保留源编码，运行 `python3 tools/prepare_novel_txt.py`。单卷《哑舍 2》与合集重复，不重复收录。
 - 整理脚本只做文本预处理。它将正文按句子和长度切成小组，去除目录、链接、题卷标识和部分噪声，按整组内容去重。输出清单 `fiction-cn/inventory.json`、20 个独立轮读目录 `fiction-cn/batches/book*-*` 和常驻用的 194 组跨章节抽样 `fiction-cn/mixed/`。抽样包含《哑舍》里提到高考的两个片段。抽样源自同一套正文，不能拿来做独立测评。
 
-将 `knowledge/listening/*.json`、`sources/fiction-cn/mixed/*.json`、`sources/fiction/fiction-en.json` 和 `sources/fiction-zh/fiction-zh.json` 复制到 `modelbook/local/relay/`。将 `knowledge/ambient/everyday.json`、`sources/chatterbot/everyday-web.json` 和 `sources/hf-chat/ambient-hf.json` 复制到 `modelbook/local/ambient/`。以上源路径相对于 `modelbook/`。元数据、授权文件和 TXT 留在原目录。运行方式见[环境声与联想](encoder.md#环境声与联想)。
+手工将 `knowledge/listening/*.json`（含上述四份）、`sources/fiction-cn/mixed/*.json`、`sources/fiction/fiction-en.json` 和 `sources/fiction-zh/fiction-zh.json` 复制到 `modelbook/local/relay/`，共 16 个文件、742 组。本机另有 `spoken01.json` 至 `spoken03.json` 共 16 组，合计 19 个文件、758 组。将 `knowledge/ambient/everyday.json`、`sources/chatterbot/everyday-web.json` 和 `sources/hf-chat/ambient-hf.json` 复制到 `modelbook/local/ambient/`。以上源路径相对于 `modelbook/`。元数据、授权文件和 TXT 留在原目录。运行方式见[环境声与联想](encoder.md#环境声与联想)。
+
+### 本地小说索引
+
+整理好中文小说后，可从仓库根目录启动对话。
+
+```sh
+cargo run --release -p nncoss-encoder --example readchat -- --listening modelbook/local/relay --novels modelbook/sources/fiction-cn
+```
+
+`--novels` 在启动时按 `inventory.json` 的书序读取 `batches/bookNN-NN/*.json`，跳过留出组，在内存中建立只读索引。可以用《书名》指定作品。`/reset` 清空会话并保留索引，更换材料后需重启。索引不写入模型，加载时不联网。小说目录及其子目录不能同时用作 `--listening`、`--feed` 或 `--book` 的来源。`--novels` 与 `--test` 互斥。

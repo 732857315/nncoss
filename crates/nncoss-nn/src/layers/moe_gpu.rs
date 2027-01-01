@@ -916,6 +916,74 @@ mod tests {
         PagedQuantExperts::open_nncoss_pages(0, Arc::new(package), "w", "blk.0", cache).unwrap()
     }
 
+    /// Use real expert weights with a controlled router. Exercise prefill and
+    /// decode under host cache pressure without loading the full backbone.
+    #[test]
+    #[ignore = "requires NNCOSS_BENCH_PACKAGE with grouped K experts and an exact Vulkan device"]
+    fn check_paged_expert_recycling_on_package() {
+        let path = std::env::var_os("NNCOSS_BENCH_PACKAGE").unwrap();
+        let package = Arc::new(Package::open(std::path::Path::new(&path)).unwrap());
+        let device = Device::gpu().unwrap();
+        assert!(device.bit_exact());
+        println!("{}", device.name());
+        let mut tested = BTreeSet::new();
+        const K: usize = 8;
+        for group in package.groups() {
+            for (name, entry) in package.group_expert_pages(group) {
+                let spec = entry.spec;
+                let (e, h) = (spec.num_experts, spec.hidden);
+                if !(2 * K..=h.min(MAX_EXPERTS)).contains(&e) || tested.contains(&spec.page_bytes) {
+                    continue;
+                }
+                let mut cache = PagedExpertCache::new(K * spec.page_bytes);
+                // Force GPU uploads through the same bounded host page cache.
+                cache.device_pages.budget = 0;
+                let cache = Arc::new(cache);
+                let bank = PagedQuantExperts::open_nncoss_pages(
+                    0,
+                    package.clone(),
+                    group,
+                    name,
+                    cache.clone(),
+                )
+                .unwrap();
+                if grouped::layout(&bank).is_none() {
+                    continue;
+                }
+                let mut w = vec![0.; e * h];
+                for id in 0..e {
+                    w[id * h + id] = 1.;
+                }
+                let gate = Linear::new(w, None, e, h).unwrap();
+                let moe = SparseMoe::new(K, true, gate, Arc::new(bank), None).unwrap();
+                for (rows, shift) in [(8, 0), (1, 0), (1, 4), (1, 8), (1, 0)] {
+                    let mut x = test_values(rows * h, 109);
+                    for (r, row) in x.chunks_exact_mut(h).enumerate() {
+                        row[..e].fill(0.);
+                        for rank in 0..K {
+                            row[r + shift + rank] = (K - rank) as f32 * 0.25;
+                        }
+                    }
+                    let host = Array::Host(x);
+                    let expected = moe.run(&host).unwrap().into_vec().unwrap();
+                    let actual = moe
+                        .run(&host.on(&device).unwrap())
+                        .unwrap()
+                        .into_vec()
+                        .unwrap();
+                    check(&device, &expected, &actual);
+                }
+                let stats = cache.stats();
+                assert!(stats.evictions > 0 && stats.hits > 0);
+                assert!(stats.used_bytes <= stats.budget_bytes);
+                assert!(cache.grouped_gpu_stats().uploads > 0);
+                println!("{name} page_bytes={} {stats:?}", spec.page_bytes);
+                tested.insert(spec.page_bytes);
+            }
+        }
+        assert!(!tested.is_empty(), "no compatible expert pages");
+    }
+
     #[test]
     fn paged_kquant_matches_cpu_prefill_decode_and_reuses_device_pages() {
         let Some(device) = gpu() else { return };

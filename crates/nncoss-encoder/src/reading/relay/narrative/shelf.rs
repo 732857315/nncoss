@@ -25,6 +25,82 @@ pub(in crate::reading) struct Thread {
     topic: Keys,
     visited: Vec<usize>,
     previous: Keys,
+    read: Keys,
+    compared: Keys,
+}
+
+// Only public listening material can offer a second point of view. The two
+// contexts remain distinct. A question about them is not a new plot fact.
+#[derive(Default)]
+pub(in crate::reading::relay) struct Perspectives(BTreeMap<String, BTreeMap<u64, String>>);
+
+impl Perspectives {
+    pub(in crate::reading::relay) fn observe(&mut self, id: u64, lines: &[String]) {
+        for line in lines {
+            let Some((_, s)) = line.split_once('“') else {
+                continue;
+            };
+            let Some((term, _)) = s.split_once('”') else {
+                continue;
+            };
+            if !(2..=14).contains(&term.chars().count())
+                || !term.chars().all(char::is_alphanumeric)
+                || line.chars().count() > 44
+                || !line.ends_with('。')
+            {
+                continue;
+            }
+            let variants = self.0.entry(term.to_owned()).or_default();
+            if variants.len() < 16 {
+                variants
+                    .entry(id)
+                    .or_insert_with(|| line.replace(['“', '”'], ""));
+            }
+        }
+    }
+
+    fn compare(
+        &self,
+        reader: &Reader,
+        sentences: &[&str],
+        used: &Keys,
+    ) -> Option<(String, String)> {
+        let mut best = None;
+        for (term, contexts) in &self.0 {
+            if used.contains(term) || !reader.library.ideas.marked.contains_key(term) {
+                continue;
+            }
+            for &sentence in sentences {
+                if !sentence.contains(term)
+                    || !sentence.ends_with('。')
+                    || sentence.contains(['“', '”', '「', '」', '『', '』', '"', '：'])
+                    || !(8..=44).contains(&sentence.chars().count())
+                {
+                    continue;
+                }
+                let a = tokens(&normal(&sentence.replace(term, " ")));
+                for other in contexts.values() {
+                    let b = tokens(&normal(&other.replace(term, " ")));
+                    let shared = a.intersection(&b).count();
+                    // The marked phrase by itself cannot justify the analogy.
+                    // Require another point of contact and distinct details on both sides.
+                    if shared == 0 || shared + 2 >= a.len().min(b.len()) {
+                        continue;
+                    }
+                    let score = shared * 1024 / (a.len() + b.len());
+                    if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                        let question = format!(
+                            "“{}” ↔ “{}”？",
+                            sentence.trim_end_matches('。'),
+                            other.trim_end_matches('。')
+                        );
+                        best = Some((score, term.clone(), question));
+                    }
+                }
+            }
+        }
+        best.map(|(_, term, q)| (term, q))
+    }
 }
 
 fn normal(s: &str) -> String {
@@ -216,8 +292,9 @@ impl Thread {
             }
         }
         let named = focus.iter().any(|k| v.frequency(k) >= 6);
+        let overlap = terms.intersection(&self.previous).count();
         let referred = if same {
-            echo > 0 || named || !detail.is_empty()
+            echo >= 2 || named || !detail.is_empty() || overlap >= 2 || (echo > 0 && overlap > 0)
         } else {
             named && (echo > 0 || focus.len() >= 2)
         };
@@ -227,6 +304,10 @@ impl Thread {
         }
         let mut topic = focus.union(&detail).cloned().collect::<Keys>();
         let resume = same && !explicit;
+        let revisit = resume
+            && focus
+                .union(&detail)
+                .all(|k| self.topic.contains(k) || self.read.contains(k));
         if resume {
             topic.extend(self.topic.iter().cloned());
         }
@@ -250,7 +331,8 @@ impl Thread {
         }
         let mut ranked = shortlist
             .into_iter()
-            .filter(|(i, _)| !self.visited.contains(i))
+            .filter(|(i, _)| !self.visited.contains(i) || (resume && *i == self.scene))
+            .filter(|(i, _)| !revisit || v.positions[*i].abs_diff(v.positions[self.scene]) <= 3)
             .map(|(i, score)| {
                 let distance = if resume {
                     v.positions[i]
@@ -299,10 +381,7 @@ impl Thread {
             let n = group.len().min(4);
             for span in group.windows(n) {
                 let input = span.iter().map(String::as_str).collect::<Vec<_>>();
-                let original = input
-                    .iter()
-                    .flat_map(|s| tokens(&normal(s)))
-                    .collect::<Keys>();
+                let original = input.iter().flat_map(|s| tokens(&normal(s))).collect();
                 for draft in draft_set(&input, &topic, Some(&reader.library.words)) {
                     let len = draft.text.chars().count();
                     if !(10..=100).contains(&len)
@@ -318,7 +397,12 @@ impl Thread {
                     }
                     let rendered = normal(&draft.text);
                     let carried = topic.iter().filter(|t| rendered.contains(*t)).count();
-                    if !topic.is_empty() && carried == 0 {
+                    let local = resume && self.scene == i;
+                    if !topic.is_empty() && carried == 0 && !local {
+                        continue;
+                    }
+                    if local && draft.seen.intersection(&self.read).count() * 2 >= draft.seen.len()
+                    {
                         continue;
                     }
                     if draft.kind == "reworded" && !witnessed(shelf, &rendered, &original) {
@@ -331,7 +415,7 @@ impl Thread {
                     } else {
                         0
                     };
-                    let relevance = (direct + added, carried, connected);
+                    let relevance = (revisit && local, direct + added, carried, connected);
                     if coverage.is_some_and(|best| relevance < best) {
                         continue;
                     }
@@ -350,21 +434,43 @@ impl Thread {
         let selected = net.choose(Some(device), &rows)?.unwrap();
         let (i, draft) = choices.swap_remove(selected);
         self.book = Some(b);
+        if !resume || i != self.scene {
+            self.read.clear();
+            self.visited.push(i);
+        }
         self.scene = i;
-        self.visited.push(i);
         if self.visited.len() > 16 {
             self.visited.remove(0);
         }
         if !focus.is_empty() || !resume {
             self.topic = focus
         }
+        self.read.extend(draft.seen.iter().cloned());
         self.previous = draft.seen;
+        let sentences = v.groups[i]
+            .iter()
+            .map(String::as_str)
+            .filter(|s| draft.text.contains(s))
+            .collect::<Vec<_>>();
+        let comparison = reader
+            .library
+            .perspectives
+            .compare(reader, &sentences, &self.compared);
+        let question = comparison.map(|(term, q)| {
+            self.compared.insert(term);
+            q
+        });
         let meta = json!({"mode":"story","title":v.title,"group":v.positions[i],"kind":draft.kind,
-            "sources":draft.sources,"alternatives":rows.len(),"width":net.width()});
+            "sources":draft.sources,"alternatives":rows.len(),"width":net.width(),
+            "comparison":question.as_ref().map(|_|"listening")});
         Ok(Some(Turn {
             reply: Some(draft.text),
+            question,
             expression: Some(meta),
             ..Default::default()
         }))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,6 +1,7 @@
 //! A teacher-initialized speaker competes with naming an isolated cue.
 //! A held-back line can adjudicate a proposal but never supplies its wording.
 mod shelf;
+pub(super) use shelf::Perspectives;
 pub(in crate::reading) use shelf::{Shelf, Thread};
 
 use super::{Brain, Device, Keys, Line, Reader, Row, count, ratio, story_drafts};

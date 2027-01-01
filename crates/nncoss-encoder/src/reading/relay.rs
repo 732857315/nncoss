@@ -20,6 +20,7 @@ pub(super) struct Library {
     paths: path::Paths,
     ideas: associations::Index,
     discussion: Keys,
+    perspectives: narrative::Perspectives,
 }
 
 impl Reader {
@@ -47,6 +48,7 @@ impl Reader {
                 lib.words.learn(&scene);
                 lib.paths.learn(id, &scene);
                 lib.ideas.learn(id, &scene);
+                lib.perspectives.observe(id, lines);
             }
         }
         lib.ideas.finish();

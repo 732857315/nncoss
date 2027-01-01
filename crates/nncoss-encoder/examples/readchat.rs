@@ -398,8 +398,31 @@ fn chat(
                 if trace {
                     eprintln!("{}", serde_json::to_string(&turn)?);
                 }
-                for text in turn.reply.iter().chain(&turn.question) {
-                    writeln!(output, "{text}")?;
+                let story = turn.expression.as_ref().filter(|e| e["mode"] == "story");
+                if let Some(e) = story {
+                    let kind = match e["kind"].as_str() {
+                        Some("excerpt") => "摘引",
+                        Some("reworded") => "局部改述",
+                        _ => "整理",
+                    };
+                    writeln!(
+                        output,
+                        "〔《{}》第 {} 组 · {kind}〕",
+                        e["title"].as_str().unwrap_or_default(),
+                        e["group"]
+                    )?;
+                }
+                if let Some(reply) = &turn.reply {
+                    writeln!(output, "{reply}")?;
+                }
+                if let Some(question) = &turn.question {
+                    if story.is_some_and(|e| e["comparison"] == "listening") {
+                        writeln!(
+                            output,
+                            "〔联想提问 · 左边来自刚才的片段，右边来自日常对话〕"
+                        )?;
+                    }
+                    writeln!(output, "{question}")?;
                 }
                 if turn.reply.is_none()
                     && turn.question.is_none()

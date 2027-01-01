@@ -1,0 +1,149 @@
+use super::*;
+
+// Select the split by the production scene ID, without assuming a particular
+// hash for any of the examples or bypassing the public indexing path.
+fn scene(first: &str, audit: bool) -> Vec<String> {
+    (1..=256)
+        .map(|n| vec![first.to_owned(), format!("桌上的本子翻到了第{n}页。")])
+        .find(|g| scene_id(g).is_multiple_of(5) == audit)
+        .unwrap()
+}
+
+#[test]
+fn withheld_groups_supply_neither_search_terms_nor_replies() {
+    let mut reader = Reader::default();
+    let hidden = scene("雪鹭把一颗白色石子藏进草丛。", true);
+    let kept = scene("青舟沿着河岸驶入了远处的码头。", false);
+    reader.index_novel("云间书", "池晚", &[&hidden]).unwrap();
+    let mut thread = Thread::default();
+    assert!(
+        thread
+            .discuss(&reader, "《云间书》里的雪鹭呢？", &Device::Cpu)
+            .unwrap()
+            .is_none()
+    );
+    reader.index_novel("云间书", "池晚", &[&kept]).unwrap();
+    let v = &reader.novels.0[0];
+    assert_eq!(v.frequency("雪鹭"), 0);
+    assert_eq!(v.frequency("青舟"), 1);
+    assert_eq!(v.groups, [kept]);
+    let t = thread
+        .discuss(&reader, "《云间书》讲了什么？", &Device::Cpu)
+        .unwrap()
+        .unwrap();
+    assert_eq!(t.expression.unwrap()["group"], 2);
+    assert!(!t.reply.unwrap().contains("雪鹭"));
+}
+
+#[test]
+fn switching_books_resets_positions_and_unknown_citation_clears_the_thread() {
+    let mut reader = Reader::default();
+    let river = scene("穿过松林就能看见青色的小河。", false);
+    let kite = scene("邻家的小孩正试着放飞一只纸鸢。", false);
+    reader.index_novel("松林记", "阿宁", &[&river]).unwrap();
+    reader.index_novel("纸鸢集", "阿月", &[&kite]).unwrap();
+    let mut thread = Thread::default();
+    for title in ["松林记", "纸鸢集", "松林记"] {
+        let t = thread
+            .discuss(&reader, &format!("再讲讲《{title}》。"), &Device::Cpu)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.expression.unwrap()["title"], title);
+        assert_eq!(thread.visited, [0]);
+        assert!(!thread.previous.is_empty());
+    }
+    assert!(
+        thread
+            .discuss(&reader, "《从未上架》的故事呢？", &Device::Cpu)
+            .unwrap()
+            .is_none()
+    );
+    assert!(thread.book.is_none());
+    assert!(thread.visited.is_empty() && thread.topic.is_empty() && thread.previous.is_empty());
+}
+
+#[test]
+fn restoring_reader_requires_explicitly_reindexing_external_books() {
+    let mut reader = Reader::default();
+    let before = serde_json::to_value(&reader).unwrap();
+    let g = scene("小溪绕过南门前的石桥向东流去。", false);
+    reader.index_novel("溪桥录", "柳川", &[&g]).unwrap();
+    let saved = serde_json::to_value(&reader).unwrap();
+    assert_eq!(before, saved);
+    let restored: Reader = serde_json::from_value(saved).unwrap();
+    assert!(restored.novels.0.is_empty());
+    assert!(
+        Thread::default()
+            .discuss(&restored, "《溪桥录》", &Device::Cpu)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn every_new_boundary_needs_two_non_holdout_groups() {
+    let mut reader = Reader::default();
+    let original = tokens("今夜纸舟靠岸。");
+    let rendered = "今夜木舟靠岸。";
+    assert!(witnessed(&reader.novels, "今夜纸舟靠岸。", &original));
+    // The replacement itself is frequent. Its left boundary occurs twice
+    // in just one visible group, and once in a withheld group.
+    let a = scene("木舟顺流而下，木舟渐行渐远。", false);
+    let b = scene("那只木舟停在桥边。", false);
+    let c = scene("昨夜木船归来，昨夜木桥落雪。", false);
+    let hidden = scene("那一夜木窗透出了灯光。", true);
+    reader
+        .index_novel("岸边", "明月", &[&a, &b, &c, &hidden])
+        .unwrap();
+    assert_eq!(reader.novels.0[0].frequency("夜木"), 1);
+    assert!(!witnessed(&reader.novels, rendered, &original));
+    let extra = scene("入夜木楼的窗子亮了起来。", false);
+    reader.index_novel("岸边", "明月", &[&extra]).unwrap();
+    assert!(witnessed(&reader.novels, rendered, &original));
+    assert!(!witnessed(&reader.novels, "今夜木舟离岸。", &original));
+}
+
+#[test]
+fn a_comparison_needs_two_examples_and_a_second_link() {
+    let mut reader = Reader::default();
+    let a = scene("后来知道雨停了，小齐才“安心”睡下。", false);
+    let b = scene("消息传回来，大家终于“安心”了。", false);
+    let passage = "妹妹知道姐姐到家才安心。";
+    reader.set_scenes(&[&a]).unwrap();
+    let check = |r: &Reader, s: &str, used: &Keys| r.library.perspectives.compare(r, &[s], used);
+    assert!(check(&reader, passage, &Keys::new()).is_none());
+    reader.set_scenes(&[&a, &b]).unwrap();
+    let (term, q) = check(&reader, passage, &Keys::new()).unwrap();
+    assert!(q.contains("妹妹") && q.contains("小齐"));
+    assert!(check(&reader, passage, &Keys::from([term])).is_none());
+    assert!(check(&reader, "风平浪静，渔民安心地出海了。", &Keys::new()).is_none());
+    assert!(check(&reader, "「妹妹知道姐姐到家才安心。」", &Keys::new()).is_none());
+}
+
+#[test]
+fn a_follow_up_can_use_unseen_evidence_from_the_same_group() {
+    let mut reader = Reader::default();
+    let g = scene("墨云和白露一同出门修补了围墙。", false);
+    reader.index_novel("小镇记", "", &[&g]).unwrap();
+    let mut thread = Thread {
+        book: Some(0),
+        topic: tokens("墨云"),
+        previous: tokens(&g[0]),
+        read: tokens(&g[0]),
+        visited: vec![0],
+        ..Default::default()
+    };
+    let t = thread
+        .discuss(&reader, "两人出门修补围墙？", &Device::Cpu)
+        .unwrap()
+        .unwrap();
+    assert_eq!(t.reply.as_deref(), Some(g[1].as_str()));
+    assert_eq!(thread.visited, [0]);
+    assert!(
+        thread
+            .discuss(&reader, "明天的天气好吗？", &Device::Cpu)
+            .unwrap()
+            .is_none()
+    );
+    assert!(thread.book.is_none());
+}

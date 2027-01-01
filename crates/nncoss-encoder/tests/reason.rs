@@ -1,0 +1,136 @@
+use nncoss_encoder::load_task;
+use nncoss_nn::{
+    DeviceKind, Source,
+    task::{Options, Task},
+};
+use serde_json::{Value, json};
+use std::path::Path;
+
+const LESSONS: &[u8] = include_bytes!("../../../modelbook/knowledge/gaokao-sets.json");
+
+fn open(device: DeviceKind) -> Result<Box<dyn Task>, String> {
+    let src = Source::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("preset"))?;
+    load_task(
+        &src,
+        &Options {
+            device,
+            ..Default::default()
+        },
+    )
+}
+
+fn study(task: &dyn Task) -> Vec<u8> {
+    let result = task.run(&json!({"study":true}), LESSONS).unwrap();
+    assert_eq!(result.json["rules"]["交"]["rust"], "a && b");
+    assert_eq!(result.json["rules"]["并"]["rust"], "a || b");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.bytes).unwrap(),
+        json!({"version":1,"rules":{"交":[8],"并":[14]}})
+    );
+    result.bytes
+}
+
+#[test]
+fn knowledge_is_external_and_reversible() {
+    let model = open(DeviceKind::Cpu).unwrap();
+    let q = json!({"gates":[["交","x",true,"y"],["并","y",false,true]]});
+    let empty = model.run(&q, &[]).unwrap();
+    assert_eq!(empty.json["status"], "partial");
+    assert_eq!(empty.json["variables"], json!({"x":null,"y":null}));
+    let book = study(&*model);
+    let out = model.run(&q, &book).unwrap();
+    assert_eq!(out.json["removed"], json!([1, 1, 0]));
+    assert_eq!(out.json["variables"], json!({"x":true,"y":true}));
+    assert!(out.bytes.is_empty());
+    assert_eq!(model.run(&q, &[]).unwrap(), empty);
+    let other = serde_json::to_vec(&json!({"version":1,"rules":{"交":[6],"并":[14]}})).unwrap();
+    assert_eq!(model.run(&q, &other).unwrap().json["variables"]["x"], false);
+    let set = json!({"sets":[{"op":"交","universe":[-8,3,9],"left":[-8,3],"right":[-8,9]}]});
+    assert_eq!(
+        model.run(&set, &book).unwrap().json["sets"],
+        json!([{"included":[-8],"unknown":[]}])
+    );
+    assert_eq!(
+        model.run(&set, &[]).unwrap().json["sets"][0]["unknown"],
+        json!([-8, 3, 9])
+    );
+}
+
+#[test]
+fn all_functions_are_induced_without_names() {
+    let model = open(DeviceKind::Cpu).unwrap();
+    for f in 0..16 {
+        let examples: Vec<_> = (0..4)
+            .map(|i| json!(["?", i >= 2, i % 2 == 1, f & (1 << i) != 0]))
+            .collect();
+        let incomplete = model
+            .run(&json!({"study":true,"gates":&examples[..3]}), &[])
+            .unwrap();
+        assert_eq!(incomplete.json["rules"]["?"]["ask"], json!([true, true]));
+        let full = model
+            .run(
+                &json!({"study":true,"gates":&examples[3..]}),
+                &incomplete.bytes,
+            )
+            .unwrap();
+        assert_eq!(full.json["rules"]["?"]["candidates"], json!([f]));
+        for i in 0..4 {
+            let res = model
+                .run(&json!({"gates":[["?",i>=2,i%2==1,"v"]]}), &full.bytes)
+                .unwrap();
+            assert_eq!(res.json["variables"]["v"], f & (1 << i) != 0);
+        }
+    }
+}
+
+#[test]
+fn refuses_contradictions_and_incomplete_lessons() {
+    let model = open(DeviceKind::Cpu).unwrap();
+    let book = study(&*model);
+    let bad = json!({"study":true,"gates":[["交",true,true,false]]});
+    assert!(model.run(&bad, &book).unwrap_err().contains("冲突"));
+    let alias = json!({"gates":[["flip","x",false,"x"]]});
+    let res = model
+        .run(&alias, br#"{"version":1,"rules":{"flip":[3]}}"#)
+        .unwrap();
+    assert_eq!(res.json["status"], "conflict");
+    assert!(res.json.get("variables").is_none());
+    for bad in [
+        json!({}),
+        json!({"test":true}),
+        json!({"study":true,"gates":[["a",true,false,"x"]]}),
+        json!({"sets":[{"op":"s","left":[-1],"right":[],"universe":[0]}]}),
+        json!({"sets":[{"op":"s","left":[],"right":[],"universe":[0],"result":[0]}]}),
+        json!({"gates":[["",true,true,true]]}),
+    ] {
+        assert!(model.run(&bad, &book).is_err());
+    }
+    for bad in [
+        json!({"version":2}),
+        json!({"version":1,"rules":{"op":[16]}}),
+        json!({"version":1,"rules":{"op":[]}}),
+    ] {
+        assert!(
+            model
+                .run(&alias, &serde_json::to_vec(&bad).unwrap())
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn full_gpu_roundtrip_matches_cpu() {
+    let gpu = match open(DeviceKind::Gpu) {
+        Ok(gpu) => gpu,
+        Err(e) if std::env::var_os("NNCOSS_GPU_REQUIRED").is_none() => {
+            eprintln!("跳过可选 GPU 对拍：{e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let cpu = open(DeviceKind::Cpu).unwrap();
+    let book = study(&*gpu);
+    assert_eq!(book, study(&*cpu));
+    let q = json!({"gates":[["交","a",true,"b"],["并","b",false,"c"],["交","c",true,true],["?","a","c","z"]]});
+    assert_eq!(gpu.run(&q, &book).unwrap(), cpu.run(&q, &book).unwrap());
+}

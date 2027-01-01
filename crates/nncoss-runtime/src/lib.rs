@@ -35,6 +35,8 @@ pub const MODELS: &[(&str, Loader)] = &[
     (nncoss_vision::KIND, nncoss_vision::load_task),
     #[cfg(feature = "diffusion")]
     (nncoss_diffusion::KIND, nncoss_diffusion::load_task),
+    #[cfg(feature = "encoder")]
+    (nncoss_encoder::KIND, nncoss_encoder::load_task),
 ];
 
 /// 内置已注册的种类（向后兼容旧签名，零堆分配来源）。
@@ -209,9 +211,13 @@ mod tests {
             feature = "asr",
             feature = "tts",
             feature = "vision",
-            feature = "diffusion"
+            feature = "diffusion",
+            feature = "encoder"
         ))]
-        assert_eq!(kinds(), ["llm", "asr", "tts", "vision", "diffusion"]);
+        assert_eq!(
+            kinds(),
+            ["llm", "asr", "tts", "vision", "diffusion", "encoder"]
+        );
         let (kind, options) = parse_options(&json!({"kind": "asr", "precision": "f32"})).unwrap();
         assert_eq!(kind.as_deref(), Some("asr"));
         assert_eq!(options.precision, Some(nncoss_nn::WritePrecision::F32));

@@ -1,0 +1,369 @@
+//! 共享权重的双向关系图编码器。模型只有结构和直接构造的投影，知识由调用方持有。
+//! 以有限集合的逐元素归属和程序中的布尔条件为两种输入，使用同一组隐元。
+//! 约束传播只保证局部一致性，未确定的节点保持未知。
+mod network;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use network::{Encoder, Graph, MAX_EDGES};
+use nncoss_nn::task::{Options, Output, Task};
+use nncoss_nn::{Device, Packed, Source, WritePrecision};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub const KIND: &str = "encoder";
+pub const MODEL_TYPE: &str = "nncoss_relation_encoder";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    model_type: String,
+    version: u32,
+    max_rounds: usize,
+}
+
+pub fn load_task(source: &Source, options: &Options) -> Result<Box<dyn Task>, String> {
+    source.expect_kind(KIND)?;
+    let cfg: Config = serde_json::from_slice(&source.read("config.json")?)
+        .map_err(|e| format!("关系编码器配置无效：{e}"))?;
+    if cfg.model_type != MODEL_TYPE || cfg.version != 1 || !(1..=256).contains(&cfg.max_rounds) {
+        return Err("需要 nncoss_relation_encoder v1，max_rounds 为 1..=256".into());
+    }
+    if options.precision.is_some_and(|p| p != WritePrecision::F32) {
+        return Err("关系编码器只支持 f32".into());
+    }
+    Ok(Box::new(Encoder::new(
+        Device::open_with(&options.device_options())?,
+        cfg.max_rounds,
+    )?))
+}
+
+pub fn pack(dir: &Path, output: &Path, precision: WritePrecision) -> Result<Packed, String> {
+    nncoss_nn::pack(dir, output, KIND, |src| {
+        load_task(
+            src,
+            &Options {
+                precision: Some(precision),
+                ..Options::default()
+            },
+        )
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Term {
+    Known(bool),
+    Variable(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetProblem {
+    op: String,
+    universe: Vec<i32>,
+    left: Vec<i32>,
+    right: Vec<i32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lesson {
+    source: String,
+    problem: SetProblem,
+    result: Vec<i32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Book {
+    version: u32,
+    #[serde(default)]
+    rules: BTreeMap<String, Vec<u8>>,
+    #[serde(default)]
+    lessons: Vec<Lesson>,
+}
+
+// 显式固定字段顺序，避免 serde_json 的 preserve_order 特性影响跨端知识文件。
+#[derive(Serialize)]
+struct Snapshot<'a> {
+    version: u32,
+    rules: &'a BTreeMap<&'a String, Vec<u8>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct Request {
+    study: bool,
+    gates: Vec<(String, Term, Term, Term)>,
+    sets: Vec<SetProblem>,
+}
+
+type Names = BTreeMap<String, usize>;
+struct Session {
+    graph: Graph,
+    rules: Names,
+    vars: Names,
+}
+
+fn check_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.len() > 128 {
+        return Err("关系和变量名称须非空且不超过 128 字节".into());
+    }
+    Ok(())
+}
+
+impl Session {
+    fn new() -> Self {
+        let mut graph = Graph::default();
+        // 0、1 号节点分别是常量 false、true。
+        graph.node(1);
+        graph.node(2);
+        Self {
+            graph,
+            rules: Names::new(),
+            vars: Names::new(),
+        }
+    }
+
+    fn rule(&mut self, name: &str) -> Result<usize, String> {
+        check_name(name)?;
+        Ok(*self
+            .rules
+            .entry(name.into())
+            .or_insert_with(|| self.graph.node(u16::MAX)))
+    }
+
+    fn term(&mut self, term: Term, study: bool) -> Result<usize, String> {
+        match term {
+            Term::Known(b) => Ok(usize::from(b)),
+            Term::Variable(name) => {
+                if study {
+                    return Err("学习用的门必须给出完整观察，不能把推测写入知识".into());
+                }
+                check_name(&name)?;
+                Ok(*self.vars.entry(name).or_insert_with(|| self.graph.node(3)))
+            }
+        }
+    }
+
+    fn set(
+        &mut self,
+        p: SetProblem,
+        answer: Option<Vec<i32>>,
+    ) -> Result<Vec<(i32, usize)>, String> {
+        let rule = self.rule(&p.op)?;
+        let universe: BTreeSet<_> = p.universe.iter().copied().collect();
+        if universe.is_empty() || universe.len() != p.universe.len() {
+            return Err("全集须非空且无重复元素".into());
+        }
+        let subset = |v: Vec<i32>| {
+            let set: BTreeSet<_> = v.into_iter().collect();
+            if !set.is_subset(&universe) {
+                return Err("集合元素超出全集".to_string());
+            }
+            Ok(set)
+        };
+        let left = subset(p.left)?;
+        let right = subset(p.right)?;
+        let known = answer.map(subset).transpose()?;
+        let mut output = Vec::new();
+        for n in universe {
+            let z = if let Some(set) = &known {
+                usize::from(set.contains(&n))
+            } else {
+                let id = self.graph.node(3);
+                output.push((n, id));
+                id
+            };
+            self.graph.edge([
+                usize::from(left.contains(&n)),
+                usize::from(right.contains(&n)),
+                z,
+                rule,
+            ])?;
+        }
+        Ok(output)
+    }
+
+    fn read(&mut self, input: &[u8]) -> Result<(), String> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        if input.len() > 1024 * 1024 {
+            return Err("外部知识不能超过 1 MiB".into());
+        }
+        let book: Book =
+            serde_json::from_slice(input).map_err(|e| format!("知识 JSON 无效：{e}"))?;
+        if book.version != 1 || book.rules.len() > MAX_EDGES {
+            return Err("知识版本须为 1，规则最多 4096 项".into());
+        }
+        for (name, candidates) in book.rules {
+            if candidates.is_empty() || candidates.iter().any(|&c| c >= 16) {
+                return Err(format!("{name} 的候选须为 0..15 的非空列表"));
+            }
+            let id = self.rule(&name)?;
+            self.graph.domains[id] = candidates.iter().fold(0u16, |mask, c| mask | (1u16 << *c));
+        }
+        for lesson in book.lessons {
+            if lesson.source.trim().is_empty() {
+                return Err("学习例子缺少来源".into());
+            }
+            self.set(lesson.problem, Some(lesson.result))
+                .map_err(|e| format!("{}：{e}", lesson.source))?;
+        }
+        Ok(())
+    }
+}
+
+// 名称只用于显示。四位码按 00、01、10、11 的顺序从最低位读出。
+const RUST: [&str; 16] = [
+    "false",
+    "!(a || b)",
+    "!a && b",
+    "!a",
+    "a && !b",
+    "!b",
+    "a != b",
+    "!(a && b)",
+    "a && b",
+    "a == b",
+    "b",
+    "!a || b",
+    "a",
+    "a || !b",
+    "a || b",
+    "true",
+];
+
+fn rule_info(candidates: &[u8]) -> Value {
+    if let [one] = candidates {
+        return json!({"candidates":candidates,"rust":RUST[*one as usize]});
+    }
+    // 询问最能区分现有假设的输入。平局时按 00,01,10,11 排序。
+    let pair = (0..4)
+        .min_by_key(|&p| {
+            let ones = candidates.iter().filter(|&&c| (c >> p) & 1 == 1).count();
+            ones.abs_diff(candidates.len() - ones)
+        })
+        .unwrap();
+    json!({"candidates":candidates,"ask":[pair & 2 != 0,pair & 1 != 0]})
+}
+
+impl Task for Encoder {
+    fn kind(&self) -> &str {
+        KIND
+    }
+
+    fn info(&self) -> Value {
+        json!({"kind":KIND,"version":1,"device":self.device().name(),
+            "architecture":"bidirectional-recurrent-graph","max_edges":MAX_EDGES,
+            "request":{"study":"bool","gates":"[[op,x,y,z]]","sets":"[{op,universe,left,right}]"},
+            "input":"可选外部知识 JSON v1（rules、lessons）",
+            "output":"规则候选、变量、集合及状态，study 时另输出知识 JSON 字节"})
+    }
+
+    fn run(&self, request: &Value, input: &[u8]) -> Result<Output, String> {
+        let req: Request =
+            serde_json::from_value(request.clone()).map_err(|e| format!("编码请求无效：{e}"))?;
+        if req.study && !req.sets.is_empty() {
+            return Err("study 不接受待求解的集合".into());
+        }
+        let mut s = Session::new();
+        s.read(input)?;
+        for (op, x, y, z) in req.gates {
+            let rule = s.rule(&op)?;
+            let ids = [
+                s.term(x, req.study)?,
+                s.term(y, req.study)?,
+                s.term(z, req.study)?,
+                rule,
+            ];
+            s.graph.edge(ids)?;
+        }
+        let queries = req
+            .sets
+            .into_iter()
+            .map(|p| s.set(p, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        if s.graph.edges.is_empty() {
+            return Err("至少给一个例子或待求关系".into());
+        }
+        let report = self.encode(&mut s.graph)?;
+        if let Some(edge) = report.conflict {
+            if req.study {
+                return Err(format!("观察冲突，终止于关系 {edge}，不写知识"));
+            }
+            return Ok(Output::json(
+                json!({"status":"conflict","edge":edge,"removed":report.removed}),
+            ));
+        }
+        if !report.converged {
+            if req.study {
+                return Err("达到轮数限制，不写知识".into());
+            }
+            return Ok(Output::json(
+                json!({"status":"limit","removed":report.removed}),
+            ));
+        }
+        let state = |&id: &usize| s.graph.domains[id];
+        let rules: BTreeMap<_, _> = s
+            .rules
+            .iter()
+            .map(|(name, id)| {
+                let ids: Vec<u8> = (0..16).filter(|&c| state(id) & (1 << c) != 0).collect();
+                (name, ids)
+            })
+            .collect();
+        let bytes = if req.study {
+            let snapshot = serde_json::to_vec(&Snapshot {
+                version: 1,
+                rules: &rules,
+            })
+            .map_err(|e| e.to_string())?;
+            if rules.len() > MAX_EDGES || snapshot.len() > 1024 * 1024 {
+                return Err("输出知识超出可读取的大小".into());
+            }
+            snapshot
+        } else {
+            Vec::new()
+        };
+        let info: BTreeMap<_, _> = rules.iter().map(|(n, cs)| (n, rule_info(cs))).collect();
+        let vars: BTreeMap<_, _> = s
+            .vars
+            .iter()
+            .map(|(n, i)| {
+                (
+                    n,
+                    match state(i) {
+                        1 => Some(false),
+                        2 => Some(true),
+                        _ => None,
+                    },
+                )
+            })
+            .collect();
+        let sets: Vec<_> = queries
+            .iter()
+            .map(|query| {
+                let collect = |mask| {
+                    query
+                        .iter()
+                        .filter_map(|(n, i)| (state(i) == mask).then_some(n))
+                        .collect::<Vec<_>>()
+                };
+                json!({"included":collect(2),"unknown":collect(3)})
+            })
+            .collect();
+        let status = if s.graph.domains.iter().all(|x| x.is_power_of_two()) {
+            "solved"
+        } else {
+            "partial"
+        };
+        Ok(Output {
+            json: json!({"status":status,"rules":info,"variables":vars,"sets":sets,"removed":report.removed}),
+            bytes,
+        })
+    }
+}

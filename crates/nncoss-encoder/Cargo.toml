@@ -1,0 +1,12 @@
+[package]
+name = "nncoss-encoder"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "纯编码器实验：用共享的双向关系层归纳规则和约束传播，知识独立存放"
+
+[dependencies]
+nncoss-nn = { path = "../nncoss-nn" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

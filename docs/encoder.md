@@ -216,3 +216,34 @@ python3 tools/check_encoder.py --wasm target/wasm32-unknown-unknown/release/nnco
 `ask` 是下一次希望测量的状态和动作，调用方把实际结果加回 `observe`。两个位数之和至多 8，最大依赖数在 1 到 4 之间。开启 `route_only` 后，有可行路径或可以证明不可达就停止。已找到的路径可能还有更短的替代方案。完整归纳后，程序会生成一组 ReLU 权重，用框架前向核对所有推断。结论依赖环境确定、依赖上限正确这两个假设。
 
 `cargo run --release -p nncoss-encoder --example mentor -- --out model/mentor-new --records tmp/mentor-new --route` 运行有限课程，两个目录均需尚未创建。出题端保留规则表，策略只根据已有观察选择实验。在练习环境里尝试调整权重和增减、拆分、合并隐元，经旧题复核后再接纳。最终在未参与选择的环境上比较实验次数，同时报告变好和变差的数量。去掉 `--route` 可以改为归纳全部转移。
+
+## 持续运行的探索环境
+
+`habitat` 是一个原生 CPU 实验。它和文字对话分别使用自己的策略。宿主只提供五种有不同位数和接线复杂度的确定性环境、动作结果、时钟、存储和事后核验。学习者拿不到规则表、生成种子或宿主命令，也没有语言答案、上网或修改程序文件的接口。
+
+```sh
+cargo build --release -p nncoss-encoder --example habitat
+target/release/examples/habitat run model/habitat-demo --records tmp/habitat-demo --interval-ms 25
+```
+
+首次运行从单隐元策略开始，也可追加 `--seed-policy model/mentor-new/policy-5.json` 继承已有探索策略。恢复时读存档，不重读初始策略。默认持续运行。需要短测时追加 `--steps 500 --interval-ms 0`，步数按本次启动后实际执行的动作计算。
+
+- 每次只能在当前位置执行动作。学习者根据观察推断转移，沿已知路径寻找可达的未知动作。用策略网络对未知动作评分，自己决定去哪里。途中走过的每一步都计入代价。
+- 当已没有可达的未知动作时，学习者将自己的推断编成两层网络。宿主独立核验全部转移，发现冲突就报错，禁止向记忆补答案。学习者在自己的地图上重走，与实际经历比对。随后随机抽取至多 12 个邻近编辑，尝试改权重、增减或拆并隐元。回放步数更少或同样步数下网络更小、且在保留的旧地图上均未变差才采纳。每种规格保留最近一张地图。
+- 模型根据访问次数、最近一次复盘收益与随机探索选择相邻复杂度或留在原复杂度。区域间更换接线，保留位置的有效低位。当前的探索目标和评价指标由程序给定，不能从此实验推断自发形成了通用目标或自由对话能力。
+- 查看 `model/habitat-demo/status.json` 的 `position`、`started_from` 和 `saved_steps` 可核对位置、重启和最近存档。按复杂度累计的 `learner.stats` 中，`live_steps` 是完成区域所用的实际步数，`frozen_steps` 是同一地图同一起点上初始策略重走的步数。`inferred` 统计没有走过但被推断正确的不同转移。`replay_after` 仅衡量在本次已知地图上的回放。应同时查看后续区域的 `better` 和 `worse`。区域由学习者选择，统计不等同于独立盲测。
+- 活动时约每 10 秒轮换写入两个带校验的检查点。暂停、继续、停止时立即保存。异常退出会丢失上次保存以后的进度，日志可能有重复的轮次，以检查点为准。两份均损坏时拒绝重新初始化。Windows 和 macOS 的独占锁随进程释放，其他系统异常退出后需先确认没有实例在运行再清理残留的 `habitat.lock`。日志保留 `events.jsonl` 及上一份，每份至多 1 MiB。
+
+另开终端执行 `target/release/examples/habitat pause model/habitat-demo` 暂停。将 `pause` 换成 `resume` 继续，换成 `stop` 保存退出。停止标记跨重启保留，清除时先用 `resume`，再重新执行原启动命令。若由任务计划程序托管，在 Windows 项目根目录可使用以下 PowerShell 命令，按需要单独执行。
+
+```powershell
+Get-Content -Raw model\habitat-01\status.json | ConvertFrom-Json
+New-Item model\habitat-01\pause -ItemType File -Force
+Remove-Item model\habitat-01\pause -ErrorAction SilentlyContinue
+New-Item model\habitat-01\stop -ItemType File -Force
+# 停止后再次启动
+Remove-Item model\habitat-01\stop,model\habitat-01\pause -ErrorAction SilentlyContinue
+Start-ScheduledTask -TaskName nncoss-Habitat-01
+```
+
+`habitat` 自身不注册计划任务。受托管的副本和构建输出分开，重编译不会替换正在运行的进程。清理 `target` 前请先停止任务并保留要运行的可执行文件。取消登录自动启动可用 `Disable-ScheduledTask -TaskName nncoss-Habitat-01`。

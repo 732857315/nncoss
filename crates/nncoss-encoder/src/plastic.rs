@@ -76,13 +76,18 @@ impl Brain {
 
     /// 生成独立副本供外部环境对比，调用者决定是否接纳。
     pub fn variants(&self) -> Result<Vec<(Edit, Self)>, String> {
+        Ok(self
+            .edits()?
+            .into_iter()
+            .filter_map(|e| self.proposed(e).map(|n| (e, n)))
+            .collect())
+    }
+
+    /// 列举邻近编辑，不为每个动作复制整张网络。采样后用 edit 检验数值及偏好约束。
+    pub fn edits(&self) -> Result<Vec<Edit>, String> {
         self.validate()?;
         let mut out = vec![];
-        let mut offer = |e| {
-            if let Some(n) = self.proposed(e) {
-                out.push((e, n));
-            }
-        };
+        let mut offer = |e| out.push(e);
         for j in 0..D {
             offer(Edit::Grow(j, 3));
             for (i, c) in self.cells.iter().enumerate() {

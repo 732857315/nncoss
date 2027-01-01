@@ -120,3 +120,20 @@ fn task_reconstructs_network_from_external_observations() {
     assert!(full["network"]["first"].is_array());
     assert_eq!(task.run(&req, &[]).unwrap().json, empty);
 }
+
+#[test]
+fn continuous_travel_cannot_teleport_to_an_unknown_edge() {
+    let mut q = Inquiry::new(shape(2, 1, 3)).unwrap();
+    let policy = Brain::explorer();
+    q.observe([0, 0, 1]).unwrap();
+    q.observe([0, 1, 0]).unwrap();
+    let route = q.expedition(&policy, None, 0).unwrap();
+    assert_eq!(route.len(), 2);
+    assert_eq!(route[0], 0);
+    q.observe([1, 0, 0]).unwrap();
+    q.observe([1, 1, 1]).unwrap();
+    // 另两个状态仍有未知转移，但在已知连通分量以外。
+    assert!(q.ask(&policy, None).unwrap().is_some());
+    assert!(q.expedition(&policy, None, 0).unwrap().is_empty());
+    assert!(q.expedition(&policy, None, 4).is_err());
+}

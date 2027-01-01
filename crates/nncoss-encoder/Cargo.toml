@@ -12,3 +12,7 @@ pinyin = { version = "0.11", default-features = false, features = ["with_tone_nu
 text-to-phonemes = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[[example]]
+name = "habitat"
+test = true

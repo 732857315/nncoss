@@ -1,4 +1,4 @@
-//! 可复位环境的主动探索。每个输出位依赖至多 k 个输入位。
+//! 可复位或连续环境的主动探索。每个输出位依赖至多 k 个输入位。
 //! 只保留输入集合和已观测的局部真值，避免枚举所有真值表。
 use super::{
     Brain, Encoder,
@@ -12,7 +12,7 @@ use nncoss_nn::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +35,12 @@ pub struct Inquiry {
     active: Vec<u128>,
     agree: Vec<u128>,
     points: Vec<Point>,
+}
+
+enum Focus<'a> {
+    Anywhere,
+    Goal(&'a [bool], usize),
+    Travel(&'a [usize]),
 }
 
 impl Inquiry {
@@ -163,7 +169,7 @@ impl Inquiry {
         policy: &Brain,
         device: Option<&Device>,
     ) -> Result<Option<[usize; 2]>, String> {
-        self.rank(policy, device, None)
+        self.rank(policy, device, Focus::Anywhere)
     }
 
     /// 从已证实的可达区域和目标位的相容性中提取两个额外特征。
@@ -186,9 +192,51 @@ impl Inquiry {
             start,
             goal,
         ) {
-            Search::Open(reachable) => self.rank(policy, device, Some((&reachable, goal))),
+            Search::Open(reachable) => self.rank(policy, device, Focus::Goal(&reachable, goal)),
             _ => Ok(None),
         }
+    }
+
+    /// 自选一个能沿已知路径抵达的未知转移。返回的最后一个动作才是实验，
+    /// 其余动作需要在环境中实际执行。空序列表示从当前位置已无可达的未知转移。
+    pub fn expedition(
+        &self,
+        policy: &Brain,
+        device: Option<&Device>,
+        at: usize,
+    ) -> Result<Vec<usize>, String> {
+        let states = 1 << self.shape.state_bits;
+        let actions = 1 << self.shape.action_bits;
+        if at >= states {
+            return Err("当前位置越界".into());
+        }
+        let table = self.predictions();
+        let mut distance = vec![usize::MAX; states];
+        let mut pred = vec![(0, 0); states];
+        let mut queue = VecDeque::from([at]);
+        distance[at] = 0;
+        while let Some(s) = queue.pop_front() {
+            for a in 0..actions {
+                if let Some(t) = table[s * actions + a]
+                    && distance[t] == usize::MAX
+                {
+                    pred[t] = (s, a);
+                    distance[t] = distance[s] + 1;
+                    queue.push_back(t);
+                }
+            }
+        }
+        let Some([mut s, a]) = self.rank(policy, device, Focus::Travel(&distance))? else {
+            return Ok(vec![]);
+        };
+        let mut path = vec![a];
+        while s != at {
+            let (p, a) = pred[s];
+            path.push(a);
+            s = p;
+        }
+        path.reverse();
+        Ok(path)
     }
 
     pub fn route(&self, start: usize, goal: usize) -> Result<Option<Vec<[usize; 3]>>, String> {
@@ -213,14 +261,22 @@ impl Inquiry {
         &self,
         policy: &Brain,
         device: Option<&Device>,
-        focus: Option<(&[bool], usize)>,
+        focus: Focus<'_>,
     ) -> Result<Option<[usize; 2]>, String> {
         policy.validate()?;
         let mut indices = vec![];
         let mut rows = vec![];
         for (i, p) in self.points.iter().enumerate() {
             if let Some(mut row) = self.features(p) {
-                if let Some((reachable, goal)) = focus {
+                if let Focus::Travel(distances) = focus {
+                    let d = distances[i & (distances.len() - 1)];
+                    if d == usize::MAX {
+                        continue;
+                    }
+                    // 用接近度替代目标模式下的可达标志，步行代价由策略自行权衡。
+                    row[5] = (32 / (d + 1)) as i16;
+                }
+                if let Focus::Goal(reachable, goal) = focus {
                     row[5] = if reachable[i & (reachable.len() - 1)] {
                         32
                     } else {

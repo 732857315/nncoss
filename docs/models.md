@@ -8,6 +8,8 @@
 
 从仓库根目录运行 `target/release/nncoss pack crates/nncoss-encoder/preset --out model/encoder-v1.nncoss`。包中仅含构造固定网络的配置。例题和归纳结果都保存在模型外，详见[实验步骤与能力边界](encoder.md)。
 
+`mentor` 可另存数值探索策略，`habitat` 可用其初始化，并将探索策略、冻结副本和有限经历保存在 `model/<实验名>/checkpoint-*.json`。续跑时检查点优先。它们都属于本机实验状态，不修改编码器模型包。生成和恢复方法见[持续运行的探索环境](encoder.md)。
+
 ## 已发布模型与数据集
 
 | 仓库 | 内容 |

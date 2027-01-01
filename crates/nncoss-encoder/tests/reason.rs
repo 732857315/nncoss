@@ -84,6 +84,72 @@ fn all_functions_are_induced_without_names() {
 }
 
 #[test]
+fn carries_joint_evidence_across_roles_without_branching() {
+    let model = open(DeviceKind::Cpu).unwrap();
+    let book = br#"{"version":1,"rules":{"and":[8],"or":[14],"xor":[6]}}"#;
+    // x 和 y 不能同时为真，也不能同时为假。第三个门交换变量的位置，
+    // 分别读出 XY、XZ、YZ 之间的关系。每次调用均不需要假设检验。
+    for gate in [
+        json!(["xor", "y", "x", "answer"]),
+        json!(["xor", "y", "answer", "x"]),
+        json!(["xor", "answer", "y", "x"]),
+    ] {
+        let q = json!({"gates":[["and","x","y",false],["or","x","y",true],gate]});
+        let r = model.run(&q, book).unwrap();
+        assert_eq!(
+            r.json["variables"],
+            json!({"x":null,"y":null,"answer":true})
+        );
+    }
+}
+
+#[test]
+fn two_constraints_on_a_reversed_pair_match_enumeration() {
+    let model = open(DeviceKind::Cpu).unwrap();
+    // 两个任意真值表和两种指定输出，覆盖 16 × 16 × 2 × 2 种组合。
+    for f in 0..16 {
+        for g in 0..16 {
+            let book = serde_json::to_vec(&json!({"version":1,"rules":{"f":[f],"g":[g]}})).unwrap();
+            for (a, b) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let q = json!({"gates":[["f","x","y",a==1],["g","y","x",b==1]]});
+                let r = model.run(&q, &book).unwrap();
+                let solutions: Vec<_> = [[0, 0], [0, 1], [1, 0], [1, 1]]
+                    .into_iter()
+                    .filter(|[x, y]| (f >> (2 * x + y)) & 1 == a && (g >> (2 * y + x)) & 1 == b)
+                    .collect();
+                if solutions.is_empty() {
+                    assert_eq!(r.json["status"], "conflict");
+                } else {
+                    for (i, name) in ["x", "y"].into_iter().enumerate() {
+                        let v = solutions[0][i];
+                        let expected = solutions.iter().all(|s| s[i] == v).then_some(v == 1);
+                        assert_eq!(r.json["variables"][name], json!(expected));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_projections_preserve_rounds_and_independent_nodes() {
+    let model = open(DeviceKind::Cpu).unwrap();
+    let book = study(&*model);
+    let mut gates = vec![json!(["交", true, true, "v0"])];
+    for i in 1..32 {
+        gates.push(json!(["交", format!("v{}", i - 1), true, format!("v{i}")]));
+    }
+    gates.push(json!(["交", "u", true, "w"]));
+    let r = model.run(&json!({"gates":gates}), &book).unwrap();
+    let mut expected = vec![1; 32];
+    expected.push(0);
+    assert_eq!(r.json["removed"], json!(expected));
+    assert_eq!(r.json["variables"]["v31"], true);
+    assert_eq!(r.json["variables"]["u"], Value::Null);
+    assert_eq!(r.json["variables"]["w"], Value::Null);
+}
+
+#[test]
 fn refuses_contradictions_and_incomplete_lessons() {
     let model = open(DeviceKind::Cpu).unwrap();
     let book = study(&*model);

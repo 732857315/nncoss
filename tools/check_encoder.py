@@ -51,6 +51,7 @@ def check_graphs(wasm, handle):
     """用独立的枚举器核对变量取值与全部可行规则，包含别名、回路和无解图。"""
     rng = random.Random(314159)
     counts = {"conflict": 0, "partial": 0, "solved": 0}
+    direct = counts.copy()
     for _ in range(1000):
         gates = [[rng.choice("pq"), *[rng.choice([True, False, *"abcd"]) for _ in range(3)]]
                  for _ in range(rng.randint(1, 8))]
@@ -68,8 +69,15 @@ def check_graphs(wasm, handle):
                         break
                 else:
                     sols.append((values, pair))
+        requests = [{"gates": gates}]
         if names:
-            result, _ = wasm.run(handle, {"gates": gates, "probe": rng.choice(names)}, data)
+            requests.append({"gates": gates, "probe": rng.choice(names)})
+        for request in requests:
+            result, _ = wasm.run(handle, request, data)
+            if "probe" not in request:
+                direct[result["status"]] += 1
+            if result["status"] == "solved":
+                assert len(sols) == 1
             if sols:
                 assert result["status"] != "conflict"
                 for values, pair in sols:
@@ -85,6 +93,7 @@ def check_graphs(wasm, handle):
                 assert result["variables"][name] == (possible.pop() if len(possible) == 1 else None)
             for op in rules:
                 assert result["rules"][op]["candidates"] == sorted({p[op] for _, p in sols})
+    print("1000 graphs without branching", direct)
     print("1000 graphs checked against exhaustive enumeration", counts)
 
 
@@ -138,6 +147,11 @@ def main():
             assert states == ["unknown", "correct"]
         reverse = {"gates": [["交", "x", True, "y"], ["并", "y", False, True]]}
         assert compare(reverse, book)["variables"] == {"x": True, "y": True}
+        # x 和 y 都不确定，但二者必定不同。第三条关系的含义由本次输入的观察给出。
+        joint = {"gates": [["交", "x", "y", False], ["并", "y", "x", True],
+                           ["?", "x", "y", "z"],
+                           *[["?", a, b, a != b] for a, b in itertools.product([False, True], repeat=2)]]}
+        assert compare(joint, book)["variables"] == {"x": None, "y": None, "z": True}
         hypothesis = {"gates": [["并", "x", "y", True], ["并", "x", "z", True],
                                  ["交", "y", "z", False]]}
         assert compare(hypothesis, book)["variables"]["x"] is None

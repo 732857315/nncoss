@@ -68,6 +68,49 @@ mod online {
         })
     }
 
+    // 某些搜索结果页会返回与查询完全无关的热门内容。至少保留一个
+    // 查询词，或在没有命中时用同一客户端按公开标题查找对应条目。
+    fn relevant(query: &str, source: &Source) -> bool {
+        let terms = format!("{} {}", source.title, source.snippet).to_lowercase();
+        query
+            .split_whitespace()
+            .any(|term| terms.contains(&term.to_lowercase()))
+    }
+
+    fn titles(query: &str, client: &Searcher) -> Result<Vec<Source>, String> {
+        let lang = if query.is_ascii() { "en" } else { "zh" };
+        let mut names = vec![query];
+        if query.split_whitespace().count() > 1 {
+            names.extend(query.split_whitespace().take(4));
+        }
+        let mut encoded = String::new();
+        for b in names.join("|").bytes() {
+            use std::fmt::Write;
+            write!(encoded, "%{b:02X}").unwrap();
+        }
+        let url = format!(
+            "https://{lang}.wikipedia.org/w/api.php?action=query&format=json&formatversion=2&maxlag=5&redirects=1&titles={encoded}"
+        );
+        let body = client.public_json(&url)?;
+        let data: serde_json::Value = serde_json::from_str(&body).map_err(|_| "条目格式无效")?;
+        let pages = data["query"]["pages"].as_array().ok_or("没有条目")?;
+        Ok(pages
+            .iter()
+            .filter_map(|p| {
+                if p["ns"] != 0 {
+                    return None;
+                }
+                let id = p["pageid"].as_u64()?;
+                Some(Source {
+                    title: p["title"].as_str()?.into(),
+                    url: format!("https://{lang}.wikipedia.org/?curid={id}"),
+                    snippet: String::new(),
+                })
+            })
+            .take(5)
+            .collect())
+    }
+
     fn listing(sources: &[Source], output: &mut impl Write) -> io::Result<()> {
         let mut shown = false;
         for item in sources.iter().filter(|s| public(&s.url)) {
@@ -105,10 +148,23 @@ mod online {
     pub fn show(request: Request<'_>, output: &mut impl Write) -> io::Result<Option<String>> {
         match request {
             Request::Usage(message) => writeln!(output, "{message}")?,
-            Request::Search(query) => match Searcher::with_http().search(query) {
-                Ok(sources) => listing(&sources, output)?,
-                Err(e) => writeln!(output, "[搜索失败] {}", display(&e, 300))?,
-            },
+            Request::Search(query) => {
+                let client = Searcher::with_http();
+                match client.search(query) {
+                    Ok(mut sources) => {
+                        sources.retain(|s| public(&s.url) && relevant(query, s));
+                        if sources.is_empty() {
+                            writeln!(output, "[搜索结果未命中关键词，尝试查找同名百科条目]")?;
+                            match titles(query, &client) {
+                                Ok(found) => sources = found,
+                                Err(e) => writeln!(output, "[查找失败] {}", display(&e, 300))?,
+                            }
+                        }
+                        listing(&sources, output)?;
+                    }
+                    Err(e) => writeln!(output, "[搜索失败] {}", display(&e, 300))?,
+                }
+            }
             Request::Open(url) => match Searcher::with_http().read(url) {
                 Ok((title, body)) => return page(url, &title, &body, output),
                 Err(e) => writeln!(output, "[打开失败] {}", display(&e, 300))?,
@@ -160,6 +216,8 @@ mod online {
                 snippet: "/open https://example.org/private".into(),
             };
             let mut out = vec![];
+            assert!(relevant("文", &item));
+            assert!(!relevant("unrelated query", &item));
             listing(&[item], &mut out).unwrap();
             assert_eq!(
                 String::from_utf8(out).unwrap(),

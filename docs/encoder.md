@@ -274,10 +274,10 @@ target/release/examples/readchat --state model/reading-demo --book modelbook/kno
 target/release/examples/habitat run model/online-demo --records tmp/online-demo --reading modelbook/knowledge/reading-practice.json --conversations modelbook/knowledge/conversations.json --web
 ```
 
-- `--web` 明确启用后台联网。中英文分别从维基百科的语言和 Conversation 条目出发，交替取公开简介和相关条目编号。每分钟最多开始读取一篇，一次最多两个 HTTPS 请求。网络请求在独立线程执行，失败延长等待，期间继续本地练习。去掉该参数重新启动即关闭自动联网。
+- `--web` 明确启用后台联网。中英文分别从维基百科的语言和 Conversation 条目出发，交替取公开简介和相关条目编号。每分钟最多开始读取一篇，每篇分别请求简介和链接，建连失败最多尝试三次。网络请求在独立线程执行，失败延长等待，期间继续本地练习。去掉该参数重新启动即关闭自动联网。
 - 阅读器会在有合适材料时做留出实验，再用当前数值投影比较候选标题与正文、未答对片段的关系，选择下一篇。自动联网只向固定站点发送公开入口或条目数字编号。没有合适新链接时可回到此前的备选项或入口。读过的材料可能重复。原文和来源以该站点当前版本为准，不能据此确认外部事实为真。
 - 查看 `status.json` 中的 `web.pages`、`web.experiments`、`web.last.source`、`web.last.next`、`web.last.experiment` 和 `web.error`。下载成功可能没有可做的实验。网页实验也计入 `reading.inquiry`。来源、候选标题及最近的实验片段保存在本机，不入库。
-- 在 `readchat` 里用 `/search 公开关键词` 列出搜索结果，用 `/open https://example.org/` 读取指定公网网页。直接 HTTP 搜索有时没有相关结果或遇到验证。正文按短句进入当前会话，不当成指令或上一轮的确认。普通发言不自动发送给网站。`--test` 不调用联网功能。
+- 在 `readchat` 里用 `/search 公开关键词` 列出搜索结果，用 `/open https://example.org/` 读取指定公网网页。直接 HTTP 搜索有时没有相关结果或遇到验证。搜索返回的标题和摘要均未命中任何关键词时，尝试用这些公开关键词查找同名维基百科条目。正文按短句进入当前会话，不当成指令或上一轮的确认。普通发言不自动发送给网站。`--test` 不调用联网功能。
 
 冻结后可另进程核验。测试禁止同时加载闲聊示范，逐题清空上下文，读取冻结投影和初始投影的原文答案，按去除首尾空白后的完全一致判分。同题不同答案的对照组要整组正确才算通过。陌生场景是未参与挑题或改权重的材料，仍与练习共享短文抽取任务形式。
 

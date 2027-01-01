@@ -197,7 +197,7 @@ fn article(
         file.seek(SeekFrom::Start(*offset - 1))?;
         let mut previous = [0];
         file.read_exact(&mut previous)?;
-        if previous != [b'\n'] {
+        if previous[0] != b'\n' {
             *offset = 0;
             progress.paragraph = 0;
         }

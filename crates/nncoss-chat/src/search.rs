@@ -553,15 +553,24 @@ impl Searcher {
             #[cfg(feature = "browser")]
             Fetcher::Browser(_) => return Err("资料接口需要使用 HTTP 客户端".into()),
         };
-        let mut response = agent
-            .get(url)
-            .header(
-                "User-Agent",
-                "nncoss-reading/0.1 (https://github.com/732857315/nncoss)",
-            )
-            .header("Accept", "application/json")
-            .call()
-            .map_err(|e| e.to_string())?;
+        // 和网页读取一样，重试建立连接时的暂时失败。已收到状态码时交给宿主退避。
+        let mut attempts = 0;
+        let mut response = loop {
+            attempts += 1;
+            match agent
+                .get(url)
+                .header(
+                    "User-Agent",
+                    "nncoss-reading/0.1 (https://github.com/732857315/nncoss)",
+                )
+                .header("Accept", "application/json")
+                .call()
+            {
+                Ok(response) => break response,
+                Err(e) if attempts >= ATTEMPTS => return Err(e.to_string()),
+                Err(_) => std::thread::sleep(Duration::from_millis(400 * attempts as u64)),
+            }
+        };
         if !response.status().is_success() {
             return Err(format!("HTTP {}", response.status().as_u16()));
         }

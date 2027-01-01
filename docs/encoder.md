@@ -312,6 +312,23 @@ target/release/examples/readchat --state model/voice-demo --listening modelbook/
 - `edits` 和 `structural` 记录表达投影接受的修改及其中改变宽度的次数。`focus` 下同名字段属于证据选择投影。`tried_weight`、`tried_structure` 是试过的操作数，`held_out_identified` 是在保留场景中认出提示来源的次数。
 - 这些投影及其数值偏好单独保存在阅读器里。旧存档默认不启用新投影。交互示例在原生 CPU 上运行。基础编码器的 WASM 和 GPU 对拍不包含宿主目录、学习调度或本例会话。
 
+### 环境声与联想
+
+使用[已整理的本地材料](modelbook.md#日常对话和小说)可以复现有限轮读。保持目录不变，先用 `--steps 0` 检查 `status.json` 的 `listening.segments` 与两个材料目录的 `errors`。下例的 530 是一次本地快照的组数，需按实际值调整，步数取组数的四倍。
+
+```sh
+cargo build --release -p nncoss-encoder --example habitat --example readchat
+target/release/examples/habitat run model/mixed-demo --records tmp/mixed-demo --reading modelbook/knowledge/reading-practice.json --listening modelbook/local/relay --ambient modelbook/local/ambient --steps 2120 --interval-ms 0
+target/release/examples/readchat --state model/mixed-demo --listening modelbook/local/relay --trace
+```
+
+完整小说轮读时，依次将 `--listening` 换成清单里的每个分批目录，保持同一个离线存档目录，每批按各自的组数换算步数。核对每批的进度增量、`last_source`、`errors` 和 `mode`。一轮只表示遍历结束。保留组、缺少线索的场景和没有可用候选的场景都可能经过轮转而没有调整权重。要比较环境声的影响，用同一份起始存档的两个独立副本运行，一边省略 `--ambient`。不能同时写同一存档。
+
+- `--ambient` 要求同时启用 `--reading` 和 `--listening`，使用第三个独立目录。每次匹配遮住场景中的一句，用这句话寻找邻近的叙述，同其他组和轮流出现的背景对话竞争。候选只用数值特征比较。如有并列，不计认对。保留场景不进外部索引，也不触发编辑。非保留场景可用错误的对比调整投影，只有改善当前分差且未破坏原本正确的无干扰选择才接纳。保存的数字偏好可能含背景的特征，不含背景原话。
+- `reading.relay.association` 分开记录 `practice` 和 `audit`，`trials` 为有效实验数，`identified` 为修改前认对数，`clean` 为同一投影移除当前背景候选再判断的结果，`cold` 使用初始投影。`distracted` 为原本能认对、加入背景后失误的次数。空白或与目标相同的背景组计入 `ambient_skipped`，实际参与的计入 `ambient_draws`。投影的修改和宽度变化分别见 `edits` 与 `structural`。
+- `expression.mode=association` 是试探性提问。索引从至少两个非保留场景提取相同的引号短语，用其余句子的线索做匹配。至少需要两个不同的低频线索，投影在可用的表达中排序。此处 `sources` 为各候选的支持场景数。一次会话里明确选择某项可提供数值比较，不写回常驻存档。
+- `expression.mode=supposition` 表示在学过的变化边界内临时替换末端并反问。随后仍按对方给出的事实作答。两种试探都依赖见过的语言材料，可能答非所问，无法作为人类水平对话、情感理解或创造力的证明。
+
 ### 从复述到改述和推断
 
 之前的检查关心能否按字面找回原事件，逐字重复很容易通过。新的 [revision](../crates/nncoss-encoder/src/reading/relay/revision.rs) 投影另做一项实验。先从外部索引扣掉当前整组经历，只交给候选生成器一条或两条陈述。让原话、两句拼接和新说法竞争，再查同一组内其他人实际说过的话。只有恰好一个新候选与隐藏的陈述逐词一致时，才有明确的修改方向。程序试改权重、增减、拆分和合并隐元，依据区分度及既有数值偏好选择是否保留。观察组只记结果，未发现候选时没有相应的练习。

@@ -119,4 +119,19 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w7
 
 [生活对话](../modelbook/knowledge/listening/scenes.json)和[变化与歧义](../modelbook/knowledge/listening/changes.json)提供原创中英文短场景。[不同说法](../modelbook/knowledge/listening/voices.json)在不同语境重复局部的表达变化。[关联叙述](../modelbook/knowledge/listening/paths.json)包含刻意平行的空间、事件和追问示例，用来观察能否补全缺失的一环。部分说法重复，见过这些形式后换入新对象仍属有限迁移。这些材料可参与[改述和推断](encoder.md#从复述到改述和推断)，不加载到回答示范库。需要增加本地材料时可将这些文件复制到 `modelbook/local/relay/`，将该目录同时交给两个宿主的 `--listening`。该目录不入库，不与 `--feed`、`--conversations` 所在的目录共用。
 
-每个 JSON 文件为多个场景的数组，每个场景包含 2 至 8 个单行字符串。使用事先检查过的生活对话、观察与改口经历，保留来源和原话的不确定性。不要放入考试材料、个人对话日志或模型自己的猜测。热加载读取目录第一层，最多 64 个文件，每个文件最多 64 KiB，合计 512 KiB，最多 512 个场景。状态会显示材料文件名。已有的字词过滤不能代替对内容来源的核对。
+每个 JSON 文件为多个场景的数组，每个场景包含 2 至 8 个单行字符串。使用事先检查过的生活对话、观察与改口经历，保留来源和原话的不确定性。不要放入考试材料、个人对话日志或模型自己的猜测。热加载读取目录第一层，最多 64 个文件，每个文件最多 64 KiB，合计 512 KiB。状态会显示材料文件名。已有的字词过滤不能代替对内容来源的核对。
+
+### 日常对话和小说
+
+倾听、背景交谈、试卷各用独立目录。倾听里增加了[看法和感受](../modelbook/knowledge/listening/perspectives.json)、[观察与想象](../modelbook/knowledge/listening/possibilities.json)、[临时假设](../modelbook/knowledge/listening/alternatives.json)和[有引号的表达](../modelbook/knowledge/listening/noticing.json)。[原创闲聊](../modelbook/knowledge/ambient/everyday.json)另放在背景里。生活叙事可以提及高考。不要引入试题、答案、解析、考卷或题库。宿主会拦截一部分明确标识，仍需检查来源和实际内容。
+
+本地获取和清洗使用 Python 3.10 及以上版本。以下外部材料都保存在被忽略的 `modelbook/sources/` 中。原文、选段、署名、授权与清单留在本地，不将数据集页面的标签解释为原作的再发布许可。
+
+- 运行 `python3 tools/prepare_ambient.py` 获取 [ChatterBot 固定版本](https://github.com/gunthercox/chatterbot-corpus/tree/eec45b284424c9784a5baab78368b1a9ff3b656f) 中六份中文或英文对话，依赖 PyYAML。保留 BSD 三条款许可和审核过的 44 组。
+- 运行 `python3 tools/prepare_hf_ambient.py` 获取 [Haidass Chat 2.0](https://huggingface.co/datasets/DALabCommunity/Haidass-Chat-2.0-146M-Data) 中文第一分片的前 512 KiB。从 1,037 个完整记录中选取 30 段合成对话。保留 Apache 2.0 许可和 NOTICE。两份背景材料均使用固定内容校验和人工选段。
+- [《和奶奶一起过暑假》](https://www.storybookscanada.ca/stories/zh/0243/)和[《离家进城的那一天》](https://www.storybookscanada.ca/stories/zh/0324/)为 2015 年儿童故事的中文译本。运行 `python3 tools/prepare_fiction_zh.py --fetch`，保留 CC BY 4.0 署名文件。
+- [Starfish](https://archive.org/details/starfish_rifters)（1999）、[Makers](https://craphound.com/makers/download/)（2009）和 [For the Win](https://craphound.com/ftw/download/)（2010）限本地非商业阅读实验。按[脚本](../tools/prepare_fiction.py)内的 URL 和文件名保存三本完整 TXT 与第一本的校对 EPUB 到 `fiction/`，运行 `python3 tools/prepare_fiction.py`。第一本的 TXT 为 OCR，选段取自 EPUB。保留各自的 CC BY-NC-SA 2.5 或 3.0 署名与改动说明。
+- 中文小说来自 [qhchina 固定快照](https://huggingface.co/datasets/qhchina/100_top_chinese_novels/tree/f5b27715a970cef23f8974dd939d2d8b139a3b4a/data) 的《活着》《白鹿原》《长恨歌》《马桥词典》和 [NovelStory 固定快照](https://huggingface.co/datasets/NovelStory/NovelStory/tree/1159658565a5d70fef36e160e2d8e65e96a47a58) 的《九州缥缈录》《哑舍》。年代按作品发表或系列早期出版年份核对。源站文件完整性由 SHA-256 核对，不保证与纸书逐字等同。按[本地整理脚本](../tools/prepare_novel_txt.py)的文件名将有权使用的 TXT 放到 `fiction-cn/`，保留源编码，运行 `python3 tools/prepare_novel_txt.py`。单卷《哑舍 2》与合集重复，不重复收录。
+- 整理脚本只做文本预处理。它将正文按句子和长度切成小组，去除目录、链接、题卷标识和部分噪声，按整组内容去重。输出清单 `fiction-cn/inventory.json`、20 个独立轮读目录 `fiction-cn/batches/book*-*` 和常驻用的 194 组跨章节抽样 `fiction-cn/mixed/`。抽样包含《哑舍》里提到高考的两个片段。抽样源自同一套正文，不能拿来做独立测评。
+
+将 `knowledge/listening/*.json`、`sources/fiction-cn/mixed/*.json`、`sources/fiction/fiction-en.json` 和 `sources/fiction-zh/fiction-zh.json` 复制到 `modelbook/local/relay/`。将 `knowledge/ambient/everyday.json`、`sources/chatterbot/everyday-web.json` 和 `sources/hf-chat/ambient-hf.json` 复制到 `modelbook/local/ambient/`。以上源路径相对于 `modelbook/`。元数据、授权文件和 TXT 留在原目录。运行方式见[环境声与联想](encoder.md#环境声与联想)。

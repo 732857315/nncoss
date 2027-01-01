@@ -8,6 +8,8 @@ pub struct Turn {
     pub question: Option<String>,
     pub feedback: Option<&'static str>,
     pub edited: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expression: Option<serde_json::Value>,
 }
 
 struct Alternative {
@@ -646,6 +648,13 @@ impl Exchange {
                 }
             }
             self.follow_up(&doc, &line, &mut turn, device)?;
+            if let Some((text, details)) =
+                self.reader
+                    .retell(&doc, &line, turn.reply.as_deref(), device)?
+            {
+                turn.reply = Some(text);
+                turn.expression = Some(details);
+            }
         }
         if turn.reply.is_none() && !book.is_empty() {
             turn.reply = self.reader.chat(&self.context, last, book, device)?;

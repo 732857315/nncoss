@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Range};
 
 mod exchange;
+mod relay;
 mod study;
 pub use exchange::{Exchange, Turn};
 pub use study::Study;
@@ -23,6 +24,8 @@ pub struct Reader {
     policy: Brain,
     #[serde(default)]
     dialogue: Brain,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voice: Option<Brain>,
 }
 
 impl Default for Reader {
@@ -31,6 +34,7 @@ impl Default for Reader {
             version: 1,
             policy: Brain::explorer(),
             dialogue: Brain::default(),
+            voice: None,
         }
     }
 }
@@ -41,6 +45,9 @@ impl Reader {
             return Err("未知阅读投影版本".into());
         }
         self.dialogue.validate()?;
+        if let Some(brain) = &self.voice {
+            brain.validate()?;
+        }
         self.policy.validate()
     }
 

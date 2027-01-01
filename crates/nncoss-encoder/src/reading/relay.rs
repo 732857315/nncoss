@@ -1,0 +1,607 @@
+//! Self-directed retelling. A second view of the same scene tests what can be
+//! recovered without the prompt. The speaker never saves a sentence or a rule.
+use super::{Brain, Device, Line, Passage, Reader, Row, contains, strength};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{cmp::Reverse, collections::BTreeSet};
+
+type Keys = BTreeSet<String>;
+
+// Whole alphabetic words and adjacent Han glyphs. Include single glyphs only
+// in the listener's order-sensitive check, not as links between events.
+fn keys(words: &[String]) -> Keys {
+    let mut result = Keys::new();
+    for (i, w) in words.iter().enumerate() {
+        if w.is_ascii() {
+            if w.len() >= 4 {
+                result.insert(w.clone());
+            }
+        } else if let Some(next) = words.get(i + 1).filter(|n| !n.is_ascii()) {
+            result.insert(format!("{w}{next}"));
+        }
+    }
+    result
+}
+
+fn count(a: &Keys, b: &Keys) -> usize {
+    a.intersection(b).count()
+}
+fn ratio(a: usize, b: usize) -> usize {
+    (32 * a / b.max(1)).min(32)
+}
+
+fn bridge(a: &Keys, b: &Keys, known: &Keys) -> bool {
+    a.intersection(b).any(|term| !known.contains(term))
+}
+
+fn linked(a: &Keys, b: &Keys, q: &Keys) -> bool {
+    bridge(a, b, q)
+        && a.intersection(q).any(|t| !b.contains(t))
+        && b.intersection(q).any(|t| !a.contains(t))
+}
+
+struct Draft {
+    text: String,
+    words: Vec<String>,
+    row: Row,
+}
+
+struct Message<'a> {
+    sources: Vec<&'a Line>,
+    known: Keys,
+}
+
+fn sequence(needle: &[String], haystack: &[String]) -> usize {
+    let mut n = 0;
+    for word in haystack {
+        if needle.get(n) == Some(word) {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn join(a: &str, b: &str) -> String {
+    let end = a.trim_end_matches(['。', '！', '!', '.', '，', ',']);
+    if a.is_ascii() && b.is_ascii() {
+        format!("{end}. {b}")
+    } else {
+        format!("{end}。{b}")
+    }
+}
+
+// The visible cue, old reader's fragment, clauses, single events and linked
+// accounts compete in the same feature space. No answer form gets a bonus.
+impl Message<'_> {
+    fn drafts(&self, seed: Option<&str>) -> Vec<Draft> {
+        let mut texts = Vec::new();
+        let mut add = |s: &str| {
+            let value = s.trim();
+            if !value.is_empty() && value.len() <= 1024 && !texts.iter().any(|t| t == value) {
+                texts.push(value.to_owned());
+            }
+        };
+        if let Some(s) = seed {
+            add(s);
+        }
+        for s in &self.sources {
+            let end = s.words.len();
+            for n in [1, 2, end / 2] {
+                if n > 0 && n < end {
+                    add(s.fragment(&(end - n..end)));
+                    add(s.fragment(&(0..n)));
+                }
+            }
+            for part in s.raw.split(['，', ',', '；', ';', '。', '！', '!']) {
+                add(part);
+            }
+            add(&s.raw);
+        }
+        if let [a, b] = self.sources.as_slice() {
+            add(&join(&a.raw, &b.raw));
+            // A repeated topic at a comma-delimited boundary can be elided.
+            let clause = |s: &Line| {
+                s.raw
+                    .split_once(['，', ','])
+                    .map(|(head, tail)| (head.to_owned(), tail.trim().to_owned()))
+            };
+            if let (Some((x, _)), Some((y, rest))) = (clause(a), clause(b))
+                && x == y
+                && !rest.is_empty()
+                && Line::new(&x).is_ok()
+            {
+                let comma = if x.is_ascii() { ", " } else { "，" };
+                add(&format!(
+                    "{}{comma}{rest}",
+                    a.raw.trim_end_matches(['。', '.'])
+                ));
+            }
+        }
+        let source_keys = self
+            .sources
+            .iter()
+            .map(|s| keys(&s.words))
+            .collect::<Vec<_>>();
+        let all = source_keys.iter().flatten().cloned().collect::<Keys>();
+        let new = all.difference(&self.known).cloned().collect::<Keys>();
+        let mut drafts = Vec::new();
+        for text in texts {
+            let Ok(line) = Line::new(&text) else { continue };
+            let k = keys(&line.words);
+            let old = count(&k, &self.known);
+            let transfer = count(&k, &new);
+            let source_min = source_keys
+                .iter()
+                .map(|a| ratio(count(&k, a), a.len()))
+                .min()
+                .unwrap_or(0);
+            let head = self
+                .sources
+                .iter()
+                .filter(|s| contains(&line.words, &s.words[..1]))
+                .count();
+            let tail = self
+                .sources
+                .iter()
+                .filter(|s| contains(&line.words, &s.words[s.words.len() - 1..]))
+                .count();
+            let edges = ratio(head + tail, 2 * self.sources.len());
+            let n = strength(&line.words);
+            let row = [
+                32 / n.max(1),
+                ratio(old, self.known.len()),
+                ratio(transfer, new.len()),
+                source_min,
+                edges,
+                ratio(transfer, k.len()),
+                ratio(old, k.len()),
+                32 / (1 + n / 12),
+            ]
+            .map(|v| v as i16);
+            if !drafts.iter().any(|d: &Draft| d.words == line.words) {
+                drafts.push(Draft {
+                    text,
+                    words: line.words,
+                    row,
+                });
+            }
+        }
+        drafts
+    }
+}
+
+// A separate listener checks the order of words against competing events with
+// the question hidden. It cannot see speaker scores or the selected edit.
+struct Heard {
+    recovered: usize,
+    missing_head: bool,
+    missing_tail: bool,
+    weakest: usize,
+    precision: usize,
+}
+
+impl Heard {
+    fn listen(draft: &Draft, scene: &[Line], ids: &[usize]) -> Self {
+        let mut matches = scene
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let fraction = ratio(sequence(&s.words, &draft.words), s.words.len());
+                (fraction, i)
+            })
+            .collect::<Vec<_>>();
+        matches.sort_unstable_by_key(|&(score, _)| Reverse(score));
+        let cutoff = matches.get(ids.len()).map_or(0, |x| x.0);
+        let mut recovered = 0;
+        let mut weakest = 32;
+        let mut missing_head = false;
+        let mut missing_tail = false;
+        for &i in ids {
+            let s = &scene[i].words;
+            let n = s.len().min(2);
+            let head = contains(&draft.words, &s[..n]);
+            let tail = contains(&draft.words, &s[s.len() - n..]);
+            let recall = ratio(sequence(s, &draft.words), s.len());
+            weakest = weakest.min(recall);
+            missing_head |= !head;
+            missing_tail |= !tail;
+            if recall > cutoff && recall >= 24 && head && tail {
+                recovered += 1;
+            }
+        }
+        let precision = ratio(
+            draft
+                .words
+                .iter()
+                .filter(|w| ids.iter().any(|&i| scene[i].words.contains(w)))
+                .count(),
+            draft.words.len(),
+        );
+        Self {
+            recovered,
+            missing_head,
+            missing_tail,
+            weakest,
+            precision,
+        }
+    }
+    fn quality(&self) -> (usize, usize, usize) {
+        (self.recovered, self.weakest, self.precision)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Observations {
+    trials: u64,
+    before_pass: u64,
+    cold_pass: u64,
+    lost_start: u64,
+    lost_end: u64,
+    lost_event: u64,
+    linked: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Lab {
+    turns: u64,
+    skipped: u64,
+    practice: Observations,
+    audit: Observations,
+    comparisons: u64,
+    edits: u64,
+    structural: u64,
+    repaired: u64,
+    last_edit: Option<Value>,
+    last: Option<Value>,
+}
+
+fn winner(brain: &Brain, drafts: &[Draft]) -> usize {
+    (0..drafts.len())
+        .max_by_key(|&i| (brain.score(&drafts[i].row), Reverse(i)))
+        .unwrap_or(0)
+}
+
+fn scene_id(lines: &[String]) -> u64 {
+    let mut parts = lines
+        .iter()
+        .map(|s| {
+            s.to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    parts.sort_unstable();
+    parts.join("\n").bytes().fold(0xcbf29ce484222325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
+}
+
+impl Lab {
+    pub(super) fn summary(&self, voice: &Option<Brain>) -> Value {
+        let mut r = json!(self);
+        r["width"] = json!(voice.as_ref().map(Brain::width));
+        r
+    }
+
+    pub(super) fn run(
+        &mut self,
+        voice: &mut Option<Brain>,
+        lines: &[String],
+        device: &Device,
+    ) -> Result<(), String> {
+        if !(2..=8).contains(&lines.len()) {
+            return Err("复述需要两至八句话".into());
+        }
+        let scene = Passage::new(lines)?.lines;
+        let keysets = scene.iter().map(|s| keys(&s.words)).collect::<Vec<_>>();
+        let possible = (0..scene.len())
+            .filter(|&i| {
+                !scene[i].raw.ends_with(['?', '？'])
+                    && scene[i].words.len() >= 3
+                    && !keysets[i].is_empty()
+            })
+            .collect::<Vec<_>>();
+        let mut tasks = vec![];
+        for (p, &i) in possible.iter().enumerate() {
+            tasks.push(vec![i]);
+            for &j in &possible[p + 1..] {
+                if count(&keysets[i], &keysets[j]) > 0
+                    && !keysets[i].is_subset(&keysets[j])
+                    && !keysets[j].is_subset(&keysets[i])
+                {
+                    tasks.push(vec![i, j]);
+                }
+            }
+        }
+        self.turns += 1;
+        if tasks.is_empty() {
+            self.skipped += 1;
+            return Ok(());
+        }
+        let id = scene_id(lines);
+        let holdout = id.is_multiple_of(5);
+        // Stable offset per scene, independent of Study's random stream and any audit outcome.
+        let t = self.turns.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(id);
+        let ids = &tasks[((u128::from(t) * tasks.len() as u128) >> 64) as usize];
+        let mut known = Keys::new();
+        for &i in ids {
+            let set = &keysets[i];
+            known.extend(set.iter().skip((t as usize) % set.len()).take(2).cloned());
+        }
+        let message = Message {
+            sources: ids.iter().map(|&i| &scene[i]).collect(),
+            known,
+        };
+        let drafts = message.drafts(None);
+        if drafts.len() < 2 {
+            self.skipped += 1;
+            return Ok(());
+        }
+        let cold = Brain::explorer();
+        let current = voice.as_ref().unwrap_or(&cold);
+        let rows = drafts.iter().map(|d| d.row).collect::<Vec<_>>();
+        let index = current.choose(Some(device), &rows)?.ok_or("缺少复述候选")?;
+        let heard = drafts
+            .iter()
+            .map(|d| Heard::listen(d, &scene, ids))
+            .collect::<Vec<_>>();
+        let success = |k: usize| heard[k].recovered == ids.len();
+        let stats = if holdout {
+            &mut self.audit
+        } else {
+            &mut self.practice
+        };
+        stats.trials += 1;
+        stats.before_pass += u64::from(success(index));
+        stats.cold_pass += u64::from(success(winner(&cold, &drafts)));
+        stats.lost_start += u64::from(heard[index].missing_head);
+        stats.lost_end += u64::from(heard[index].missing_tail);
+        stats.lost_event += u64::from(ids.len() > 1 && !success(index));
+        stats.linked += u64::from(ids.len() > 1);
+        let mut after = index;
+        if !holdout {
+            let best = (0..heard.len())
+                .max_by_key(|&k| (heard[k].quality(), Reverse(drafts[k].words.len())))
+                .unwrap();
+            let rival = (0..heard.len())
+                .filter(|&k| heard[k].quality() < heard[best].quality() && rows[k] != rows[best])
+                .max_by_key(|&k| current.score(&rows[k]));
+            if let Some(rival) = rival
+                && current.score(&rows[rival]) + 8 >= current.score(&rows[best])
+            {
+                let mut next = current.clone();
+                next.prefer(rows[best], rows[rival])?;
+                self.comparisons += 1;
+                if let Some(edit) = next.reflect()? {
+                    let choice = winner(&next, &drafts);
+                    if heard[choice].quality() >= heard[index].quality() {
+                        after = choice;
+                        self.edits += 1;
+                        self.structural += u64::from(next.width() != current.width());
+                        self.repaired += u64::from(!success(index) && success(after));
+                        self.last_edit = Some(
+                            json!({"turn":self.turns,"edit":edit,"width":[current.width(),next.width()],
+                            "recovered":[heard[index].recovered,heard[after].recovered],
+                            "missing_edges":[heard[index].missing_head,heard[index].missing_tail]}),
+                        );
+                        *voice = Some(next);
+                    }
+                }
+            }
+        }
+        self.last = Some(
+            json!({"turn":self.turns,"audit":holdout,"events":ids.len(),"alternatives":rows.len(),
+            "recovered":[heard[index].recovered,heard[after].recovered],"missing_start":heard[index].missing_head,"missing_end":heard[index].missing_tail}),
+        );
+        Ok(())
+    }
+}
+
+fn eligible(s: &Line) -> bool {
+    !s.raw.ends_with(['?', '？']) && !s.raw.starts_with('/')
+}
+
+// Look for two distinct observations with independent anchors in the question,
+// plus a shared bridge missing from the question. Removing either observation
+// then loses at least one anchor. Never fill a missing link from a reply.
+fn trace(keys: &[Keys], query: &Keys) -> Option<[usize; 2]> {
+    let mut plans = vec![];
+    for (i, a) in keys.iter().enumerate() {
+        for (j, b) in keys.iter().enumerate().skip(i + 1) {
+            if !linked(a, b, query) {
+                continue;
+            }
+            let hits = query
+                .iter()
+                .filter(|w| a.contains(*w) || b.contains(*w))
+                .count();
+            let via = a.intersection(b).filter(|w| !query.contains(*w)).count();
+            let alternatives = keys.iter().map(|set| count(set, query)).max().unwrap_or(0);
+            if hits > alternatives && hits >= 2 {
+                plans.push(((hits, via), [i, j]));
+            }
+        }
+    }
+    plans.sort_by_key(|v| Reverse(v.0));
+    let best = plans.first()?;
+    if plans.get(1).is_some_and(|p| p.0 == best.0) {
+        return None;
+    }
+    Some(best.1)
+}
+
+impl Reader {
+    pub(super) fn retell(
+        &self,
+        doc: &Passage,
+        q: &Line,
+        fragment: Option<&str>,
+        device: &Device,
+    ) -> Result<Option<(String, Value)>, String> {
+        let Some(brain) = &self.voice else {
+            return Ok(None);
+        };
+        let query = keys(&q.words);
+        if query.is_empty() {
+            return Ok(None);
+        }
+        let all = doc
+            .lines
+            .iter()
+            .map(|s| {
+                if eligible(s) {
+                    keys(&s.words)
+                } else {
+                    Keys::new()
+                }
+            })
+            .collect::<Vec<_>>();
+        let ids = if let Some(pair) = trace(&all, &query) {
+            pair.to_vec()
+        } else {
+            let mut ranking = all
+                .iter()
+                .enumerate()
+                .filter_map(|(i, k)| {
+                    let common = count(k, &query);
+                    if common == 0 || k.is_subset(&query) {
+                        return None;
+                    }
+                    let short = fragment.is_some_and(|f| doc.lines[i].raw.contains(f));
+                    if !short && common < 2 {
+                        return None;
+                    }
+                    Some(((common, short), i))
+                })
+                .collect::<Vec<_>>();
+            ranking.sort_by_key(|v| Reverse(v.0));
+            let Some(&(rank, index)) = ranking.first() else {
+                return Ok(None);
+            };
+            if ranking.get(1).is_some_and(|x| x.0 == rank) {
+                return Ok(None);
+            }
+            vec![index]
+        };
+        let sources = ids.iter().map(|&i| &doc.lines[i]).collect::<Vec<_>>();
+        let seed = fragment.filter(|f| sources.iter().any(|s| s.raw.contains(f)));
+        let message = Message {
+            sources,
+            known: query,
+        };
+        let drafts = message.drafts(seed);
+        let rows = drafts.iter().map(|d| d.row).collect::<Vec<_>>();
+        let Some(choice) = brain.choose(Some(device), &rows)? else {
+            return Ok(None);
+        };
+        let best = &drafts[choice];
+        let cold = winner(&Brain::explorer(), &drafts);
+        let status = Heard::listen(best, &doc.lines, &ids);
+        let evidence = Heard::listen(&drafts[cold], &doc.lines, &ids);
+        // Separate the visible response from the internal account. A low-confidence
+        // reconstruction cannot replace an abstention or a better supported fragment.
+        if status.recovered != ids.len() || best.words == q.words {
+            return Ok(None);
+        }
+        let exact = message.sources.iter().any(|s| s.words == best.words);
+        let used = if exact {
+            "quote"
+        } else if ids.len() > 1 {
+            "linked"
+        } else {
+            "excerpt"
+        };
+        let meta = json!({"mode":used,"sources":ids,"fragment":fragment,"drafts":drafts.len(),
+            "recovered":[evidence.recovered,status.recovered],"width":brain.width()});
+        let text = if exact {
+            message
+                .sources
+                .iter()
+                .find(|s| s.words == best.words)
+                .unwrap()
+                .raw
+                .clone()
+        } else {
+            best.text.clone()
+        };
+        Ok(Some((text, meta)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Exchange, Study};
+    use super::*;
+    fn scenes() -> Vec<Vec<String>> {
+        serde_json::from_str(include_str!(
+            "../../../../modelbook/knowledge/listening/scenes.json"
+        ))
+        .unwrap()
+    }
+    fn teach() -> Study {
+        let mut student = Study::default();
+        let data = scenes();
+        for scene in data.iter().cycle().take(data.len() * 4) {
+            student.relay(scene, &Device::Cpu).unwrap();
+        }
+        student
+    }
+    #[test]
+    fn audit_is_observational_and_reader_does_not_store_dialogue() {
+        let mut study = Study::default();
+        let old = json!(study.reader());
+        assert!(old.get("voice").is_none());
+        let data = scenes();
+        for s in data.iter().filter(|s| scene_id(s).is_multiple_of(5)) {
+            study.relay(s, &Device::Cpu).unwrap();
+        }
+        assert!(
+            study.summary()["relay"]["audit"]["trials"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(old, json!(study.reader()));
+        let mut student = teach();
+        let saved = serde_json::to_vec(&student).unwrap();
+        let mut clone: Study = serde_json::from_slice(&saved).unwrap();
+        let trace = student.summary();
+        eprintln!("relay={}", trace["relay"]);
+        assert!(trace["relay"]["edits"].as_u64().unwrap() > 0);
+        assert_eq!(json!(student.reader())["policy"], old["policy"]);
+        assert!(!json!(student.reader()).to_string().contains("蓝"));
+        for s in &data {
+            student.relay(s, &Device::Cpu).unwrap();
+            clone.relay(s, &Device::Cpu).unwrap();
+        }
+        assert_eq!(json!(student), json!(clone));
+    }
+
+    #[test]
+    fn linked_accounts_require_both_anchors_and_a_unique_bridge() {
+        let reader = teach().reader().clone();
+        let mut chat = Exchange::new(reader);
+        let result = chat
+            .hear(
+                "星野把邮票寄到桃村。姐姐去做客了。桃村赶上山洪。星野的邮票和山洪有什么联系？",
+                &[],
+                &Device::Cpu,
+            )
+            .unwrap();
+        eprintln!("{result:?}");
+        let meta = result.expression.unwrap();
+        assert_eq!(meta["sources"], json!([0, 2]));
+        let text = result.reply.unwrap();
+        assert!(text.contains("邮票") && text.contains("山洪") && !text.contains("姐姐"));
+        let parts = |s: &str| keys(&Line::new(s).unwrap().words);
+        let q = parts("山洪和邮票");
+        let a = parts("桃村发生了山洪");
+        let b = parts("邮票来自桃村");
+        let c = parts("杯子是妹妹的");
+        assert!(trace(&[a.clone(), c], &q).is_none());
+        assert!(trace(&[a.clone(), b.clone(), b], &q).is_none());
+    }
+}

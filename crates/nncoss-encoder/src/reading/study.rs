@@ -56,6 +56,8 @@ pub struct Study {
     reflection: Reflection,
     #[serde(default)]
     coverage: Coverage,
+    #[serde(default)]
+    relay: super::relay::Lab,
     last: Option<Value>,
 }
 
@@ -113,6 +115,7 @@ impl Default for Study {
             inquiry: Inquiry::default(),
             reflection: Reflection::default(),
             coverage: Coverage::default(),
+            relay: super::relay::Lab::default(),
             last: None,
         }
     }
@@ -299,6 +302,11 @@ impl Study {
         Ok(())
     }
 
+    /// An isolated listener tries to recover the selected events from each proposed utterance.
+    pub fn relay(&mut self, lines: &[String], device: &Device) -> Result<(), String> {
+        self.relay.run(&mut self.reader.voice, lines, device)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.reader.validate()?;
         if self.memory.len() > HISTORY
@@ -335,7 +343,7 @@ impl Study {
 
     pub fn summary(&self) -> Value {
         json!({"turns":self.turns,"dialogue":self.dialogue,"inquiry":self.inquiry,"edits":self.edits,"structural":self.structural,"width":self.reader.policy.width(),
-            "reflection":self.reflection.summary(),"coverage":self.coverage,
+            "reflection":self.reflection.summary(),"coverage":self.coverage,"relay":self.relay.summary(&self.reader.voice),
             "tried":self.evaluated,"no_candidate":self.missing,
             "pairs":self.experiments,"both_correct_before_edit":self.successes,"last":self.last})
     }

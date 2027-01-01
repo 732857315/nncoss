@@ -242,6 +242,9 @@ impl Reader {
         if cue.len() < 2 {
             return Ok(None);
         }
+        // Count distinct cues, not repetitions of a single common fragment.
+        // Grow the document-frequency ceiling slowly as whole books arrive.
+        let ceiling = idx.scenes.len().max(4).ilog2() as usize;
         let mut candidates = vec![];
         for (term, sources) in &idx.marked {
             if line.raw.contains(term) || previous.is_some_and(|s| s.contains(term)) {
@@ -253,7 +256,7 @@ impl Reader {
             for sample in sources.values() {
                 let distinctive = cue
                     .intersection(sample)
-                    .filter(|k| idx.frequency[*k] <= (idx.scenes.len() / 24).max(2))
+                    .filter(|k| idx.frequency[*k] <= ceiling)
                     .cloned()
                     .collect::<Keys>();
                 if distinctive.is_empty() {
@@ -267,7 +270,7 @@ impl Reader {
                 }
             }
             if let Some(row) = best
-                && (hits.len() >= 2 || support >= 2)
+                && hits.len() >= 2
             {
                 candidates.push((term.clone(), row, support, hits.len()));
             }
@@ -295,6 +298,31 @@ mod tests {
     use super::super::scene_id;
     use super::*;
     use crate::reading::{Exchange, Study};
+
+    #[test]
+    fn repeating_one_shared_phrase_does_not_supply_a_second_cue() {
+        let mut reader = Reader {
+            association: Some(Brain::explorer()),
+            ..Default::default()
+        };
+        let examples = (0..16)
+            .map(|i| {
+                vec![
+                    format!("风筝绕着第{i}座小楼。"),
+                    format!("画册里的第{i}幅叫“飞鱼”。"),
+                ]
+            })
+            .collect::<Vec<_>>();
+        reader
+            .set_scenes(&examples.iter().map(Vec::as_slice).collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(reader.library.ideas.len(), 1);
+        for prompt in ["我在广场上捡到一只风筝。", "那座小楼的风筝绕着什么？"]
+        {
+            let q = Line::new(prompt).unwrap();
+            assert!(reader.guess(&q, None, &Device::Cpu).unwrap().is_none());
+        }
+    }
 
     #[test]
     fn motion_in_background_does_not_become_evidence() {

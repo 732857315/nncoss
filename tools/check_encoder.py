@@ -1,6 +1,8 @@
 """从题干提取显式列举的集合，在同一模型上比较有无知识。答案只在核分时使用。"""
 import argparse
+import itertools
 import json
+import random
 import re
 import subprocess
 from pathlib import Path
@@ -43,6 +45,47 @@ def grade(output, count, options, key):
         if matches:
             selected.append(letter)
     return "correct" if selected == key else "wrong"
+
+
+def check_graphs(wasm, handle):
+    """用独立的枚举器核对变量取值与全部可行规则，包含别名、回路和无解图。"""
+    rng = random.Random(314159)
+    counts = {"conflict": 0, "partial": 0, "solved": 0}
+    for _ in range(1000):
+        gates = [[rng.choice("pq"), *[rng.choice([True, False, *"abcd"]) for _ in range(3)]]
+                 for _ in range(rng.randint(1, 8))]
+        names = sorted({v for gate in gates for v in gate[1:] if isinstance(v, str)})
+        rules = {k: rng.sample(range(16), rng.randint(1, 4)) for k in "pq"}
+        data = json.dumps({"version": 1, "rules": rules}).encode()
+        sols = []
+        for bits in itertools.product([False, True], repeat=len(names)):
+            values = dict(zip(names, bits))
+            for p, q in itertools.product(rules["p"], rules["q"]):
+                pair = {"p": p, "q": q}
+                for op, x, y, z in gates:
+                    a, b, c = (values.get(v, v) for v in (x, y, z))
+                    if (pair[op] >> (2 * a + b)) & 1 != c:
+                        break
+                else:
+                    sols.append((values, pair))
+        if names:
+            result, _ = wasm.run(handle, {"gates": gates, "probe": rng.choice(names)}, data)
+            if sols:
+                assert result["status"] != "conflict"
+                for values, pair in sols:
+                    assert all(result["variables"][k] in (None, v) for k, v in values.items())
+                    assert all(v in result["rules"][k]["candidates"] for k, v in pair.items())
+        result, _ = wasm.run(handle, {"gates": gates, "verify": True}, data)
+        expected = "conflict" if not sols else "solved" if len(sols) == 1 else "partial"
+        assert result["status"] == expected
+        counts[expected] += 1
+        if sols:
+            for name in names:
+                possible = {v[name] for v, _ in sols}
+                assert result["variables"][name] == (possible.pop() if len(possible) == 1 else None)
+            for op in rules:
+                assert result["rules"][op]["candidates"] == sorted({p[op] for _, p in sols})
+    print("1000 graphs checked against exhaustive enumeration", counts)
 
 
 def main():
@@ -100,6 +143,13 @@ def main():
         assert compare(hypothesis, book)["variables"]["x"] is None
         hypothesis["probe"] = "x"
         assert compare(hypothesis, book)["variables"] == {"x": True, "y": None, "z": None}
+        hypothesis.pop("probe")
+        hypothesis["verify"] = True
+        verified = compare(hypothesis, book)
+        assert verified["probe"] == {"cases": 8, "viable": 3}
+        assert verified["variables"] == {"x": True, "y": None, "z": None}
+        if wasm:
+            check_graphs(wasm, handle)
         print(f"CPU OK, GPU={args.gpu}, WASM={bool(args.wasm)}, model unchanged")
     finally:
         if wasm:

@@ -159,3 +159,27 @@ fn tests_alternatives_without_committing_a_guess() {
     assert_eq!(result.json["status"], "conflict");
     assert!(result.json.get("variables").is_none());
 }
+
+#[test]
+fn verifies_combined_assumptions_with_a_hard_limit() {
+    let model = open(DeviceKind::Cpu).unwrap();
+    let book = br#"{"version":1,"rules":{"neq":[6]}}"#;
+    let mut req = json!({"gates":[["neq","a","b",true],["neq","b","c",true],["neq","c","a",true]]});
+    assert_eq!(model.run(&req, book).unwrap().json["status"], "partial");
+    req["verify"] = json!(true);
+    let r = model.run(&req, book).unwrap();
+    assert_eq!(r.json["status"], "conflict");
+    assert_eq!(r.json["probe"], json!({"cases":8,"viable":0}));
+    req["gates"][2][3] = json!(false);
+    let r = model.run(&req, book).unwrap();
+    assert_eq!(r.json["probe"], json!({"cases":8,"viable":2}));
+    assert_eq!(r.json["variables"], json!({"a":null,"b":null,"c":null}));
+    let large: Vec<_> = (0..9)
+        .map(|i| json!(["neq", format!("v{i}"), "other", true]))
+        .collect();
+    assert!(
+        model
+            .run(&json!({"verify":true,"gates":large}), book)
+            .is_err()
+    );
+}

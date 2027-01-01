@@ -104,3 +104,74 @@ fn bench_expert_cache() {
         assert_eq!(cache.stats().evictions, (7 * STEPS) as u64);
     }
 }
+
+#[test]
+fn indexed_eviction_matches_full_scan_on_mixed_trace() {
+    let cache = PagedExpertCache::new(32 * 1024);
+    let mut pinned = Vec::new();
+    let mut seed = 7u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as usize
+    };
+    for _ in 0..4096 {
+        let key = (next() % 5, next() % 13);
+        let len = (next() % 3 + 1) * 512;
+        match next() % 8 {
+            0..=2 => {
+                let page = if next() % 4 == 0 {
+                    Arc::new(CachedExpertWeights::Fused {
+                        gate_up: Weight::F32(vec![0.; len / 8]),
+                        down: Weight::F32(vec![0.; len / 8]),
+                    })
+                } else {
+                    slab(vec![0; len])
+                };
+                cache.insert(key, page, len);
+            }
+            3..=5 => {
+                if let Some(hit) = cache.lookup(key, next() % 3 != 0) {
+                    pinned.push(hit);
+                }
+                if pinned.len() > 8 {
+                    pinned.clear();
+                }
+            }
+            _ => {
+                let mut state = cache.state.lock().unwrap();
+                let size = (next() % 2 == 0).then_some(len);
+                let expected = state
+                    .entries
+                    .iter()
+                    .filter(|(_, e)| {
+                        size.is_none() || (e.class() == size && Arc::strong_count(&e.weights) == 1)
+                    })
+                    .min_by_key(|(_, e)| (e.keep_until > state.clock, e.stamp))
+                    .map(|(&key, _)| key);
+                let actual = state.evict(size);
+                assert_eq!(expected.is_some(), actual.is_some());
+                if let Some(key) = expected {
+                    assert!(!state.entries.contains_key(&key));
+                }
+            }
+        }
+        let state = cache.state.lock().unwrap();
+        assert_eq!(
+            state.entries.len(),
+            state.by_class.values().map(BTreeSet::len).sum::<usize>()
+        );
+        assert_eq!(
+            state.expirations.len(),
+            state
+                .entries
+                .values()
+                .filter(|e| e.indexed_until != 0)
+                .count()
+        );
+        assert_eq!(
+            state.used_bytes,
+            state.entries.values().map(|e| e.bytes).sum::<usize>()
+        );
+        assert!(state.used_bytes <= state.budget_bytes);
+    }
+}

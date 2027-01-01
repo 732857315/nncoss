@@ -3,7 +3,7 @@
 //! 专家存储通过 [`ExpertBank`] trait 抽象，使同一套路由与组合逻辑既支持常驻内存的 f32 专家
 //! （小模型与测试），也无缝支持后续按需从磁盘／GGUF 量化块读取并带 LRU 缓存的 35B 级大模型。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(nncoss_gpu)]
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
@@ -745,7 +745,16 @@ enum CachedExpertWeights {
     },
 }
 
+type ExpertKey = (usize, usize);
+// None groups weights that cannot be recycled as a contiguous slab.
+type PageClass = Option<usize>;
+type Rank = (bool, u64, ExpertKey);
+
 struct LruEntry {
+    // Hits update only the two live timestamps. The eviction index is repaired
+    // lazily, so repeated hits on the same page cost one hash lookup each.
+    indexed_stamp: u64,
+    indexed_until: u64,
     // A recently reused page can survive a one-pass scan of other experts.
     keep_until: u64,
     weights: Arc<CachedExpertWeights>,
@@ -756,8 +765,25 @@ struct LruEntry {
 /// 回收池中最多保留的已映射专家页缓冲个数（消除大页频繁 `mmap`/`munmap` 与零填充缺页）。
 const MAX_RECYCLED_SLABS: usize = 16;
 
+impl LruEntry {
+    fn class(&self) -> PageClass {
+        match self.weights.as_ref() {
+            CachedExpertWeights::GgmlSlab { bytes, .. } => Some(bytes.len()),
+            _ => None,
+        }
+    }
+
+    fn rank(&self, key: ExpertKey) -> Rank {
+        (self.indexed_until != 0, self.indexed_stamp, key)
+    }
+}
+
 struct LruState {
-    entries: HashMap<(usize, usize), LruEntry>,
+    entries: HashMap<ExpertKey, LruEntry>,
+    // One rank per live page and at most one scheduled expiry per rank.
+    // Global eviction only needs the head of each distinct page size.
+    by_class: BTreeMap<PageClass, BTreeSet<Rank>>,
+    expirations: BTreeSet<(u64, ExpertKey)>,
     free_slabs: Vec<Vec<u8>>,
     clock: u64,
     used_bytes: usize,
@@ -767,9 +793,70 @@ struct LruState {
     evictions: u64,
 }
 
+impl LruState {
+    fn remove(&mut self, key: ExpertKey) -> Option<Arc<CachedExpertWeights>> {
+        let entry = self.entries.remove(&key)?;
+        let class = entry.class();
+        let order = self.by_class.get_mut(&class).unwrap();
+        order.remove(&entry.rank(key));
+        if order.is_empty() {
+            self.by_class.remove(&class);
+        }
+        if entry.indexed_until != 0 {
+            self.expirations.remove(&(entry.indexed_until, key));
+        }
+        self.used_bytes -= entry.bytes;
+        Some(entry.weights)
+    }
+
+    fn refresh(&mut self, key: ExpertKey) {
+        let entry = self.entries.get_mut(&key).unwrap();
+        let order = self.by_class.get_mut(&entry.class()).unwrap();
+        order.remove(&entry.rank(key));
+        if entry.indexed_until != 0 {
+            self.expirations.remove(&(entry.indexed_until, key));
+        }
+        entry.indexed_stamp = entry.stamp;
+        entry.indexed_until = if entry.keep_until > self.clock {
+            self.expirations.insert((entry.keep_until, key));
+            entry.keep_until
+        } else {
+            0
+        };
+        order.insert(entry.rank(key));
+    }
+
+    // A hit can only make a page newer or protect it. Expiration is the one
+    // exception, so repair expired ranks first. Every remaining rank is then
+    // a lower bound: once the earliest eligible rank is current, it wins.
+    fn evict(&mut self, recycle_len: Option<usize>) -> Option<Arc<CachedExpertWeights>> {
+        while let Some(&(until, key)) = self.expirations.first() {
+            if until > self.clock {
+                break;
+            }
+            self.refresh(key);
+        }
+        loop {
+            let &(_, stamp, key) = if let Some(len) = recycle_len {
+                self.by_class
+                    .get(&Some(len))?
+                    .iter()
+                    .find(|(_, _, key)| Arc::strong_count(&self.entries[key].weights) == 1)?
+            } else {
+                self.by_class.values().filter_map(BTreeSet::first).min()?
+            };
+            if self.entries[&key].stamp == stamp {
+                self.evictions += 1;
+                return self.remove(key);
+            }
+            self.refresh(key);
+        }
+    }
+}
+
 /// 跨模型全部 MoE 层共享的有界 LRU 量化专家页缓存（默认上限 2 GiB，可按宿主内存配置）。
 ///
-/// 锁只用于元数据哈希表查询与淘汰，磁盘读取、大页内存释放与 SwiGLU 矩阵计算均在锁外并发执行；
+/// 锁只用于缓存元数据查询与淘汰，磁盘读取、大页内存释放与 SwiGLU 矩阵计算均在锁外并发执行；
 /// 被淘汰的 `.nncoss` 连续专家页直接回收到预映射缓冲池，供下一次冷专家 `pread` 零缺页复用。
 pub struct PagedExpertCache {
     state: Mutex<LruState>,
@@ -787,6 +874,8 @@ impl PagedExpertCache {
             device_pages: gpu::DevicePages::new(budget_bytes),
             state: Mutex::new(LruState {
                 entries: HashMap::new(),
+                by_class: BTreeMap::new(),
+                expirations: BTreeSet::new(),
                 free_slabs: Vec::new(),
                 clock: 0,
                 used_bytes: 0,
@@ -850,31 +939,9 @@ impl PagedExpertCache {
             }
             if guard.budget_bytes > 0
                 && len <= guard.budget_bytes
-                && guard.used_bytes.saturating_add(len) > guard.budget_bytes
+                && len > guard.budget_bytes - guard.used_bytes
             {
-                let oldest = guard
-                    .entries
-                    .iter()
-                    .filter(|(_, entry)| {
-                        Arc::strong_count(&entry.weights) == 1
-                            && matches!(
-                                entry.weights.as_ref(),
-                                CachedExpertWeights::GgmlSlab { bytes, .. } if bytes.len() == len
-                            )
-                    })
-                    .min_by_key(|(_, entry)| (entry.keep_until > guard.clock, entry.stamp))
-                    .map(|(&k, _)| k);
-                if let Some(key) = oldest {
-                    if let Some(removed) = guard.entries.remove(&key) {
-                        guard.used_bytes = guard.used_bytes.saturating_sub(removed.bytes);
-                        guard.evictions += 1;
-                        Some(removed.weights)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+                guard.evict(Some(len))
             } else {
                 None
             }
@@ -894,39 +961,33 @@ impl PagedExpertCache {
             if guard.budget_bytes == 0 {
                 return;
             }
-            if let Some(old) = guard.entries.remove(&key) {
-                guard.used_bytes = guard.used_bytes.saturating_sub(old.bytes);
-                evicted.push(old.weights);
+            if let Some(old) = guard.remove(key) {
+                evicted.push(old);
             }
-            // 预算不足时淘汰最久未使用的条目（单专家本身大于预算时仍允许跳过缓存，避免死循环）。
             if bytes <= guard.budget_bytes {
-                while guard.used_bytes.saturating_add(bytes) > guard.budget_bytes {
-                    let oldest = guard
-                        .entries
-                        .iter()
-                        .min_by_key(|(_, entry)| (entry.keep_until > guard.clock, entry.stamp))
-                        .map(|(&k, _)| k);
-                    let Some(evict_key) = oldest else {
-                        break;
-                    };
-                    if let Some(removed) = guard.entries.remove(&evict_key) {
-                        guard.used_bytes = guard.used_bytes.saturating_sub(removed.bytes);
-                        guard.evictions += 1;
-                        evicted.push(removed.weights);
-                    }
+                while bytes > guard.budget_bytes - guard.used_bytes {
+                    let victim = guard
+                        .evict(None)
+                        .expect("超出缓存预算时必须存在可淘汰的专家页");
+                    evicted.push(victim);
                 }
                 guard.clock = guard.clock.wrapping_add(1);
                 let stamp = guard.clock;
+                let entry = LruEntry {
+                    indexed_stamp: stamp,
+                    indexed_until: 0,
+                    keep_until: 0,
+                    weights,
+                    bytes,
+                    stamp,
+                };
+                guard
+                    .by_class
+                    .entry(entry.class())
+                    .or_default()
+                    .insert(entry.rank(key));
                 guard.used_bytes += bytes;
-                guard.entries.insert(
-                    key,
-                    LruEntry {
-                        keep_until: 0,
-                        weights,
-                        bytes,
-                        stamp,
-                    },
-                );
+                guard.entries.insert(key, entry);
             }
         }
         // 在锁外回收/释放被淘汰的大页，避免持锁触发 munmap

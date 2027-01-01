@@ -2053,3 +2053,7 @@ mod tests {
         assert_close(&fast_out, &expected1, 1e-6);
     }
 }
+
+#[cfg(test)]
+#[path = "moe_cache_tests.rs"]
+mod cache_tests;

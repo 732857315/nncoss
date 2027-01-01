@@ -46,6 +46,7 @@ pub struct Report {
     pub removed: Vec<u32>,
     pub conflict: Option<usize>,
     pub converged: bool,
+    pub pairs: Vec<(usize, usize, u8)>,
 }
 
 // 仅在两条边共享一对未定变量时保留联合状态。槽 0 表示不共享。
@@ -157,7 +158,11 @@ impl Encoder {
             cache.support.clear();
         }
         cache.rows.clear();
-        let mut input = Vec::new();
+        let mut input = if cache.index.is_empty() {
+            Vec::with_capacity(WIDTH * g.edges.len().min(16))
+        } else {
+            Vec::new()
+        };
         for (edge, slots) in g.edges.iter().zip(&joint.slots) {
             let mut bits = u32::from(g.domains[edge[3]]) << RULES;
             for (i, (l, r)) in PAIRS.into_iter().enumerate() {
@@ -186,17 +191,25 @@ impl Encoder {
 
     // 轮内所有边并行读取旧状态。只使用支持是否为正，再和旧候选取交集，
     // 因此共享隐元不会让已经被淘汰的函数重新进入候选集。
-    pub fn encode(&self, g: &mut Graph) -> Result<Report, String> {
+    pub fn encode(&self, g: &mut Graph, keep_pairs: bool) -> Result<Report, String> {
         let mut report = Report {
             removed: Vec::new(),
             conflict: None,
             converged: g.edges.is_empty(),
+            pairs: Vec::new(),
         };
         if report.converged {
             return Ok(report);
         }
+        let observed = g
+            .edges
+            .iter()
+            .all(|e| e[..3].iter().all(|&id| g.domains[id] != 3));
         let mut joint = Joint::new(g);
-        let mut cache = Projections::default();
+        let mut cache = Projections {
+            rows: Vec::with_capacity(g.edges.len()),
+            ..Default::default()
+        };
         for _ in 0..self.limit {
             self.project(g, &joint, &mut cache)?;
             let mut removed = 0;
@@ -232,8 +245,28 @@ impl Encoder {
                 }
             }
             report.removed.push(removed);
+            // 完整观察只收紧函数候选。各边施加固定集合的交集，再取一次必然不变。
+            // 保留原来的收敛轮计数和轮数上限，省去第二轮设备调用。
+            if observed && removed != 0 && self.limit > 1 {
+                report.removed.push(0);
+                report.converged = true;
+                break;
+            }
             if removed == 0 {
                 report.converged = true;
+                if keep_pairs {
+                    // 仅在收敛之后读出实际投影，三种角色组合都可供结构扩展。
+                    for (edge, &index) in g.edges.iter().zip(&cache.rows) {
+                        let row = cache.support[index];
+                        for (j, (l, r)) in PAIRS.into_iter().enumerate() {
+                            let (a, b) = (edge[l], edge[r]);
+                            let mask = ((row >> (4 * j)) & 15) as u8;
+                            if a != b && mask != 15 && g.domains[a] == 3 && g.domains[b] == 3 {
+                                report.pairs.push((a, b, mask));
+                            }
+                        }
+                    }
+                }
                 break;
             }
         }

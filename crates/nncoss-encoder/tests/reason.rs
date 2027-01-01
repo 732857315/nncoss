@@ -249,3 +249,84 @@ fn verifies_combined_assumptions_with_a_hard_limit() {
             .is_err()
     );
 }
+
+#[test]
+fn idle_reflection_transfers_without_keeping_examples() {
+    let model = open(DeviceKind::Cpu).unwrap();
+    let book = br#"{"version":1,"rules":{"p":[6]}}"#;
+    let ring = |name: &str, outputs: [bool; 5]| -> Vec<_> {
+        outputs
+            .into_iter()
+            .enumerate()
+            .map(|(i, z)| {
+                json!([
+                    "p",
+                    format!("{name}{i}"),
+                    format!("{name}{}", (i + 1) % 5),
+                    z
+                ])
+            })
+            .collect()
+    };
+    let empty = json!({"version":1,"links":[]});
+    let first = model
+        .run(
+            &json!({"evolve":empty,"gates":ring("start",[true;5])}),
+            book,
+        )
+        .unwrap();
+    assert_eq!(first.json["status"], "partial");
+    let mut state = first.json["evolution"]["state"].clone();
+    assert_eq!(state, json!({"version":1,"links":[[6,6,9]]}));
+    let test = ring("fresh", [false, true, true, false, true]);
+    let ask = |s: &Value| {
+        model
+            .run(&json!({"evolve":s,"gates":test}), book)
+            .unwrap()
+            .json
+    };
+    assert_eq!(ask(&state)["status"], "partial");
+    for _ in 0..3 {
+        let r = model
+            .run(&json!({"reflect":true,"evolve":state}), &[])
+            .unwrap();
+        assert_eq!(r.json["evolution"]["added"], true);
+        state = r.json["evolution"]["state"].clone();
+    }
+    let idle = json!({"reflect":true,"evolve":state});
+    assert_eq!(
+        model.run(&idle, &[]).unwrap().json["evolution"]["added"],
+        false
+    );
+    assert!(model.run(&idle, book).is_err());
+    let out = ask(&state);
+    assert_eq!(out["status"], "conflict");
+    assert_eq!(out["evolution"]["state"], state);
+    assert!(out["evolution"]["reused"].as_u64().unwrap() > 0);
+    assert_eq!(
+        model.run(&json!({"gates":test}), book).unwrap().json["status"],
+        "partial"
+    );
+    let ok = ring("other", [false, true, true, false, false]);
+    assert_eq!(
+        model
+            .run(&json!({"evolve":state,"gates":ok}), book)
+            .unwrap()
+            .json["status"],
+        "partial"
+    );
+    for bad in [
+        json!([[6, 6, 6]]),
+        json!([[6, 6, 9], [6, 6, 9]]),
+        json!([[16, 0, 0]]),
+    ] {
+        assert!(
+            model
+                .run(
+                    &json!({"evolve":{"version":1,"links":bad},"gates":test}),
+                    book
+                )
+                .is_err()
+        );
+    }
+}

@@ -5,6 +5,8 @@ import json
 import random
 import re
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +54,8 @@ def check_graphs(wasm, handle):
     rng = random.Random(314159)
     counts = {"conflict": 0, "partial": 0, "solved": 0}
     direct = counts.copy()
+    evolved = counts.copy()
+    state = {"version": 1, "links": []}
     for _ in range(1000):
         gates = [[rng.choice("pq"), *[rng.choice([True, False, *"abcd"]) for _ in range(3)]]
                  for _ in range(rng.randint(1, 8))]
@@ -69,12 +73,18 @@ def check_graphs(wasm, handle):
                         break
                 else:
                     sols.append((values, pair))
-        requests = [{"gates": gates}]
+        requests = [{"gates": gates}, {"gates": gates, "evolve": state}]
         if names:
             requests.append({"gates": gates, "probe": rng.choice(names)})
         for request in requests:
             result, _ = wasm.run(handle, request, data)
-            if "probe" not in request:
+            if "evolve" in request:
+                evolved[result["status"]] += 1
+                if "evolution" in result:
+                    state = result["evolution"]["state"]
+                    idle, _ = wasm.run(handle, {"reflect": True, "evolve": state}, b"")
+                    state = idle["evolution"]["state"]
+            elif "probe" not in request:
                 direct[result["status"]] += 1
             if result["status"] == "solved":
                 assert len(sols) == 1
@@ -94,7 +104,71 @@ def check_graphs(wasm, handle):
             for op in rules:
                 assert result["rules"][op]["candidates"] == sorted({p[op] for _, p in sols})
     print("1000 graphs without branching", direct)
+    print("1000 graphs with online composition and reflection", evolved)
     print("1000 graphs checked against exhaustive enumeration", counts)
+
+
+def check_rings(wasm, handle, initial, rested):
+    """固定整理前后状态，独立测试 7 个变量的每一种相邻关系，不在各题之间传递状态。"""
+    found = [0, 0]
+    rules = b'{"version":1,"rules":{"other":[6]}}'
+    for bits in itertools.product([False, True], repeat=7):
+        gates = [["other", f"v{i}", f"v{(i+1)%7}", bit] for i, bit in enumerate(bits)]
+        for idx, state in enumerate([initial, rested]):
+            result, _ = wasm.run(handle, {"evolve": state, "gates": gates}, rules)
+            # 沿环翻转奇数次不能回到原值。偶数次时两个互补解都必须保留。
+            if sum(bits) % 2:
+                found[idx] += int(result["status"] == "conflict")
+            else:
+                assert result["status"] == "partial"
+                assert all(v is None for v in result["variables"].values())
+    assert found[0] < found[1] == 64
+    print("128 seven-variable rings, contradictions detected before/after idle", found)
+
+
+def check_evolution(compare, nncoss, model):
+    """同一道迁移题对照整理前后的结论，再检查宿主在空闲和重新打开后的状态。"""
+    with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+        root = Path(tmp)
+        rules = root / "rules.json"
+        rules.write_text('{"version":1,"rules":{"p":[6]}}', encoding="utf8")
+
+        def ring(prefix, outputs):
+            return {"gates": [["p", f"{prefix}{i}", f"{prefix}{(i+1)%5}", z]
+                              for i, z in enumerate(outputs)]}
+
+        start = ring("start", [True]*5)
+        test = ring("fresh", [False, True, True, False, True])
+        initial = compare({**start, "evolve": {"version": 1, "links": []}}, rules)["evolution"]["state"]
+        state = initial
+        assert compare({**test, "evolve": state}, rules)["status"] == "partial"
+        for _ in range(3):
+            state = compare({"reflect": True, "evolve": state})["evolution"]["state"]
+        assert compare({**test, "evolve": state}, rules)["status"] == "conflict"
+        assert compare({**test, "verify": True}, rules)["status"] == "conflict"
+
+        cmd = [nncoss, "run", "--model", model, "--input", rules, "--evolve", root]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                proc.stdin.write(json.dumps(start) + "\n")
+                proc.stdin.flush()
+                deadline = time.monotonic() + 15
+                while not (root / "encoder-v1/link-99.json").exists():
+                    assert proc.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.05)
+                output, _ = proc.communicate(json.dumps(test) + "\n", timeout=15)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        first, second = map(json.loads, output.splitlines())
+        assert first["status"] == "partial" and second["status"] == "conflict"
+        assert second["evolution"]["state"] == state
+        (root / "encoder-v1/link-66.json").write_text("[6,6,6]", encoding="utf8")
+        result = json.loads(subprocess.check_output([*cmd, json.dumps(start)], timeout=15))
+        assert result["status"] == "conflict"
+        assert sorted(result["evolution"]["state"]["links"]) == sorted(state["links"])
+        print("Online inference, idle closure and checkpoint recovery OK")
+        return initial, state
 
 
 def main():
@@ -162,7 +236,9 @@ def main():
         verified = compare(hypothesis, book)
         assert verified["probe"] == {"cases": 8, "viable": 3}
         assert verified["variables"] == {"x": True, "y": None, "z": None}
+        initial, rested = check_evolution(compare, args.nncoss, model)
         if wasm:
+            check_rings(wasm, handle, initial, rested)
             check_graphs(wasm, handle)
         print(f"CPU OK, GPU={args.gpu}, WASM={bool(args.wasm)}, model unchanged")
     finally:

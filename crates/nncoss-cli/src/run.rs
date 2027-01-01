@@ -1,5 +1,7 @@
 //! `nncoss run`：用统一的接口（nncoss-runtime）运行任意模型。
 
+mod encoder;
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -24,6 +26,8 @@ const USAGE: &str = "\
   --gpu-preference <d|i>  GPU 偏好：discrete（独立显卡，默认）或 integrated（集成显卡）
   --info                  显示模型的说明（请求的字段、输入与输出）后退出
   --request <JSON>        请求（也可以作为最后一个参数），默认 {}
+  --evolve <目录>         编码器自动累积已验证的连接。省略请求时从标准输入逐行读取 JSON，空闲时整理
+  --timeout-ms <毫秒>     --evolve 的单次工作进程超时，默认 30000。超时或崩溃后用 CPU 重试一次
   --input <路径>          输入的字节，例如语音识别的 WAV
   --out <路径>            把结果的字节写进文件，例如语音合成的 WAV
   --stream                流式输出：每段增量以一行 JSON 写到标准输出，最后输出汇总 JSON
@@ -49,6 +53,8 @@ struct Args {
     stream: bool,
     timing: bool,
     repeat: Option<usize>,
+    evolve: Option<PathBuf>,
+    timeout_ms: Option<u64>,
 }
 
 fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
@@ -94,6 +100,16 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
             }
             "--info" => args.info = true,
             "--request" => args.request = Some(value("--request")?),
+            "--evolve" => args.evolve = Some(PathBuf::from(value("--evolve")?)),
+            "--timeout-ms" => {
+                args.timeout_ms = Some(
+                    value("--timeout-ms")?
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--timeout-ms 需要正整数")?,
+                );
+            }
             "--input" => args.input = Some(PathBuf::from(value("--input")?)),
             "--out" => args.out = Some(PathBuf::from(value("--out")?)),
             "--stream" => args.stream = true,
@@ -121,6 +137,12 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
 }
 
 fn run(args: Args) -> Result<(), String> {
+    if let Some(dir) = &args.evolve {
+        return encoder::run(&args, dir);
+    }
+    if args.timeout_ms.is_some() {
+        return Err("--timeout-ms 需要 --evolve".into());
+    }
     let model = args.model.ok_or("需要 --model <路径>")?;
     let (kind, options) = nncoss_runtime::parse_options(&Value::Object(args.options))?;
     let started = Instant::now();
@@ -144,6 +166,8 @@ fn run(args: Args) -> Result<(), String> {
         return Ok(());
     }
     let request: Value = match args.request.as_deref() {
+        Some("-") => serde_json::from_reader(std::io::stdin().lock())
+            .map_err(|error| format!("标准输入不是 JSON：{error}"))?,
         Some(text) => {
             serde_json::from_str(text).map_err(|error| format!("请求不是 JSON：{error}"))?
         }

@@ -1,7 +1,10 @@
 //! 共享权重的双向关系图编码器。模型只有结构和直接构造的投影，知识由调用方持有。
 //! 以有限集合的逐元素归属和程序中的布尔条件为两种输入，使用同一组隐元。
 //! 约束传播只保证局部一致性，未确定的节点保持未知。
+mod evolve;
 mod network;
+
+pub use evolve::Structure;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -96,6 +99,8 @@ struct Snapshot<'a> {
 #[serde(default, deny_unknown_fields)]
 struct Request {
     study: bool,
+    evolve: Option<Structure>,
+    reflect: bool,
     probe: Option<String>,
     verify: bool,
     gates: Vec<(String, Term, Term, Term)>,
@@ -221,7 +226,7 @@ impl Session {
             for (i, &node) in nodes.iter().enumerate() {
                 branch.domains[node] = 1 << ((bits >> i) & 1);
             }
-            let report = model.encode(&mut branch)?;
+            let report = model.encode(&mut branch, false)?;
             if report.converged {
                 viable += 1;
                 for (dst, src) in surviving.iter_mut().zip(branch.domains) {
@@ -314,7 +319,7 @@ impl Task for Encoder {
     fn info(&self) -> Value {
         json!({"kind":KIND,"version":1,"device":self.device().name(),
             "architecture":"bidirectional-recurrent-graph","max_edges":MAX_EDGES,
-            "request":{"study":"bool","probe":"可选，检验一个变量的两种取值","verify":"完整检验小图的全部变量赋值","gates":"[[op,x,y,z]]","sets":"[{op,universe,left,right}]"},
+            "request":{"study":"bool","evolve":"可选，结构状态 {version:1,links:[]}","reflect":"仅整理结构，不接收题目或知识","probe":"可选，检验一个变量的两种取值","verify":"完整检验小图的全部变量赋值","gates":"[[op,x,y,z]]","sets":"[{op,universe,left,right}]"},
             "input":"可选外部知识 JSON v1（rules、lessons）",
             "output":"规则候选、变量、集合及状态，study 时另输出知识 JSON 字节"})
     }
@@ -322,6 +327,22 @@ impl Task for Encoder {
     fn run(&self, request: &Value, input: &[u8]) -> Result<Output, String> {
         let req: Request =
             serde_json::from_value(request.clone()).map_err(|e| format!("编码请求无效：{e}"))?;
+        if let Some(state) = &req.evolve {
+            state.validate()?;
+            if req.study || req.probe.is_some() || req.verify {
+                return Err("结构进化与 study、probe、verify 互斥".into());
+            }
+        }
+        if req.reflect {
+            if !input.is_empty() || !req.gates.is_empty() || !req.sets.is_empty() {
+                return Err("反思只接受结构状态".into());
+            }
+            let mut state = req.evolve.ok_or("反思需要 evolve 结构状态")?;
+            let added = state.reflect()?;
+            return Ok(Output::json(json!({
+                "status":"reflected","evolution":{"state":state,"added":added}
+            })));
+        }
         if req.verify && req.probe.is_some() {
             return Err("verify 和 probe 只能选择一种".into());
         }
@@ -348,7 +369,7 @@ impl Task for Encoder {
         if s.graph.edges.is_empty() {
             return Err("至少给一个例子或待求关系".into());
         }
-        let report = self.encode(&mut s.graph)?;
+        let report = self.encode(&mut s.graph, req.evolve.is_some())?;
         if let Some(edge) = report.conflict {
             if req.study {
                 return Err(format!("观察冲突，终止于关系 {edge}，不写知识"));
@@ -365,6 +386,17 @@ impl Task for Encoder {
                 json!({"status":"limit","removed":report.removed}),
             ));
         }
+        let evolution = if let Some(state) = req.evolve {
+            let (detail, conflict) = s.grow(self, state, &report.pairs)?;
+            if conflict {
+                return Ok(Output::json(json!({
+                    "status":"conflict","removed":report.removed,"evolution":detail
+                })));
+            }
+            Some(detail)
+        } else {
+            None
+        };
         let probe = if req.probe.is_some() || req.verify {
             Some(s.probe(self, req.probe.as_deref())?)
         } else {
@@ -429,16 +461,17 @@ impl Task for Encoder {
         } else {
             "partial"
         };
-        Ok(Output {
-            json: json!({
-                "status":status,
-                "rules":info,
-                "variables":vars,
-                "sets":sets,
-                "removed":report.removed,
-                "probe":probe
-            }),
-            bytes,
-        })
+        let mut json = json!({
+            "status":status,
+            "rules":info,
+            "variables":vars,
+            "sets":sets,
+            "removed":report.removed,
+            "probe":probe
+        });
+        if let Some(detail) = evolution {
+            json["evolution"] = detail;
+        }
+        Ok(Output { json, bytes })
     }
 }

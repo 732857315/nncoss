@@ -41,6 +41,7 @@ pub struct Exchange {
     asked: Vec<String>,
     associations: Vec<(String, String)>,
     just_asked: bool,
+    seeking_link: bool,
     evidence: Vec<String>,
 }
 
@@ -293,7 +294,9 @@ fn revisit(previous: &[String], clause: &str) -> Option<Fork> {
             continue;
         }
         let shared = &old.words[..n];
-        if strength(shared) < 3 || (n == 1 && shared[0].is_ascii() && shared[0].len() < 5) {
+        if (strength(shared) < 3 || (n == 1 && shared[0].is_ascii() && shared[0].len() < 5))
+            && !super::relay::qualification(&old, &new)
+        {
             continue;
         }
         let alternative = |s: &Line| Alternative {
@@ -440,6 +443,7 @@ impl Exchange {
         self.pending = None;
         self.resolved = None;
         self.previous = None;
+        self.seeking_link = false;
         self.evidence.clear();
         if let Some(q) = self.reader.question(&lines, None)? {
             // A request for an observation is not an observation itself.
@@ -475,6 +479,7 @@ impl Exchange {
             asked: vec![],
             associations: vec![],
             just_asked: false,
+            seeking_link: false,
             evidence: Vec::new(),
         }
     }
@@ -677,6 +682,7 @@ impl Exchange {
     ) -> Result<Turn, String> {
         let mut turn = Turn::default();
         let just_asked = std::mem::take(&mut self.just_asked);
+        let seeking_link = std::mem::take(&mut self.seeking_link);
         let mut parts = text
             .split_inclusive(['。', '！', '!', '.', '?', '？'])
             .map(str::trim)
@@ -733,6 +739,10 @@ impl Exchange {
                 &doc,
                 &line,
                 if standalone { &last_evidence } else { &[] },
+                self.resolved
+                    .as_ref()
+                    .filter(|(f, _)| f.revisiting)
+                    .map(|(f, k)| f.choices[1 - *k].evidence.as_str()),
                 device,
             )? {
                 if delivery.details["mode"] == "inference" {
@@ -772,8 +782,18 @@ impl Exchange {
                 turn.expression = Some(delivery.details);
                 self.evidence = delivery.evidence;
             }
+            if turn.question.is_none()
+                && let Some(probe) = self.reader.missing_link(&doc, &line)
+            {
+                self.ask(&mut turn, probe, None);
+                self.seeking_link = turn.question.is_some();
+            }
         }
-        if turn.reply.is_none() && !book.is_empty() {
+        if turn.reply.is_none()
+            && turn.question.is_none()
+            && !book.is_empty()
+            && (!seeking_link || query || !standalone)
+        {
             turn.reply = self.reader.chat(&self.context, last, book, device)?;
             if turn
                 .reply
@@ -796,11 +816,37 @@ impl Exchange {
             let q = self.previous.as_deref().map(Line::new).transpose()?;
             // A short updated clause may contradict an earlier fact. Retain the whole
             // utterance for ordinary reading unless that specific clash is present.
-            if let Some(f) =
-                fork(&doc, q.as_ref(), true).or_else(|| revisit(&last_evidence, clause))
+            if let Some(f) = fork(&doc, q.as_ref(), true)
+                .or_else(|| revisit(&last_evidence, clause))
+                .or_else(|| {
+                    self.reader.revision.as_ref()?;
+                    let (incoming, earlier) = doc.lines.split_last()?;
+                    let related = earlier
+                        .iter()
+                        .filter(|s| super::relay::qualification(s, incoming))
+                        .map(|s| s.raw.clone())
+                        .collect::<Vec<_>>();
+                    revisit(&related, clause)
+                })
             {
                 turn.reply = None;
                 self.ask(&mut turn, f.prompt(), Some(Pending::Choose(f)));
+                self.context = recent;
+                self.resolved = None;
+                return Ok(turn);
+            }
+            if seeking_link
+                && standalone
+                && clause == last
+                && let Some(query) = q
+                && let Some(delivery) = self.reader.infer_path(&doc, &query, &[], None, device)?
+                && delivery.evidence.iter().any(|s| s == last)
+            {
+                self.evidence = delivery.evidence;
+                turn.reply = Some(delivery.text);
+                turn.expression = Some(delivery.details);
+                turn.feedback = Some("connected");
+                turn.question = None;
                 self.context = recent;
                 self.resolved = None;
                 return Ok(turn);

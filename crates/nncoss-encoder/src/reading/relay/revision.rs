@@ -297,6 +297,61 @@ mod tests {
     }
 
     #[test]
+    fn missing_fact_prompts_a_new_question_and_only_a_direct_answer_closes_the_path() {
+        let reader = learner();
+        let mut chat = Exchange::new(reader.clone());
+        let mut say = |s| chat.hear(s, &[], &Device::Cpu).unwrap();
+        let t = say("车票在蓝包里。车票在哪儿？");
+        assert_eq!(t.question.as_deref(), Some("蓝包在哪儿？"), "{t:?}");
+        let t = say("蓝包在寄存柜里。");
+        assert_eq!(t.reply.as_deref(), Some("车票在寄存柜里。"), "{t:?}");
+        assert_eq!(t.feedback, Some("connected"));
+        let t = say("你是怎么推出来的？");
+        assert_eq!(
+            t.reply.as_deref(),
+            Some("车票在寄存柜里的蓝包里。"),
+            "{t:?}"
+        );
+        let mut chat = Exchange::new(reader);
+        let mut say = |s| chat.hear(s, &[], &Device::Cpu).unwrap();
+        let t = say("雨水倒灌导致礼堂停用。为什么礼堂停用？");
+        assert_eq!(t.question.as_deref(), Some("为什么雨水倒灌？"), "{t:?}");
+        assert!(say("小鱼游去石缝里了。").feedback.is_none());
+        assert!(say("沟渠堵塞导致雨水倒灌。").feedback.is_none());
+    }
+
+    #[test]
+    fn an_inserted_qualifier_interrupts_the_old_inference() {
+        let mut chat = Exchange::new(learner());
+        let mut say = |s| chat.hear(s, &[], &Device::Cpu).unwrap();
+        let t = say("水杯在蓝袋子里。蓝袋子在会客室里。水杯在哪里？");
+        assert_eq!(t.reply.as_deref(), Some("水杯在会客室里。"), "{t:?}");
+        say("我看错了。");
+        let t = say("蓝袋子不在会客室里。");
+        assert!(
+            t.question
+                .as_deref()
+                .is_some_and(|s| s.contains("不在") && s.contains("子在")),
+            "{t:?}"
+        );
+        assert_eq!(say("蓝袋子不在会客室里。").feedback, Some("selected"));
+        assert_eq!(say("蓝袋子不在会客室里。").feedback, Some("corroborated"));
+        assert_ne!(
+            say("水杯在哪里？").reply.as_deref(),
+            Some("水杯在会客室里。")
+        );
+        let mut chat = Exchange::new(learner());
+        let t = chat
+            .hear(
+                "水杯在蓝袋子里。蓝袋子在会客室里。蓝袋子不在会客室里。水杯在哪里？",
+                &[],
+                &Device::Cpu,
+            )
+            .unwrap();
+        assert_ne!(t.reply.as_deref(), Some("水杯在会客室里。"), "{t:?}");
+    }
+
+    #[test]
     fn reconstructs_only_from_two_current_premises_and_can_expand_once() {
         let reader = learner();
         let mut chat = Exchange::new(reader.clone());

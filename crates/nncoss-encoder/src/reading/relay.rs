@@ -483,21 +483,43 @@ pub(super) struct Delivery {
     pub evidence: Vec<String>,
 }
 
+// A short insertion between stable anchors can change the truth of an edge.
+// Do not assign polarity from a fixed list of words. Ask the speaker instead.
+pub(super) fn qualification(a: &Line, b: &Line) -> bool {
+    let (a, b) = if a.words.len() < b.words.len() {
+        (&a.words, &b.words)
+    } else {
+        (&b.words, &a.words)
+    };
+    if a.len() == b.len() || b.len() - a.len() > 6 {
+        return false;
+    }
+    let n = a.iter().zip(b).take_while(|(u, v)| u == v).count();
+    strength(&a[..n]) >= 2 && strength(&a[n..]) >= 2 && b.ends_with(&a[n..])
+}
+
 impl Reader {
+    pub(super) fn missing_link(&self, doc: &Passage, q: &Line) -> Option<String> {
+        self.revision.as_ref()?;
+        self.library.paths.missing_link(&doc.lines, q)
+    }
+
     pub(super) fn infer_path(
         &self,
         doc: &Passage,
         q: &Line,
         previous: &[String],
+        superseded: Option<&str>,
         device: &Device,
     ) -> Result<Option<Delivery>, String> {
         let Some(brain) = &self.revision else {
             return Ok(None);
         };
         let mut proposed = None;
+        let active = |s: &Line| Some(s.fragment(&(0..s.words.len()))) != superseded;
         for (i, a) in doc.lines.iter().enumerate() {
             for (j, b) in doc.lines.iter().enumerate() {
-                if i == j {
+                if i == j || !active(a) || !active(b) {
                     continue;
                 }
                 let Some(path) = self.library.paths.infer(a, b, None, Some(q)) else {
@@ -506,6 +528,13 @@ impl Reader {
                 let follow = path.follows && matches!(previous,[x,y] if x==&a.raw && y==&b.raw);
                 if !follow && !path.asks {
                     continue;
+                }
+                if doc
+                    .lines
+                    .iter()
+                    .any(|s| active(s) && (qualification(a, s) || qualification(b, s)))
+                {
+                    return Ok(None);
                 }
                 // Prefer uncertainty over switching between competing paths.
                 if proposed.is_some() {
@@ -625,6 +654,21 @@ impl Reader {
         let Some(choice) = brain.choose(Some(device), &rows)? else {
             return Ok(None);
         };
+        // A later local edit can rank a fragment above a recoverable account.
+        // Reconsider the remaining drafts with the same network, retaining the
+        // listener veto rather than silently reverting to the fragment.
+        let mut choice = choice;
+        if self.revision.is_some()
+            && Heard::listen(&drafts[choice], &doc.lines, &ids).recovered != ids.len()
+        {
+            let valid = (0..drafts.len())
+                .filter(|&i| Heard::listen(&drafts[i], &doc.lines, &ids).recovered == ids.len())
+                .collect::<Vec<_>>();
+            let subset = valid.iter().map(|&i| rows[i]).collect::<Vec<_>>();
+            if let Some(k) = brain.choose(Some(device), &subset)? {
+                choice = valid[k]
+            }
+        }
         let best = &drafts[choice];
         let cold = winner(&Brain::explorer(), &drafts);
         let status = Heard::listen(best, &doc.lines, &ids);

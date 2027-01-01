@@ -117,6 +117,6 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w7
 
 ## 倾听材料
 
-[生活对话](../modelbook/knowledge/listening/scenes.json)和[变化与歧义](../modelbook/knowledge/listening/changes.json)是原创中英文短场景。在[表达与证据选择](encoder.md#表达与证据选择)中只用于核对线索和复述，不加载到回答示范库。需要增加本地材料时可复制这两个文件到 `modelbook/local/relay/`，将该目录交给 `--listening`。该目录不入库，不与 `--feed`、`--conversations` 所在的目录共用。
+[生活对话](../modelbook/knowledge/listening/scenes.json)和[变化与歧义](../modelbook/knowledge/listening/changes.json)提供原创中英文短场景。[不同说法](../modelbook/knowledge/listening/voices.json)在不同语境重复局部的表达变化。[关联叙述](../modelbook/knowledge/listening/paths.json)包含刻意平行的空间、事件和追问示例，用来观察能否补全缺失的一环。部分说法重复，见过这些形式后换入新对象仍属有限迁移。这些材料可参与[改述和推断](encoder.md#从复述到改述和推断)，不加载到回答示范库。需要增加本地材料时可将这些文件复制到 `modelbook/local/relay/`，将该目录同时交给两个宿主的 `--listening`。该目录不入库，不与 `--feed`、`--conversations` 所在的目录共用。
 
 每个 JSON 文件为多个场景的数组，每个场景包含 2 至 8 个单行字符串。使用事先检查过的生活对话、观察与改口经历，保留来源和原话的不确定性。不要放入考试材料、个人对话日志或模型自己的猜测。热加载读取目录第一层，最多 64 个文件，每个文件最多 64 KiB，合计 512 KiB，最多 512 个场景。状态会显示材料文件名。已有的字词过滤不能代替对内容来源的核对。

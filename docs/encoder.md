@@ -295,7 +295,7 @@ target/release/examples/habitat run model/search-demo --records tmp/search-demo 
 cargo build --release -p nncoss-encoder --example habitat --example readchat
 target/release/examples/habitat run model/voice-demo --records tmp/voice-demo --reading modelbook/knowledge/reading-practice.json --listening modelbook/knowledge/listening
 # 在另一个终端等到首次存档后启动，省略示范和热加载的应答材料
-target/release/examples/readchat --state model/voice-demo --trace
+target/release/examples/readchat --state model/voice-demo --listening modelbook/knowledge/listening --trace
 ```
 
 `--listening` 需要 `--reading`。独立的[倾听材料目录](modelbook.md#倾听材料)只用于生成自检。四个时隙的第二个用于这项练习，不提供有效材料时沿用原计划。用户会话不会自动写入此处。增加材料后约两秒重新扫描，轮转位置随常驻存档一起保存。交互窗口启动时读一次 `reader.json`，新版本须从新窗口载入。单次会话的反馈不覆盖后台进度。
@@ -310,6 +310,22 @@ target/release/examples/readchat --state model/voice-demo --trace
 - `practice` 与 `audit` 分别记录练习与保留场景。观察 `before_pass`、`lost_start`、`lost_end`、`lost_event` 与 `trials`。首尾缺失可能同时发生。`cold_pass` 使用偏好短片段的初始投影，不能当作先前版本的对话成绩。
 - `edits` 和 `structural` 记录表达投影接受的修改及其中改变宽度的次数。`focus` 下同名字段属于证据选择投影。`tried_weight`、`tried_structure` 是试过的操作数，`held_out_identified` 是在保留场景中认出提示来源的次数。
 - 这些投影及其数值偏好单独保存在阅读器里。旧存档默认不启用新投影。交互示例在原生 CPU 上运行。基础编码器的 WASM 和 GPU 对拍不包含宿主目录、学习调度或本例会话。
+
+### 从复述到改述和推断
+
+之前的检查关心能否按字面找回原事件，逐字重复很容易通过。新的 [revision](../crates/nncoss-encoder/src/reading/relay/revision.rs) 投影另做一项实验。先从外部索引扣掉当前整组经历，只交给候选生成器一条或两条陈述。让原话、两句拼接和新说法竞争，再查同一组内其他人实际说过的话。只有恰好一个新候选与隐藏的陈述逐词一致时，才有明确的修改方向。程序试改权重、增减、拆分和合并隐元，依据区分度及既有数值偏好选择是否保留。观察组只记结果，未发现候选时没有相应的练习。
+
+- `rephrase` 表示从至少两组不同上下文中发现同一对可替换的表达，然后在新句中尝试一次可逆替换。位置必须唯一。可逆只表示能还原字面，无法排除多义、反义和语气变化。
+- `inference` 表示在两条陈述之间找到同一中间项。在其他场景中反复观察到同类关系把两个端点直接连起来，并且问法能对齐时，才尝试省略中间项。程序不会把两句话仅仅共有一个词当成可传递关系。
+- `explanation` 表示紧接上轮推断，用两条原始陈述重新查找中间项。根据其他人的讲述对齐三个参与项，至少两段独立经历换入当前参与项后须给出相同的说法。推断结果不会进入事实记忆。形似的关系可能具有不同语义，尤其不能凭这种归纳证明因果性。
+
+只得到一条线索时，阅读器可以沿这条关系把提问中的参与项替换为另一端，尝试问出缺失的信息。只等待下一句独立陈述。必须用到刚取得的证据并能重新回答原问题，才会出现 `feedback=connected`。如果原陈述的两端之间多出一小段话，会重新请求核对并暂停依赖它的推断。普通话题转移和读入网页都会结束这次追问。旧表达投影如果把片段排在首位，新版会在听者能够还原的候选中再选一次。
+
+上述模式在 `--trace` 的 `expression` 中可见。`sources` 是当前会话内的证据位置，`witnesses` 为支持该变化的场景数，`margin` 为候选分差。若新候选未胜过原话，仍可走原来的引用、追问或留空流程。问法和关系覆盖范围有限，不能依赖它辨别所有否定、例外、时间或同名事物。
+
+学习与交互两个进程都要指定 `--listening`。常驻进程重建变动过的材料目录索引，交互进程只在启动时读取。外部索引、词句和问题都不写进 `reader.json`。移除材料会失去相应的语言依据，已经接受的数值改变保留。冻结抽取不加载索引。
+
+在 `reading.relay.revision` 查看可用表达对数 `phrases` 和关系种类 `relations`。`practice` 与 `audit` 中的 `copies` 含原句与拼接，`predicted` 是修改前命中唯一隐藏陈述的次数，`missing` 是没有唯一目标的次数。`structural` 已计入 `edits`。可反复轮读的内容与即时交谈分开统计。
 
 ### 确认阅读中的失误
 

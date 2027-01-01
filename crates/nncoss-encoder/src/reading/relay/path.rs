@@ -174,6 +174,66 @@ pub(super) struct Idea {
 }
 
 impl Paths {
+    // When the proposed path ends early, turn the speaker's own question
+    // around the one known link. Never use the requested fact as evidence.
+    pub(super) fn missing_link(&self, lines: &[Line], q: &Line) -> Option<String> {
+        let mut questions = BTreeSet::new();
+        for (Relation(link, tail), witnesses) in &self.0 {
+            if witnesses.len() < 2 {
+                continue;
+            }
+            for line in lines
+                .iter()
+                .filter(|s| statement(s) && s.words.ends_with(tail))
+            {
+                let end = line.words.len() - tail.len();
+                let Some(at) = unique(&line.words[..end], link) else {
+                    continue;
+                };
+                let ranges = [0..at, at + link.len()..end];
+                if ranges.iter().any(|r| strength(&line.words[r.clone()]) < 2) {
+                    continue;
+                }
+                for (side, role) in [(0, 0), (1, 2)] {
+                    let part = &line.words[ranges[side].clone()];
+                    let other = &line.words[ranges[1 - side].clone()];
+                    let Some(start) = unique(&q.words, part) else {
+                        continue;
+                    };
+                    if contains(&q.words, other)
+                        || lines.iter().any(|s| {
+                            s.words != line.words
+                                && (contains(&s.words, part) || contains(&s.words, other))
+                        })
+                    {
+                        continue;
+                    }
+                    let matches = witnesses.iter().any(|w| {
+                        w.questions.iter().any(|old| {
+                            unique(old, &w.roles[role]).is_some_and(|i| {
+                                old[..i] == q.words[..start]
+                                    && old[i + w.roles[role].len()..]
+                                        == q.words[start + part.len()..]
+                            })
+                        })
+                    });
+                    if !matches {
+                        continue;
+                    }
+                    let mut next = q.raw.clone();
+                    next.replace_range(
+                        q.offsets[start].start..q.offsets[start + part.len() - 1].end,
+                        line.fragment(&ranges[1 - side]),
+                    );
+                    if next != q.raw && Line::new(&next).is_ok() {
+                        questions.insert(next);
+                    }
+                }
+            }
+        }
+        (questions.len() == 1).then(|| questions.pop_first().unwrap())
+    }
+
     pub(super) fn learn(&mut self, scene: u64, lines: &[Line]) {
         for a in lines {
             for b in lines {

@@ -7,6 +7,7 @@ pub mod discovery;
 mod evolve;
 mod network;
 mod plastic;
+pub mod reading;
 mod think;
 pub use conversation::{explorations, validate_turn};
 pub use plastic::{Brain, Edit};

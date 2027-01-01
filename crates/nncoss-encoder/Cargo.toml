@@ -16,3 +16,7 @@ serde_json = "1"
 [[example]]
 name = "habitat"
 test = true
+
+[[example]]
+name = "readchat"
+test = true

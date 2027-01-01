@@ -191,6 +191,10 @@ impl Brain {
         self.checks.len() < 48
     }
 
+    pub(crate) fn clear_probes(&mut self) {
+        self.probes.clear();
+    }
+
     pub(crate) fn observe(&mut self, yes: Row, no: Row) {
         if yes == no
             || self

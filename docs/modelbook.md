@@ -1,6 +1,6 @@
 # 外部资料（modelbook）
 
-`modelbook/` 保存知识与大脑分离实验用到的外部资料：测验题、课本、算法资料，以及由它们生成的知识库。这些资料用于测验、检索及独立于模型的规则归纳，不用于训练或改写权重。
+`modelbook/` 保存知识与大脑分离实验用到的外部资料：测验题、课本、算法资料，以及由它们生成的知识库。课本和算法资料用于测验、检索及独立于模型的规则归纳。主动阅读实验单独使用下面的原创练习材料。
 
 可以公开再分发的部分提交到仓库，大文件用 Git LFS 管理，并统一镜像到 Hugging Face 数据集 [w732857315/nncoss-knowledge](https://huggingface.co/datasets/w732857315/nncoss-knowledge)。受版权保护或能按下文重新获取、生成的部分只保存在本机，已列入 `.gitignore`。
 
@@ -90,3 +90,7 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w7
    ```
 
 每段的格式为 `{"id": ..., "source": ..., "text": ...}`，与 `nncoss-know ingest` 的输入格式一致。测评时 `tools/eval_gaokao.py` 会把知识库复制到 `tmp/<标签>/store`，模型在测评中写下的笔记只进入这份副本，不改动 `store-base`。
+
+## 原创中英文阅读材料
+
+[阅读练习](../modelbook/knowledge/reading-practice.json)包含 40 段人工构造的短对话情境，中英文各 20 段。每段提供前文、问题和原文片段。运行时可以用它和[对话示范](../modelbook/knowledge/conversations.json)做数值权重和结构的无梯度试改。[迁移核验](../modelbook/eval/reading-transfer.json)单独编写，中英文各 12 段，含 6 组问题相同、事实不同的对照。核验文件仅用于冻结后计分，不能加入练习册或作为对话示范。详见[文字实验说明](encoder.md)。

@@ -156,6 +156,10 @@ impl Store {
         self.replace("status.json", value)
     }
 
+    pub fn reader(&self, value: &impl Serialize) -> Result<(), String> {
+        self.replace("reader.json", value)
+    }
+
     fn replace(&self, name: &str, value: &impl Serialize) -> Result<(), String> {
         let path = self.root.join(name);
         let tmp = path.with_extension("tmp");
@@ -174,16 +178,24 @@ impl Store {
     }
 
     pub fn log(&self, value: &impl Serialize) -> Result<(), String> {
+        self.append("events", value)
+    }
+
+    pub fn log_reading(&self, value: &impl Serialize) -> Result<(), String> {
+        self.append("reading", value)
+    }
+
+    fn append(&self, name: &str, value: &impl Serialize) -> Result<(), String> {
         let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
         line.push(b'\n');
         if line.len() as u64 > LOG_BYTES {
             return Err("event exceeds log size limit".into());
         }
-        let path = self.log_dir.join("events.jsonl");
+        let path = self.log_dir.join(format!("{name}.jsonl"));
         let append = || -> io::Result<()> {
             match fs::metadata(&path) {
                 Ok(info) if info.len() > LOG_BYTES - line.len() as u64 => {
-                    rename(&path, &self.log_dir.join("events.previous.jsonl"))?;
+                    rename(&path, &self.log_dir.join(format!("{name}.previous.jsonl")))?;
                 }
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => {}
@@ -266,6 +278,9 @@ mod tests {
         store.status(&1).unwrap();
         store.status(&2).unwrap();
         assert_eq!(fs::read(dir.0.join("status.json")).unwrap(), b"2");
+        store.reader(&[1, 2]).unwrap();
+        store.reader(&[3]).unwrap();
+        assert_eq!(fs::read(dir.0.join("reader.json")).unwrap(), b"[3]");
         let max_event = "x".repeat(LOG_BYTES as usize - 3);
         for _ in 0..2 {
             store.log(&max_event).unwrap();
@@ -275,6 +290,10 @@ mod tests {
         let prev = fs::read(logs.join("events.previous.jsonl")).unwrap();
         assert_eq!(prev.len() as u64, LOG_BYTES);
         assert_eq!(serde_json::from_slice::<String>(&prev).unwrap(), max_event);
+        store.log_reading(&max_event).unwrap();
+        store.log_reading(&4).unwrap();
+        assert_eq!(fs::read(logs.join("reading.previous.jsonl")).unwrap(), prev);
+        assert_eq!(fs::read(logs.join("reading.jsonl")).unwrap(), b"4\n");
         assert_eq!(fs::read(logs.join("events.jsonl")).unwrap(), b"3\n");
         assert_eq!(fs::read(dir.0.join("events.jsonl")).unwrap(), b"0\n");
     }

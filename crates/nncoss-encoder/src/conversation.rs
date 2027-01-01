@@ -304,7 +304,7 @@ struct Choice {
 }
 
 fn choices(
-    model: &Encoder,
+    device: &nncoss_nn::Device,
     brain: &Brain,
     book: &[Memory],
     history: &[Text],
@@ -324,7 +324,7 @@ fn choices(
             matches.push((source, links));
         }
     }
-    let scores = brain.run(model.device(), &rows)?;
+    let scores = brain.run(device, &rows)?;
     let mut order: Vec<_> = (0..rows.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse((scores[i] as i32, matches[i].0)));
     let mut options: Vec<Choice> = vec![];
@@ -464,7 +464,7 @@ pub(super) fn run(model: &Encoder, req: &Value, input: &[u8]) -> Result<Output, 
         }
         let query = Text::new(part.trim())?;
         numbered |= Span(&query.words).numbered();
-        let options = choices(model, &brain, &book, &history, &query)?;
+        let options = choices(model.device(), &brain, &book, &history, &query)?;
         if let Some(best) = options.first() {
             offset = best.source;
             sources.push(best.source);
@@ -547,4 +547,92 @@ pub fn explorations(records: &[Vec<String>]) -> Result<Vec<String>, String> {
 
 pub fn validate_turn(text: &str) -> Result<(), String> {
     Text::new(text).map(|_| ())
+}
+
+pub(crate) fn respond(
+    brain: &Brain,
+    context: &[String],
+    query: &str,
+    records: &[Vec<String>],
+    device: &nncoss_nn::Device,
+) -> Result<Option<String>, String> {
+    if records.len() > 512 || context.len() > 16 {
+        return Err("对话材料或上下文超限".into());
+    }
+    let book = records
+        .iter()
+        .map(|r| Memory::new(r))
+        .collect::<Result<Vec<_>, _>>()?;
+    let history = context
+        .iter()
+        .map(|line| Text::new(line))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(choices(device, brain, &book, &history, &Text::new(query)?)?
+        .into_iter()
+        // 当作阅读器的后备时，孤立的相似音节不足以把一段旧经历套在新物品上。
+        .find(|c| c.row[6] == 32 || (c.row[0] >= 16 && c.row[4] >= 12))
+        .map(|c| c.text))
+}
+
+// 只对已有对话示范做缺词复认，绝不把自己的回答追加到示范里。
+pub(crate) fn rehearse(
+    brain: &mut Brain,
+    records: &[Vec<String>],
+    device: &nncoss_nn::Device,
+    index: usize,
+) -> Result<Value, String> {
+    let book = records
+        .iter()
+        .map(|s| Memory::new(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let m = &book[index];
+    let mut probe = None;
+    // 让当前网络选择删去哪个片段最容易与别的发言混淆。
+    let mut margin = i64::MAX;
+    let n = m.cue.words.len();
+    for i in 0..n.min(8) {
+        if n < 2 {
+            break;
+        }
+        let mut raw = m.cue.raw.clone();
+        let (a, b) = m.cue.ranges[i * n / n.min(8)];
+        raw.replace_range(a..b, " ");
+        let Ok(t) = Text::new(raw.trim()) else {
+            continue;
+        };
+        let own = brain.score(&features(&m.cue.words, &t.words));
+        let rival = book
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != index)
+            .map(|(_, r)| brain.score(&features(&r.cue.words, &t.words)))
+            .max()
+            .unwrap_or_default();
+        let gap = i64::from(own) - i64::from(rival);
+        if gap < margin {
+            margin = gap;
+            probe = Some(t);
+        }
+    }
+    let Some(query) = probe else {
+        return Ok(Value::Null);
+    };
+    let options = choices(device, brain, &book, &m.past, &query)?;
+    let chosen = options.first().map(|c| c.source);
+    // 只在来源可区分时以原经历为依据。两句相同但原上下文不同，不能仅凭删词决定优劣。
+    if let Some(best) = options.first()
+        && best.source != index
+        && let Some(actual) = options.iter().find(|c| c.source == index)
+        && best.row != actual.row
+        && best.text != actual.text
+    {
+        brain.observe(actual.row, best.row);
+    }
+    replay(brain, &book, index);
+    let edit = brain.reflect()?;
+    brain.clear_probes();
+    Ok(
+        json!({"probe":query.raw,"source":index,"selected":chosen,"edit":edit,
+        "recalled":chosen==Some(index)}),
+    )
 }

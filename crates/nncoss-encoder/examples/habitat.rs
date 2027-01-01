@@ -14,12 +14,17 @@ mod terrain;
 mod world;
 
 use mind::{Journey, Mind};
-use nncoss_encoder::{Brain, discovery::Inquiry};
+use nncoss_encoder::{
+    Brain,
+    discovery::Inquiry,
+    reading::{Case, Study},
+};
 use nncoss_nn::{Device, DeviceKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -36,6 +41,11 @@ struct State {
     trip: Option<Journey>,
     #[serde(default)]
     survey: Option<Survey>,
+    #[serde(default)]
+    reading: Study,
+    // Retain the next activity across restarts, even for repeated one-tick runs.
+    #[serde(default)]
+    mixed_ticks: u64,
 }
 
 enum Arena {
@@ -51,11 +61,14 @@ impl State {
             mind: Mind::new(policy, seed ^ 0x96e177e6533d4c21),
             trip: None,
             survey: Some(Survey::new(1, 0)),
+            reading: Study::default(),
+            mixed_ticks: 0,
         }
     }
 
     fn restore(&self) -> Result<Arena, String> {
         self.mind.validate()?;
+        self.reading.validate()?;
         match (self.version, &self.trip, &self.survey) {
             (1, Some(trip), None) => {
                 // 原存档按原规则完成在途实验，直到复盘结束才迁移。
@@ -134,6 +147,8 @@ struct Options {
     dir: PathBuf,
     records: PathBuf,
     policy: Option<PathBuf>,
+    reading: Option<PathBuf>,
+    conversations: Option<PathBuf>,
     interval: Duration,
     limit: Option<u64>,
 }
@@ -149,9 +164,40 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn practice(path: &Path) -> Result<Vec<Case>, String> {
+    let cases = serde_json::from_slice::<Vec<Case>>(&read(path)?)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Study::check_book(&cases).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(cases)
+}
+
+fn conversations(path: &Path) -> Result<Vec<Vec<String>>, String> {
+    const MAX_BYTES: u64 = 512 * 1024;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(format!("{}: 对话文件超过 512 KiB", path.display()));
+    }
+    let records: Vec<Vec<String>> =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    if records.len() > 512 {
+        return Err(format!("{}: 对话超过 512 条", path.display()));
+    }
+    Study::check_conversations(&records).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(records)
+}
+
 fn run(opts: Options) -> Result<(), String> {
     let mut store = Store::open(&opts.dir)?;
     store.records(&opts.records)?;
+    let cases = opts.reading.as_deref().map(practice).transpose()?;
+    let dialogues = opts
+        .conversations
+        .as_deref()
+        .map(conversations)
+        .transpose()?;
     let mut state = match store.load::<State>()? {
         Some(saved) => saved,
         None => {
@@ -166,6 +212,7 @@ fn run(opts: Options) -> Result<(), String> {
     let device = Device::open(DeviceKind::Cpu)?;
     let started = state.position();
     let first = state.mind.steps;
+    let mut ticks = 0u64;
     let mut paused = false;
     let mut saved = Instant::now();
     let mut heartbeat = Instant::now();
@@ -174,11 +221,18 @@ fn run(opts: Options) -> Result<(), String> {
     let flag = |name: &str| opts.dir.join(name).try_exists().map_err(|e| e.to_string());
     let mut initial = true;
     loop {
-        let stop = flag("stop")? || opts.limit.is_some_and(|n| state.mind.steps - first >= n);
+        // Standalone exploration counts actual movements, excluding review-only ticks.
+        let progress = if cases.is_some() {
+            ticks
+        } else {
+            state.mind.steps - first
+        };
+        let stop = flag("stop")? || opts.limit.is_some_and(|n| progress >= n);
         let pause = flag("pause")?;
         let changed = initial || stop || paused != pause;
         if changed || (!pause && saved.elapsed() >= Duration::from_secs(10)) {
             store.save(&state)?;
+            store.reader(state.reading.reader())?;
             saved_steps = state.mind.steps;
             saved = Instant::now();
         }
@@ -201,6 +255,8 @@ fn run(opts: Options) -> Result<(), String> {
                 .or_else(|| state.trip.as_ref().and_then(|t| t.trace.last().copied()));
             let status = json!({"mode":mode,"unix_time":now(),"pid":std::process::id(),
                 "started_from":started,"position":state.position(),"saved_steps":saved_steps,
+                "ticks":ticks,"reading_enabled":cases.is_some(),"reading":state.reading.summary(),
+                "conversations_enabled":dialogues.is_some(),
                 "learner":state.mind.summary(),"last_move":last,"survey":live,"recoveries":state.survey.as_ref().map(|s|&s.recoveries),"log_errors":log_errors});
             if let Err(e) = store.status(&status) {
                 if changed {
@@ -219,9 +275,23 @@ fn run(opts: Options) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(250));
             continue;
         }
-        if state.advance(&mut arena, &device)? && store.log(&state.mind.last).is_err() {
+        if let Some(book) = cases.as_deref().filter(|_| state.mixed_ticks % 4 != 3) {
+            if let Some(records) = dialogues.as_deref().filter(|_| state.mixed_ticks % 4 == 2) {
+                state.reading.listen(records, &device)?;
+            } else {
+                state.reading.step(book, &device)?;
+            }
+            let readings = state.mixed_ticks - state.mixed_ticks / 4 + 1;
+            if readings % 16 == 0 && store.log_reading(&state.reading.summary()).is_err() {
+                log_errors += 1;
+            }
+        } else if state.advance(&mut arena, &device)? && store.log(&state.mind.last).is_err() {
             log_errors += 1;
         }
+        if cases.is_some() {
+            state.mixed_ticks = state.mixed_ticks.wrapping_add(1);
+        }
+        ticks += 1;
         std::thread::sleep(opts.interval);
     }
 }
@@ -233,7 +303,7 @@ fn clear(path: &Path) -> Result<(), String> {
     }
 }
 
-const USAGE: &str = "habitat run 目录 --records 日志目录 [--seed-policy 初始策略] [--interval-ms 毫秒] [--steps 步数] | habitat pause|resume|stop|status 目录";
+const USAGE: &str = "habitat run 目录 --records 日志目录 [--seed-policy 初始策略] [--reading 练习.json [--conversations 对话.json]] [--interval-ms 毫秒] [--steps 步数] | habitat pause|resume|stop|status 目录";
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
@@ -260,6 +330,8 @@ fn main() -> Result<(), String> {
         };
     }
     let mut policy = None;
+    let mut reading = None;
+    let mut conversations = None;
     let mut delay = 25u64;
     let mut limit = None;
     let mut records = None;
@@ -268,18 +340,27 @@ fn main() -> Result<(), String> {
         match key.to_str() {
             Some("--records") => records = Some(PathBuf::from(value)),
             Some("--seed-policy") => policy = Some(PathBuf::from(value)),
+            Some("--reading") if reading.is_none() => reading = Some(PathBuf::from(value)),
+            Some("--conversations") if conversations.is_none() => {
+                conversations = Some(PathBuf::from(value));
+            }
             Some("--interval-ms") => delay = value.to_string_lossy().parse().map_err(|_| USAGE)?,
             Some("--steps") => limit = Some(value.to_string_lossy().parse().map_err(|_| USAGE)?),
             _ => return Err(USAGE.into()),
         }
     }
-    if delay > 1000 || (delay == 0 && limit.is_none()) {
+    if delay > 1000
+        || (delay == 0 && limit.is_none())
+        || (conversations.is_some() && reading.is_none())
+    {
         return Err(USAGE.into());
     }
     run(Options {
         dir,
         records: records.ok_or(USAGE)?,
         policy,
+        reading,
+        conversations,
         interval: Duration::from_millis(delay),
         limit,
     })
@@ -288,6 +369,17 @@ fn main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pre_reading_v2_checkpoint_resumes_with_a_blank_reader() {
+        let state = State::new(Brain::explorer(), 88);
+        let mut old = json!(state);
+        old.as_object_mut().unwrap().remove("reading");
+        old.as_object_mut().unwrap().remove("mixed_ticks");
+        let restored: State = serde_json::from_value(old).unwrap();
+        restored.restore().unwrap();
+        assert_eq!(json!(state), json!(restored));
+    }
 
     #[test]
     fn uninterrupted_and_resumed_journeys_match_including_edits() {

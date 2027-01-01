@@ -217,6 +217,44 @@ python3 tools/check_encoder.py --wasm target/wasm32-unknown-unknown/release/nnco
 
 `cargo run --release -p nncoss-encoder --example mentor -- --out model/mentor-new --records tmp/mentor-new --route` 运行有限课程，两个目录均需尚未创建。出题端保留规则表，策略只根据已有观察选择实验。在练习环境里尝试调整权重和增减、拆分、合并隐元，经旧题复核后再接纳。最终在未参与选择的环境上比较实验次数，同时报告变好和变差的数量。去掉 `--route` 可以改为归纳全部转移。
 
+## 连续阅读、提问和文字对话
+
+原生示例 `habitat` 可以同时运行阅读实验、口语示范复认和原有区域探索。程序在启动时读入指定练习册，不扫描同目录或测试目录。语言与探索分别保存数值投影，阅读和对话也各自有独立的权重。已有的区域存档可直接续跑，首次启用时语言投影从初始值开始。
+
+```sh
+cargo build --release -p nncoss-encoder --example habitat --example readchat
+target/release/examples/habitat run model/reading-demo --records tmp/reading-demo --reading modelbook/knowledge/reading-practice.json --conversations modelbook/knowledge/conversations.json --steps 1024 --interval-ms 0
+target/release/examples/readchat --state model/reading-demo --book modelbook/knowledge/conversations.json
+```
+
+同时提供两册时，每四次调度包含两次阅读实验、一次缺词对话练习和一次原区域行动或复盘。只提供 `--reading` 时有三次阅读实验和一次区域活动。此时 `--steps` 按总调度数计。去掉 `--steps 1024 --interval-ms 0` 即按默认间隔持续运行。每次存档时还会导出 `reader.json`，仅含数值投影和检查向量；完整检查点与阅读日志会保存最近的练习内容。单独的 `readchat` 进程启动时加载一次快照，不会把用户输入回写给后台程序。
+
+在 `readchat` 里一次输入一行，用问号或 `/ask` 提问，`/question` 让它依据已有对话尝试提出对比问题。以下是可输入的对话。
+
+```text
+林歆收藏了星砂。
+孔辰收藏了蓝晶。
+孔辰收藏了什么？
+/question
+/reset
+Fern catalogs stardust.
+Juno catalogs fossils.
+What does Juno catalog?
+/question
+/quit
+```
+
+- 只保留当前会话最近 16 句陈述。阅读器按字词和读音对齐平行事实，比较不同片段、问题中的指代、跨句重合、距离与边界等八项特征，返回前文里的一个连续片段。未能给出片段时，可选的 `--book` 会尝试使用已有的对话经历接话。去掉该选项可单独检查阅读能力。不能保证理解新概念、否定、改口和复杂因果。
+- 追问沿用用户的问法，尝试替换当前语境中的指代对象；没有合适问法时尝试提出遮词问题。后台也会在两句中遮去对应片段、成对交换实体或插入另一条事实，以分数接近程度、尝试次数和随机探索选择对照。先做出两次预测，再核验原句或变换后的标注。语言中有些交换并不保义，练习反馈可能有误。
+- 阅读投影在最近 64 份数值检查上试改权重和结构，兼顾最初积累的至多 64 份不同检查。输出对话使用另一张投影。它尝试去掉一个容易造成混淆的字词，再复认材料来源并复盘。复认可接触原示范，不能作为陌生场景的成绩。
+- 查看 `status.json` 的 `reading`。按遮词、交换、干扰排序的 `pairs` 统计实验对数，`both_correct_before_edit` 统计编辑前两个预测都正确的对数。另看 `dialogue` 的尝试、复认和编辑次数。阅读日志每隔 16 次语言调度抽样写入 `reading.jsonl`，保留当前和上一份，每份最多 1 MiB。
+
+冻结后可另进程核验。测试禁止同时加载闲聊示范，逐题清空上下文，读取冻结投影和初始投影的原文答案，按去除首尾空白后的完全一致判分。同题不同答案的对照组要整组正确才算通过。陌生场景是未参与挑题或改权重的材料，仍与练习共享短文抽取任务形式。
+
+```sh
+target/release/examples/readchat --state model/reading-demo --test modelbook/eval/reading-transfer.json
+```
+
 ## 持续运行的探索环境
 
 `habitat` 是一个原生 CPU 实验。它和文字对话分别使用自己的策略。宿主根据种子生成带有地点、开关和条件通道的确定性区域，逐步扩大规模，提供单步动作结果、时钟和存储。学习者拿不到规则表、生成种子或宿主命令，也没有语言答案、上网或修改程序文件的接口。

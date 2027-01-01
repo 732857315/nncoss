@@ -308,6 +308,7 @@ target/release/examples/readchat --state model/voice-demo --listening modelbook/
 在 `status.json` 查看 `listening` 和 `reading.relay`。场景根据去空白、标点并忽略行序后的内容分桶，约五分之一整组只用于观察。背景改变可能导致相同句子跨组，新增资料应检查重句。材料可反复轮读，因此以下数字不能代表首次对话表现。
 
 - `practice` 与 `audit` 分别记录练习与保留场景。观察 `before_pass`、`lost_start`、`lost_end`、`lost_event` 与 `trials`。首尾缺失可能同时发生。`cold_pass` 使用偏好短片段的初始投影，不能当作先前版本的对话成绩。
+- `unreachable` 表示即使尝试所有现有措辞，听者也不能唯一还原目标事件。此时不改复述网络。已成功的复述也不触发修改。失败后如果候选编辑既没有恢复成功，也未在保留原有还原质量的前提下提高相关分差，则放弃该编辑，计入 `no_gain`。
 - `edits` 和 `structural` 记录表达投影接受的修改及其中改变宽度的次数。`focus` 下同名字段属于证据选择投影。`tried_weight`、`tried_structure` 是试过的操作数，`held_out_identified` 是在保留场景中认出提示来源的次数。
 - 这些投影及其数值偏好单独保存在阅读器里。旧存档默认不启用新投影。交互示例在原生 CPU 上运行。基础编码器的 WASM 和 GPU 对拍不包含宿主目录、学习调度或本例会话。
 

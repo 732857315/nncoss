@@ -268,6 +268,8 @@ impl Heard {
 #[serde(default)]
 struct Observations {
     trials: u64,
+    unreachable: u64,
+    no_gain: u64,
     before_pass: u64,
     cold_pass: u64,
     lost_start: u64,
@@ -406,12 +408,17 @@ impl Lab {
         stats.lost_event += u64::from(ids.len() > 1 && !success(index));
         stats.linked += u64::from(ids.len() > 1);
         let mut after = index;
-        if !holdout {
+        // The same event may now be narrated twice. If even the best
+        // available message cannot distinguish the sources, changing which
+        // message wins cannot solve this trial.
+        let reachable = (0..drafts.len()).any(success);
+        stats.unreachable += u64::from(!reachable);
+        if !holdout && reachable && !success(index) {
             let best = (0..heard.len())
                 .max_by_key(|&k| (heard[k].quality(), Reverse(drafts[k].words.len())))
                 .unwrap();
             let rival = (0..heard.len())
-                .filter(|&k| heard[k].quality() < heard[best].quality() && rows[k] != rows[best])
+                .filter(|&k| !success(k) && rows[k] != rows[best])
                 .max_by_key(|&k| current.score(&rows[k]));
             if let Some(rival) = rival
                 && current.score(&rows[rival]) + 8 >= current.score(&rows[best])
@@ -421,23 +428,31 @@ impl Lab {
                 self.comparisons += 1;
                 if let Some(edit) = next.reflect()? {
                     let choice = winner(&next, &drafts);
-                    if heard[choice].quality() >= heard[index].quality() {
+                    let gap = |b: &Brain| b.score(&rows[best]) - b.score(&rows[rival]);
+                    // A successful edit elsewhere in replay is insufficient:
+                    // the triggering failure itself must get closer to recovery.
+                    if success(choice)
+                        || (heard[choice].quality() >= heard[index].quality()
+                            && gap(&next) > gap(current))
+                    {
                         after = choice;
                         self.edits += 1;
                         self.structural += u64::from(next.width() != current.width());
                         self.repaired += u64::from(!success(index) && success(after));
                         self.last_edit = Some(
                             json!({"turn":self.turns,"edit":edit,"width":[current.width(),next.width()],
-                            "recovered":[heard[index].recovered,heard[after].recovered],
+                            "recovered":[heard[index].recovered,heard[after].recovered],"gap":[gap(current),gap(&next)],
                             "missing_edges":[heard[index].missing_head,heard[index].missing_tail]}),
                         );
                         *voice = Some(next);
+                    } else {
+                        stats.no_gain += 1;
                     }
                 }
             }
         }
         self.last = Some(
-            json!({"turn":self.turns,"audit":holdout,"events":ids.len(),"alternatives":rows.len(),
+            json!({"turn":self.turns,"audit":holdout,"reachable":reachable,"events":ids.len(),"alternatives":rows.len(),
             "recovered":[heard[index].recovered,heard[after].recovered],"missing_start":heard[index].missing_head,"missing_end":heard[index].missing_tail}),
         );
         Ok(())
@@ -741,6 +756,23 @@ mod tests {
             student.relay(scene, &Device::Cpu).unwrap();
         }
         student
+    }
+
+    #[test]
+    fn indistinguishable_copies_cannot_trigger_futile_edits() {
+        let mut study = Study::default();
+        let pairs = (1..10)
+            .map(|i| vec![format!("第{i}位观众坐在窗边。"); 2])
+            .find(|s| !scene_id(s).is_multiple_of(5))
+            .unwrap();
+        let old = json!(study.reader());
+        for _ in 0..10 {
+            study.relay(&pairs, &Device::Cpu).unwrap();
+        }
+        let trace = study.summary();
+        assert_eq!(trace["relay"]["practice"]["unreachable"], 10);
+        assert_eq!(trace["relay"]["comparisons"], 0);
+        assert_eq!(json!(study.reader()), old);
     }
     #[test]
     fn audit_is_observational_and_reader_does_not_store_dialogue() {

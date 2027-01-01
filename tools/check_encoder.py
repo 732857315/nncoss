@@ -171,6 +171,33 @@ def check_evolution(compare, nncoss, model):
         return initial, state
 
 
+def check_dialogue(compare, nncoss, model):
+    """比较同一会话的读音、回答和状态，另测纯文本标准输入和进程隔离。"""
+    lines = ["我叫小云，喜欢咖啡。", "What's my name?", "What do I like?",
+             "If Luna likes tea then Luna is happy.", "Luna喜欢茶。", "Is Luna happy?",
+             "Why?", "清空记忆", "我叫什么？"]
+    state = {"version": 1, "links": []}
+    context = {}
+    replies = []
+    for line in lines:
+        result = compare({"chat": line, "context": context, "evolve": state})
+        context = result["context"]
+        state = result["evolution"]["state"]
+        assert result["pronunciation"]["input"] and result["pronunciation"]["output"]
+        replies.append(result["reply"])
+    assert replies[1:3] == ["Your name is 小云.", "You like coffee."]
+    assert replies[5] == "Yes. Luna is happy." and "Luna likes tea" in replies[6]
+    assert "小云" not in replies[-1] and not context["facts"]
+    cmd = [nncoss, "chat", "--encoder", "--model", model]
+    with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+        for opts in [[], ["--evolve", tmp]]:
+            output = subprocess.check_output([*cmd, *opts], input="\n".join(lines) + "\n/quit\n",
+                                             encoding="utf8", timeout=60)
+            assert output.splitlines() == replies
+        assert not list(Path(tmp).rglob("link-*.json"))
+    print("Bilingual chat, phonetic input/output, inference, reset and isolation OK")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nncoss", type=Path, default=ROOT / "target/release/nncoss")
@@ -236,6 +263,7 @@ def main():
         verified = compare(hypothesis, book)
         assert verified["probe"] == {"cases": 8, "viable": 3}
         assert verified["variables"] == {"x": True, "y": None, "z": None}
+        check_dialogue(compare, args.nncoss, model)
         initial, rested = check_evolution(compare, args.nncoss, model)
         if wasm:
             check_rings(wasm, handle, initial, rested)

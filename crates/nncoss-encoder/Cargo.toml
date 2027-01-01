@@ -8,5 +8,7 @@ description = "纯编码器实验：用共享的双向关系层归纳规则和�
 
 [dependencies]
 nncoss-nn = { path = "../nncoss-nn" }
+pinyin = { version = "0.11", default-features = false, features = ["with_tone_num_end"] }
+text-to-phonemes = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

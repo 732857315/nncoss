@@ -2,6 +2,7 @@
 use super::Args;
 use nncoss_encoder::Structure;
 use serde_json::{Value, json};
+use std::io::IsTerminal;
 use std::{
     fs::{self, File},
     io::{self, BufRead, Read, Write},
@@ -179,6 +180,78 @@ pub(super) fn run(args: &Args, root: &Path) -> Result<(), String> {
     if args.repeat.is_some() {
         return Err("--repeat 需要指定请求".into());
     }
+    listen(Some(&dir), &mut state, |state, line| {
+        let result = infer(args, &dir, state, line).unwrap_or_else(|e| json!({"error":e}));
+        println!("{result}");
+        Ok(true)
+    })
+}
+
+pub(super) fn chat(args: &Args, phones: bool) -> Result<(), String> {
+    let dir = args.evolve.as_ref().map(|d| d.join("encoder-v1"));
+    let mut state = dir.as_deref().map(restore).transpose()?.unwrap_or_default();
+    let model = if dir.is_none() {
+        let (_, opts) = nncoss_runtime::parse_options(&Value::Object(args.options.clone()))?;
+        Some(nncoss_runtime::open_path(
+            args.model.as_ref().ok_or("缺少模型")?,
+            Some("encoder"),
+            &opts,
+        )?)
+    } else {
+        None
+    };
+    let mut context = json!({});
+    let mut turn = |state: &mut Structure, line: &str| -> Result<bool, String> {
+        let line = line.trim();
+        if line.is_empty() {
+            return Ok(true);
+        }
+        if matches!(line, "/quit" | "/exit") {
+            return Ok(false);
+        }
+        let chat = if line == "/reset" { "reset" } else { line };
+        let mut request = json!({"chat":chat,"context":context});
+        let result = if let Some(dir) = dir.as_deref() {
+            infer(args, dir, state, &request.to_string())?
+        } else {
+            request["evolve"] = json!(state);
+            let out = model.as_ref().unwrap().run(&request, &[])?.json;
+            if let Some(next) = out.pointer("/evolution/state") {
+                *state = serde_json::from_value(next.clone()).map_err(|e| e.to_string())?;
+            }
+            out
+        };
+        context = result["context"].clone();
+        println!("{}", result["reply"].as_str().ok_or("编码器未返回文字")?);
+        if phones {
+            for key in ["input", "output"] {
+                println!(
+                    "  {key}  {}",
+                    result["pronunciation"][key].as_str().unwrap_or("")
+                );
+            }
+        }
+        Ok(true)
+    };
+    if let Some(prompt) = &args.request {
+        return turn(&mut state, prompt).map(|_| ());
+    }
+    if io::stdin().is_terminal() {
+        eprintln!("吻灵枢 · Ling    中文 / English    /reset 清空会话    /quit 退出");
+    }
+    listen(dir.as_deref(), &mut state, |state, line| {
+        turn(state, line).or_else(|err| {
+            eprintln!("{err}");
+            Ok(true)
+        })
+    })
+}
+
+fn listen(
+    dir: Option<&Path>,
+    state: &mut Structure,
+    mut turn: impl FnMut(&mut Structure, &str) -> Result<bool, String>,
+) -> Result<(), String> {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
         for line in io::stdin().lock().lines() {
@@ -197,9 +270,9 @@ pub(super) fn run(args: &Args, root: &Path) -> Result<(), String> {
         match next {
             Ok(line) => {
                 let line = line.map_err(|e| e.to_string())?;
-                let result =
-                    infer(args, &dir, &mut state, &line).unwrap_or_else(|e| json!({"error":e}));
-                println!("{result}");
+                if !turn(state, &line)? {
+                    return Ok(());
+                }
                 io::stdout().flush().map_err(|e| e.to_string())?;
                 idle = true;
             }
@@ -207,7 +280,11 @@ pub(super) fn run(args: &Args, root: &Path) -> Result<(), String> {
                 let mut next = state.clone();
                 idle = next.reflect()?;
                 if idle {
-                    commit(&dir, &mut state, next)?;
+                    if let Some(dir) = dir {
+                        commit(dir, state, next)?;
+                    } else {
+                        *state = next;
+                    }
                     eprintln!("空闲整理完成，已核验 {} 条连接", state.links.len());
                 }
             }

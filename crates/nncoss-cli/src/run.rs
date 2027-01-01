@@ -247,3 +247,60 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
         }
     }
 }
+
+pub(super) fn chat(arguments: Vec<String>) -> ExitCode {
+    const HELP: &str =
+        "nncoss chat --encoder [--model 路径] [--gpu] [--phones] [--evolve 目录] [--prompt 消息]
+直接输入中文或英文，每行一轮。/reset 清空会话，/quit 退出。
+默认仅保存在内存，--evolve 持久化已核验的结构连接，--phones 显示双方读音。";
+    let mut args = Args::default();
+    let mut phones = false;
+    let mut it = arguments.into_iter().skip(1);
+    while let Some(k) = it.next() {
+        match k.as_str() {
+            "--help" | "-h" => {
+                println!("{HELP}");
+                return ExitCode::SUCCESS;
+            }
+            "--notices" => {
+                println!("{}", nncoss_encoder::PRONUNCIATION_NOTICES);
+                return ExitCode::SUCCESS;
+            }
+            "--phones" => phones = true,
+            "--gpu" => {
+                args.options
+                    .insert("device".into(), Value::String("gpu".into()));
+            }
+            "--model" | "--evolve" | "--prompt" => {
+                let Some(v) = it.next() else {
+                    eprintln!("{k} 需要参数");
+                    return ExitCode::from(2);
+                };
+                match k.as_str() {
+                    "--model" => args.model = Some(PathBuf::from(v)),
+                    "--evolve" => args.evolve = Some(PathBuf::from(v)),
+                    _ => args.request = Some(v),
+                }
+            }
+            _ => {
+                eprintln!("未知选项 {k}\n{HELP}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    args.model.get_or_insert_with(|| {
+        let package = PathBuf::from("model/encoder-v1.nncoss");
+        if package.exists() {
+            package
+        } else {
+            PathBuf::from("crates/nncoss-encoder/preset")
+        }
+    });
+    match encoder::chat(&args, phones) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("nncoss chat --encoder：{e}");
+            ExitCode::FAILURE
+        }
+    }
+}

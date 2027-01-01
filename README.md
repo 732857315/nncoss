@@ -31,6 +31,8 @@ WASM 承载可移植的计算与扩展模块；LLVM 负责优化与目标代码�
 
 ## 快速开始
 
+如需试用[纯编码器中英文文字对话](docs/encoder.md)，从仓库根目录执行 `cargo run --release -p nncoss-cli -- chat --encoder`，可直接使用仓库内的配置。加 `--phones` 可查看双方的读音。
+
 本段只介绍当前可运行的 LLM 原型。需要 Rust 1.88+、Python 3.11（本机验证版本）以及对应平台的 C/C++ 构建工具；使用 `modelbook/` 中的 Git LFS 资料时另需 Git LFS，仅下载并运行下列模型不需要。x86_64 原生目标在检测到 AVX2 时启用向量化与线程池，`wasm32-unknown-unknown` 默认启用 WASM SIMD128（与标量参考逐位一致），其他原生架构使用标量路径。以下以 `python3` 指向 Python 3.11 为例；在启用 PEP 668 或不允许向环境安装包的系统上，先执行 `python3.11 -m venv tmp/infer-env`，并用 `tmp/infer-env/bin/python` 替代后续命令中的 `python3`。
 
 ```bash

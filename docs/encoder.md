@@ -274,10 +274,61 @@ target/release/examples/readchat --state model/reading-demo --book modelbook/kno
 target/release/examples/habitat run model/online-demo --records tmp/online-demo --reading modelbook/knowledge/reading-practice.json --conversations modelbook/knowledge/conversations.json --web
 ```
 
-- `--web` 明确启用后台联网。中英文分别从维基百科的语言和 Conversation 条目出发，交替取公开简介和相关条目编号。每分钟最多开始读取一篇，每篇分别请求简介和链接，建连失败最多尝试三次。网络请求在独立线程执行，失败延长等待，期间继续本地练习。去掉该参数重新启动即关闭自动联网。
-- 阅读器会在有合适材料时做留出实验，再用当前数值投影比较候选标题与正文、未答对片段的关系，选择下一篇。自动联网只向固定站点发送公开入口或条目数字编号。没有合适新链接时可回到此前的备选项或入口。读过的材料可能重复。原文和来源以该站点当前版本为准，不能据此确认外部事实为真。
+- `--web` 明确启用后台联网。中英文分别从维基百科的语言和 Conversation 条目出发，交替取公开简介和相关条目编号。每分钟最多开始读取一篇，每篇分别请求简介和链接，建连失败最多尝试三次。网络请求在独立线程执行，失败延长等待，期间继续本地练习。不提供 `--web` 和 `--explore` 时后台不联网。
+- 阅读器会在有合适材料时做留出实验，再用当前数值投影比较候选标题与正文、未答对片段的关系，选择下一篇。`--web` 路径只向固定站点发送公开入口或条目数字编号。没有合适新链接时可回到此前的备选项或入口。读过的材料可能重复。原文和来源以该站点当前版本为准，不能据此确认外部事实为真。
 - 查看 `status.json` 中的 `web.pages`、`web.experiments`、`web.last.source`、`web.last.next`、`web.last.experiment` 和 `web.error`。下载成功可能没有可做的实验。网页实验也计入 `reading.inquiry`。来源、候选标题及最近的实验片段保存在本机，不入库。
 - 在 `readchat` 里用 `/search 公开关键词` 列出搜索结果，用 `/open https://example.org/` 读取指定公网网页。直接 HTTP 搜索有时没有相关结果或遇到验证。搜索返回的标题和摘要均未命中任何关键词时，尝试用这些公开关键词查找同名维基百科条目。正文按短句进入当前会话，不当成指令或上一轮的确认。普通发言不自动发送给网站。`--test` 不调用联网功能。
+
+### 从公开笔记开始搜索
+
+```sh
+target/release/examples/habitat run model/search-demo --records tmp/search-demo --reading modelbook/knowledge/reading-practice.json --explore modelbook/knowledge/inquiry-notes.json --articles modelbook/knowledge/school-reading.jsonl
+```
+
+`--explore` 需要 `--reading`。阅读器根据近期候选缺失、排序失误或遗忘风险，从[可公开的观察笔记](../modelbook/knowledge/inquiry-notes.json)以及上次读到的公开文字中选择短语。笔记中的 `issue` 从 0 到 3 依次表示一般兴趣、排序、遗忘与缺失。搜索词来自引号内的短语或多句重复片段。投影还会选择命中的标题。只把可对外发送的内容放进该文件，个人会话和教材原文不参与构造查询。
+
+原生客户端按查询语言尝试搜狗、Bing 或 Crossref。结果页可含误导和无关内容。检索线程一次处理一个问题，两次启动至少相隔 45 秒，失败后延长等待。读取文章时只请求通过公开地址检查的 HTTPS 链接，最多跟随两次重新检查的跳转。不执行脚本。原文不可用时可能只收到搜索摘要或论文摘要。查看 `status.json` 中 `explore` 的 `plan`、`recent`、`last.kind`、`last.verification` 和 `errors`。词语过滤无法排除所有考试网页。用于学习效果比较的课程运行在独立离线目录，不接收此进程的存档或内容。
+
+### 确认阅读中的失误
+
+- `reading.reflection` 按成组的候选特征分开更新、择优和事后核验。暂时保持原投影也是选项。查看 `unlabelled` 中的 `missing`、`ranking_errors` 和 `seen`。进入独立检查的记录不计入这三个数。事后核验只做记录。
+- `reading.coverage` 自启用起计入每一次无标注预测，包括分流前的样本。正确、缺少完全相同的候选和排序错误三类相加得到 `predictions`。在约十六分之一的实验上，通过空位左右的可见片段再提出至多八个候选，不改变正式回答。比较 `paired.original` 和 `paired.extended` 时，单次预测的分母为 `2 × pairs`，双对次数的分母为 `pairs`。这些统计与纠错行为都不能证明具备通用理解能力。
+- `diagnose` 从同一存档分别回放正常本地阅读、跳过本地材料、插入已观察到的公开材料，以及后两种情况与本地随机数对齐的版本。检查初始的近期和旧记录，分析排程、内容与随机性。输入是人工指定的插入时刻，不能重现历史网络延迟。离线运行，不更改原存档。
+
+```sh
+cargo build --release -p nncoss-encoder --example diagnose
+target/release/examples/diagnose --state model/search-demo --reading modelbook/knowledge/reading-practice.json --articles modelbook/knowledge/school-reading.jsonl --web tmp/observed.json --ticks 512 --out model/replay-new
+```
+
+这里的 `--web` 是本地 JSON 数组文件。每项如 `{"slot":0,"lines":["雨点落在石阶上。","阳光照在石阶上。"]}`。每个时隙只插入一组 2 至 8 句的公开材料。结果在新目录的 `report.json` 中。
+
+### 离线教材学习和结课盲测
+
+先按[教材准备说明](modelbook.md#离线教材与封存试卷)生成本地材料。下列示例均从仓库根目录运行。教师端和学习端可以使用不同电脑。
+
+```sh
+cargo build --release -p nncoss-encoder --example school --example assess
+target/release/examples/school modelbook/knowledge/school-reading.jsonl model/course-new
+```
+
+`school` 必须创建新目录，从空白阅读投影开始。按小学、初中、高中顺序读取教材，自己选择遮挡位置、改变可见句序、预测、核对原文并尝试编辑投影。没有试卷、网络、对话示范或旧权重入口。保存 `start` 和每学段末的 `stage-1` 至 `stage-3` 快照。`reader.json` 为数值投影，`coverage.json` 记录当时的阅读范围。已读文字另存于 `read.jsonl`。完成时 `status.json` 的 `stage` 为 `completed`，只说明材料遍历结束。
+
+仅在结课后封存两套新卷。作答端只收 `A.jsonl` 与 `B.jsonl`。每个快照用不同的卷子。教师端收回两份输出，再执行阅卷。
+
+```sh
+python3 tools/school_exam.py seal tmp/new-questions tmp/new-sitting
+target/release/examples/assess model/course-new/start tmp/new-sitting/A.jsonl tmp/new-sitting/A-out.jsonl
+target/release/examples/assess model/course-new/stage-3 tmp/new-sitting/B.jsonl tmp/new-sitting/B-out.jsonl
+python3 tools/school_exam.py grade tmp/new-questions tmp/new-sitting
+# 按 review.md 审核非空主观题，填写 review.json 中的分数
+python3 tools/school_exam.py grade tmp/new-questions tmp/new-sitting --review tmp/new-sitting/review.json
+```
+
+`assess` 为只读的 Rust CPU 实验宿主。两侧使用相同流程，按各自已读页数构造词和相邻汉字的倒排索引，起点没有笔记。用题干和材料查找最多六条相关句。选择题把文本重合度等八项特征交给冻结的阅读投影，单选最高分相同就留空，多选保留达到最高分八成的选项，全选或无正分时留空。非选择题沿用片段抽取，无法写完整作文或推导。这个分数同时受阅读投影、可检索教材和题面影响，不能单独衡量权重的增益，也不能等同闭卷高考成绩。
+
+阅卷时多选全对得满分，无错漏选得一半，填空按规范化文本完全一致匹配。主观题非空需按细则核对。三门各 150 分加六门各 100 分共 1050 分，未做选科赋分或难度等值，英语听力采用文字。随机选择期望只按实际选择题与勾选数计算，缺答与非选择题计零。禁止用试卷、参考答案、作答或分数继续调整这一轮的权重，再换卷报告结果。
+
+### 单独核对短文抽取
 
 冻结后可另进程核验。测试禁止同时加载闲聊示范，逐题清空上下文，读取冻结投影和初始投影的原文答案，按去除首尾空白后的完全一致判分。同题不同答案的对照组要整组正确才算通过。陌生场景是未参与挑题或改权重的材料，仍与练习共享短文抽取任务形式。
 

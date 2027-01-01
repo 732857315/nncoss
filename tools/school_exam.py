@@ -167,14 +167,20 @@ def blind(rows):
 
 
 def md(text):
-    text = html.escape(text, quote=False)
-    return re.sub(r"([\\`*_\[\]|<>#])", r"\\\1", text).replace("\n", "  \n")
+    # 保留题面中的行内数学公式，普通文字按 Markdown 转义。
+    def escape(value):
+        value = html.escape(value, quote=False)
+        return re.sub(r"([\\`*_\[\]|<>#])", r"\\\1", value).replace("\n", "  \n")
+    parts = re.split(r"(\$[^$\n]+\$)", text)
+    return "".join(p if i % 2 and not re.search(r"<[a-zA-Z!/]", p) else escape(p)
+                   for i, p in enumerate(parts))
 
 
 def document(label, rows, mode):
     title = {"exam": "试卷", "answers": "参考答案与评分细则", "report": "逐题评分",
              "review": "人工阅卷清单"}[mode]
     lines = [f"# 原创九科模拟考试 {label} 卷 · {title}"]
+    lines.append("九科合计 1050 分。英语听力用文字模拟。多选全对得满分，少选且无错项得一半分。")
     previous = None
     for row in rows:
         if mode == "review" and row["score"] is not None:
@@ -266,8 +272,22 @@ def score(row, answer):
     return points / 2 if row["multi"] else 0
 
 
+def conditional_chance(row):
+    """在同题均匀随机选相同数量的字母。空白及非选择题按零分计。"""
+    n = len(row["choices"])
+    if not n:
+        return 0
+    a = len(re.sub(r"[\s,、;]+", "", row["answer"]))
+    k = len(row["key"])
+    if not 1 <= a <= k:
+        return 0
+    points = row["points"] if a == k else row["points"] / 2
+    return points * math.comb(k, a) / math.comb(n, a)
+
+
 def stats(rows):
-    return dict(total=len(rows), answered=sum(bool(r["answer"].strip()) for r in rows),
+    return dict(expected_choices=sum(conditional_chance(r) for r in rows),
+                total=len(rows), answered=sum(bool(r["answer"].strip()) for r in rows),
                 score=sum(r["score"] or 0 for r in rows), maximum=sum(r["points"] for r in rows),
                 pending=sum(r["score"] is None for r in rows),
                 pending_points=sum(r["points"] for r in rows if r["score"] is None))
@@ -280,8 +300,15 @@ def summary(report):
              "|---|---:|---:|---:|---:|---:|"]
     for name in [*SUBJECTS, "合计"]:
         a, b = [e if name == "合计" else e["subjects"][name] for e in report.values()]
-        lines.append(f"| {name} | {a['maximum']} | {a['score']:g} | {a['pending']} | "
+        lines.append(f"| {name} | {a['maximum']:g} | {a['score']:g} | {a['pending']} | "
                      f"{b['score']:g} | {b['pending']} |")
+    lines.extend(["", "## 随机选择的参照值", "",
+                  "只对实际勾选的选择题，按每题实际勾选数量等概率抽取选项。"
+                  "未选和非选择题按零分计。按评分规则求数学期望，无需重考。", ""])
+    for label, entry in report.items():
+        lines.append(f"- {label} 卷共 {entry['total']} 题，其中非空 {entry['answered']} 题。"
+                     f"随机选择期望为 {entry['expected_choices']:.2f} 分。")
+    lines.extend(["", "两卷题型与分值对齐，难度未经等值校准。单次分差不能直接认定为能力变化。"])
     return "\n".join(lines) + "\n"
 
 

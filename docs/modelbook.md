@@ -104,3 +104,13 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w7
 - `--articles` 单独指定每行包含 `text` 字符串的 JSONL，例如本库的 `knowledge/oiwiki.jsonl`。逐段读取，保存文章字节位置和段号，文件读完后循环。单条记录上限 64 KiB。
 
 后台保存的检查点、状态和阅读日志可能含有材料片段。交互窗口只加载已导出的阅读器和对话示范，普通输入不加入材料目录。运行参数见[使用新材料](encoder.md#使用新材料)。
+
+## 离线教材与封存试卷
+
+准备好上文的本地课本正文，在仓库根目录运行 `python3 tools/prepare_school.py`。只使用 `modelbook/knowledge/textbooks.jsonl` 中按学段、科目和书目组织的记录。根据来源名、正文中的考试和答案标记以及成组选择项排除可疑页，切分可读句子。结果 `modelbook/knowledge/school-reading.jsonl` 保留学段、科目、来源页和文字，仅在本机使用。OCR 缺失、断句和漏标都会影响覆盖。应核对来源清单，发现混入考试材料时从清洁来源重建并重新开始独立课程。不要导入既有评估集、题库、解析、网络抓取或对话日志。
+
+[离线教材学习和结课盲测](encoder.md#离线教材学习和结课盲测)使用另行命制的试卷，每次新建本地目录。每科一对 JSON 文件，如 `chinese.json` 和 `chinese-b.json`，存放在教师端 `tmp/` 内。九科为语文、数学、英语、思想政治、历史、地理、物理、化学、生物学。
+
+- 顶层 `subject` 为科目名，`sections` 为材料数组。每组含 `title`、`context` 与 `items`。独立作答必需的信息写入材料或题干，题目不跨组引用。
+- 每题提供 `ask`、`points`、`key`。选择题用 `choices` 存不带字母的选项，答案为升序大写字母，多选另设 `multi` 为真。填空接受用竖线分隔的等价答案，主观题另附 `rubric`。两卷每科各题型题数及总分应一致。
+- 封存前检查题目、材料和选项指纹，交换选项顺序也按重复处理。保留教师端的 `tmp/code-encoder/exam-history.json` 和作答端的 `tmp/code-encoder/used-papers/`，清除本地记录会丢失相应的跨次检查。不同措辞、替换数字和近义题还需人工复核。只传盲卷给作答端，阅卷资料、试卷和成绩不进入学习目录或 Git。

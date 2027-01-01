@@ -1,6 +1,8 @@
 //! Session-local questions and feedback. The paired evaluation remains frozen.
 #[path = "habitat/materials.rs"]
 mod materials;
+#[path = "habitat/scenes.rs"]
+mod scenes;
 use nncoss_encoder::reading::{Case, Exchange, Reader, Turn};
 use nncoss_nn::Device;
 use serde::{Serialize, de::DeserializeOwned};
@@ -11,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "readchat [--state DIR] [--test CASES.json | [--book CONVERSATIONS.json] [--feed DIR] [--trace]]\n直接输入中英文，它会根据上下文主动追问。问句以 ? 或 ？结尾，也可用 /ask 提问。/question 额外提问，/reset 清空会话，/quit 退出。\n仅在输入 /search 公开关键词 或 /open https://网址 时联网。搜索只列出标题和链接，打开网页才读取正文。";
+const USAGE: &str = "readchat [--state DIR] [--test CASES.json | [--book CONVERSATIONS.json] [--feed DIR] [--listening DIR] [--trace]]\n直接输入中英文，它会根据上下文主动追问。问句以 ? 或 ？结尾，也可用 /ask 提问。/question 额外提问，/reset 清空会话，/quit 退出。\n--listening 启动时读取独立的已审核场景目录，与对话示范分开。\n仅在输入 /search 公开关键词 或 /open https://网址 时联网。搜索只列出标题和链接，打开网页才读取正文。";
 
 #[cfg(not(target_arch = "wasm32"))]
 mod online {
@@ -411,10 +413,14 @@ fn chat(
 }
 
 fn main() -> Result<(), String> {
+    run(env::args_os().skip(1))
+}
+
+fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
     let (mut state, mut test, mut book) = (None, None, None);
     let mut feed = None;
+    let mut listening = None;
     let mut trace = false;
-    let mut args = env::args_os().skip(1);
     while let Some(flag) = args.next() {
         let slot = match flag.to_str() {
             Some("--state") if state.is_none() => &mut state,
@@ -423,7 +429,14 @@ fn main() -> Result<(), String> {
                 continue;
             }
             Some("--feed") if feed.is_none() && test.is_none() => &mut feed,
-            Some("--test") if test.is_none() && book.is_none() && !trace && feed.is_none() => {
+            Some("--listening") if listening.is_none() && test.is_none() => &mut listening,
+            Some("--test")
+                if test.is_none()
+                    && book.is_none()
+                    && !trace
+                    && feed.is_none()
+                    && listening.is_none() =>
+            {
                 &mut test
             }
             Some("--book") if book.is_none() && test.is_none() => &mut book,
@@ -440,7 +453,7 @@ fn main() -> Result<(), String> {
         *slot = Some(PathBuf::from(path));
     }
 
-    let reader: Reader = match state {
+    let mut reader: Reader = match state {
         Some(dir) => read_json(&dir.join("reader.json"))?,
         None => Reader::default(),
     };
@@ -459,6 +472,12 @@ fn main() -> Result<(), String> {
         );
         Ok(())
     } else {
+        if let Some(dir) = listening {
+            scenes::separate(&dir, feed.as_deref(), book.as_deref())?;
+            let (files, _) = scenes::scan(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let catalog = scenes::Catalog::from_files(&files);
+            reader.set_scenes(&catalog.lines())?;
+        }
         let examples: Option<Vec<Vec<String>>> = book.as_deref().map(read_json).transpose()?;
         chat(
             io::stdin().lock(),
@@ -475,6 +494,17 @@ fn main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listening_is_excluded_from_frozen_runs_in_both_orders() {
+        for args in [
+            ["--listening", "stories", "--test", "cases"],
+            ["--test", "cases", "--listening", "stories"],
+            ["--listening", "stories", "--listening", "stories"],
+        ] {
+            assert_eq!(run(args.into_iter().map(Into::into)).unwrap_err(), USAGE);
+        }
+    }
 
     #[test]
     fn scores_isolated_cases_and_requires_whole_contrast_groups() {

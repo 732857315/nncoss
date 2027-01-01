@@ -1,12 +1,44 @@
 //! Self-directed retelling. A second view of the same scene tests what can be
 //! recovered without the prompt. The speaker never saves a sentence or a rule.
 mod focus;
+mod path;
+mod phrasing;
+mod revision;
 use super::{Brain, Device, Line, Passage, Reader, Row, contains, strength};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{cmp::Reverse, collections::BTreeSet};
 
 type Keys = BTreeSet<String>;
+
+#[derive(Default)]
+pub(super) struct Library {
+    words: phrasing::Phrasing,
+    paths: path::Paths,
+}
+
+impl Reader {
+    /// Rebuild the ephemeral index from reviewed material. Never index audit scenes.
+    pub fn set_scenes(&mut self, scenes: &[&[String]]) -> Result<(), String> {
+        let mut lib = Library::default();
+        for lines in scenes {
+            if !(2..=8).contains(&lines.len()) {
+                return Err("倾听场景需要两至八句话".into());
+            }
+            let id = scene_id(lines);
+            if !id.is_multiple_of(5) {
+                let scene = lines
+                    .iter()
+                    .map(|s| Line::new(s))
+                    .collect::<Result<Vec<_>, _>>()?;
+                lib.words.learn(&scene);
+                lib.paths.learn(id, &scene);
+            }
+        }
+        self.library = lib.into();
+        Ok(())
+    }
+}
 
 // Whole alphabetic words and adjacent Han glyphs. Include single glyphs only
 // in the listener's order-sensitive check, not as links between events.
@@ -248,6 +280,7 @@ struct Observations {
 #[serde(default)]
 pub(super) struct Lab {
     focus: focus::Search,
+    revision: revision::Experiments,
     turns: u64,
     skipped: u64,
     practice: Observations,
@@ -287,6 +320,9 @@ impl Lab {
         let mut r = json!(self);
         r["width"] = json!(reader.voice.as_ref().map(Brain::width));
         r["focus"]["width"] = json!(reader.focus.as_ref().map(Brain::width));
+        r["revision"]["width"] = json!(reader.revision.as_ref().map(Brain::width));
+        r["revision"]["phrases"] = json!(reader.library.words.len());
+        r["revision"]["relations"] = json!(reader.library.paths.len());
         r
     }
 
@@ -329,6 +365,7 @@ impl Lab {
         let holdout = id.is_multiple_of(5);
         // Stable offset per scene, independent of Study's random stream and any audit outcome.
         let t = self.turns.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(id);
+        self.revision.explore(reader, &scene, id, t, device)?;
         let voice = &mut reader.voice;
         self.focus
             .explore(&mut reader.focus, &keysets, t, holdout, device)?;
@@ -447,6 +484,62 @@ pub(super) struct Delivery {
 }
 
 impl Reader {
+    pub(super) fn infer_path(
+        &self,
+        doc: &Passage,
+        q: &Line,
+        previous: &[String],
+        device: &Device,
+    ) -> Result<Option<Delivery>, String> {
+        let Some(brain) = &self.revision else {
+            return Ok(None);
+        };
+        let mut proposed = None;
+        for (i, a) in doc.lines.iter().enumerate() {
+            for (j, b) in doc.lines.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let Some(path) = self.library.paths.infer(a, b, None, Some(q)) else {
+                    continue;
+                };
+                let follow = path.follows && matches!(previous,[x,y] if x==&a.raw && y==&b.raw);
+                if !follow && !path.asks {
+                    continue;
+                }
+                // Prefer uncertainty over switching between competing paths.
+                if proposed.is_some() {
+                    return Ok(None);
+                }
+                let (mode, text, support) = if follow {
+                    let Some(detail) = path.detail else { continue };
+                    ("explanation", detail, path.detailed)
+                } else {
+                    ("inference", path.short, path.support)
+                };
+                let claim = Line::new(&text)?;
+                if claim.words == q.words || doc.lines.iter().any(|l| l.words == claim.words) {
+                    return Ok(None);
+                }
+                proposed = Some(([i, j], mode, text, support));
+            }
+        }
+        let Some(([i, j], mode, text, support)) = proposed else {
+            return Ok(None);
+        };
+        let evidence = [&doc.lines[i], &doc.lines[j]];
+        let Some((_, gap)) =
+            revision::select(brain, &evidence, &[(text.clone(), support)], device)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Delivery {
+            text,
+            evidence: evidence.map(|s| s.raw.clone()).to_vec(),
+            details: json!({"mode":mode,"sources":[i,j],"witnesses":support,"margin":gap}),
+        }))
+    }
+
     pub(super) fn retell(
         &self,
         doc: &Passage,
@@ -540,6 +633,22 @@ impl Reader {
         // reconstruction cannot replace an abstention or a better supported fragment.
         if status.recovered != ids.len() || best.words == q.words {
             return Ok(None);
+        }
+        if let ([single], Some(brain)) = (message.sources.as_slice(), &self.revision) {
+            let mut choices = self.library.words.alternatives(single);
+            choices.retain(|(s, _)| {
+                Line::new(s).is_ok_and(|v| {
+                    v.words != q.words && !doc.lines.iter().any(|l| l.words == v.words)
+                })
+            });
+            if let Some((i, gap)) = revision::select(brain, &message.sources, &choices, device)? {
+                let (text, support) = choices.swap_remove(i);
+                return Ok(Some(Delivery {
+                    text,
+                    evidence: vec![single.raw.clone()],
+                    details: json!({"mode":"rephrase","sources":ids,"witnesses":support,"margin":gap,"fragment":seed}),
+                }));
+            }
         }
         let exact = message.sources.iter().any(|s| s.words == best.words);
         let used = if exact {

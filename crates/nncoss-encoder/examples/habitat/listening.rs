@@ -1,19 +1,15 @@
 //! Opt-in teacher material only. Nothing reads a chat window, transcript or network
 //! response here. Keep the passages out of the ordinary reply library.
-use super::{explore, materials};
-use nncoss_encoder::{reading::Study, validate_turn};
+use super::scenes::{self, Passage, Position};
+use nncoss_encoder::reading::Study;
 use nncoss_nn::Device;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-
-type Position = (String, usize);
-type Passage = (Position, Vec<String>);
 
 // Only a cursor and counts survive restart. Resolve the next file by name and
 // paragraph so deleting a file cannot make a stale utterance reappear.
@@ -29,12 +25,10 @@ pub struct Progress {
 pub struct Listening {
     dir: Option<PathBuf>,
     refreshed: Option<Instant>,
-    snapshot: BTreeMap<String, Vec<u8>>,
-    files: Vec<String>,
-    passages: Vec<Passage>,
+    snapshot: scenes::Snapshot,
+    catalog: scenes::Catalog,
     updates: u64,
     scan_errors: usize,
-    invalid: usize,
 }
 
 fn source((name, number): &Position) -> String {
@@ -49,15 +43,7 @@ impl Listening {
     ) -> Result<Self, String> {
         if let Some(path) = &dir {
             fs::create_dir_all(path).map_err(|e| e.to_string())?;
-            let root = path.canonicalize().map_err(|e| e.to_string())?;
-            if feed.is_some_and(|p| p.canonicalize().is_ok_and(|v| v == root))
-                || conversations.is_some_and(|p| {
-                    p.canonicalize()
-                        .is_ok_and(|v| v.parent() == Some(root.as_path()))
-                })
-            {
-                return Err("--listening 需要与对话示范分开的独立目录".into());
-            }
+            scenes::separate(path, feed, conversations)?;
         }
         Ok(Self {
             dir,
@@ -65,65 +51,45 @@ impl Listening {
         })
     }
 
-    pub fn refresh(&mut self) {
-        let Some(dir) = &self.dir else { return };
+    // The reader keeps its learned numerical projection across reloads, but
+    // its external language evidence must track the entire active directory.
+    pub fn refresh(&mut self) -> Option<Vec<&[String]>> {
+        let dir = self.dir.as_deref()?;
         if self
             .refreshed
             .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
         {
-            return;
+            return None;
         }
         self.refreshed = Some(Instant::now());
-        let (mut files, errors) = materials::scan(dir).unwrap_or_else(|_| (BTreeMap::new(), 1));
+        let (files, errors) = scenes::scan(dir).unwrap_or_else(|_| (scenes::Snapshot::new(), 1));
         self.scan_errors = errors;
-        files.retain(|name, _| name.to_ascii_lowercase().ends_with(".json"));
-        if files == self.snapshot {
-            return;
+        if self.updates > 0 && files == self.snapshot {
+            return None;
         }
         self.snapshot = files;
         self.updates += 1;
-        self.files.clear();
-        self.passages.clear();
-        self.invalid = 0;
-        for (name, bytes) in &self.snapshot {
-            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-            let Ok(groups) = serde_json::from_slice::<Vec<Vec<String>>>(bytes) else {
-                self.invalid += 1;
-                continue;
-            };
-            if name.chars().any(char::is_control)
-                || explore::blocked(name)
-                || groups.is_empty()
-                || groups.iter().any(|lines| {
-                    !(2..=8).contains(&lines.len())
-                        || explore::blocked(&lines.concat())
-                        || lines.iter().any(|line| {
-                            line.trim_start().starts_with('/') || validate_turn(line).is_err()
-                        })
-                })
-            {
-                self.invalid += 1;
-                continue;
-            }
-            self.files.push(name.clone());
-            for (i, lines) in groups.into_iter().enumerate() {
-                self.passages.push(((name.clone(), i + 1), lines));
-            }
-        }
+        self.catalog = scenes::Catalog::from_files(&self.snapshot);
+        Some(self.catalog.lines())
     }
 
     fn next(&self, progress: &Progress) -> Option<&Passage> {
         let index = progress.last.as_ref().map_or(0, |last| {
-            self.passages.partition_point(|(key, _)| key <= last)
+            self.catalog
+                .passages
+                .partition_point(|(key, _)| key <= last)
         });
-        self.passages.get(index).or_else(|| self.passages.first())
+        self.catalog
+            .passages
+            .get(index)
+            .or_else(|| self.catalog.passages.first())
     }
 
     pub fn summary(&self, progress: &Progress) -> Value {
         json!({
-            "enabled": self.dir.is_some(), "files":self.files, "segments":self.passages.len(),
+            "enabled": self.dir.is_some(), "files":self.catalog.files, "segments":self.catalog.passages.len(),
             "updates":self.updates, "processed":progress.processed,
-            "errors":progress.failures.saturating_add((self.invalid + self.scan_errors) as u64),
+            "errors":progress.failures.saturating_add((self.catalog.invalid + self.scan_errors) as u64),
             "last_source":progress.last.as_ref().map(source),
             "next_source":self.next(progress).map(|(key,_)|source(key))
         })
@@ -158,7 +124,7 @@ mod tests {
         }
         fn scan(&self) -> Listening {
             let mut input = Listening::new(Some(self.0.clone()), None, None).unwrap();
-            input.refresh();
+            input.refresh().unwrap();
             input
         }
     }
@@ -198,6 +164,35 @@ mod tests {
     }
 
     #[test]
+    fn scene_refresh_replaces_the_full_set_only_on_changes() {
+        let dir = TestDir::new("reload");
+        let mut input = Listening::new(Some(dir.0.clone()), None, None).unwrap();
+        assert!(input.refresh().unwrap().is_empty());
+        let path = dir.0.join("room.json");
+        fs::write(
+            &path,
+            r#"[["小禾只好推开窗。","小禾不得不推开窗。"],["小宁只好跑着上学。","小宁不得不跑着上学。"]]"#,
+        )
+        .unwrap();
+        input.refreshed = None;
+        let lines = input.refresh().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], ["小禾只好推开窗。", "小禾不得不推开窗。"]);
+        let mut study = Study::default();
+        let projection = json!(study.reader());
+        study.set_scenes(&lines).unwrap();
+        assert_eq!(projection, json!(study.reader()));
+        input.refreshed = None;
+        assert!(input.refresh().is_none());
+        fs::remove_file(path).unwrap();
+        input.refreshed = None;
+        let cleared = input.refresh().unwrap();
+        assert!(cleared.is_empty());
+        study.set_scenes(&cleared).unwrap();
+        assert!(input.refresh().is_none());
+    }
+
+    #[test]
     fn rotation_resumes_and_drops_removed_material() {
         let dir = TestDir::new("resume");
         let a = dir.0.join("a.json");
@@ -219,7 +214,7 @@ mod tests {
         assert_eq!(resumed.summary(&saved)["next_source"], "a.json#2");
         fs::remove_file(&a).unwrap();
         resumed.refreshed = None;
-        resumed.refresh();
+        resumed.refresh().unwrap();
         assert!(resumed.tick(&mut saved, &mut study, &Device::Cpu));
         let status = resumed.summary(&saved);
         assert_eq!(status["last_source"], "b.json#1");
@@ -227,7 +222,7 @@ mod tests {
         assert_eq!(status["processed"], 2);
         fs::write(&b, b"invalid").unwrap();
         resumed.refreshed = None;
-        resumed.refresh();
+        resumed.refresh().unwrap();
         assert!(!resumed.tick(&mut saved, &mut study, &Device::Cpu));
         assert!(resumed.summary(&saved)["next_source"].is_null());
         assert_eq!(study.summary()["dialogue"]["attempts"], 0);

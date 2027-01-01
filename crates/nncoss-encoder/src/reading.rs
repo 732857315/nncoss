@@ -1,4 +1,4 @@
-//! 从对话内的平行事实归纳变化片段。只返回原文证据，未提供任何领域词表或答句。
+//! 从对话内的平行事实归纳变化片段。冻结抽取与会话表达分开。
 use crate::{Brain, dialogue::phones::read, plastic::Row};
 use nncoss_nn::Device;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,10 @@ pub struct Reader {
     voice: Option<Brain>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     focus: Option<Brain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<Brain>,
+    #[serde(skip)]
+    library: std::sync::Arc<relay::Library>,
 }
 
 impl Default for Reader {
@@ -38,6 +42,8 @@ impl Default for Reader {
             dialogue: Brain::default(),
             voice: None,
             focus: None,
+            revision: None,
+            library: Default::default(),
         }
     }
 }
@@ -52,6 +58,9 @@ impl Reader {
             brain.validate()?;
         }
         if let Some(brain) = &self.focus {
+            brain.validate()?;
+        }
+        if let Some(brain) = &self.revision {
             brain.validate()?;
         }
         self.policy.validate()

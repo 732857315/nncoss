@@ -690,6 +690,7 @@ impl Exchange {
             Line::new(s)?;
         }
         let last_evidence = std::mem::take(&mut self.evidence);
+        let standalone = parts.is_empty();
         if !query && parts.is_empty() {
             if self.feedback(&line, &mut turn)? {
                 return Ok(turn);
@@ -726,6 +727,19 @@ impl Exchange {
             }
             if let Some(f) = fork(&doc, Some(&line), false) {
                 self.ask(&mut turn, f.prompt(), Some(Pending::Choose(f)));
+                return Ok(turn);
+            }
+            if let Some(delivery) = self.reader.infer_path(
+                &doc,
+                &line,
+                if standalone { &last_evidence } else { &[] },
+                device,
+            )? {
+                if delivery.details["mode"] == "inference" {
+                    self.evidence = delivery.evidence;
+                }
+                turn.reply = Some(delivery.text);
+                turn.expression = Some(delivery.details);
                 return Ok(turn);
             }
             if doc.lines.iter().any(|s| supported(s, &line)) {

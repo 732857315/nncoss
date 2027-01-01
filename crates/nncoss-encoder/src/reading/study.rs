@@ -323,6 +323,10 @@ impl Study {
         &self.reader
     }
 
+    pub fn set_scenes(&mut self, scenes: &[&[String]]) -> Result<(), String> {
+        self.reader.set_scenes(scenes)
+    }
+
     pub fn check_book(cases: &[Case]) -> Result<(), String> {
         if !(2..=512).contains(&cases.len()) {
             return Err("阅读练习需要 2..512 段".into());

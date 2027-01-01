@@ -14,6 +14,8 @@ pub mod materials;
 mod mind;
 #[path = "habitat/online.rs"]
 mod online;
+#[path = "habitat/scenes.rs"]
+mod scenes;
 #[path = "habitat/store.rs"]
 mod store;
 #[path = "habitat/survey.rs"]
@@ -271,7 +273,9 @@ fn run(opts: Options) -> Result<(), String> {
         let pause = flag("pause")?;
         if initial || (!pause && !stop) {
             feed.refresh();
-            listening.refresh();
+            if let Some(scenes) = listening.refresh() {
+                state.reading.set_scenes(&scenes)?;
+            }
         }
         let changed = initial || stop || paused != pause;
         if changed || (!pause && saved.elapsed() >= Duration::from_secs(10)) {

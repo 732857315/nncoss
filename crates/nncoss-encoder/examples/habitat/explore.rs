@@ -1,5 +1,6 @@
 //! Search only from explicitly publishable notes and phrases observed on public
 //! pages. Neither a transcript nor a local exercise can supply an outgoing string.
+pub use super::scenes::blocked;
 use super::{feed, materials};
 use nncoss_chat::search::{Searcher, Source};
 use nncoss_encoder::{
@@ -44,30 +45,6 @@ pub fn notes(path: &Path) -> Result<Vec<Note>, String> {
         return Err("公开笔记格式不正确".into());
     }
     Ok(notes)
-}
-
-pub fn blocked(s: &str) -> bool {
-    let compact: String = s
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect();
-    [
-        "高考",
-        "高等学校招生",
-        "中考",
-        "模拟卷",
-        "试卷",
-        "参考答案",
-        "题库",
-        "真题",
-        "gaokao",
-        "collegeentranceexam",
-        "examquestions",
-        "answersheet",
-    ]
-    .iter()
-    .any(|w| compact.contains(w))
 }
 
 fn term(s: &str) -> bool {

@@ -242,6 +242,20 @@ impl Volume {
     fn frequency(&self, t: &str) -> usize {
         self.terms.get(t).map_or(0, Vec::len)
     }
+
+    // A new cue deserves a search far from the previous paragraph when
+    // it repeatedly accompanies the previous subject above its base rate.
+    fn associated(&self, cue: &str, topic: &Keys) -> bool {
+        let Some(rows) = self.terms.get(cue) else {
+            return false;
+        };
+        topic.iter().filter_map(|t| self.terms.get(t)).any(|ids| {
+            let shared = rows.iter().filter(|i| ids.binary_search(i).is_ok()).count();
+            shared >= 2
+                && (shared as u64) * self.groups.len() as u64
+                    > 2 * rows.len() as u64 * ids.len() as u64
+        })
+    }
 }
 
 // A reversible substring swap may still split a word. Require every new
@@ -304,10 +318,17 @@ impl Thread {
         }
         let mut topic = focus.union(&detail).cloned().collect::<Keys>();
         let resume = same && !explicit;
+        let new_cue = |k: &String| !self.topic.contains(k) && !self.read.contains(k);
+        let linked = detail
+            .iter()
+            .filter(|k| new_cue(k) && v.associated(k, &self.topic))
+            .count();
         let revisit = resume
-            && focus
-                .union(&detail)
-                .all(|k| self.topic.contains(k) || self.read.contains(k));
+            && !focus.iter().any(new_cue)
+            && linked < 2
+            && !detail
+                .iter()
+                .any(|k| new_cue(k) && reader.library.ideas.marked.contains_key(k));
         if resume {
             topic.extend(self.topic.iter().cloned());
         }
@@ -328,6 +349,11 @@ impl Thread {
         }
         if topic.is_empty() {
             shortlist.extend((0..v.groups.len()).map(|i| (i, 0)));
+        }
+        if revisit {
+            for i in self.scene.saturating_sub(3)..=(self.scene + 3).min(v.groups.len() - 1) {
+                shortlist.entry(i).or_default();
+            }
         }
         let mut ranked = shortlist
             .into_iter()
@@ -391,6 +417,7 @@ impl Thread {
                             .ends_with(['。', '！', '？', '”', '」', '』', '!', '?', '.'])
                         || draft.text.starts_with(['，', '：', '；', '…', '/'])
                         || draft.text.contains('�')
+                        || draft.text.contains("**")
                         || text.contains(&draft.text)
                     {
                         continue;
@@ -398,7 +425,13 @@ impl Thread {
                     let rendered = normal(&draft.text);
                     let carried = topic.iter().filter(|t| rendered.contains(*t)).count();
                     let local = resume && self.scene == i;
-                    if !topic.is_empty() && carried == 0 && !local {
+                    let connected = if resume {
+                        self.previous.intersection(&draft.seen).count().min(3)
+                    } else {
+                        0
+                    };
+                    let continuation = local || (revisit && connected >= 2);
+                    if !topic.is_empty() && carried == 0 && !continuation {
                         continue;
                     }
                     if local && draft.seen.intersection(&self.read).count() * 2 >= draft.seen.len()
@@ -410,11 +443,6 @@ impl Thread {
                     }
                     let direct = focus.iter().filter(|t| rendered.contains(*t)).count();
                     let added = detail.iter().filter(|t| rendered.contains(*t)).count();
-                    let connected = if resume {
-                        self.previous.intersection(&draft.seen).count().min(3)
-                    } else {
-                        0
-                    };
                     let relevance = (revisit && local, direct + added, carried, connected);
                     if coverage.is_some_and(|best| relevance < best) {
                         continue;

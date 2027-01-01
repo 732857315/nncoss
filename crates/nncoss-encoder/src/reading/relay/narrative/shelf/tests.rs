@@ -147,3 +147,21 @@ fn a_follow_up_can_use_unseen_evidence_from_the_same_group() {
     );
     assert!(thread.book.is_none());
 }
+
+#[test]
+fn a_common_extension_needs_more_than_accidental_cooccurrence() {
+    let v = Volume {
+        groups: vec![vec![]; 20],
+        terms: BTreeMap::from([
+            ("主题".into(), vec![2, 3, 4, 5]),
+            ("常见".into(), (0..20).collect()),
+            ("交集".into(), vec![2, 3, 6]),
+            ("偶遇".into(), vec![3]),
+        ]),
+        ..Default::default()
+    };
+    let topic = tokens("主题");
+    assert!(v.associated("交集", &topic));
+    assert!(!v.associated("常见", &topic));
+    assert!(!v.associated("偶遇", &topic));
+}

@@ -7,7 +7,14 @@ use std::{
 };
 
 type Pair = [String; 2];
-type Context = [u64; 2];
+type Context = ([u64; 2], [bool; 2]);
+
+// Retain which edges touch the surrounding text. In particular a
+// substitution witnessed only inside a clause need not work at its end.
+fn edges(text: &str, phrase: &str) -> [bool; 2] {
+    let (left, right) = text.split_once(phrase).unwrap();
+    [left.chars().next_back(), right.chars().next()].map(|c| c.is_some_and(char::is_alphanumeric))
+}
 
 #[derive(Default, Clone)]
 pub(super) struct Phrasing {
@@ -68,7 +75,13 @@ fn observe(a: &Line, b: &Line) -> Option<(Pair, Context)> {
     }
     let mut pair = [p.to_owned(), q.to_owned()];
     pair.sort();
-    Some((pair, [fingerprint(&x[..l]), fingerprint(&x[x.len() - r..])]))
+    Some((
+        pair,
+        (
+            [fingerprint(&x[..l]), fingerprint(&x[x.len() - r..])],
+            edges(&a.raw, p),
+        ),
+    ))
 }
 
 fn observations(lines: &[Line]) -> Vec<(Pair, Context)> {
@@ -103,7 +116,7 @@ impl Phrasing {
             if seen.len() < 16
                 && seen
                     .iter()
-                    .all(|c| c[0] != context[0] && c[1] != context[1])
+                    .all(|(c, _)| c[0] != context.0[0] && c[1] != context.0[1])
             {
                 seen.push(context);
             }
@@ -116,14 +129,14 @@ impl Phrasing {
         let mut other = self.clone();
         for (pair, context) in observations(lines) {
             if let Some(seen) = other.observations.get_mut(&pair) {
-                seen.retain(|c| *c != context);
+                seen.retain(|c| c.0 != context.0);
             }
         }
         other
     }
 
     // Do not choose between several attested readings of the same phrase.
-    fn supported(&self) -> impl Iterator<Item = (&Pair, usize)> {
+    fn supported(&self) -> impl Iterator<Item = (&Pair, &[Context])> {
         let pairs = self.observations.iter().filter(|(_, v)| v.len() >= 2);
         let mut degree = BTreeMap::new();
         for (pair, _) in pairs.clone() {
@@ -134,7 +147,7 @@ impl Phrasing {
         pairs.filter_map(move |(pair, v)| {
             pair.iter()
                 .all(|p| degree[p] == 1)
-                .then_some((pair, v.len()))
+                .then_some((pair, v.as_slice()))
         })
     }
 
@@ -147,13 +160,17 @@ impl Phrasing {
             return vec![];
         }
         let mut candidates = Vec::new();
-        for ([a, b], count) in self.supported() {
+        for ([a, b], examples) in self.supported() {
             for (from, to) in [(a, b), (b, a)] {
                 if let Some(text) = replace(source, from, to)
                     && let Ok(line) = Line::new(&text)
                     && replace(&line, to, from).as_deref() == Some(source.raw.as_str())
                 {
-                    candidates.push((text, count));
+                    let slot = edges(&source.raw, from);
+                    let count = examples.iter().filter(|(_, edge)| *edge == slot).count();
+                    if count >= 2 {
+                        candidates.push((text, count));
+                    }
                 }
             }
         }
@@ -193,6 +210,16 @@ mod tests {
         p.learn(&[line("黄河只好下车。"), line("黄河准备下车。")]);
         assert_eq!(p.len(), 0);
         assert!(p.alternatives(&line(a)).is_empty());
+    }
+
+    #[test]
+    fn evidence_inside_a_clause_does_not_transfer_to_a_different_slot() {
+        let mut p = Phrasing::default();
+        p.learn(&[line("小兔准备上学。"), line("小兔打算上学。")]);
+        p.learn(&[line("奶奶准备出门。"), line("奶奶打算出门。")]);
+        assert_eq!(p.alternatives(&line("同学们准备回家。")).len(), 1);
+        assert!(p.alternatives(&line("大家做好准备，明天出发。")).is_empty());
+        assert!(p.alternatives(&line("大家做好准备。")).is_empty());
     }
 
     #[test]

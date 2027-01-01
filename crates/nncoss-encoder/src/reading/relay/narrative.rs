@@ -174,6 +174,7 @@ pub(in crate::reading) struct Practice {
     preview: Option<Preview>,
     evaluated: u64,
     promoted: u64,
+    withdrawn: u64,
     last_preview: Option<Value>,
 }
 
@@ -261,6 +262,39 @@ impl Trial {
 }
 
 impl Practice {
+    // The mix of speakers can shift after a successful preview. Re-score
+    // both projections on the same recent practice cases, never the audit.
+    fn maintains_baseline(&self, net: &Brain, seed: &Brain) -> bool {
+        if self.replay.len() < WINDOW {
+            return true;
+        }
+        let totals = |b: &Brain| {
+            self.replay
+                .iter()
+                .fold((0usize, 0usize, 0usize), |(score, full, words), t| {
+                    let i = t.winner(b);
+                    let (grade, matched) = t.grades[i];
+                    (
+                        score + usize::from(grade),
+                        full + usize::from(matched),
+                        words + usize::from(i + 1 == t.rows.len()),
+                    )
+                })
+        };
+        let (a, b, c) = totals(net);
+        let (x, y, z) = totals(seed);
+        a >= x && b >= y && c <= z
+    }
+
+    fn monitor(&mut self, reader: &mut Reader, seed: &Brain) {
+        if let Some(net) = &reader.storyteller
+            && !self.maintains_baseline(net, seed)
+        {
+            reader.storyteller = None;
+            self.withdrawn += 1;
+        }
+    }
+
     // A changed preference log is not a new set of weights. Consume one
     // pending edit once, even across a restart or a failed preview.
     fn begin_preview(&mut self) {
@@ -393,10 +427,17 @@ impl Practice {
                 .map(|i| (quality(i).0 as u8, good(i)))
                 .collect(),
         };
+        if self.replay.len() >= WINDOW {
+            self.replay.pop_front();
+        }
+        self.replay.push_back(trial);
         self.begin_preview();
+        let trial = self.replay.back().unwrap();
         if let Some(preview) = &mut self.preview
-            && let Some(pass) = preview.observe(id, &trial, serving)
+            && let Some(improves) = preview.observe(id, trial, serving)
         {
+            let preview = self.preview.take().unwrap();
+            let pass = improves && self.maintains_baseline(&preview.candidate, &seed);
             self.evaluated += 1;
             self.last_preview = Some(
                 json!({"width":preview.candidate.width(),"cases":preview.cases.len(),
@@ -405,17 +446,13 @@ impl Practice {
             );
             if pass {
                 self.promoted += 1;
-                reader.storyteller = Some(preview.candidate.clone());
+                reader.storyteller = Some(preview.candidate);
             }
-            self.preview = None;
         }
+        self.monitor(reader, &seed);
         let serving = reader.storyteller.as_ref().unwrap_or(&seed);
         let current = self.search.as_ref().unwrap_or(serving);
-        let pick = trial.winner(current);
-        if self.replay.len() >= WINDOW {
-            self.replay.pop_front();
-        }
-        self.replay.push_back(trial);
+        let pick = self.replay.back().unwrap().winner(current);
         if quality(best) <= quality(pick) || rows[best] == rows[pick] {
             return Ok(());
         }
@@ -475,6 +512,39 @@ mod tests {
     use super::*;
     use crate::reading::Study;
 
+    #[test]
+    fn a_late_regression_retires_the_speaker_but_not_the_explorer() {
+        let seed = Brain::explorer();
+        let mut changed = seed.clone();
+        changed.edit(crate::Edit::Weight(0, 1, 1)).unwrap();
+        let mut a = [0; 8];
+        a[0] = 8;
+        let mut b = [0; 8];
+        b[1] = 32;
+        let mut p = Practice {
+            search: Some(changed.clone()),
+            ..Default::default()
+        };
+        let mut r = Reader {
+            storyteller: Some(changed.clone()),
+            ..Default::default()
+        };
+        for _ in 0..WINDOW {
+            p.replay.push_back(Trial {
+                rows: vec![a, b, [0; 8]],
+                grades: vec![(32, true), (40, true), (0, false)],
+            });
+        }
+        p.monitor(&mut r, &seed);
+        assert!(r.storyteller.is_some());
+        p.replay.back_mut().unwrap().grades[1].1 = false;
+        p.monitor(&mut r, &seed);
+        assert!(r.storyteller.is_none());
+        assert_eq!(p.search, Some(changed));
+        assert_eq!(p.withdrawn, 1);
+        p.monitor(&mut r, &seed);
+        assert_eq!(p.withdrawn, 1);
+    }
     #[test]
     fn one_quote_cannot_claim_a_second_event_through_overlap() {
         let lines = ["雨停以后小林回家了。", "雨停以后小林没有回家。"];

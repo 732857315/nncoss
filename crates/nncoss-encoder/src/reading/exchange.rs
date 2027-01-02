@@ -937,8 +937,20 @@ impl Exchange {
                 return Ok(turn);
             }
         }
+        // An exact conversational cue with prerequisites must be checked
+        // against this session, even when those prerequisites are missing.
+        // Incidental associations must not preempt that check.
+        let needs_context = query
+            && book.iter().any(|record| {
+                record.len() >= 3 && {
+                    let cue = &record[record.len() - 2];
+                    cue.trim_end_matches(['?', '？', '!', '！'])
+                        .eq_ignore_ascii_case(last.trim_end_matches(['?', '？', '!', '！']))
+                }
+            });
         if turn.reply.is_none()
             && turn.question.is_none()
+            && !needs_context
             && (!just_asked || query)
             && !seeking_link
             && let Some((choices, details)) =

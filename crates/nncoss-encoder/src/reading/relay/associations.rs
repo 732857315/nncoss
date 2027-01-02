@@ -300,6 +300,37 @@ mod tests {
     use crate::reading::{Exchange, Study};
 
     #[test]
+    fn shared_fragments_cannot_preempt_a_contextual_question() {
+        let scenes = serde_json::from_str::<Vec<Vec<String>>>(include_str!(
+            "../../../../../modelbook/knowledge/listening/inner_life.json"
+        ))
+        .unwrap();
+        let mut reader = Reader {
+            association: Some(Brain::explorer()),
+            ..Reader::default()
+        };
+        reader
+            .set_scenes(&scenes.iter().map(Vec::as_slice).collect::<Vec<_>>())
+            .unwrap();
+        let book = vec![vec![
+            "我叫唐宁。".into(),
+            "我叫什么名字？".into(),
+            "你叫唐宁。".into(),
+        ]];
+        let mut empty = Exchange::new(reader.clone());
+        let question = "我叫什么名字？";
+        let missing = empty.hear(question, &book, &Device::Cpu).unwrap();
+        assert!(
+            missing.reply.is_none() && missing.question.is_none(),
+            "{missing:?}"
+        );
+        let mut chat = Exchange::new(reader);
+        chat.hear("我叫青禾。", &book, &Device::Cpu).unwrap();
+        let t = chat.hear(question, &book, &Device::Cpu).unwrap();
+        assert_eq!(t.reply.as_deref(), Some("你叫青禾。"), "{t:?}");
+    }
+
+    #[test]
     fn repeating_one_shared_phrase_does_not_supply_a_second_cue() {
         let mut reader = Reader {
             association: Some(Brain::explorer()),

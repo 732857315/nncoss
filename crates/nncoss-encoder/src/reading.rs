@@ -40,6 +40,8 @@ pub struct Reader {
     #[serde(skip)]
     surface: Option<std::sync::Arc<surface::Surface>>,
     #[serde(skip)]
+    spoken: surface::Spoken,
+    #[serde(skip)]
     novels: std::sync::Arc<relay::narrative::Shelf>,
     #[serde(skip)]
     library: std::sync::Arc<relay::Library>,
@@ -57,6 +59,7 @@ impl Default for Reader {
             association: None,
             storyteller: None,
             surface: None,
+            spoken: Default::default(),
             novels: Default::default(),
             library: Default::default(),
         }

@@ -11,6 +11,9 @@ pub(super) struct Memory {
     sentences: Vec<Arc<str>>,
     ids: HashMap<Arc<str>, usize>,
     postings: HashMap<u64, Vec<usize>>,
+    // Repeating a fact updates its place in the timeline, not its weight.
+    last_seen: Vec<u64>,
+    position: u64,
 }
 
 // Keep form and sound in separate namespaces. Fingerprint collisions only
@@ -55,7 +58,10 @@ impl Memory {
     pub(super) fn retain(&mut self, recent: &mut Vec<String>, text: &str) {
         if recent.len() == ACTIVE {
             let old = recent.remove(0);
-            if !self.ids.contains_key(old.as_str()) {
+            self.position = self.position.saturating_add(1);
+            if let Some(&id) = self.ids.get(old.as_str()) {
+                self.last_seen[id] = self.position;
+            } else {
                 let id = self.sentences.len();
                 cues(&old, |key, _| {
                     let list = self.postings.entry(key).or_default();
@@ -66,6 +72,7 @@ impl Memory {
                 let value: Arc<str> = old.into();
                 self.ids.insert(value.clone(), id);
                 self.sentences.push(value);
+                self.last_seen.push(self.position);
             }
         }
         recent.push(text.into());
@@ -93,7 +100,7 @@ impl Memory {
             .into_iter()
             .filter(|&(_, s)| s >= 3)
             .collect::<Vec<_>>();
-        ranked.sort_unstable_by_key(|&(id, s)| std::cmp::Reverse((s, id)));
+        ranked.sort_unstable_by_key(|&(id, s)| std::cmp::Reverse((s, self.last_seen[id], id)));
         // Retrieve a second premise through a shared entity/event, including
         // when the most relevant premise is still in short-term memory.
         // Do not propagate homophones or common single-character matches.
@@ -127,7 +134,7 @@ impl Memory {
             }
         }
         let mut linked = via.into_iter().collect::<Vec<_>>();
-        linked.sort_unstable_by_key(|&(id, s)| std::cmp::Reverse((s, id)));
+        linked.sort_unstable_by_key(|&(id, s)| std::cmp::Reverse((s, self.last_seen[id], id)));
         let mut lines = Vec::with_capacity(ACTIVE);
         for &(id, _) in ranked.iter().take(5).chain(&linked).chain(&ranked) {
             let s = self.sentences[id].as_ref();
@@ -143,7 +150,7 @@ impl Memory {
         if lines.is_empty() {
             return recent.to_vec();
         }
-        lines.sort_unstable();
+        lines.sort_unstable_by_key(|&id| self.last_seen[id]);
         let mut window = lines
             .into_iter()
             .map(|i| self.sentences[i].to_string())
@@ -209,6 +216,20 @@ mod tests {
     use super::*;
     use crate::reading::{Exchange, Reader};
     use nncoss_nn::Device;
+
+    #[test]
+    fn revisiting_an_observation_updates_time_but_not_its_vote() {
+        let mut index = Memory::default();
+        let mut recent = vec![];
+        for s in ["青禾在江边。", "青禾在桥上。", "青禾在江边。"] {
+            index.retain(&mut recent, s);
+        }
+        for _ in 0..ACTIVE {
+            index.retain(&mut recent, "太阳落山了。");
+        }
+        let v = index.select(&recent, "青禾在哪里？");
+        assert_eq!(v, ["青禾在桥上。", "青禾在江边。", "太阳落山了。"]);
+    }
 
     #[test]
     fn earlier_facts_and_recent_dialogue_survive_a_million_characters() {

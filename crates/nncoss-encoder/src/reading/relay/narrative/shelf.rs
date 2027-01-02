@@ -700,12 +700,16 @@ impl Thread {
                     .iter()
                     .map(|&k| choices[k].0.1.text.as_str())
                     .collect::<Vec<_>>();
-                let (k, stats) = surface.realize(device, source, &texts)?;
+                let (k, stats) = surface.realize(reader, device, source, &texts)?;
                 output = paths[k];
                 decoder = Some(stats);
             }
         }
-        // Cursor, follow-up questions and recall depend on the encoder.
+        // Source and interpretation stay with the encoder. Track the
+        // actual wording so a follow-up can quote what the speaker said.
+        let delivered = &choices[output].0.1;
+        self.previous = delivered.seen.clone();
+        self.excerpt = normal(&delivered.text);
         let reply = choices[output].0.1.text.clone();
         let kind = choices[output].0.1.kind;
         let ((i, draft, reread), evidence) = choices.swap_remove(selected);
@@ -722,8 +726,7 @@ impl Thread {
             self.topic = focus
         }
         self.read.extend(draft.seen.iter().cloned());
-        self.previous = draft.seen;
-        self.excerpt = normal(&draft.text);
+        self.read.extend(self.previous.iter().cloned());
         let sentences = v.groups[i]
             .iter()
             .map(String::as_str)

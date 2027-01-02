@@ -147,6 +147,17 @@ impl Brain {
         self.cells.len()
     }
 
+    // Session fork of an existing dialogue projection. Increase the
+    // contribution of aligned history above the minimum context match.
+    pub(crate) fn with_context_cell(&self) -> Self {
+        let mut edited = self.clone();
+        if edited.edit(Edit::Grow(3, 1)).is_ok() && self.preserves_channels(&edited) {
+            edited
+        } else {
+            self.clone()
+        }
+    }
+
     /// 用同一个策略选择实验，分数相同时按候选的原顺序选择。
     /// 实际行动走设备网络，反事实回放可以使用数值等价的整数路径。
     pub fn choose(

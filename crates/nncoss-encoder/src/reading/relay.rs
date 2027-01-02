@@ -798,7 +798,8 @@ impl Reader {
                             .iter()
                             .map(|&(k, _)| choices[k].0.as_str())
                             .collect::<Vec<_>>();
-                        let (selected, trace) = surface.realize(device, &single.raw, &refs)?;
+                        let (selected, trace) =
+                            surface.realize(self, device, &single.raw, &refs)?;
                         let (k, margin) = pool[selected];
                         chosen = k;
                         details["decoder"] = trace;

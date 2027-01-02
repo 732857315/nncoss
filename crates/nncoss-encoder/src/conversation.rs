@@ -123,7 +123,7 @@ fn forms(a: &[Word]) -> Vec<String> {
     a.iter().map(|w| w.raw.to_ascii_lowercase()).collect()
 }
 
-fn features(a: &[Word], b: &[Word]) -> Row {
+pub(crate) fn features(a: &[Word], b: &[Word]) -> Row {
     let (p, q) = (phones(a), phones(b));
     let (x, y) = (forms(a), forms(b));
     let same = if p == q { 32 } else { 0 };

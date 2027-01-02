@@ -503,7 +503,9 @@ impl Exchange {
         Ok(turn)
     }
 
-    pub fn new(reader: Reader) -> Self {
+    pub fn new(mut reader: Reader) -> Self {
+        reader.dialogue = reader.dialogue.with_context_cell();
+        reader.spoken = Default::default();
         Self {
             reader,
             memory: memory::Memory::default(),
@@ -724,6 +726,22 @@ impl Exchange {
     /// Each call may supply one more stretch of text. Only statements are
     /// archived; generated replies and proposed questions stay out of memory.
     pub fn hear(
+        &mut self,
+        text: &str,
+        book: &[Vec<String>],
+        device: &Device,
+    ) -> Result<Turn, String> {
+        let turn = self.process(text, book, device)?;
+        self.reader.spoken.record(&turn);
+        Ok(turn)
+    }
+
+    /// Last delivered utterance, kept separate from statements received.
+    pub fn last_output(&self) -> (Option<&str>, Option<&str>) {
+        self.reader.spoken.last()
+    }
+
+    fn process(
         &mut self,
         text: &str,
         book: &[Vec<String>],
@@ -1007,6 +1025,20 @@ mod tests {
     use super::*;
     fn hear(e: &mut Exchange, s: &str) -> Turn {
         e.hear(s, &[], &Device::Cpu).unwrap()
+    }
+
+    #[test]
+    fn encoder_can_inspect_its_own_question_without_using_it_as_evidence() {
+        let base = Reader::default();
+        let mut e = Exchange::new(base.clone());
+        assert_eq!(e.reader.dialogue.width(), base.dialogue.width() + 1);
+        assert_eq!(e.last_output(), (None, None));
+        let t = hear(&mut e, "蓝信封是给舒言的。红信封是给小芮的。那封信给谁？");
+        let q = t.question.as_deref().unwrap();
+        assert_eq!(e.last_output(), (None, Some(q)));
+        assert!(e.context.iter().all(|s| s != q));
+        assert!(!serde_json::to_string(&e.reader).unwrap().contains(q));
+        assert_eq!(Exchange::new(base).last_output(), (None, None));
     }
 
     #[test]

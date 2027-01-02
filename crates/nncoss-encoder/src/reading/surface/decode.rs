@@ -1,12 +1,14 @@
 //! Advance only the active prefix of the encoder's alternatives. Branches
 //! are characters, not token IDs: two unknown glyphs cannot share a suffix.
-use super::{Alphabet, CONTEXT, EOS, UNK};
+use super::{Alphabet, CONTEXT, EOS, SEP, UNK};
 use nncoss_llm::Decoder;
 use nncoss_nn::Device;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Decision {
     pub index: usize,
+    /// Actual emitted symbols, including the original spelling of UNK.
+    pub text: String,
     /// Generated characters, excluding the prefix, replayed history and EOS.
     pub steps: usize,
     pub forks: usize,
@@ -15,6 +17,33 @@ pub(super) struct Decision {
 }
 
 const TAIL: usize = 48;
+
+// Keep the entire evidence prefix adjacent to the generation boundary.
+// An outer-loop correction is a separate, optional field after BOS.
+fn conditioned_prefix(
+    alphabet: &Alphabet,
+    source: &str,
+    feedback: Option<&str>,
+    capacity: usize,
+) -> Vec<u32> {
+    let mut prefix = alphabet.prefix(source);
+    let Some(feedback) = feedback else {
+        return prefix;
+    };
+    // Reserve one delimiter and at least one live token in the KV window.
+    let limit = capacity.saturating_sub(prefix.len() + 2).min(8);
+    let mut signal = feedback
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .filter_map(|c| alphabet.ids.get(&c).copied())
+        .take(limit)
+        .collect::<Vec<_>>();
+    if !signal.is_empty() {
+        signal.push(SEP);
+        prefix.splice(1..1, signal);
+    }
+    prefix
+}
 
 // Mirror the live KV window. Replaying a bounded suffix resets positional
 // indices, but always preserves the encoder's original conditioning.
@@ -91,8 +120,8 @@ impl Branches {
     }
 }
 
-// A lazy trie of borrowed suffixes. Both the working set and the stack
-// remain bounded by candidate count even for very long singleton paths.
+// A lazy trie of borrowed suffixes. Apart from the emitted text, working
+// memory is bounded by candidate count even for long singleton paths.
 fn walk(
     choices: &[&str],
     encode: impl Fn(char) -> u32,
@@ -133,6 +162,7 @@ fn walk(
             }
         });
         previous = Some(edge.token);
+        result.text.push(c);
         result.steps += 1;
     }
 }
@@ -143,13 +173,16 @@ pub(super) fn realize(
     device: &Device,
     source: &str,
     choices: &[&str],
+    feedback: Option<&str>,
 ) -> Result<Decision, String> {
     if choices.is_empty() || decoder.config().vocab_size != alphabet.size() {
         return Err("表达候选为空或模型词表不匹配".into());
     }
     let capacity = CONTEXT.min(decoder.config().max_context);
     let mut session = decoder.session(device, capacity)?;
-    let mut window = Window::new(alphabet.prefix(source), session.capacity().min(capacity))?;
+    let capacity = session.capacity().min(capacity);
+    let prefix = conditioned_prefix(alphabet, source, feedback, capacity);
+    let mut window = Window::new(prefix, capacity)?;
     let encode = |c| alphabet.ids.get(&c).copied().unwrap_or(UNK);
     let mut result = walk(choices, encode, |previous, node| {
         // Skip the vocabulary projection at forced steps, never the KV update.
@@ -217,6 +250,7 @@ mod tests {
             d,
             Decision {
                 index: 2,
+                text: "甲丙甲乙".into(),
                 steps: 4,
                 forks: 2,
                 decisions: 2,
@@ -236,6 +270,7 @@ mod tests {
         assert_eq!(
             d,
             Decision {
+                text: "𠮷甲".into(),
                 steps: 2,
                 forks: 1,
                 ..Decision::default()
@@ -251,6 +286,7 @@ mod tests {
         assert_eq!(
             tie,
             Decision {
+                text: "甲乙".into(),
                 steps: 2,
                 forks: 1,
                 ..Decision::default()
@@ -262,6 +298,7 @@ mod tests {
             shorter,
             Decision {
                 index: 1,
+                text: "甲".into(),
                 steps: 1,
                 forks: 1,
                 decisions: 1,
@@ -270,6 +307,28 @@ mod tests {
         );
         scores[EOS as usize] = f32::NAN;
         assert!(walk(&choices, encode, |_, n| n.select(&scores)).is_err());
+    }
+
+    #[test]
+    fn feedback_precedes_intact_evidence_and_survives_rollover() {
+        let alphabet = Alphabet::learn(["甲乙丙丁。"].into_iter(), 16);
+        let source = "甲乙".repeat(18);
+        let original = alphabet.prefix(&source);
+        let prefix = |signal, capacity| conditioned_prefix(&alphabet, &source, signal, capacity);
+        assert_eq!(prefix(None, CONTEXT), original);
+        assert_eq!(prefix(Some("𠮷。"), CONTEXT), original);
+        assert_eq!(prefix(Some("丙丁"), original.len() + 2), original);
+        let amended = prefix(Some("丙𠮷丁。丙丁丙丁丙丁甲乙"), CONTEXT);
+        assert_eq!(amended[0], original[0]);
+        assert_eq!(amended[1..9], alphabet.encode("丙丁丙丁丙丁丙丁"));
+        assert_eq!(amended[9], SEP);
+        assert_eq!(amended[10..], original[1..]);
+        let mut window = Window::new(amended.clone(), CONTEXT).unwrap();
+        for _ in amended.len()..CONTEXT {
+            assert!(window.push(A).is_none());
+        }
+        let replay = window.push(B).unwrap();
+        assert_eq!(replay[..amended.len()], amended);
     }
 
     #[test]
@@ -312,6 +371,7 @@ mod tests {
         .unwrap();
         assert!(window.rollovers > 1000);
         assert_eq!(window.tokens.last(), Some(&C));
+        assert_eq!(d.text, format!("{long}丙"));
         assert_eq!((d.index, d.steps, d.forks, d.decisions), (1, 100_001, 1, 1));
     }
 }

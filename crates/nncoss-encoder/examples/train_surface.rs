@@ -13,6 +13,15 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const BOOK: &str = "modelbook/knowledge/listening";
+const SHAPE: Shape = Shape {
+    hidden: 32,
+    layers: 1,
+    heads: 2,
+    kv_heads: 2,
+    head_dim: 16,
+    intermediate: 64,
+};
+const ALPHA: f64 = 0.25;
 const SOURCES: [&str; 7] = [
     "wording",
     "voices",
@@ -23,28 +32,43 @@ const SOURCES: [&str; 7] = [
     "perspectives",
 ];
 
-fn arguments() -> Result<(PathBuf, usize, usize)> {
+enum Action {
+    Train { steps: usize, batch: usize },
+    Edit { base: PathBuf, donor: PathBuf },
+}
+
+fn arguments() -> Result<(PathBuf, Action)> {
     let mut args = env::args().skip(1);
     let (mut out, mut steps, mut batch) = (None, None, None);
+    let (mut base, mut donor) = (None, None);
     while let Some(key) = args.next() {
         let value = args.next().ok_or("选项缺少参数")?;
         match key.as_str() {
             "--out" if out.is_none() => out = Some(PathBuf::from(value)),
             "--steps" if steps.is_none() => steps = Some(value.parse::<usize>()?),
             "--batch" if batch.is_none() => batch = Some(value.parse::<usize>()?),
+            "--edit" if base.is_none() => base = Some(PathBuf::from(value)),
+            "--donor" if donor.is_none() => donor = Some(PathBuf::from(value)),
             _ => return Err(format!("未知或重复选项 {key}").into()),
         }
     }
     let out = out.ok_or("需要 --out model/新目录")?;
+    check_output(&out)?;
+    match (base, donor) {
+        (Some(base), Some(donor)) if steps.is_none() && batch.is_none() => {
+            return Ok((out, Action::Edit { base, donor }));
+        }
+        (None, None) => {}
+        _ => return Err("编辑模式需要 --edit 和 --donor，不能同时指定训练参数".into()),
+    }
     let (steps, batch) = (steps.unwrap_or(500), batch.unwrap_or(4));
     if steps == 0 || !(1..=64).contains(&batch) {
         return Err("步数须为正，批量须在 1 至 64 之间".into());
     }
-    check_output(&out)?;
-    Ok((out, steps, batch))
+    Ok((out, Action::Train { steps, batch }))
 }
 
-fn check_output(path: &Path) -> Result<()> {
+fn check_path(path: &Path) -> Result<()> {
     let root = Path::new("model");
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if name.is_empty()
@@ -53,10 +77,17 @@ fn check_output(path: &Path) -> Result<()> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
         || path != root.join(name)
         || env::current_dir()?.canonicalize()?.join(root) != root.canonicalize()?
-        || path.try_exists()?
         || path.is_symlink()
     {
-        return Err("输出必须是仓库 model 下不存在的独立目录".into());
+        return Err("模型路径必须是仓库 model 下的独立目录".into());
+    }
+    Ok(())
+}
+
+fn check_output(path: &Path) -> Result<()> {
+    check_path(path)?;
+    if path.try_exists()? {
+        return Err("输出目录已存在".into());
     }
     Ok(())
 }
@@ -243,8 +274,110 @@ fn evaluate(trainer: &Trainer, valid: &[Example], wrong: &[Example]) -> Result<V
     )
 }
 
+fn checkpoint(dir: &Path) -> Result<(Params, Alphabet, u64, u64)> {
+    check_path(dir)?;
+    let root = env::current_dir()?.canonicalize()?.join(dir);
+    let read = |name: &str, limit: u64| -> Result<Vec<u8>> {
+        let path = dir.join(name);
+        if path.canonicalize()? != root.join(name)
+            || !path.is_file()
+            || path.metadata()?.len() > limit
+        {
+            return Err(format!("模型文件无效 {}", path.display()).into());
+        }
+        Ok(fs::read(path)?)
+    };
+    let metrics: Value = serde_json::from_slice(&read("metrics.json", 131072)?)?;
+    let seed = metrics["seed"].as_u64().ok_or("缺少训练种子")?;
+    let alphabet = read("alphabet.json", 131072)?;
+    let abc: Alphabet = serde_json::from_slice(&alphabet)?;
+    let bytes = read("weights.nncossllm", 1048576)?;
+    let steps = metrics["steps"].as_u64().ok_or("缺少步数记录")?;
+    if metrics["vocab"] != abc.size()
+        || nncoss_llm::read_header(&bytes).map_err(|e| e.to_string())?
+            != SHAPE.config(abc.size(), CONTEXT)
+    {
+        return Err(format!("{} 的步数、词表或 f32 结构不匹配", dir.display()).into());
+    }
+    // Reuse Studio's alphabet version and contiguous ID checks.
+    nncoss_encoder::reading::Reader::default().attach_surface(&alphabet, &bytes)?;
+    let params = Params::from_model(&Model::from_bytes(&bytes).map_err(|e| e.to_string())?);
+    if metrics["parameters"] != params.count()
+        || params
+            .tensors()
+            .into_iter()
+            .flatten()
+            .any(|x| !x.is_finite())
+    {
+        return Err("检查点参数无效".into());
+    }
+    Ok((params, abc, seed, steps))
+}
+
+fn blend(base: &mut Params, donor: &Params) -> Result<usize> {
+    if base.config != donor.config || base.layers.len() != 1 || donor.layers.len() != 1 {
+        return Err("模型结构不一致".into());
+    }
+    let a = &mut base.layers[0];
+    let b = &donor.layers[0];
+    let mut changed = 0;
+    for (dst, src) in [
+        (&mut a.q, &b.q),
+        (&mut a.k, &b.k),
+        (&mut a.v, &b.v),
+        (&mut a.o, &b.o),
+    ] {
+        if dst.len() != src.len() {
+            return Err("投影维度不一致".into());
+        }
+        for (x, &y) in dst.iter_mut().zip(src) {
+            let value = ((1. - ALPHA) * f64::from(*x) + ALPHA * f64::from(y)) as f32;
+            changed += usize::from(x.to_bits() != value.to_bits());
+            *x = value;
+        }
+    }
+    Ok(changed)
+}
+
+fn edit(base: &Path, donor: &Path, out: &Path) -> Result<()> {
+    let (mut params, abc, seed, base_steps) = checkpoint(base)?;
+    let (other, second, other_seed, donor_steps) = checkpoint(donor)?;
+    if seed != other_seed || serde_json::to_vec(&abc)? != serde_json::to_vec(&second)? {
+        return Err("训练种子或字符表不一致".into());
+    }
+    let (_, audit, split) = materials()?;
+    let (valid, wrong) = controls(&abc, &audit);
+    if valid.is_empty() {
+        return Err("没有可对照的验证组".into());
+    }
+    // Evaluate only. No optimizer step, selection or parameter search.
+    let measure = |p: &Params| {
+        let options = TrainOptions {
+            method: Method::Full,
+            rows: 4 * CONTEXT,
+            ..TrainOptions::default()
+        };
+        evaluate(&Trainer::new(p.clone(), options, CONTEXT), &valid, &wrong)
+    };
+    let before = measure(&params)?;
+    let changed = blend(&mut params, &other)?;
+    if changed == 0 {
+        return Err("编辑未改变任何参数".into());
+    }
+    let after = measure(&params)?;
+    let metrics = json!({"mode":"edit","steps":0,"base":base,"donor":donor,"base_steps":base_steps,"donor_steps":donor_steps,
+        "seed":seed,"vocab":abc.size(),"parameters":params.count(),"changed":changed,"alpha":ALPHA,
+        "layer":0,"projections":["q","k","v","o"],"before":before,"after":after,
+        "split":split,"audit_pairs":audit.len(),"paired_audit":valid.len()});
+    export(out, &abc, &params, &metrics)
+}
+
 fn main() -> Result<()> {
-    let (out, steps, batch) = arguments()?;
+    let (out, action) = arguments()?;
+    let (steps, batch) = match action {
+        Action::Train { steps, batch } => (steps, batch),
+        Action::Edit { base, donor } => return edit(&base, &donor, &out),
+    };
     let (data, audit, split) = materials()?;
     let abc = Alphabet::learn(
         data.iter()
@@ -264,14 +397,6 @@ fn main() -> Result<()> {
         .flat_map(|e| e.tokens.iter().zip(&e.weights))
         .filter(|(t, w)| **w > 0. && **t == UNK)
         .count();
-    let shape = Shape {
-        hidden: 32,
-        layers: 1,
-        heads: 2,
-        kv_heads: 2,
-        head_dim: 16,
-        intermediate: 64,
-    };
     let options = TrainOptions {
         method: Method::Full,
         batch,
@@ -283,7 +408,7 @@ fn main() -> Result<()> {
         ..TrainOptions::default()
     };
     let mut trainer = Trainer::new(
-        Params::init(shape.config(abc.size(), CONTEXT), options.seed),
+        Params::init(SHAPE.config(abc.size(), CONTEXT), options.seed),
         options,
         CONTEXT,
     );
@@ -311,22 +436,30 @@ fn main() -> Result<()> {
     let elapsed = started.elapsed().as_secs_f64();
     let after = evaluate(&trainer, &valid, &wrong)?;
     let params = trainer.into_merged();
-    let mut weights = vec![];
-    params.write(WritePrecision::F32, &mut weights)?;
-    if Params::from_model(&Model::from_bytes(&weights).map_err(|e| e.to_string())?) != params {
-        return Err("导出的 f32 权重回读不一致".into());
-    }
     let metrics = json!({"before":before,"after":after,"split":split,"steps":steps,"batch":batch,
         "seed":options.seed,"learning_rate":options.learning_rate,"warmup":options.warmup,"train_seconds":elapsed,
         "parameters":params.count(),"vocab":abc.size(),"train_pairs":train.len(),"train_too_long":data.len()-train.len(),
         "audit_pairs":audit.len(),"paired_audit":valid.len(),"audit_unknown_targets":unknown});
-    check_output(&out)?;
-    fs::create_dir(&out)?;
-    fs::write(out.join("alphabet.json"), serde_json::to_vec(&abc)?)?;
-    fs::write(out.join("weights.nncossllm"), weights)?;
+    export(&out, &abc, &params, &metrics)
+}
+
+fn export(out: &Path, abc: &Alphabet, params: &Params, metrics: &Value) -> Result<()> {
+    let mut weights = vec![];
+    params.write(WritePrecision::F32, &mut weights)?;
+    if &Params::from_model(&Model::from_bytes(&weights).map_err(|e| e.to_string())?) != params {
+        return Err("导出的 f32 权重回读不一致".into());
+    }
+    check_output(out)?;
+    fs::create_dir(out)?;
+    fs::write(out.join("alphabet.json"), serde_json::to_vec(abc)?)?;
+    let path = out.join("weights.nncossllm");
+    fs::write(&path, &weights)?;
+    if fs::read(path)? != weights {
+        return Err("磁盘权重回读不一致".into());
+    }
     fs::write(
         out.join("metrics.json"),
-        serde_json::to_vec_pretty(&metrics)?,
+        serde_json::to_vec_pretty(metrics)?,
     )?;
     println!("{metrics}");
     Ok(())
@@ -335,6 +468,24 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_only_changes_the_four_attention_matrices() {
+        let mut base = Params::init(SHAPE.config(11, CONTEXT), 7).zeros_like();
+        let mut donor = base.clone();
+        for t in donor.tensors_mut() {
+            t.fill(4.);
+        }
+        let mut expected = base.clone();
+        let layer = &mut expected.layers[0];
+        for t in [&mut layer.q, &mut layer.k, &mut layer.v, &mut layer.o] {
+            t.fill(1.);
+        }
+        assert_eq!(blend(&mut base, &donor).unwrap(), 4 * 32 * 32);
+        assert_eq!(base, expected);
+        donor.config.vocab_size += 1;
+        assert!(blend(&mut base, &donor).is_err());
+    }
 
     #[test]
     fn prefix_is_not_supervised_and_the_target_ends_with_eos() {

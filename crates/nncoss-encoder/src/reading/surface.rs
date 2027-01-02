@@ -7,6 +7,29 @@ use nncoss_llm::{Decoder, Model};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
+/// The last public utterance is a signal for the next review, never a
+/// premise in the reader's passage or an item in its rehearsal set.
+#[derive(Clone, Default)]
+pub(super) struct Spoken {
+    reply: Option<String>,
+    question: Option<String>,
+}
+
+impl Spoken {
+    pub(super) fn record(&mut self, turn: &super::Turn) {
+        if turn.reply.is_some() || turn.question.is_some() {
+            self.reply.clone_from(&turn.reply);
+            self.question.clone_from(&turn.question);
+        }
+    }
+    pub(super) fn last(&self) -> (Option<&str>, Option<&str>) {
+        (self.reply.as_deref(), self.question.as_deref())
+    }
+    fn repeated(&self, text: &str) -> bool {
+        [self.reply.as_deref(), self.question.as_deref()].contains(&Some(text))
+    }
+}
+
 pub const CONTEXT: usize = 128;
 const BOS: u32 = 0;
 pub const EOS: u32 = 1;
@@ -117,15 +140,77 @@ impl Surface {
 
     pub(super) fn realize(
         &self,
+        encoder: &super::Reader,
         device: &nncoss_nn::Device,
         source: &str,
         choices: &[&str],
     ) -> Result<(usize, serde_json::Value), String> {
-        let d = decode::realize(&self.decoder, &self.alphabet, device, source, choices)?;
+        use crate::{conversation::features, dialogue::phones::read};
+        let decode = |paths: &[&str], feedback: Option<&str>| {
+            decode::realize(
+                &self.decoder,
+                &self.alphabet,
+                device,
+                source,
+                paths,
+                feedback,
+            )
+        };
+        let d = decode(choices, None)?;
+        if choices.get(d.index).copied() != Some(&d.text) {
+            return Err("解码输出偏离证据路径".into());
+        }
+        // The outer loop reads the emitted symbols, not the planned answer.
+        // Compare the same encoder on the emission and on its own preference.
+        // Suppress exact-match bonuses: otherwise any literal copy wins.
+        let evidence = read(source);
+        let row = |s: &str| {
+            let mut r = features(&evidence, &read(s));
+            r[3] = r[0].min(r[2]);
+            r[6] = 0;
+            r[7] = 0;
+            r
+        };
+        let first = row(&d.text);
+        let preferred = row(choices[0]);
+        let values = encoder.dialogue.run(device, &[first, preferred])?;
+        let repeated = encoder.spoken.repeated(&d.text);
+        let dropped = first[2] < preferred[2] && values[0] < values[1];
+        let mut selected = d.index;
+        let mut revised = false;
+        let mut second = None;
+        if d.decisions > 0 && (repeated || dropped) {
+            let eligible = choices
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| *i != d.index && !encoder.spoken.repeated(s))
+                .collect::<Vec<_>>();
+            if !eligible.is_empty() {
+                let alternatives = eligible.iter().map(|(_, s)| **s).collect::<Vec<_>>();
+                let retry = decode(&alternatives, Some(&d.text))?;
+                let (index, path) = eligible[retry.index];
+                if *path != retry.text {
+                    return Err("复核输出偏离证据路径".into());
+                }
+                let check = row(&retry.text);
+                let score = encoder.dialogue.run(device, &[check])?[0];
+                // Revision can only retain or improve the encoder's own
+                // evidence coverage. No further iteration on a tie.
+                if check[2] >= first[2] && score >= values[0] && (repeated || score > values[0]) {
+                    selected = index;
+                    revised = true;
+                }
+                second = Some(retry);
+            }
+        }
         Ok((
-            d.index,
+            selected,
             serde_json::json!({"steps":d.steps,"forks":d.forks,"decisions":d.decisions,
-            "choices":choices.len(),"selected":d.index,"rollovers":d.rollovers}),
+            "choices":choices.len(),"selected":selected,"rollovers":d.rollovers,
+            "review":{"initial":d.index,"width":encoder.dialogue.width(),
+                "alignment":values,"repeated":repeated,"dropped":dropped,
+                "passes":1+usize::from(second.is_some()),"revised":revised,
+                "retry_steps":second.map_or(0,|s|s.steps)}}),
         ))
     }
 }
@@ -170,7 +255,7 @@ mod tests {
         let b = format!("{common}路");
         let run = || {
             model
-                .realize(&nncoss_nn::Device::Cpu, "青石", &[&a, &b])
+                .realize(&reader, &nncoss_nn::Device::Cpu, "青石", &[&a, &b])
                 .unwrap()
         };
         let result = run();
@@ -178,6 +263,20 @@ mod tests {
         assert_eq!(result.1["steps"], 309);
         assert_eq!(result.1["decisions"], 1);
         assert!(result.1["rollovers"].as_u64().unwrap() > 1);
+        assert_eq!(result.1["review"]["passes"], 1);
+        let paths = ["青石小", "青石路"];
+        let initial = model
+            .realize(&reader, &nncoss_nn::Device::Cpu, "青石", &paths)
+            .unwrap();
+        let mut other = reader.clone();
+        other.spoken.reply = Some(paths[initial.0].to_owned());
+        let revised = model
+            .realize(&other, &nncoss_nn::Device::Cpu, "青石", &paths)
+            .unwrap();
+        assert_eq!(revised.1["review"]["passes"], 2);
+        assert_eq!(revised.1["review"]["revised"], true);
+        assert_ne!(initial.0, revised.0);
+        assert_eq!(serde_json::to_vec(&other).unwrap(), before);
         assert_eq!(serde_json::to_vec(&reader).unwrap(), before);
     }
     #[test]

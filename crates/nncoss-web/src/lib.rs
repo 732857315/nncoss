@@ -433,7 +433,14 @@ impl App {
         current_path: &str,
         state: Option<&ClientState>,
     ) -> ShellStatus {
-        let scanned_total = (!self.is_mock).then(|| self.cached_scan().1.len());
+        // A reader is bound to a snapshot. Listing unrelated model packages
+        // solely to paint a badge can stall the first turn after every pause.
+        let reader_chat = self.reader_titles.is_some();
+        let scanned_total = if reader_chat && current_path == "/" {
+            Some(0)
+        } else {
+            (!self.is_mock).then(|| self.cached_scan().1.len())
+        };
         let vision_ready = self.vision.is_ready();
         let tts_ready = self.speech_arc().is_some();
         let asr_ready = self.hearing_arc().is_some();
@@ -450,6 +457,8 @@ impl App {
                 + usize::from(asr_ready)
         };
         let device_label = match (active_device, self.gpu_name.as_deref()) {
+            // 阅读对话只走 CPU。视觉等其他工作台仍可使用探测到的 GPU。
+            _ if reader_chat => "纯编码器对话 · CPU".into(),
             (Device::Gpu, Some(name)) => format!("GPU：{name}"),
             (Device::Gpu, None) => "Vulkan GPU · WASM 同构".into(),
             (Device::Hybrid, Some(name)) => format!("协同：{name} + CPU"),
@@ -459,6 +468,7 @@ impl App {
         };
         let threads = state.map(ClientState::thread_summaries).unwrap_or_default();
         ShellStatus {
+            reader_chat,
             vision_ready,
             vision_streaming: self.vision.is_streaming(),
             tts_ready,

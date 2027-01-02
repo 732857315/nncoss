@@ -396,6 +396,7 @@ fn chat(
                 let story = turn.expression.as_ref().filter(|e| e["mode"] == "story");
                 if let Some(e) = story {
                     let kind = match e["kind"].as_str() {
+                        Some("excerpt") if e["reread"] == true => "回看原文",
                         Some("excerpt") => "摘引",
                         Some("reworded") => "局部改述",
                         _ => "整理",

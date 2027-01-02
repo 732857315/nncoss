@@ -25,6 +25,7 @@ pub(in crate::reading) struct Thread {
     topic: Keys,
     visited: Vec<usize>,
     previous: Keys,
+    excerpt: String,
     read: Keys,
     compared: Keys,
 }
@@ -168,6 +169,19 @@ impl Reader {
 }
 
 impl Shelf {
+    // A lone bigram that occurs throughout the collection is a poor reason
+    // to discard every other reading. It can still help rank the shortlist.
+    fn widespread(&self, term: &str) -> bool {
+        let mut count = 0;
+        for v in self.0.iter().filter(|v| !v.groups.is_empty()) {
+            if v.frequency(term) == 0 {
+                return false;
+            }
+            count += 1;
+        }
+        count > 1
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::reading) fn titles(&self) -> Vec<String> {
         self.0
@@ -298,17 +312,44 @@ fn preserve_evidence<T>(choices: &mut Vec<(T, Keys)>) {
 // A character shared with the end of a name is not independent evidence.
 // Mask all mentions together so overlapping bigrams in a name do not leave
 // an accidental match at either edge.
-fn residual(input: &str, topic: &Keys, discussion: &Keys) -> Keys {
+fn without_topic(input: &str, topic: &Keys) -> String {
     let mut masked = input.as_bytes().to_vec();
     for word in topic {
         for (i, s) in input.match_indices(word) {
             masked[i..i + s.len()].fill(b' ');
         }
     }
-    tokens(std::str::from_utf8(&masked).unwrap())
-        .difference(discussion)
-        .cloned()
-        .collect()
+    String::from_utf8(masked).unwrap()
+}
+
+fn residual(masked: &str, discussion: &Keys) -> Keys {
+    tokens(masked).difference(discussion).cloned().collect()
+}
+
+// Match a phrase, not two scattered characters. A follow-up may ask about
+// a smaller part of an earlier excerpt. At least one of the overlapping
+// bigrams must be independent of the discussion prompts.
+fn echoed_phrases(masked: &str, extra: &Keys, excerpt: &str) -> Keys {
+    let mut phrases = Keys::new();
+    for word in masked.split(|c: char| !c.is_alphanumeric()) {
+        if word.is_ascii() {
+            if extra.contains(word)
+                && excerpt
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|s| s == word)
+            {
+                phrases.insert(word.to_owned());
+            }
+            continue;
+        }
+        for window in word.chars().collect::<Vec<_>>().windows(3) {
+            let phrase = window.iter().collect::<String>();
+            if excerpt.contains(&phrase) && !tokens(&phrase).is_disjoint(extra) {
+                phrases.insert(phrase);
+            }
+        }
+    }
+    phrases
 }
 
 impl Thread {
@@ -332,7 +373,8 @@ impl Thread {
         if !same {
             *self = Self::default()
         }
-        let terms = tokens(&input.replace(&v.title, " "));
+        let content = input.replace(&v.title, " ");
+        let terms = tokens(&content);
         let echo = terms.intersection(&reader.library.discussion).count();
         let total = shelf.0.iter().map(|v| v.groups.len()).sum::<usize>();
         let mut focus = Keys::new();
@@ -400,11 +442,22 @@ impl Thread {
                 shortlist.entry(i).or_default();
             }
         }
-        let extra = residual(
-            &input.replace(&v.title, " "),
-            &topic,
-            &reader.library.discussion,
-        );
+        let masked = without_topic(&content, &topic);
+        let discussion = &reader.library.discussion;
+        let extra = residual(&masked, discussion);
+        let phrases = if resume {
+            // A detail in the new question can itself be the phrase to revisit.
+            // Only mask the original subject here.
+            let prompt = without_topic(&content, &self.topic);
+            echoed_phrases(&prompt, &residual(&prompt, discussion), &self.excerpt)
+        } else {
+            Keys::new()
+        };
+        let distinct = extra
+            .iter()
+            .filter(|t| !shelf.widespread(t))
+            .cloned()
+            .collect::<Keys>();
         let mut ranked = shortlist
             .into_iter()
             .filter(|(i, _)| !self.visited.contains(i) || (resume && *i == self.scene))
@@ -422,7 +475,7 @@ impl Thread {
                     contexts
                         .iter()
                         .flat_map(|s| tokens(s))
-                        .filter(|s| self.previous.contains(s))
+                        .filter(|s| self.previous.contains(s) && !discussion.contains(s))
                         .collect::<Keys>()
                         .len()
                 } else {
@@ -474,7 +527,11 @@ impl Thread {
                     let carried = topic.iter().filter(|t| rendered.contains(*t)).count();
                     let local = resume && self.scene == i;
                     let connected = if resume {
-                        self.previous.intersection(&draft.seen).count().min(3)
+                        self.previous
+                            .intersection(&draft.seen)
+                            .filter(|k| !discussion.contains(*k))
+                            .take(3)
+                            .count()
                     } else {
                         0
                     };
@@ -482,7 +539,21 @@ impl Thread {
                     if !topic.is_empty() && carried == 0 && !continuation {
                         continue;
                     }
-                    if local && draft.seen.intersection(&self.read).count() * 2 >= draft.seen.len()
+                    let matches = if local
+                        && draft.kind == "excerpt"
+                        && rendered.len() < self.excerpt.len()
+                        && self.excerpt.contains(&rendered)
+                    {
+                        phrases.iter().filter(|s| rendered.contains(*s)).count()
+                    } else {
+                        0
+                    };
+                    // With equal evidence prefer the smallest complete passage
+                    // that explains where the detail occurred.
+                    let refocus = (matches > 0).then_some((matches, Reverse(len)));
+                    if local
+                        && refocus.is_none()
+                        && draft.seen.intersection(&self.read).count() * 2 >= draft.seen.len()
                     {
                         continue;
                     }
@@ -491,7 +562,13 @@ impl Thread {
                     }
                     let direct = focus.iter().filter(|t| rendered.contains(*t)).count();
                     let added = detail.iter().filter(|t| rendered.contains(*t)).count();
-                    let relevance = (revisit && local, direct + added, carried, connected);
+                    let relevance = (
+                        direct + added,
+                        refocus,
+                        revisit && local,
+                        carried,
+                        connected,
+                    );
                     if coverage.is_some_and(|best| relevance < best) {
                         continue;
                     }
@@ -499,12 +576,13 @@ impl Thread {
                         choices.clear();
                         coverage = Some(relevance)
                     }
-                    let evidence = extra
+                    let evidence = distinct
                         .union(&topic)
+                        .chain(phrases.iter())
                         .filter(|t| rendered.contains(*t))
                         .cloned()
                         .collect();
-                    choices.push(((i, draft), evidence));
+                    choices.push(((i, draft, refocus.is_some()), evidence));
                 }
             }
         }
@@ -513,9 +591,12 @@ impl Thread {
         }
         let before = choices.len();
         preserve_evidence(&mut choices);
-        let rows = choices.iter().map(|((_, d), _)| d.row).collect::<Vec<_>>();
+        let rows = choices
+            .iter()
+            .map(|((_, d, _), _)| d.row)
+            .collect::<Vec<_>>();
         let selected = net.choose(Some(device), &rows)?.unwrap();
-        let ((i, draft), evidence) = choices.swap_remove(selected);
+        let ((i, draft, reread), evidence) = choices.swap_remove(selected);
         self.book = Some(b);
         if !resume || i != self.scene {
             self.read.clear();
@@ -530,6 +611,7 @@ impl Thread {
         }
         self.read.extend(draft.seen.iter().cloned());
         self.previous = draft.seen;
+        self.excerpt = normal(&draft.text);
         let sentences = v.groups[i]
             .iter()
             .map(String::as_str)
@@ -545,7 +627,7 @@ impl Thread {
         });
         let meta = json!({"mode":"story","title":v.title,"group":v.positions[i],"kind":draft.kind,
             "sources":draft.sources,"alternatives":rows.len(),"width":net.width(),
-            "covered":evidence.len(),"subsets":before-rows.len(),
+            "covered":evidence.len(),"subsets":before-rows.len(),"reread":reread,
             "comparison":question.as_ref().map(|_|"listening")});
         Ok(Some(Turn {
             reply: Some(draft.text),

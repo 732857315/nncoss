@@ -184,7 +184,63 @@ fn keep_competing_interpretations_but_not_a_strict_loss_of_query_evidence() {
 
 #[test]
 fn the_edge_of_a_name_does_not_establish_a_topic() {
-    let extra = residual("屋里小春雨担心什么", &tokens("小春雨"), &tokens("什么"));
+    let masked = without_topic("屋里小春雨担心什么", &tokens("小春雨"));
+    let extra = residual(&masked, &tokens("什么"));
     assert!(extra.contains("担心"));
     assert!(!extra.contains("里小") && !extra.contains("雨担"));
+}
+
+#[test]
+fn one_incidental_match_across_books_does_not_force_a_quote() {
+    let mut reader = Reader::default();
+    let a = scene("海棠问小岚你看过那本新书吗？", false);
+    let b = scene("小岚趁雨停的时候跑出了院子。", false);
+    let c = scene("你看远处的树林里升起了炊烟。", false);
+    reader.index_novel("雨记", "", &[&a, &b]).unwrap();
+    reader.index_novel("山村", "", &[&c]).unwrap();
+    assert!(reader.novels.widespread("你看"));
+    assert!(!reader.novels.widespread("小岚"));
+    let turn = Thread::default()
+        .discuss(&reader, "《雨记》你看，小岚？", &Device::Cpu)
+        .unwrap()
+        .unwrap();
+    let meta = turn.expression.unwrap();
+    assert_eq!(meta["subsets"], 0);
+    assert!(meta["alternatives"].as_u64().unwrap() >= 2);
+}
+
+#[test]
+fn a_specific_followup_can_zoom_in_on_a_previously_quoted_detail() {
+    let mut reader = Reader::default();
+    let g = scene("阿冬独自在小院等了两个钟头。", false);
+    reader.index_novel("雪夜", "", &[&g]).unwrap();
+    let mut thread = Thread {
+        book: Some(0),
+        topic: tokens("阿冬"),
+        previous: tokens(&g.concat()),
+        read: tokens(&g.concat()),
+        excerpt: g.concat(),
+        visited: vec![0],
+        ..Default::default()
+    };
+    let turn = thread
+        .discuss(&reader, "在小院等了多久？", &Device::Cpu)
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.reply.as_ref(), Some(&g[0]));
+    assert_eq!(turn.expression.unwrap()["reread"], true);
+    assert!(
+        thread
+            .discuss(&reader, "在小院等了多久？", &Device::Cpu)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn generic_question_words_or_separated_matches_cannot_trigger_a_reread() {
+    let s = "what happened 发生了什么";
+    assert!(echoed_phrases(s, &Keys::new(), s).is_empty());
+    assert!(echoed_phrases("小院里", &tokens("小院里"), "小院的庭院里").is_empty());
+    assert!(echoed_phrases("rain", &tokens("rain"), "train").is_empty());
 }

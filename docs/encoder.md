@@ -298,7 +298,7 @@ target/release/examples/habitat run model/voice-demo --records tmp/voice-demo --
 target/release/examples/readchat --state model/voice-demo --listening modelbook/knowledge/listening --trace
 ```
 
-`--listening` 需要 `--reading`。独立的[倾听材料目录](modelbook.md#倾听材料)只用于生成自检。四个时隙的第二个用于这项练习，不提供有效材料时沿用原计划。用户会话不会自动写入此处。增加材料后约两秒重新扫描，轮转位置随常驻存档一起保存。交互窗口启动时读一次 `reader.json`，新版本须从新窗口载入。单次会话的反馈不覆盖后台进度。
+`--listening` 需要 `--reading`。独立的[倾听材料目录](modelbook.md#倾听材料)只用于生成自检。四个时隙的第二个用于这项练习，不提供有效材料时沿用原计划。用户会话不会自动写入此处。增加材料后约两秒重新扫描，轮转位置随常驻存档一起保存。`readchat` 启动时读一次 `reader.json`，新版本须从新进程载入。单次会话的反馈不覆盖后台进度。
 
 1. 阅读器在同一场景中选取一条陈述或两条有共同片段的陈述，提出短词、分句、完整原话和相连的陈述等多种说法。独立的核对程序看不到提示词，依据原始场景回查首尾、字词次序和其他相似陈述的干扰。它测量的是听者按字面认回事件的可能性。直接重复原句也能通过。
 2. 另一项练习从有关联的两段话中取出部分线索，隐藏来源，让 `focus` 在只选第一条、只选第二条、同时选择两条之间比较。在练习中尝试调整权重、增减、拆分和合并隐元。当候选能改善区分且保留先前已通过的数值偏好时才接受。变更由程序的目标和候选操作决定，不能修改 Rust 代码。
@@ -345,6 +345,18 @@ target/release/examples/readchat --state model/mixed-demo --listening modelbook/
 
 在 `reading.relay.revision` 查看可用表达对数 `phrases` 和关系种类 `relations`。`practice` 与 `audit` 中的 `copies` 含原句与拼接，`predicted` 是修改前命中唯一隐藏陈述的次数，`missing` 是没有唯一目标的次数。`structural` 已计入 `edits`。可反复轮读的内容与即时交谈分开统计。
 
+### 在 nncoss Studio 里对话
+
+等常驻进程导出 `reader.json` 后，在同一台电脑的仓库目录启动网页工作台。把示例中的存档目录换成正在使用的目录。只有 `--reader` 必填，可以按本机已有资料选用其余参数。
+
+```sh
+cargo run --release -p nncoss-web -- --reader model/mixed-demo --book modelbook/knowledge/conversations.json --feed modelbook/local/open-reading --listening modelbook/local/relay --novels modelbook/sources/fiction-cn
+```
+
+打开 [nncoss Studio](http://127.0.0.1:8765/)，在“纯编码器”页面输入中文或英文。提问用 `？` 或 `?` 结尾。点击书架只会把书名填入输入框。补上问题后点“发送”。可以用 `/question` 请求追问。没有生成内容时，页面会单独提示。
+
+对话在服务端 CPU 上运行。每个浏览器会话有独立的对话列表。新建或清空后，第一条消息会加载最新存档。重试时重新读取存档，用此前的用户输入重建对话。书架和倾听索引在启动时建立，更新它们需要重启服务。服务重启会清除网页会话，有需要先导出 Markdown。聊天不会自动加入后台学习材料。
+
 ### 讨论读过的小说
 
 准备[本地小说索引](modelbook.md#本地小说索引)后，用上面的学习存档启动对话。窗口加载打开时的存档。输入《书名》和想聊的事，继续追问时可以省略书名。`/reset` 清空本次会话。交谈不会直接改变后台权重。
@@ -367,6 +379,8 @@ target/release/examples/readchat --state model/mixed-demo --listening modelbook/
 - 冻结探索副本后，在后续 48 个不同且可核对的练习组里与当前对话投影比较。综合得分考虑覆盖、紧凑程度和保留的句子数。总分须提高，完整命中次数不能减少，单词胜出次数不能增加。`evaluated`、`promoted` 和 `last_preview` 分别记录完成对照、采用副本的次数和上次差值。轮读可能再见到以往的材料，不能当成独立盲测。
 
 发布后继续把当前投影与初始投影放回最近 48 次可核对的练习中比较。总分、完整命中数或单词胜出次数任一变差，就撤下当前投影并恢复初始投影，`withdrawn` 记录撤下次数。探索副本继续保留。连续练习分布变化时，这个窗口仍可能迟于退化，不能保证新问题都答好。
+
+提问中的零散字词如果每本书都出现，可以帮助初选段落，但不能单独淘汰其他摘引。连续追问时，常见的讨论用语不计入上下文的重合度。如果新问题提到上一次摘引中的具体短语，可以缩小到其中的完整句子。此时标为“回看原文”，追踪记录中 `reread` 为真。找到相关原句仍不代表能独立解释人物情感。
 
 ### 确认阅读中的失误
 

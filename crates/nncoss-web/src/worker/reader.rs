@@ -36,6 +36,7 @@ fn display(turn: reading::Turn) -> String {
     if let Some(reply) = turn.reply {
         if let Some(e) = turn.expression.as_ref().filter(|e| e["mode"] == "story") {
             let kind = match e["kind"].as_str() {
+                Some("excerpt") if e["reread"] == true => "回看原文",
                 Some("excerpt") => "摘引",
                 Some("reworded") => "局部改述",
                 _ => "整理",

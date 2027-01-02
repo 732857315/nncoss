@@ -1193,10 +1193,14 @@ fn reader_web_preserves_followups_retry_and_session_isolation() {
         listening: None,
         novels: None,
     });
-    let app = App::new(backend, None, GenerationOptions::default()).unwrap();
+    let mut app = App::new(backend, None, GenerationOptions::default()).unwrap();
+    app.gpu_name = Some("Test GPU".into());
     let page = call(&app, "GET", "/", None, "");
-    assert!(page.body.contains("纯编码器"));
+    assert!(page.body.contains("纯编码器 · 本地阅读"));
+    assert!(page.body.contains("纯编码器对话 · CPU"));
     for wrong in [
+        "LLM · 工具 · 联网 · 知识库",
+        "可切 GPU",
         "待机模式",
         "MOCK_REPLY",
         "name=\"tools\"",
@@ -1222,6 +1226,7 @@ fn reader_web_preserves_followups_retry_and_session_isolation() {
     assert!(answer.body.contains("红信封是给小芮的？"));
     let retried = call(&app, "POST", "/retry", id, "");
     assert_eq!(retried.body.matches("红信封是给小芮的？").count(), 1);
+    assert!(app.scan_cache.lock().unwrap().is_none());
     assert!(!chat(&app, None, "那封信给谁？").body.contains("小芮"));
     call(&app, "POST", "/chat/new", id, "");
     assert!(!call(&app, "GET", "/export", id, "").body.contains("小芮"));
@@ -1238,6 +1243,15 @@ fn reader_web_preserves_followups_retry_and_session_isolation() {
     let wrong = chat(&app, id, "你好");
     assert!(wrong.body.contains("reader.json"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn standard_chat_still_advertises_tools_and_available_gpu() {
+    let mut app = app();
+    app.gpu_name = Some("Test GPU".into());
+    let page = call(&app, "GET", "/", None, "");
+    assert!(page.body.contains("LLM · 工具 · 联网 · 知识库"));
+    assert!(page.body.contains("可切 GPU：Test GPU"));
 }
 
 #[test]

@@ -53,6 +53,7 @@ pub struct ThreadSummary {
 /// 侧边栏展示的实时能力摘要（与模型中心共享同一计数口径）。
 #[derive(Clone, Debug, Default)]
 pub struct ShellStatus {
+    pub reader_chat: bool,
     pub vision_ready: bool,
     pub vision_streaming: bool,
     pub tts_ready: bool,
@@ -220,7 +221,7 @@ pub fn start(
     } else {
         ""
     };
-    let runtime_dot = if status.gpu_available {
+    let runtime_dot = if status.reader_chat || status.gpu_available {
         "dot good"
     } else {
         "dot warn"
@@ -274,7 +275,11 @@ pub fn start(
             "/",
             ICON_CHAT,
             "智能对话",
-            "LLM · 工具 · 联网 · 知识库",
+            if status.reader_chat {
+                "纯编码器 · 本地阅读"
+            } else {
+                "LLM · 工具 · 联网 · 知识库"
+            },
             None,
             active == Section::Chat,
         ),

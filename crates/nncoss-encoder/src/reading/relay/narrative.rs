@@ -11,6 +11,7 @@ use std::cmp::Reverse;
 
 struct Draft {
     text: String,
+    before: Option<String>,
     row: Row,
     seen: Keys,
     // Only for a reversible substitution. Keep its origin distinct from
@@ -189,6 +190,7 @@ fn draft_set(
         .map(|v| v as i16);
         result.push(Draft {
             text,
+            before: original.cloned(),
             row,
             seen: k,
             origin,
@@ -245,14 +247,25 @@ pub(in crate::reading) struct Practice {
     promoted: u64,
     withdrawn: u64,
     last_preview: Option<Value>,
+    stalled: u64,
+    recovery_attempts: u64,
+    recovery_tested: u64,
+    recovery_previews: u64,
+    recovery_evaluated: u64,
+    recovery_promoted: u64,
+    last_recovery: Option<Value>,
 }
 
 // The explorer can keep editing while a frozen copy faces later scenes.
 // Neither the triggering case nor any audit result votes on publication.
 const WINDOW: usize = 48;
+const RETRY_AFTER: u64 = 8;
+const NEIGHBOURS: usize = 32;
 #[derive(Serialize, Deserialize)]
 struct Preview {
     candidate: Brain,
+    #[serde(default)]
+    recovery: bool,
     origin: u64,
     cases: std::collections::BTreeSet<u64>,
     quality: i32,
@@ -264,6 +277,7 @@ impl Preview {
     fn new(candidate: Brain, origin: u64) -> Self {
         Self {
             candidate,
+            recovery: false,
             origin,
             cases: Default::default(),
             quality: 0,
@@ -331,6 +345,76 @@ impl Trial {
 }
 
 impl Practice {
+    // The hardest retained preference may repeatedly suggest the same
+    // unsuccessful edit. Keep that search intact and challenge the serving
+    // projection independently, against complete choices, not pair margins.
+    fn rejected_edit(&mut self, serving: &Brain, id: u64) -> Result<(), String> {
+        self.rejected += 1;
+        self.stalled = self.stalled.saturating_add(1);
+        if self.stalled < RETRY_AFTER
+            || self.replay.len() < WINDOW
+            || self.preview.is_some()
+            || self.pending_origin.is_some()
+        {
+            return Ok(());
+        }
+        self.stalled = 0;
+        let mut moves = serving.edits()?;
+        // Leave compression to reflect(), which probes channel preservation.
+        moves.retain(|e| !matches!(e, crate::Edit::Shrink(_) | crate::Edit::Merge(..)));
+        let offset = (self.recovery_attempts as usize).wrapping_mul(NEIGHBOURS) % moves.len();
+        moves.rotate_left(offset);
+        self.recovery_attempts += 1;
+        let prior = self
+            .replay
+            .iter()
+            .map(|t| t.winner(serving))
+            .collect::<Vec<_>>();
+        let mut best = None;
+        'proposal: for edit in moves.into_iter().take(NEIGHBOURS) {
+            let mut candidate = serving.clone();
+            if candidate.edit(edit).is_err() {
+                continue;
+            }
+            self.recovery_tested += 1;
+            let mut gain = 0u32;
+            let mut matched = 0u32;
+            let mut changed = 0u32;
+            // Check the triggering scene first, then all older choices.
+            for (trial, &old) in self.replay.iter().zip(&prior).rev() {
+                let new = trial.winner(&candidate);
+                if old == new {
+                    continue;
+                }
+                let (a, linked) = trial.grades[old];
+                let (b, kept) = trial.grades[new];
+                if b < a || (linked && !kept) || new + 1 == trial.rows.len() {
+                    continue 'proposal;
+                }
+                gain += u32::from(b - a);
+                matched += u32::from(kept && !linked);
+                changed += u32::from(b > a || kept != linked);
+            }
+            let rank = (matched, gain, changed, Reverse(candidate.width()));
+            if gain > 0 && best.as_ref().is_none_or(|(r, _, _)| rank > *r) {
+                best = Some((rank, edit, candidate));
+            }
+        }
+        if let Some(((matched, gain, changed, _), edit, candidate)) = best {
+            self.recovery_previews += 1;
+            self.edits += 1;
+            self.structural += u64::from(candidate.width() != serving.width());
+            self.last_recovery = Some(json!({"edit":edit, "origin":id,
+                "width":[serving.width(),candidate.width()], "quality_delta":gain,
+                "matched_delta":matched, "improved_choices":changed}));
+            self.preview = Some(Preview {
+                recovery: true,
+                ..Preview::new(candidate, id)
+            });
+        }
+        Ok(())
+    }
+
     // Old grades did not distinguish literal from reversible evidence.
     // Preserve both learned networks and the frozen challenger, but restart
     // its comparison window and retire the stale numerical cases.
@@ -443,6 +527,7 @@ impl Practice {
         }
         drafts.push(Draft {
             text: anchor,
+            before: None,
             row: [32, 32, 0, 0, 0, 0, 32, 0],
             seen: cue.clone(),
             origin: None,
@@ -539,8 +624,11 @@ impl Practice {
             let preview = self.preview.take().unwrap();
             let pass = improves && self.maintains_baseline(&preview.candidate, &seed);
             self.evaluated += 1;
+            self.recovery_evaluated += u64::from(preview.recovery);
+            self.recovery_promoted += u64::from(preview.recovery && pass);
             self.last_preview = Some(
                 json!({"width":preview.candidate.width(),"cases":preview.cases.len(),
+                "recovery":preview.recovery,
                 "quality_delta":preview.quality,"matched_delta":preview.matched,
                 "fragment_delta":preview.fragments,"published":pass}),
             );
@@ -578,7 +666,6 @@ impl Practice {
                     .find_map(|test| test.regression(current, &next))
                 {
                     self.regressions += 1;
-                    self.rejected += 1;
                     // The old projection supplies the counterexample. The
                     // rejected weights never become visible to the reader.
                     if current.score(&yes) > current.score(&no) {
@@ -587,8 +674,9 @@ impl Practice {
                         self.search = Some(saved);
                         self.counterexamples += 1;
                     }
-                    return Ok(());
+                    return self.rejected_edit(serving, id);
                 }
+                self.stalled = 0;
                 self.edits += 1;
                 self.changed_choice += u64::from(alternative != pick);
                 self.structural += u64::from(next.width() != current.width());
@@ -601,8 +689,7 @@ impl Practice {
                 return Ok(());
             }
         }
-        self.rejected += 1;
-        Ok(())
+        self.rejected_edit(serving, id)
     }
 }
 
@@ -621,6 +708,83 @@ mod tests {
             p.learn(&pair.map(|s| Line::new(s).unwrap()));
         }
         p
+    }
+
+    fn stalled_search() -> Practice {
+        let mut a = [0; 8];
+        a[0] = 7;
+        let mut b = [0; 8];
+        b[1] = 24;
+        let mut p = Practice {
+            rubric: 1,
+            search: Some(Brain::storyteller()),
+            stalled: RETRY_AFTER - 1,
+            ..Default::default()
+        };
+        for _ in 0..WINDOW {
+            p.replay.push_back(Trial {
+                rows: vec![a, b, [0; 8]],
+                grades: vec![(45, false), (58, true), (0, false)],
+            });
+        }
+        p
+    }
+
+    #[test]
+    fn recovery_checks_real_choices_and_still_waits_for_a_fresh_preview() {
+        let serving = Brain::explorer();
+        let mut p = stalled_search();
+        let saved = p.search.clone();
+        p.stalled -= 1;
+        p.rejected_edit(&serving, 1).unwrap();
+        assert_eq!(p.recovery_attempts, 0);
+        p.rejected_edit(&serving, 2).unwrap();
+        assert_eq!(p.recovery_attempts, 1);
+        assert_eq!(p.recovery_previews, 1);
+        assert!((1..=NEIGHBOURS as u64).contains(&p.recovery_tested));
+        assert_eq!(p.search, saved);
+        assert_eq!(p.promoted, 0);
+        let mut restored: Practice = serde_json::from_value(json!(p)).unwrap();
+        assert!(restored.valid());
+        let challenger = restored.preview.as_mut().unwrap();
+        assert!(challenger.recovery);
+        let t = restored.replay.front().unwrap();
+        assert_eq!(t.winner(&serving), 0);
+        assert_eq!(t.winner(&challenger.candidate), 1);
+        for id in [2, 5, 7, 7] {
+            assert_eq!(challenger.observe(id, t, &serving), None);
+        }
+        assert_eq!(challenger.cases.len(), 1);
+        restored.stalled = RETRY_AFTER;
+        restored.rejected_edit(&serving, 11).unwrap();
+        assert_eq!(restored.recovery_attempts, 1);
+        assert_eq!(restored.preview.unwrap().origin, 2);
+    }
+
+    #[test]
+    fn one_lost_fact_or_an_extra_fragment_vetoes_recovery() {
+        let serving = Brain::explorer();
+        for failure in 0..3 {
+            let mut p = stalled_search();
+            let t = if failure == 0 {
+                p.replay.back_mut()
+            } else {
+                p.replay.front_mut()
+            }
+            .unwrap();
+            match failure {
+                0 => t.grades[1].0 = 41,
+                1 => t.grades = vec![(45, true), (58, false), (0, false)],
+                _ => {
+                    t.rows.swap(1, 2);
+                    t.grades.swap(1, 2);
+                }
+            }
+            p.rejected_edit(&serving, 11).unwrap();
+            assert!(p.recovery_tested > 0);
+            assert!(p.preview.is_none());
+            assert_eq!(p.edits, 0);
+        }
     }
 
     #[test]

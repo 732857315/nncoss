@@ -291,6 +291,57 @@ fn witnessed(shelf: &Shelf, rendered: &str, original: &Keys) -> bool {
         .all(|term| shelf.0.iter().map(|v| v.frequency(term)).sum::<usize>() >= 2)
 }
 
+// Independent bigrams can be present in completely different words. Where
+// a three-character boundary recurs in the source language, check for at
+// least one intact occurrence of the new boundary in a visible passage.
+fn fits_context(shelf: &Shelf, original: &str, rendered: &str) -> bool {
+    let a = normal(original).chars().collect::<Vec<_>>();
+    let b = rendered.chars().collect::<Vec<_>>();
+    let left = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let right = a[left..]
+        .iter()
+        .rev()
+        .zip(b[left..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let occurs = |s: &[char], need: usize| {
+        let fragment = s.iter().collect::<String>();
+        let pairs = tokens(&fragment);
+        let mut hits = 0;
+        for v in &shelf.0 {
+            let Some(key) = pairs.iter().min_by_key(|key| v.frequency(key)) else {
+                continue;
+            };
+            let Some(ids) = v.terms.get(key) else {
+                continue;
+            };
+            for &id in ids {
+                if v.groups[id]
+                    .iter()
+                    .any(|line| normal(line).contains(&fragment))
+                {
+                    hits += 1;
+                    if hits >= need {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+    let compatible = |old: &[char], new: &[char]| {
+        new.iter().any(|c| c.is_ascii() || !c.is_alphanumeric())
+            || occurs(new, 1)
+            || !occurs(old, 2)
+    };
+    if a.len().min(b.len()) < left + right + 2 {
+        return true;
+    }
+    let (i, j) = (a.len() - right, b.len() - right);
+    (left == 0 || compatible(&a[left - 1..left + 2], &b[left - 1..left + 2]))
+        && (right == 0 || compatible(&a[i - 2..=i], &b[j - 2..=j]))
+}
+
 // A network that prefers a shorter telling can otherwise drop the only
 // piece of evidence for the question. Preserve incomparable readings:
 // discard only a strict subset of another candidate's query evidence.
@@ -562,7 +613,12 @@ impl Thread {
                         continue;
                     }
                     if draft.kind == "reworded" {
-                        if !witnessed(shelf, &rendered, &original) {
+                        if !witnessed(shelf, &rendered, &original)
+                            || !draft
+                                .before
+                                .as_deref()
+                                .is_some_and(|raw| fits_context(shelf, raw, &rendered))
+                        {
                             continue;
                         }
                         attested += 1;

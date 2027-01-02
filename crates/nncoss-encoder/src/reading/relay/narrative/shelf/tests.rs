@@ -245,11 +245,49 @@ fn generic_question_words_or_separated_matches_cannot_trigger_a_reread() {
     assert!(echoed_phrases("rain", &tokens("rain"), "train").is_empty());
 }
 
+#[test]
+fn a_repeated_collocation_needs_more_than_disconnected_bigrams() {
+    let mut reader = Reader::default();
+    let a = scene("她低头在心里想起了那条街。", false);
+    let b = scene("车上人心里想的都是同一个问题。", false);
+    let c = scene("他胸中有许多往事，在风雨中想起了故人。", false);
+    let d = scene("山中想念家乡的人胸中涌起暖流。", false);
+    reader.index_novel("途中", "", &[&a, &b, &c, &d]).unwrap();
+    assert!(witnessed(&reader.novels, "胸中想", &tokens("心里想")));
+    assert!(!fits_context(&reader.novels, "心里想", "胸中想"));
+    assert!(fits_context(&reader.novels, "心里想", "心里想"));
+}
+
 fn marked(observation: &str, term: &str, audit: bool) -> Vec<String> {
     (1..=256)
         .map(|n| vec![observation.to_owned(), format!("第{n}次，他提到“{term}”。")])
         .find(|g| scene_id(g).is_multiple_of(5) == audit)
         .unwrap()
+}
+
+#[test]
+fn one_common_character_does_not_establish_an_emotion() {
+    let mut reader = Reader {
+        association: Some(Brain::explorer()),
+        ..Reader::default()
+    };
+    let a = marked("邻居向我点头。", "愧疚", false);
+    let b = marked("等我走远，阿岚才松开手。", "愧疚", false);
+    let c = marked("我盼着放假。", "期待", false);
+    let d = marked("今天我收到了车票。", "期待", false);
+    let passage = "来人朝向我挥手，我走到路边。";
+    let g = scene(passage, false);
+    reader.index_novel("小路", "", &[&g]).unwrap();
+    reader.set_scenes(&[&a, &b, &c, &d]).unwrap();
+    let t = Thread {
+        excerpt: normal(passage),
+        ..Thread::default()
+    };
+    assert!(
+        t.hypothesis(&reader, "小路？", &g, &Device::Cpu)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

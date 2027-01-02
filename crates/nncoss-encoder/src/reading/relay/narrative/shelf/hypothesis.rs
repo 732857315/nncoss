@@ -25,6 +25,22 @@ impl Thread {
             .map(|v| v.groups.len())
             .sum::<usize>();
         let mut best = None;
+        // A shared character can create several overlapping matches by
+        // itself. Identify common characters from the independent scenes
+        // instead of keeping a list of pronouns or emotion words.
+        let mut frequency = BTreeMap::new();
+        let mut contexts = 0;
+        for sample in labels.values().flat_map(|samples| samples.values()) {
+            let chars = sample
+                .iter()
+                .flat_map(|k| k.chars())
+                .filter(|c| !c.is_ascii())
+                .collect::<std::collections::BTreeSet<_>>();
+            for c in chars {
+                *frequency.entry(c).or_insert(0usize) += 1;
+            }
+            contexts += 1;
+        }
         // Checking the whole group also excludes the middle of a quotation
         // split across lines, even if the selected window missed both marks.
         let body = group.concat();
@@ -46,6 +62,8 @@ impl Thread {
             cues.retain(|s| {
                 !blocked.contains(s)
                     && !self.topic.contains(s)
+                    && s.chars()
+                        .all(|c| frequency.get(&c).copied().unwrap_or(0) * 4 <= contexts)
                     && !reader.library.discussion.contains(s)
                     && reader
                         .novels

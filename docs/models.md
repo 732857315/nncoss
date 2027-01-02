@@ -512,3 +512,16 @@ cargo run --release -p nncoss-encoder --features surface-training --example trai
 编辑模式不做梯度更新。只将第一层注意力的 Q、K、V、O 四个矩阵按 75% 基线和 25% 第二份融合，词嵌入、归一化和前馈权重保持基线值。它会检查结构与词表，重新读取导出文件并报告实际变化数。输出目录与两个来源独立。只在验证后单独选择要挂接的版本。
 
 阅读对话可用 `Exchange::last_output()` 取回上次实际显示的回答和问题，清空或新建会话后重新开始。诊断输出中的 `expression.decoder.review` 包含读回对齐分、初次路径、重复信号、复核轮数和是否采用修订。模型自己说过的话不写入 `reader.json`。
+
+## 阅读编码器的可选语义权重
+
+先按本文的下载步骤准备 `model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss`，另由常驻阅读学习导出 `model/habitat-01/reader.json`。关闭需要更新的读取进程后，可以在同一 NTFS 卷上用 PowerShell 建立只供读取的文件硬链接。文件已存在时先核实其来源。不同卷可复制同一模型包到相同目标路径。不要通过硬链接编辑模型包。
+
+```powershell
+$base = (Resolve-Path -LiteralPath 'model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss').Path
+New-Item -ItemType HardLink -Path 'model/habitat-01/encoder.base' -Target $base
+```
+
+`encoder.base` 和 `surface/` 独立可选。Studio 和交互式 `readchat` 在启动时加载。没有前者时仍可使用字形、读音和小型投影，指定文件损坏时会报告错误。学习存档只保存自己的数值投影，外部模型权重不进入存档和 Git。
+
+本次 Windows CPU 验证使用上述 Q4 包的分词器、按需读取的词嵌入、首层的输入归一化、Q/K 归一化和 Q/K/V/O 权重。将因果遮罩改成全双向注意力，使用 RoPE，将原始嵌入与加上注意力残差后的表示分别池化和归一化。每段超过 24 个词元时保留首尾并在中间均匀采样。注意力子层含 6,292,736 个参数，另有 155,582,464 个可寻址的嵌入参数。这里只采用首层注意力，不运行完整 0.6B 网络或其语言输出头。小型表达模型仍用独立的 48,064 个参数。语义权重文件的读取仅支持原生宿主，本次没有验证 GPU 推理。WASM 编译使用无此文件的路径。

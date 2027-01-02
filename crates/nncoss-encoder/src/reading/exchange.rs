@@ -50,6 +50,8 @@ pub struct Exchange {
     seeking_link: bool,
     evidence: Vec<String>,
     story: super::relay::narrative::Thread,
+    #[cfg(not(target_arch = "wasm32"))]
+    dialogue: super::joint::Dialogue,
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -523,6 +525,8 @@ impl Exchange {
             seeking_link: false,
             evidence: Vec::new(),
             story: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            dialogue: Default::default(),
         }
     }
 
@@ -735,11 +739,112 @@ impl Exchange {
         book: &[Vec<String>],
         device: &Device,
     ) -> Result<Turn, String> {
+        self.hear_interruptible(
+            text,
+            book,
+            device,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    pub fn hear_interruptible(
+        &mut self,
+        text: &str,
+        book: &[Vec<String>],
+        device: &Device,
+        _stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<Turn, String> {
         self.cycle = None;
         let mut turn = self.process(text, book, device)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(model) = &self.reader.joint {
+            let mode = turn.expression.as_ref().and_then(|e| e["mode"].as_str());
+            let clarification = matches!(
+                self.pending,
+                Some(Pending::Choose(_) | Pending::Check(..) | Pending::Associate(..))
+            );
+            let weak = turn.reply.is_none()
+                || matches!(
+                    mode,
+                    Some("association" | "quote" | "linked" | "contrast" | "slot")
+                )
+                || turn.reply.as_ref().is_some_and(|s| s.chars().count() <= 2);
+            if weak
+                && text.len() <= 1024
+                && text.chars().count() <= 160
+                && !matches!(
+                    mode,
+                    Some("reading" | "story" | "inference" | "explanation" | "supposition")
+                )
+                && !turn.edited
+                && !clarification
+                && !matches!(turn.feedback,Some(x) if x!="unresolved")
+            {
+                let hint = if mode == Some("slot") {
+                    turn.reply.as_deref().unwrap_or_default()
+                } else {
+                    ""
+                };
+                if let Some(mut answer) = model.answer(
+                    &self.dialogue,
+                    text.strip_prefix("/ask ").unwrap_or(text),
+                    hint,
+                    _stop,
+                )? {
+                    if let Some(meta) = &mut answer.expression {
+                        meta["prior"] =
+                            serde_json::json!(mode.unwrap_or(if turn.question.is_some() {
+                                "question"
+                            } else {
+                                "blank"
+                            }));
+                    }
+                    // A discarded question was never heard by the user.
+                    self.pending = None;
+                    self.just_asked = false;
+                    self.seeking_link = false;
+                    turn = answer;
+                }
+            }
+            self.dialogue.remember(
+                text,
+                [turn.reply.as_deref(), turn.question.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
         turn.cycles = self.cycle.take();
         self.reader.spoken.record(&turn);
         Ok(turn)
+    }
+
+    /// Rebuild without running the two large networks again. Only user
+    /// messages enter factual memory, prior replies retain the assistant role.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn replay(&mut self, user: &str, reply: &str, book: &[Vec<String>]) -> Result<(), String> {
+        self.cycle = None;
+        let mut turn = self.process(user, book, &Device::Cpu)?;
+        if self.reader.joint.is_some() {
+            self.dialogue.remember(user, reply.to_owned());
+            if turn.question.as_ref().is_some_and(|q| !reply.contains(q)) {
+                self.pending = None;
+                self.just_asked = false;
+                self.seeking_link = false;
+            }
+            if !reply.is_empty()
+                && turn
+                    .expression
+                    .as_ref()
+                    .is_none_or(|e| e["mode"] != "story")
+            {
+                turn.reply = Some(reply.to_owned());
+                turn.question = None;
+            }
+        }
+        self.reader.spoken.record(&turn);
+        Ok(())
     }
 
     /// Last delivered utterance, kept separate from statements received.
@@ -803,6 +908,11 @@ impl Exchange {
         }
         grounded |= query && parts.is_empty() && !self.evidence.is_empty();
         // Validation failures must not consume a pending follow-up.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.reader.joint.is_some() && !self.story.active() {
+            // Weak lexical coincidences alone cannot open a new book.
+            grounded = true;
+        }
         let story = self.story.discuss(&self.reader, text, device, grounded)?;
         let just_asked = std::mem::take(&mut self.just_asked);
         let seeking_link = std::mem::take(&mut self.seeking_link);
@@ -928,6 +1038,15 @@ impl Exchange {
                     turn.reply = Some(delivery.text);
                 }
                 turn.expression = Some(delivery.details);
+                return Ok(turn);
+            }
+            if let Some((span, source)) = super::slot::locate(&doc, &line)
+                && supported(&doc.lines[source], &line)
+                && self.reader.has_semantic()
+                && ranked_source.is_none_or(|index| index == source)
+            {
+                turn.reply = Some(span);
+                turn.expression = Some(serde_json::json!({"mode":"slot","source":source}));
                 return Ok(turn);
             }
             if let Some(answer) = self.reader.refocus(&doc, &line, device)? {

@@ -18,6 +18,7 @@ fn hear(
     exchange: &mut Exchange,
     input: &str,
     examples: &[Vec<String>],
+    stop: &AtomicBool,
 ) -> Result<reading::Turn, String> {
     if input == "/question" {
         return Ok(reading::Turn {
@@ -28,7 +29,7 @@ fn hear(
     if input.starts_with('/') && !input.starts_with("/ask ") {
         return Err("网页对话支持 /ask 和 /question。请用页面按钮清空或新建对话。".into());
     }
-    exchange.hear(input, examples, &nncoss_nn::Device::Cpu)
+    exchange.hear_interruptible(input, examples, &nncoss_nn::Device::Cpu, stop)
 }
 
 fn display(turn: reading::Turn) -> String {
@@ -104,12 +105,14 @@ fn respond(
             let mut e = Exchange::new(library.reader()?);
             for t in history {
                 check()?;
-                hear(&mut e, &t.user, &examples)?;
+                if t.user != "/question" {
+                    e.replay(&t.user, &t.reply, &examples)?;
+                }
             }
             e
         }
     };
-    let reply = display(hear(&mut exchange, &prompt, &examples)?);
+    let reply = display(hear(&mut exchange, &prompt, &examples, stop)?);
     check()?;
     let elapsed = start.elapsed();
     Ok((
@@ -144,14 +147,20 @@ pub(super) fn serve(sources: Sources, inbox: Receiver<Job>, ready: Sender<Result
         .and_then(|s| s.to_str())
         .unwrap_or("reader.json");
     let _ = ready.send(Ok(Info {
-        description: if library.has_surface() {
+        description: if library.joint_gpu().is_some() {
+            format!("阅读编码器 + 联合表达 · {name}")
+        } else if library.has_surface() {
             format!("阅读编码器 + 微型 Transformer · {name}")
         } else {
             format!("纯编码器 · {name}")
         },
         reader_titles: Some(library.titles()),
         path: String::new(),
-        device: Device::Cpu,
+        device: if library.joint_gpu() == Some(true) {
+            Device::Gpu
+        } else {
+            Device::Cpu
+        },
         is_mock: false,
         models: vec![],
     }));

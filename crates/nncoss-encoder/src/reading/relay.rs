@@ -226,6 +226,10 @@ impl Message<'_> {
 // the question hidden. It cannot see speaker scores or the selected edit.
 struct Heard {
     recovered: usize,
+    // Replay must distinguish retaining the same event from swapping it
+    // for the other one. This does not affect the listener's decision.
+    recovered_mask: u8,
+    distinct: bool,
     missing_head: bool,
     missing_tail: bool,
     weakest: usize,
@@ -245,10 +249,11 @@ impl Heard {
         matches.sort_unstable_by_key(|&(score, _)| Reverse(score));
         let cutoff = matches.get(ids.len()).map_or(0, |x| x.0);
         let mut recovered = 0;
+        let mut recovered_mask = 0;
         let mut weakest = 32;
         let mut missing_head = false;
         let mut missing_tail = false;
-        for &i in ids {
+        for (slot, &i) in ids.iter().enumerate() {
             let s = &scene[i].words;
             let n = s.len().min(2);
             let head = contains(&draft.words, &s[..n]);
@@ -259,6 +264,7 @@ impl Heard {
             missing_tail |= !tail;
             if recall > cutoff && recall >= 24 && head && tail {
                 recovered += 1;
+                recovered_mask |= 1 << slot;
             }
         }
         let precision = ratio(
@@ -271,6 +277,8 @@ impl Heard {
         );
         Self {
             recovered,
+            recovered_mask,
+            distinct: weakest > cutoff,
             missing_head,
             missing_tail,
             weakest,
@@ -491,7 +499,7 @@ impl Lab {
         }
         if !holdout {
             self.reflection
-                .consider(voice, id, &drafts, &heard, ids.len())?;
+                .consider(voice, id, &drafts, &heard, &message.sources)?;
             if let Some(updated) = voice.as_ref() {
                 after = winner(updated, &drafts);
             }
@@ -911,17 +919,20 @@ mod tests {
     #[test]
     fn indistinguishable_copies_cannot_trigger_futile_edits() {
         let mut study = Study::default();
-        let pairs = (1..10)
+        // Use distinct scenes so replay reaches its search threshold too.
+        let pairs = (1..100)
             .map(|i| vec![format!("第{i}位观众坐在窗边。"); 2])
-            .find(|s| !scene_id(s).is_multiple_of(5))
-            .unwrap();
+            .filter(|s| !scene_id(s).is_multiple_of(5))
+            .take(10);
         let old = json!(study.reader());
-        for _ in 0..10 {
+        for pairs in pairs {
             study.relay(&pairs, &Device::Cpu).unwrap();
         }
         let trace = study.summary();
         assert_eq!(trace["relay"]["practice"]["unreachable"], 10);
         assert_eq!(trace["relay"]["comparisons"], 0);
+        assert_eq!(trace["relay"]["reflection"]["tested"], 0);
+        assert_eq!(trace["relay"]["reflection"]["no_opportunity"], 2);
         assert_eq!(json!(study.reader()), old);
     }
     #[test]

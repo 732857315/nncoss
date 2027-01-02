@@ -428,6 +428,11 @@ fn echoed_phrases(masked: &str, extra: &Keys, excerpt: &str) -> Keys {
 }
 
 impl Thread {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::reading) fn active(&self) -> bool {
+        self.book.is_some()
+    }
+
     pub(in crate::reading) fn discuss(
         &mut self,
         reader: &Reader,

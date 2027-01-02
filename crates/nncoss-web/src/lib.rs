@@ -280,6 +280,7 @@ struct ScanCache {
 }
 
 struct ReaderChannel {
+    device: Device,
     jobs: Sender<Job>,
     titles: Vec<String>,
     description: String,
@@ -393,6 +394,7 @@ impl App {
             self.description = info.description.clone();
         }
         self.reader = Some(ReaderChannel {
+            device: info.device,
             jobs,
             description: info.description,
             titles: info.reader_titles.unwrap_or_default(),
@@ -563,7 +565,14 @@ impl App {
                 + usize::from(asr_ready)
         };
         let device_label = match (active_device, self.gpu_name.as_deref()) {
-            // 阅读对话只走 CPU。视觉等其他工作台仍可使用探测到的 GPU。
+            _ if reader_chat
+                && self
+                    .reader
+                    .as_ref()
+                    .is_some_and(|r| r.device == Device::Gpu) =>
+            {
+                "阅读编码器对话 · CPU + GPU".into()
+            }
             _ if reader_chat => "阅读编码器对话 · CPU".into(),
             (Device::Gpu, Some(name)) => format!("GPU：{name}"),
             (Device::Gpu, None) => "Vulkan GPU · WASM 同构".into(),
@@ -1386,7 +1395,7 @@ impl App {
         // 模拟模式或待机无模型时直接更新会话偏好设备，待加载模型时自动生效。
         let (model_path, system, history) = match client.stop_and_wait() {
             Ok(state) if self.reading(&state) => {
-                return Response::text(400, "阅读编码器对话使用本地 CPU。").write(out);
+                return Response::text(400, "阅读编码器对话使用存档指定的设备。").write(out);
             }
             Ok(mut state) => {
                 let path = state

@@ -31,6 +31,7 @@ pub struct Library {
     novels: Arc<relay::narrative::Shelf>,
     surface: Option<Arc<super::surface::Surface>>,
     semantic: Option<Arc<super::semantic::Semantic>>,
+    joint: Option<Arc<super::joint::Joint>>,
 }
 
 impl Sources {
@@ -52,11 +53,15 @@ impl Sources {
             novels: reader.novels,
             surface: reader.surface,
             semantic: reader.semantic,
+            joint: reader.joint,
         })
     }
 }
 
 impl Library {
+    pub fn joint_gpu(&self) -> Option<bool> {
+        self.joint.as_ref().map(|model| model.gpu())
+    }
     pub fn has_surface(&self) -> bool {
         self.surface.is_some()
     }
@@ -74,6 +79,7 @@ impl Library {
         reader.novels = self.novels.clone();
         reader.surface = self.surface.clone();
         reader.semantic = self.semantic.clone();
+        reader.joint = self.joint.clone();
         Ok(reader)
     }
 
@@ -104,6 +110,7 @@ fn read_json<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<T, String> 
 /// An absent directory keeps legacy readers working. An incomplete install
 /// is an error, never an implicit switch to unconditioned decoding.
 pub fn load_surface(reader: &mut Reader, dir: &Path) -> Result<(), String> {
+    reader.joint = super::joint::Joint::open(dir)?;
     let base = dir.join("encoder.base");
     match base.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),

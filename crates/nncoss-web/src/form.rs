@@ -123,6 +123,10 @@ impl Form {
             if pair.is_empty() {
                 continue;
             }
+            // Bound field allocations when a large reader form has many '&'s.
+            if body.len() > super::MAX_BODY && fields.len() >= 64 {
+                return Err(());
+            }
             let mut parts = pair.splitn(2, |byte| *byte == b'=');
             let name = percent_decode(parts.next().unwrap_or(&[]))?;
             let value = percent_decode(parts.next().unwrap_or(&[]))?;

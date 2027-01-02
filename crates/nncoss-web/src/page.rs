@@ -341,9 +341,21 @@ pub fn composer(
     } else {
         ("", " required", "输入消息，按 Enter 发送…", "")
     };
-    let initial = book
-        .map(|t| format!(" value=\"《{}》\"", escape_html(t)))
-        .unwrap_or_default();
+    let input = if switches.is_none() {
+        // HTML maxlength counts UTF-16 code units. A supplementary character
+        // occupies two, while the server counts Unicode scalar values.
+        let initial = book
+            .map(|t| format!("《{}》", escape_html(t)))
+            .unwrap_or_default();
+        format!(
+            r#"<textarea id="prompt" name="prompt"{required} autofocus autocomplete="off" rows="2" maxlength="{}" spellcheck="false" placeholder="输入消息或粘贴长文，最多 100 万字。回车换行，点击发送。" aria-label="输入消息">{initial}</textarea>"#,
+            crate::MAX_READER_CHARS * 2
+        )
+    } else {
+        format!(
+            r#"<input type="text" id="prompt" name="prompt"{required} autofocus autocomplete="off" maxlength="4096" placeholder="{placeholder}" aria-label="输入消息">"#
+        )
+    };
     let controls = if switches.is_some() {
         format!(
             r#"<label class="think"><input type="checkbox" name="think"{checked}>思考</label>
@@ -359,8 +371,7 @@ pub fn composer(
          <form class=\"send\" method=\"post\" action=\"/chat\"{enctype}>\
          <input type=\"hidden\" name=\"serial\" value=\"{serial}\">\
          <div class=\"send-row\">\
-           <input type=\"text\" id=\"prompt\" name=\"prompt\"{required}{initial} autofocus autocomplete=\"off\" \
-           maxlength=\"4096\" placeholder=\"{placeholder}\" aria-label=\"输入消息\">\
+           {input}\
            <button type=\"submit\">发送</button>\
          </div>\
          <div class=\"send-toggles\">\
@@ -457,6 +468,20 @@ pub fn notice(text: &str) -> String {
 }
 
 pub fn user(text: &str) -> String {
+    if text.len() > crate::MAX_PROMPT_BYTES {
+        // Send only a bounded preview. The complete turn remains available
+        // to the reader, Markdown export and replay.
+        let first = text.chars().take(240).collect::<String>();
+        let end = text.char_indices().rev().nth(119).map_or(0, |(i, _)| i);
+        return format!(
+            "<section class=\"message user\"><div class=\"who\">你</div>\
+             <details class=\"body\"><summary>长文 · {} 字符 · 查看首尾预览</summary>\
+             {}\n…\n{}\n（导出 MD 可查看全文）</details></section>\n",
+            text.chars().count(),
+            escape_html(&first),
+            escape_html(&text[end..])
+        );
+    }
     format!(
         "<section class=\"message user\"><div class=\"who\">你</div><div class=\"body\">{}</div></section>\n",
         escape_html(text)

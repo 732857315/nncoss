@@ -316,7 +316,15 @@ pub(super) fn read_line_bounded<R: BufRead>(
     Ok(Some(buffer))
 }
 
+#[cfg(test)]
 pub(super) fn read_request(stream: impl Read) -> Result<Request, (u16, &'static str)> {
+    read_request_for(stream, None)
+}
+
+pub(super) fn read_request_for(
+    stream: impl Read,
+    app: Option<&super::App>,
+) -> Result<Request, (u16, &'static str)> {
     let mut reader = BufReader::new(stream);
     let request_line =
         read_line_bounded(&mut reader, MAX_REQUEST_LINE)?.ok_or((400, "请求为空"))?;
@@ -366,7 +374,8 @@ pub(super) fn read_request(stream: impl Read) -> Result<Request, (u16, &'static 
     }
     let content_length = content_length.unwrap_or(0);
 
-    // 只允许带文件上传的 multipart 表单（语音输入、视觉质检图像、ASR 音频）超出 64 KiB。
+    // Multipart uploads have their own size limit. A long text form needs a
+    // reader session, established by server state rather than a form flag.
     let route = target.split('?').next();
     let upload = method == "POST"
         && matches!(
@@ -381,8 +390,33 @@ pub(super) fn read_request(stream: impl Read) -> Result<Request, (u16, &'static 
     if upload && content_length > MAX_UPLOAD {
         return Err((413, "上传文件超过 32 MiB"));
     }
+    let mut request = Request {
+        method,
+        target,
+        headers,
+        body: Vec::new(),
+    };
     if !upload && content_length > MAX_BODY {
-        return Err((413, "请求体超过 64 KiB"));
+        let Some(app) = app.filter(|_| {
+            request.method == "POST"
+                && request.target.split('?').next() == Some("/chat")
+                && header(&request.headers, "content-type")
+                    .unwrap_or("application/x-www-form-urlencoded")
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        }) else {
+            return Err((413, "请求体超过 64 KiB"));
+        };
+        app.check_request_origin(&request)?;
+        if !app.reader_session(request_cookie(&request.headers).as_deref()) {
+            return Err((413, "请求体超过 64 KiB"));
+        }
+        if content_length > super::MAX_READER_BODY {
+            return Err((413, "阅读编码器表单过大"));
+        }
     }
     // 按需增量读取请求体，避免仅凭头部 Content-Length 就预分配 32 MiB 内存。
     let mut body = Vec::with_capacity(content_length.min(MAX_BODY));
@@ -399,12 +433,8 @@ pub(super) fn read_request(stream: impl Read) -> Result<Request, (u16, &'static 
     if body.len() != content_length {
         return Err((400, "请求体读取不完整"));
     }
-    Ok(Request {
-        method,
-        target,
-        headers,
-        body,
-    })
+    request.body = body;
+    Ok(request)
 }
 
 pub(super) struct DeadlineReader<'a> {

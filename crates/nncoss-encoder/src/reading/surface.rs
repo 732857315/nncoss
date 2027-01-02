@@ -125,7 +125,7 @@ impl Surface {
         Ok((
             d.index,
             serde_json::json!({"steps":d.steps,"forks":d.forks,"decisions":d.decisions,
-            "choices":choices.len(),"selected":d.index}),
+            "choices":choices.len(),"selected":d.index,"rollovers":d.rollovers}),
         ))
     }
 }
@@ -142,6 +142,44 @@ impl super::Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "surface-training", not(target_arch = "wasm32")))]
+    #[test]
+    fn decoder_rolls_real_kv_without_mutating_the_snapshot() {
+        use nncoss_train::{Params, Shape};
+        let abc = Alphabet::learn(["青石小路"].into_iter(), 16);
+        let shape = Shape {
+            hidden: 32,
+            layers: 1,
+            heads: 2,
+            kv_heads: 2,
+            head_dim: 16,
+            intermediate: 64,
+        };
+        let mut weights = vec![];
+        Params::init(shape.config(abc.size(), CONTEXT), 42)
+            .write(nncoss_llm::WritePrecision::F32, &mut weights)
+            .unwrap();
+        let mut reader = super::super::Reader::default();
+        let before = serde_json::to_vec(&reader).unwrap();
+        reader
+            .attach_surface(&serde_json::to_vec(&abc).unwrap(), &weights)
+            .unwrap();
+        let model = reader.surface.as_ref().unwrap();
+        let common = "青石".repeat(154);
+        let a = format!("{common}小");
+        let b = format!("{common}路");
+        let run = || {
+            model
+                .realize(&nncoss_nn::Device::Cpu, "青石", &[&a, &b])
+                .unwrap()
+        };
+        let result = run();
+        assert_eq!(result, run());
+        assert_eq!(result.1["steps"], 309);
+        assert_eq!(result.1["decisions"], 1);
+        assert!(result.1["rollovers"].as_u64().unwrap() > 1);
+        assert_eq!(serde_json::to_vec(&reader).unwrap(), before);
+    }
     #[test]
     fn prefix_is_bounded_and_vocab_is_repeatable() {
         let a = Alphabet::learn(["甲乙丙", "乙女"].into_iter(), 7);

@@ -1,6 +1,7 @@
 //! 会话私有的证据、待验证问题和投影副本。只有对方说过的话能进入上下文。
 use super::{Contrast, Device, Line, Passage, Reader, Row, contains, strength};
 use serde::Serialize;
+mod memory;
 
 #[derive(Default, Serialize, Debug)]
 pub struct Turn {
@@ -35,6 +36,7 @@ enum Pending {
 
 pub struct Exchange {
     reader: Reader,
+    memory: memory::Memory,
     context: Vec<String>,
     previous: Option<String>,
     pending: Option<Pending>,
@@ -496,7 +498,7 @@ impl Exchange {
             }
         }
         for line in lines {
-            retain_recent(&mut self.context, &line);
+            self.memory.retain(&mut self.context, &line);
         }
         Ok(turn)
     }
@@ -504,6 +506,7 @@ impl Exchange {
     pub fn new(reader: Reader) -> Self {
         Self {
             reader,
+            memory: memory::Memory::default(),
             context: vec![],
             previous: None,
             pending: None,
@@ -684,7 +687,7 @@ impl Exchange {
         }
         pairs.sort_unstable();
         for (_, i, j) in pairs.into_iter().rev().take(4) {
-            let pair = [self.context[i].clone(), self.context[j].clone()];
+            let pair = [doc.lines[i].raw.clone(), doc.lines[j].raw.clone()];
             if let Some(q) = counterpart(&doc.lines[i], &doc.lines[j], line)
                 && !q.contains('□')
                 && q.ends_with(['?', '？'])
@@ -718,8 +721,46 @@ impl Exchange {
         Ok(())
     }
 
-    /// Call with one ordinary line. Questions generated here are never appended to context.
+    /// Each call may supply one more stretch of text. Only statements are
+    /// archived; generated replies and proposed questions stay out of memory.
     pub fn hear(
+        &mut self,
+        text: &str,
+        book: &[Vec<String>],
+        device: &Device,
+    ) -> Result<Turn, String> {
+        if text.len() > 1024 || text.contains(['\r', '\n']) || text.chars().nth(160).is_some() {
+            let mut all = memory::segments(text)?;
+            let (last, query) = all.pop().ok_or("输入为空")?;
+            if all.is_empty() {
+                return self.hear_window(last, book, device);
+            }
+            self.pending = None;
+            self.previous = None;
+            self.resolved = None;
+            self.seeking_link = false;
+            self.evidence.clear();
+            self.story = Default::default();
+            let mut count = 0;
+            for (s, question) in all {
+                if !question {
+                    self.memory.retain(&mut self.context, s);
+                    count += 1;
+                }
+            }
+            if query {
+                return self.hear_window(last, book, device);
+            }
+            self.memory.retain(&mut self.context, last);
+            return Ok(Turn {
+                expression: Some(serde_json::json!({"mode":"reading","segments":count+1})),
+                ..Default::default()
+            });
+        }
+        self.hear_window(text, book, device)
+    }
+
+    fn hear_window(
         &mut self,
         text: &str,
         book: &[Vec<String>],
@@ -759,9 +800,14 @@ impl Exchange {
         }
         for (s, question) in parts {
             if !question {
-                retain_recent(&mut self.context, s);
+                self.memory.retain(&mut self.context, s);
             }
         }
+        let window = if query {
+            self.memory.select(&self.context, last)
+        } else {
+            self.context.clone()
+        };
         if query {
             self.previous = Some(last.to_owned());
             if let Some((f, i)) = &self.resolved
@@ -770,7 +816,7 @@ impl Exchange {
                 turn.reply = Some(f.choices[*i].answer.clone());
                 return Ok(turn);
             }
-            let doc = Passage::new(&self.context)?;
+            let doc = Passage::new(&window)?;
             let mut known = self
                 .associations
                 .iter()
@@ -807,7 +853,7 @@ impl Exchange {
                 return Ok(turn);
             }
             if doc.lines.iter().any(|s| supported(s, &line)) {
-                turn.reply = self.reader.answer(&self.context, last, device)?;
+                turn.reply = self.reader.answer(&window, last, device)?;
                 if let Some(answer) = &turn.reply
                     && !doc
                         .lines
@@ -870,7 +916,7 @@ impl Exchange {
             {
                 turn.reply = None;
                 self.ask(&mut turn, f.prompt(), Some(Pending::Choose(f)));
-                self.context = recent;
+                self.memory.retain(&mut self.context, clause);
                 self.resolved = None;
                 return Ok(turn);
             }
@@ -886,7 +932,7 @@ impl Exchange {
                 turn.expression = Some(delivery.details);
                 turn.feedback = Some("connected");
                 turn.question = None;
-                self.context = recent;
+                self.memory.retain(&mut self.context, clause);
                 self.resolved = None;
                 return Ok(turn);
             }
@@ -918,7 +964,7 @@ impl Exchange {
             && !book.is_empty()
             && (!seeking_link || query || !standalone)
         {
-            turn.reply = self.reader.chat(&self.context, last, book, device)?;
+            turn.reply = self.reader.chat(&window, last, book, device)?;
             if let Some((answer, question)) = turn.reply.as_deref().and_then(answer_and_question) {
                 let question = question.to_owned();
                 turn.reply = (!answer.is_empty()).then(|| answer.to_owned());
@@ -937,7 +983,7 @@ impl Exchange {
             );
         }
         if !query {
-            retain_recent(&mut self.context, last);
+            self.memory.retain(&mut self.context, last);
             self.resolved = None;
         }
         Ok(turn)

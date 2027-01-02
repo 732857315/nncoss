@@ -398,6 +398,20 @@ mod tests {
     }
 
     #[test]
+    fn joins_distant_premises_without_putting_the_cause_in_the_query() {
+        let mut chat = Exchange::new(learner());
+        let gap = "窗外又飘起小雪。".repeat(300);
+        let text =
+            format!("水箱漏水导致供水中断。{gap}供水中断导致洗衣店停业。{gap}为什么洗衣店停业？");
+        let t = chat.hear(&text, &[], &Device::Cpu).unwrap();
+        assert_eq!(
+            t.reply.as_deref(),
+            Some("水箱漏水导致洗衣店停业。"),
+            "{t:?}"
+        );
+    }
+
+    #[test]
     fn carries_a_new_middle_event_but_cannot_explain_an_unrelated_topic() {
         let mut chat = Exchange::new(learner());
         let mut say = |s| chat.hear(s, &[], &Device::Cpu).unwrap();

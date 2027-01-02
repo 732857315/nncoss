@@ -638,7 +638,7 @@ fn voice_input_uploads_with_the_form_and_reports_failures() {
 }
 
 #[test]
-fn only_multipart_chat_forms_may_exceed_the_body_limit() {
+fn only_multipart_chat_forms_may_exceed_the_standard_body_limit() {
     let request = |target: &str, content_type: &str, length: usize| {
         format!(
             "POST {target} HTTP/1.1\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\n\r\n"
@@ -1289,6 +1289,26 @@ fn one_picker_keeps_the_reader_and_language_model_threads_separate() {
     let reader = call(&app, "GET", "/", id, "");
     assert_eq!(reader.body.matches("aria-label=\"切换模型\"").count(), 1);
     assert!(reader.body.contains("Test LLM") && !reader.body.contains("name=\"tools\""));
+    assert!(reader.body.contains("<textarea id=\"prompt\""));
+    assert!(reader.body.contains("maxlength=\"2000000\""));
+    let body = format!("prompt={}", "x".repeat(MAX_BODY));
+    let post = |target: &str, cookie: &str, length: usize, extra: &str| {
+        format!(
+            "POST {target} HTTP/1.1\r\nCookie: {COOKIE_NAME}={cookie}\r\nContent-Type: application/x-www-form-urlencoded; charset=utf-8\r\nContent-Length: {length}\r\n{extra}\r\n{body}"
+        )
+    };
+    let parse = |text: &str| read_request_for(text.as_bytes(), Some(&app));
+    let raw = post("/chat", &sid, body.len(), "");
+    assert_eq!(parse(&raw).unwrap().body, body.as_bytes());
+    for request in [
+        post("/chat", "unissued", body.len(), ""),
+        post("/model", &sid, body.len(), ""),
+        post("/chat", &sid, MAX_READER_BODY + 1, ""),
+    ] {
+        assert_eq!(parse(&request).err().unwrap().0, 413);
+    }
+    let cross = post("/chat", &sid, body.len(), "Sec-Fetch-Site: cross-site\r\n");
+    assert_eq!(parse(&cross).err().unwrap().0, 403);
     assert!(!reader.body.contains("MOCK_REPLY"));
     assert_eq!(
         call(&app, "POST", "/chat/settings", id, "temperature=1").status,
@@ -1306,6 +1326,8 @@ fn one_picker_keeps_the_reader_and_language_model_threads_separate() {
     assert!(call(&app, "GET", "/export", id, "").body.contains("窗台"));
     call(&app, "POST", "/chat/select", id, "id=1");
     let regular = call(&app, "GET", "/", id, "");
+    assert_eq!(parse(&raw).err().unwrap().0, 413);
+    assert_eq!(call(&app, "POST", "/chat", id, &body).status, 413);
     assert!(
         regular.body.contains("MOCK_REPLY:regular words")
             && regular.body.contains("name=\"tools\"")
@@ -1340,4 +1362,18 @@ fn shelf_and_prompt_escape_external_titles() {
     let input = page::composer(2, None, Some(title), false, false, false);
     assert!(!input.contains("<tag>"));
     assert!(input.contains("《A&quot;&lt;tag&gt;》"));
+}
+
+#[test]
+fn reader_counts_unicode_scalars_and_keeps_the_rendered_history_small() {
+    let text = "𠀀".repeat(MAX_READER_CHARS);
+    assert_eq!(text.len(), MAX_READER_BYTES);
+    assert_eq!(prompt_error(&text, true), None);
+    assert!(prompt_error(&text, false).is_some());
+    assert!(prompt_error(&"a".repeat(MAX_READER_CHARS + 1), true).is_some());
+    let rendered = page::user(&format!("<head>{text}<end>"));
+    assert!(rendered.len() < MAX_PROMPT_BYTES);
+    assert!(rendered.contains("首尾预览"));
+    assert!(rendered.contains("&lt;head&gt;") && rendered.contains("&lt;end&gt;"));
+    assert!(Form::parse(None, &b"a=&".repeat(MAX_BODY / 3 + 1)).is_err());
 }

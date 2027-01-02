@@ -65,6 +65,19 @@ const MAX_HEADER_LINE: usize = 8 * 1024;
 /// 最多同时处理的 HTTP 连接数（含 SSE/MJPEG 流），防无上限创建 OS 线程。
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 const MAX_PROMPT_BYTES: usize = 4096;
+const MAX_READER_CHARS: usize = 1_000_000;
+const MAX_READER_BYTES: usize = MAX_READER_CHARS * 4;
+// URL form encoding can expand every UTF-8 byte to three bytes.
+const MAX_READER_BODY: usize = MAX_READER_BYTES * 3 + MAX_BODY;
+
+fn prompt_error(text: &str, reading: bool) -> Option<&'static str> {
+    if reading {
+        (text.len() > MAX_READER_BYTES || text.chars().count() > MAX_READER_CHARS)
+            .then_some("阅读编码器每条消息最多 100 万个字符")
+    } else {
+        (text.len() > MAX_PROMPT_BYTES).then_some("提示词超过 4096 字节")
+    }
+}
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const VISION_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const VISION_PANEL_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'self'";
@@ -200,7 +213,13 @@ fn thread_title(turns: &[Turn]) -> String {
     let Some(first) = turns.first() else {
         return "新对话".into();
     };
-    let compact: String = first.user.split_whitespace().collect::<Vec<_>>().join(" ");
+    let compact: String = first
+        .user
+        .split_whitespace()
+        .flat_map(|word| word.chars().chain(std::iter::once(' ')))
+        .take(24)
+        .collect();
+    let compact = compact.trim_end();
     if compact.is_empty() {
         return "新对话".into();
     }
@@ -505,6 +524,13 @@ impl App {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&id)
             .cloned()
+    }
+
+    fn reader_session(&self, cookie: Option<&str>) -> bool {
+        self.reader.is_some()
+            && self
+                .lookup_client(cookie)
+                .map_or(self.default_model == READER_ID, |c| self.reading(&c.lock()))
     }
 
     fn shell_status_for(
@@ -2310,16 +2336,21 @@ impl App {
         ) else {
             return Response::text(400, "invalid form").write(out);
         };
-        if prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.len() > MAX_PROMPT_BYTES)
-        {
-            return Response::text(413, "提示词超过 4096 字节").write(out);
+        let reading_at_start = self.reader_session(cookie);
+        let mut prompt = prompt.unwrap_or_default();
+        if reading_at_start && prompt.contains("\r\n") {
+            // HTML forms serialize textarea line breaks as CRLF.
+            prompt = prompt.replace("\r\n", "\n");
+        }
+        if let Some(message) = prompt_error(&prompt, reading_at_start) {
+            return Response::text(413, message).write(out);
         }
         let (id, set_cookie, client) = self.client(cookie);
         let mut cookie_header = set_cookie.then(|| set_cookie_header(&id));
         let serial = serial.and_then(|serial| serial.parse::<u64>().ok());
-        let mut prompt = prompt.unwrap_or_default().trim().to_string();
+        if prompt.trim().len() != prompt.len() {
+            prompt = prompt.trim().to_string();
+        }
         // 语音：若已加载 ASR，立即先发出流式响应头与“正在识别语音…”提示，避免浏览器在长音频转写期间白屏等待。
         let mut heard_notice = None;
         let mut stream_started = false;
@@ -2391,20 +2422,15 @@ impl App {
                         prompt.push('\n');
                     }
                     prompt.push_str(&heard.text);
-                    if prompt.len() > MAX_PROMPT_BYTES {
+                    if let Some(message) = prompt_error(&prompt, reading_at_start) {
+                        let message = format!("合并语音转写后，{message}");
                         if stream_started {
-                            let _ = out.write_all(
-                                page::notice(
-                                    "合并语音转写后的提示词超过 4096 字节，请缩短后重试。",
-                                )
-                                .as_bytes(),
-                            );
+                            let _ = out.write_all(page::notice(&message).as_bytes());
                             let _ = out.write_all(page::PAGE_END.as_bytes());
                             let _ = out.flush();
                             return Ok(());
                         }
-                        return Response::text(413, "合并语音转写后的提示词超过 4096 字节")
-                            .write(out);
+                        return Response::text(413, &message).write(out);
                     }
                     heard_notice = Some(heard.notice);
                 }
@@ -2467,6 +2493,12 @@ impl App {
             }
         }
         let reading = self.reading(&state);
+        // A parallel tab may have switched models during upload, ASR or stop.
+        if reading != reading_at_start
+            && let Some(message) = prompt_error(prompt, reading)
+        {
+            return Response::text(413, message).write(out);
+        }
         if reading && (think.is_some() || search.is_some() || tools.is_some()) {
             return Response::text(400, "阅读编码器对话不使用生成开关或外部工具。").write(out);
         }
@@ -2623,7 +2655,7 @@ fn handle_connection(mut stream: TcpStream, app: &App) {
         stream: &mut stream,
         deadline: Instant::now() + Duration::from_secs(60),
     };
-    let parsed = read_request(&mut reader);
+    let parsed = read_request_for(&mut reader, Some(app));
     match parsed {
         Ok(request) => {
             let _ = app.respond(&request, &mut stream);

@@ -33,6 +33,9 @@ fn hear(
 
 fn display(turn: reading::Turn) -> String {
     let mut parts = vec![];
+    if let Some(e) = turn.expression.as_ref().filter(|e| e["mode"] == "reading") {
+        parts.push(format!("〔长文已读入本次对话 · {} 段〕", e["segments"]));
+    }
     if let Some(reply) = turn.reply {
         if let Some(e) = turn.expression.as_ref().filter(|e| e["mode"] == "story") {
             let kind = match e["kind"].as_str() {

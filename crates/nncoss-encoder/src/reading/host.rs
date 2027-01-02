@@ -184,6 +184,9 @@ mod tests {
         fs::write(&snapshot, serde_json::to_vec(&Reader::default()).unwrap()).unwrap();
         let host = paths.load().unwrap();
         assert!(host.titles().is_empty());
+        assert!(!host.has_surface());
+        fs::create_dir(dir.join("surface")).unwrap();
+        assert!(paths.load().is_err());
         let first = host.reader().unwrap();
         assert_eq!(host.examples().len(), 1);
         fs::write(feed.join("new.json"), r#"[["今天晴天吗？","下雨。"]]"#).unwrap();

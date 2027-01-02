@@ -896,7 +896,7 @@ blockquote {
   gap: 0.5rem;
   align-items: center;
 }
-.send input[type=text] {
+.send input[type=text], .send textarea {
   width: auto;
   flex: 1;
   min-width: 0;
@@ -906,7 +906,8 @@ blockquote {
   font-size: 0.95rem;
   box-shadow: none;
 }
-.send input[type=text]:focus { box-shadow: none; }
+.send textarea { resize: vertical; max-height: 32vh; }
+.send input[type=text]:focus, .send textarea:focus { box-shadow: none; }
 .send-toggles {
   display: flex;
   align-items: center;

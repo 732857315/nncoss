@@ -5,13 +5,11 @@
 //! not a reconstruction of network latency. Keep local input files fixed during replay.
 #[path = "habitat/feed.rs"]
 mod feed;
-#[path = "habitat/materials.rs"]
-pub mod materials;
 
 use feed::{Feed, Progress};
 use nncoss_encoder::{
     Brain,
-    reading::{Case, Study},
+    reading::{Case, Study, host::materials},
 };
 use nncoss_nn::Device;
 use serde::{Deserialize, de::DeserializeOwned};

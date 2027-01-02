@@ -1143,3 +1143,110 @@ fn security_hardening_blocks_csrf_rebinding_smuggling_and_session_flood() {
     let train_page = call(&app, "GET", "/train", None, "");
     assert!(train_page.body.contains("vision-jepa"));
 }
+
+#[test]
+fn reader_cli_is_explicit_and_rejects_conflicting_backends() {
+    let read = |args: &[&str]| parse_args(args.iter().map(|s| s.to_string()));
+    let opts = read(&[
+        "--reader",
+        "model/demo",
+        "--feed",
+        "feed",
+        "--listening",
+        "heard",
+        "--novels",
+        "books",
+        "--book",
+        "sample.json",
+    ])
+    .unwrap()
+    .unwrap();
+    let paths = opts.reader.unwrap();
+    assert_eq!(paths.state, Path::new("model/demo"));
+    assert_eq!(paths.novels.as_deref(), Some(Path::new("books")));
+    assert_eq!(paths.book.as_deref(), Some(Path::new("sample.json")));
+    for bad in [
+        vec!["--novels", "books"],
+        vec!["--reader", "demo", "--mock"],
+        vec!["--reader", "demo", "--model", "m"],
+        vec!["--reader", "demo", "--reader", "again"],
+        vec!["--reader", "demo", "--search"],
+        vec!["--reader", "--feed"],
+    ] {
+        assert!(read(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn reader_web_preserves_followups_retry_and_session_isolation() {
+    use nncoss_encoder::reading::{Reader, host::Sources};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tmp")
+        .join(format!("studio-reader-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let snapshot = dir.join("reader.json");
+    std::fs::write(&snapshot, serde_json::to_vec(&Reader::default()).unwrap()).unwrap();
+    let backend = Backend::Reader(Sources {
+        state: dir.clone(),
+        book: None,
+        feed: None,
+        listening: None,
+        novels: None,
+    });
+    let app = App::new(backend, None, GenerationOptions::default()).unwrap();
+    let page = call(&app, "GET", "/", None, "");
+    assert!(page.body.contains("纯编码器"));
+    for wrong in [
+        "待机模式",
+        "MOCK_REPLY",
+        "name=\"tools\"",
+        "name=\"search\"",
+        "name=\"think\"",
+        "action=\"/chat/settings\"",
+    ] {
+        assert!(!page.body.contains(wrong), "{wrong}");
+    }
+    let sid = page.session().unwrap();
+    let id = Some(sid.as_str());
+    let first = chat(
+        &app,
+        id,
+        "蓝信封是给舒言的。红信封是给小芮的。那封信给谁？！",
+    );
+    assert!(first.body.contains("蓝信封 / 红信封？"));
+    assert!(first.body.contains("id=\"done\""));
+    assert!(!first.body.contains("个 token"));
+    let failed = chat(&app, id, "/open https://example.org/");
+    assert!(failed.body.contains("网页对话支持"));
+    let answer = chat(&app, id, "红信封");
+    assert!(answer.body.contains("红信封是给小芮的？"));
+    let retried = call(&app, "POST", "/retry", id, "");
+    assert_eq!(retried.body.matches("红信封是给小芮的？").count(), 1);
+    assert!(!chat(&app, None, "那封信给谁？").body.contains("小芮"));
+    call(&app, "POST", "/chat/new", id, "");
+    assert!(!call(&app, "GET", "/export", id, "").body.contains("小芮"));
+    call(&app, "POST", "/chat/select", id, "id=1");
+    assert!(
+        call(&app, "GET", "/export", id, "")
+            .body
+            .contains("红信封是给小芮的？")
+    );
+    call(&app, "POST", "/reset", id, "");
+    assert!(!chat(&app, id, "那封信给谁？").body.contains("小芮"));
+    std::fs::write(snapshot, b"{}").unwrap();
+    call(&app, "POST", "/chat/new", id, "");
+    let wrong = chat(&app, id, "你好");
+    assert!(wrong.body.contains("reader.json"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shelf_and_prompt_escape_external_titles() {
+    let title = r#"A"<tag>"#;
+    let shelf = page::reader_empty(&[title.into()]);
+    assert!(shelf.contains("/?book=0"));
+    assert!(!shelf.contains("<tag>"));
+    let input = page::composer(2, None, Some(title), false, false, false);
+    assert!(!input.contains("<tag>"));
+    assert!(input.contains("《A&quot;&lt;tag&gt;》"));
+}

@@ -18,6 +18,7 @@ nncoss-asr = { path = "../nncoss-asr" }
 nncoss-audio = { path = "../nncoss-audio" }
 nncoss-chat = { path = "../nncoss-chat", default-features = false, features = ["browser"] }
 nncoss-core = { path = "../nncoss-core" }
+nncoss-encoder = { path = "../nncoss-encoder" }
 nncoss-knowledge = { path = "../nncoss-knowledge" }
 nncoss-nn = { path = "../nncoss-nn" }
 nncoss-plugin = { path = "../nncoss-plugin" }

@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Range};
 
 mod exchange;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod host;
 mod relay;
 mod study;
 pub use exchange::{Exchange, Turn};

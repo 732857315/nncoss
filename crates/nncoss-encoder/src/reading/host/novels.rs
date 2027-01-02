@@ -1,7 +1,7 @@
 //! Read only the ordered, reviewed batches from tools/prepare_novel_txt.py.
 //! Source TXT files, URLs and the mixed listening sample are never read here.
 use super::{materials, scenes};
-use nncoss_encoder::validate_turn;
+use crate::validate_turn;
 use serde::Deserialize;
 use std::{collections::BTreeSet, fs, io::Read, path::Path};
 
@@ -236,6 +236,31 @@ mod tests {
         );
         let part = fixture.0.join("batches/book01-01");
         assert!(separate(&fixture.0, [Some(&part), None, None]).is_err());
+    }
+
+    #[test]
+    fn a_title_appears_once_across_batches_and_the_index_is_reused() {
+        use crate::reading::{Reader, host::Sources};
+
+        let fixture = Fixture::new("shelf");
+        fs::write(
+            fixture.0.join("reader.json"),
+            serde_json::to_vec(&Reader::default()).unwrap(),
+        )
+        .unwrap();
+        let host = Sources {
+            state: fixture.0.clone(),
+            book: None,
+            feed: None,
+            listening: None,
+            novels: Some(fixture.0.clone()),
+        }
+        .load()
+        .unwrap();
+        // The second work contains only a held-out group.
+        assert_eq!(host.titles(), ["小镇_春天"]);
+        fs::remove_file(fixture.0.join("inventory.json")).unwrap();
+        assert_eq!(host.reader().unwrap().novels.titles(), host.titles());
     }
 
     #[test]

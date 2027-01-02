@@ -8,14 +8,10 @@ mod feed;
 mod hypothesis;
 #[path = "habitat/listening.rs"]
 mod listening;
-#[path = "habitat/materials.rs"]
-pub mod materials;
 #[path = "habitat/mind.rs"]
 mod mind;
 #[path = "habitat/online.rs"]
 mod online;
-#[path = "habitat/scenes.rs"]
-mod scenes;
 #[path = "habitat/store.rs"]
 mod store;
 #[path = "habitat/survey.rs"]
@@ -32,7 +28,10 @@ use mind::{Journey, Mind};
 use nncoss_encoder::{
     Brain,
     discovery::Inquiry,
-    reading::{Case, Study},
+    reading::{
+        Case, Study,
+        host::{materials, scenes},
+    },
 };
 use nncoss_nn::{Device, DeviceKind};
 use serde::{Deserialize, Serialize};

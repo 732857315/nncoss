@@ -1,7 +1,7 @@
 //! Reviewed local scenes for both hosts. These records stay separate from
 //! conversational demonstrations and never enter a network search.
 use super::materials;
-use nncoss_encoder::validate_turn;
+use crate::validate_turn;
 use std::{collections::BTreeMap, io, path::Path};
 
 pub type Position = (String, usize);

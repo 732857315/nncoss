@@ -1104,6 +1104,7 @@ dependencies = [
  "nncoss-audio",
  "nncoss-chat",
  "nncoss-core",
+ "nncoss-encoder",
  "nncoss-knowledge",
  "nncoss-nn",
  "nncoss-plugin",

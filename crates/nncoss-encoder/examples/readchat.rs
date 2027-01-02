@@ -1,10 +1,5 @@
 //! Session-local questions and feedback. The paired evaluation remains frozen.
-#[path = "habitat/materials.rs"]
-mod materials;
-#[path = "readchat/novels.rs"]
-mod novels;
-#[path = "habitat/scenes.rs"]
-mod scenes;
+use nncoss_encoder::reading::host::{self, materials};
 use nncoss_encoder::reading::{Case, Exchange, Reader, Turn};
 use nncoss_nn::Device;
 use serde::{Serialize, de::DeserializeOwned};
@@ -486,7 +481,7 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String>
     }
 
     let mut reader: Reader = match state {
-        Some(dir) => read_json(&dir.join("reader.json"))?,
+        Some(dir) => host::load_reader(&dir)?,
         None => Reader::default(),
     };
     reader.validate()?;
@@ -504,29 +499,18 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String>
         );
         Ok(())
     } else {
-        if let Some(dir) = novels.as_deref() {
-            novels::separate(
-                dir,
-                [listening.as_deref(), feed.as_deref(), book.as_deref()],
-            )?;
-        }
-        if let Some(dir) = listening.as_deref() {
-            scenes::separate(dir, feed.as_deref(), book.as_deref())?;
-            let (files, _) = scenes::scan(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            let catalog = scenes::Catalog::from_files(&files);
-            reader.set_scenes(&catalog.lines())?;
-        }
-        if let Some(dir) = novels {
-            novels::load(&dir, |title, author, groups| {
-                reader.index_novel(title, author, groups)
-            })?;
-        }
-        let examples: Option<Vec<Vec<String>>> = book.as_deref().map(read_json).transpose()?;
+        let examples = host::load_materials(
+            &mut reader,
+            book.as_deref(),
+            feed.as_deref(),
+            listening.as_deref(),
+            novels.as_deref(),
+        )?;
         chat(
             io::stdin().lock(),
             io::stdout().lock(),
             reader,
-            examples.as_deref().unwrap_or_default(),
+            &examples,
             feed.as_deref(),
             trace,
         )

@@ -168,6 +168,15 @@ impl Reader {
 }
 
 impl Shelf {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::reading) fn titles(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|v| !v.groups.is_empty())
+            .map(|v| v.title.clone())
+            .collect()
+    }
+
     fn identify(&self, input: &str, old: Option<usize>) -> Option<(usize, bool, Keys)> {
         let cited = input
             .split_once('《')

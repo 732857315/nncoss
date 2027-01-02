@@ -55,6 +55,35 @@ fn punctuation(text: &str) -> char {
     if text.is_ascii() { '?' } else { '？' }
 }
 
+// A run such as "？！" closes one utterance. Keep the original text and
+// remember a question mark anywhere in that run, including before '!'.
+fn utterances(mut text: &str) -> Vec<(&str, bool)> {
+    const END: [char; 6] = ['。', '！', '!', '.', '?', '？'];
+    let mut parts = Vec::new();
+    while let Some(start) = text.find(END) {
+        let rest = text[start..].trim_start_matches(END);
+        let end = text.len() - rest.len();
+        parts.push((text[..end].trim(), text[start..end].contains(['?', '？'])));
+        text = rest;
+    }
+    if !text.trim().is_empty() {
+        parts.push((text.trim(), false));
+    }
+    parts
+}
+
+// Keep an answer that precedes a follow-up even when that follow-up was
+// already asked. Only split at complete sentence boundaries.
+fn answer_and_question(text: &str) -> Option<(&str, &str)> {
+    let parts = utterances(text);
+    if !parts.last()?.1 {
+        return None;
+    }
+    let (first, _) = parts.into_iter().find(|(_, question)| *question)?;
+    let (answer, _) = text.split_once(first)?;
+    Some((answer.trim_end(), &text[answer.len()..]))
+}
+
 fn excerpt(line: &Line) -> &str {
     line.fragment(&(0..line.words.len()))
 }
@@ -697,21 +726,19 @@ impl Exchange {
         device: &Device,
     ) -> Result<Turn, String> {
         let mut turn = Turn::default();
-        let just_asked = std::mem::take(&mut self.just_asked);
-        let seeking_link = std::mem::take(&mut self.seeking_link);
-        let mut parts = text
-            .split_inclusive(['。', '！', '!', '.', '?', '？'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>();
-        let last = parts.pop().ok_or("输入为空")?;
-        let query = last.starts_with("/ask ") || last.ends_with(['?', '？']);
+        let mut parts = utterances(text);
+        let (last, question) = parts.pop().ok_or("输入为空")?;
+        let query = last.starts_with("/ask ") || question;
         let last = last.strip_prefix("/ask ").unwrap_or(last).trim();
         let line = Line::new(last)?;
-        for s in &parts {
+        for (s, _) in &parts {
             Line::new(s)?;
         }
-        if let Some(story) = self.story.discuss(&self.reader, text, device)? {
+        // Validation failures must not consume a pending follow-up.
+        let story = self.story.discuss(&self.reader, text, device)?;
+        let just_asked = std::mem::take(&mut self.just_asked);
+        let seeking_link = std::mem::take(&mut self.seeking_link);
+        if let Some(story) = story {
             self.pending = None;
             self.previous = None;
             self.resolved = None;
@@ -730,8 +757,8 @@ impl Exchange {
         if !parts.is_empty() {
             self.resolved = None;
         }
-        for s in parts {
-            if !s.ends_with(['?', '？']) {
+        for (s, question) in parts {
+            if !question {
                 retain_recent(&mut self.context, s);
             }
         }
@@ -892,13 +919,10 @@ impl Exchange {
             && (!seeking_link || query || !standalone)
         {
             turn.reply = self.reader.chat(&self.context, last, book, device)?;
-            if turn
-                .reply
-                .as_deref()
-                .is_some_and(|r| r.ends_with(['?', '？']))
-            {
-                let q = turn.reply.take().unwrap();
-                self.ask(&mut turn, q, None);
+            if let Some((answer, question)) = turn.reply.as_deref().and_then(answer_and_question) {
+                let question = question.to_owned();
+                turn.reply = (!answer.is_empty()).then(|| answer.to_owned());
+                self.ask(&mut turn, question, None);
             }
         }
         if turn.reply.is_none()
@@ -925,6 +949,56 @@ mod tests {
     use super::*;
     fn hear(e: &mut Exchange, s: &str) -> Turn {
         e.hear(s, &[], &Device::Cpu).unwrap()
+    }
+
+    #[test]
+    fn punctuation_runs_end_one_utterance_and_questions_are_not_evidence() {
+        let mut e = Exchange::new(Reader::default());
+        let t = hear(
+            &mut e,
+            "哪个信封？！蓝信封是给舒言的！！红信封是给小芮的。那封信给谁？？！",
+        );
+        assert_eq!(t.question.as_deref(), Some("蓝信封 / 红信封？"));
+        assert_eq!(e.context, ["蓝信封是给舒言的！！", "红信封是给小芮的。"]);
+        assert_eq!(hear(&mut e, "红信封！！").feedback, Some("selected"));
+        assert_eq!(
+            utterances("Hello... Really?!"),
+            [("Hello...", false), ("Really?!", true)]
+        );
+    }
+
+    #[test]
+    fn invalid_input_preserves_the_pending_clarification() {
+        let mut e = Exchange::new(Reader::default());
+        hear(&mut e, "蓝信封是给舒言的。红信封是给小芮的。那封信给谁？");
+        e.seeking_link = true;
+        for invalid in ["", "？！？", "蓝信封\t红信封。重来。"] {
+            assert!(e.hear(invalid, &[], &Device::Cpu).is_err());
+            assert!(e.just_asked && e.seeking_link && e.pending.is_some());
+            assert_eq!(e.context.len(), 2);
+        }
+        assert_eq!(hear(&mut e, "红信封").feedback, Some("selected"));
+    }
+
+    #[test]
+    fn deduplicating_a_follow_up_preserves_the_answer() {
+        let mut e = Exchange::new(Reader::default());
+        let book = [vec!["你好。".into(), "我刚到。你呢？".into()]];
+        let first = e.hear("你好", &book, &Device::Cpu).unwrap();
+        assert_eq!(first.reply.as_deref(), Some("我刚到。"));
+        assert_eq!(first.question.as_deref(), Some("你呢？"));
+        let again = e.hear("你好", &book, &Device::Cpu).unwrap();
+        assert_eq!(again.reply.as_deref(), Some("我刚到。"));
+        assert!(again.question.is_none());
+        assert_eq!(e.context, ["你好", "你好"]);
+
+        let book = [vec!["你好。".into(), "你呢？".into()]];
+        let only_question = e.hear("你好", &book, &Device::Cpu).unwrap();
+        assert!(only_question.reply.is_none() && only_question.question.is_none());
+        assert_eq!(
+            answer_and_question("A.  B! What next?!"),
+            Some(("A.  B!", "What next?!"))
+        );
     }
 
     #[test]

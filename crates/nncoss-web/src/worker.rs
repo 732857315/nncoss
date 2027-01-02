@@ -19,8 +19,11 @@ use nncoss_chat::workbench::{MODEL_ROOT, Workbench};
 use nncoss_chat::{Conversation, Device, EngineOptions, Finish, GenerationOptions, Stats, Turn};
 use nncoss_knowledge::KnowledgeBase;
 use serde_json::json;
+mod reader;
 
 pub enum Backend {
+    /// Native pure encoder. Knowledge is external to the per-conversation weights.
+    Reader(nncoss_encoder::reading::host::Sources),
     /// 不加载模型，回复“MOCK_REPLY:”加上提问（验收与测试用）。
     Mock,
     /// 显式指定的对话模型（加载失败时直接报错）。
@@ -39,6 +42,7 @@ pub struct ModelChoice {
 }
 
 pub struct Info {
+    pub reader_titles: Option<Vec<String>>,
     /// 默认模型的说明与文件（待机模式无对话模型时 path 为空）。
     pub description: String,
     pub path: String,
@@ -133,8 +137,10 @@ pub fn spawn(
     thread::Builder::new()
         .name("nncoss-web-inference".into())
         .spawn(move || match backend {
+            Backend::Reader(sources) => reader::serve(sources, inbox, ready),
             Backend::Mock => {
                 let _ = ready.send(Ok(Info {
+                    reader_titles: None,
                     description: "模拟回复（--mock）".into(),
                     path: String::new(),
                     device: Device::Cpu,
@@ -318,6 +324,7 @@ fn serve(
         })
         .collect();
     let _ = ready.send(Ok(Info {
+        reader_titles: None,
         description,
         path: default
             .as_ref()

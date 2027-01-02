@@ -1,5 +1,5 @@
 //! Bounded non-recursive inputs shared by the persistent host and the read-only CLI.
-use nncoss_encoder::validate_turn;
+use crate::validate_turn;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},

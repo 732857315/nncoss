@@ -8,6 +8,20 @@
 
 从仓库根目录运行 `target/release/nncoss pack crates/nncoss-encoder/preset --out model/encoder-v1.nncoss`。包中仅含构造固定网络的配置。例题和归纳结果都保存在模型外，详见[实验步骤与能力边界](encoder.md)。
 
+## 阅读编码器的微型表达模型
+
+这是可选的实验权重。训练和导出都由 Rust 的 `nncoss-train` 完成，推理复用 `nncoss-llm::Decoder`。请从仓库根目录执行，先准备 `model/`，为每次实验指定尚不存在的直属子目录。
+
+```sh
+cargo run --release -p nncoss-encoder --features surface-training --example train_surface -- --out model/surface-trial-a --steps 500 --batch 4
+```
+
+只读取 `modelbook/knowledge/listening/` 中的 `wording`、`voices`、`retellings`、`inner_life`、`noticing`、`perspective_pairs` 和 `perspectives` 七份 JSON。整组按场景编号模 5 留出，剔除与留出句子重复的学习组。词表只由学习组建立，前缀不计入监督损失。不读取试题、小说正文、网页聊天或实时抓取材料。
+
+输出包含字符表 `alphabet.json`、f32 权重 `weights.nncossllm` 和对照结果 `metrics.json`。将前两个文件一起放入阅读存档旁的子目录，例如 `model/habitat-01/surface/`，与 `model/habitat-01/reader.json` 配套。重启原 Studio 即可使用。没有该子目录时沿用纯编码器，有目录而缺文件时报告错误。更换或移开该目录需要重启。表达权重、字符表和聊天记忆都不写入编码器存档。
+
+网络使用 1 层、32 维隐状态、2 个注意力头和 64 维前馈层，输入输出共享嵌入。当前 1178 个词表项对应 48064 个参数。留出评估将同类任务的前缀交换，固定目标字符，报告交叉熵、下一字符准确率和前缀错配带来的损失差。详细边界见[循环阅读与表达](encoder.md#循环阅读与表达)。
+
 `mentor` 可另存数值探索策略，`habitat` 可用其初始化，并将探索策略、冻结副本和有限经历保存在 `model/<实验名>/checkpoint-*.json`。续跑时检查点优先。它们都属于本机实验状态，不修改编码器模型包。生成和恢复方法见[持续运行的探索环境](encoder.md)。
 
 ## 已发布模型与数据集
@@ -486,3 +500,15 @@ target/release/nncoss vision --model model/chestnut-vision/chestnut-vision-v10-d
   --camera 0 --gpu --approximate --self-train --self-train-dir tmp/vision-selftrain --self-train-every 24
 target/release/nncoss web --gpu --approximate --vision-model model/chestnut-vision/chestnut-vision-v10-dinocrop-jepa.nncoss --vision-self-train
 ```
+
+## 直接编辑表达投影
+
+可用同种子、同架构和相同字表顺序的两个原生 f32 存档做对照。先按上面的训练命令以新目录 `model/surface-trial-b` 和 `--steps 1100` 生成第二份存档。然后执行下面的命令。
+
+```sh
+cargo run --release -p nncoss-encoder --features surface-training --example train_surface -- --edit model/surface-trial-a --donor model/surface-trial-b --out model/surface-edit-c
+```
+
+编辑模式不做梯度更新。只将第一层注意力的 Q、K、V、O 四个矩阵按 75% 基线和 25% 第二份融合，词嵌入、归一化和前馈权重保持基线值。它会检查结构与词表，重新读取导出文件并报告实际变化数。输出目录与两个来源独立。只在验证后单独选择要挂接的版本。
+
+阅读对话可用 `Exchange::last_output()` 取回上次实际显示的回答和问题，清空或新建会话后重新开始。诊断输出中的 `expression.decoder.review` 包含读回对齐分、初次路径、重复信号、复核轮数和是否采用修订。模型自己说过的话不写入 `reader.json`。

@@ -10,6 +10,7 @@ use nncoss_chat::{Device, ToolUse, Turn};
 use crate::ModelChoice;
 use crate::markdown::{escape_html, render};
 use crate::shell::{self, Section, ShellStatus};
+use crate::worker::READER_ID;
 
 /// 对话生成参数（展示于顶栏「参数」浮层，网页内实时可调）。
 #[derive(Clone, Debug)]
@@ -110,7 +111,7 @@ pub fn head_with_status(
     status: &ShellStatus,
 ) -> String {
     let context_badge = match context {
-        Some((used, capacity)) if capacity > 0 => {
+        Some((used, capacity)) if !status.reader_chat && capacity > 0 => {
             let low = capacity * 60 / 100;
             let high = capacity * 85 / 100;
             format!(
@@ -121,12 +122,16 @@ pub fn head_with_status(
         _ => String::new(),
     };
 
-    let current_path = std::path::Path::new(current);
+    // The reader ID is a virtual choice, not a file to canonicalize.
+    let is_current = |path: &str| {
+        if status.reader_chat || path == READER_ID {
+            return status.reader_chat && path == READER_ID;
+        }
+        nncoss_chat::workbench::same_model_path(path.as_ref(), current.as_ref())
+    };
     let current_name = models
         .iter()
-        .find(|m| {
-            nncoss_chat::workbench::same_model_path(std::path::Path::new(&m.path), current_path)
-        })
+        .find(|m| is_current(&m.path))
         .map(|m| m.name.as_str())
         .unwrap_or(description);
 
@@ -135,10 +140,7 @@ pub fn head_with_status(
         let items: String = models
             .iter()
             .map(|model| {
-                let is_cur = nncoss_chat::workbench::same_model_path(
-                    std::path::Path::new(&model.path),
-                    current_path,
-                );
+                let is_cur = is_current(&model.path);
                 let cls = if is_cur {
                     "menu-item is-active"
                 } else {
@@ -146,6 +148,8 @@ pub fn head_with_status(
                 };
                 let mark = if is_cur {
                     "<span class=\"pill pill-good\">✓ 当前</span>"
+                } else if model.path == READER_ID {
+                    "<span class=\"pill\">本地阅读 · CPU</span>"
                 } else if !model.gpu_supported {
                     "<span class=\"pill pill-warn\">自动协同/CPU</span>"
                 } else {
@@ -166,7 +170,16 @@ pub fn head_with_status(
                 )
             })
             .collect();
-        let dev_tag = device_short_label(settings.device);
+        let dev_tag = if status.reader_chat {
+            "CPU"
+        } else {
+            device_short_label(settings.device)
+        };
+        let note = if models.iter().any(|m| m.path == READER_ID) {
+            "<p class=\"menu-item-sub\">在纯编码器与其他模型之间切换会新建对话，原对话保留在侧栏。</p>"
+        } else {
+            ""
+        };
         format!(
             "<details class=\"popover\">\
                <summary aria-label=\"切换模型\">\
@@ -176,7 +189,7 @@ pub fn head_with_status(
                </summary>\
                <div class=\"popover-menu\">\
                  <div class=\"popover-head\"><span>选择对话模型（点击即切换）</span><a href=\"/models\">管理全部</a></div>\
-                 <div class=\"menu-list\">{items}</div>\
+                 {note}<div class=\"menu-list\">{items}</div>\
                </div>\
              </details>",
             escape_html(current_name),
@@ -188,13 +201,43 @@ pub fn head_with_status(
         )
     };
 
-    let dev_bar = if settings.gpu_available {
+    let dev_bar = if status.reader_chat {
+        "<span class=\"pill pill-accent\">本地运行</span>".into()
+    } else if settings.gpu_available {
         device_switcher(settings.device, true, "/")
     } else {
         String::new()
     };
 
-    let settings_popover = format!(
+    let settings_popover = if status.reader_chat {
+        String::new()
+    } else {
+        generation_settings(settings)
+    };
+    let title = if status.reader_chat {
+        "纯编码器对话 · nncoss Studio"
+    } else {
+        "智能对话 · nncoss Studio"
+    };
+    let mut html = shell::start(title, streaming, Section::Chat, "stage-chat", status);
+    html.push_str(&format!(
+        "<header class=\"bar\">\
+           <div class=\"bar-heading\">\
+             <h1>智能对话</h1>\
+             {model_popover}\
+             {context_badge}\
+           </div>\
+           <div class=\"bar-actions\">\
+             {dev_bar}\
+             {settings_popover}\
+           </div>\
+         </header>\n"
+    ));
+    html
+}
+
+fn generation_settings(settings: &ChatSettingsView) -> String {
+    format!(
         "<details class=\"popover popover-right\">\
            <summary aria-label=\"对话参数\">参数 <span class=\"popover-caret\">▾</span></summary>\
            <div class=\"popover-menu\">\
@@ -218,42 +261,7 @@ pub fn head_with_status(
         settings.temperature,
         settings.max_new_tokens,
         escape_html(&settings.system_prompt),
-    );
-
-    let mut html = shell::start(
-        "智能对话 · nncoss Studio",
-        streaming,
-        Section::Chat,
-        "stage-chat",
-        status,
-    );
-    html.push_str(&format!(
-        "<header class=\"bar\">\
-           <div class=\"bar-heading\">\
-             <h1>智能对话</h1>\
-             {model_popover}\
-             {context_badge}\
-           </div>\
-           <div class=\"bar-actions\">\
-             {dev_bar}\
-             {settings_popover}\
-           </div>\
-         </header>\n"
-    ));
-    html
-}
-
-pub fn reader_head(description: &str, streaming: bool, status: &ShellStatus) -> String {
-    let mut html = shell::start(
-        "纯编码器对话 · nncoss Studio",
-        streaming,
-        Section::Chat,
-        "stage-chat",
-        status,
-    );
-    html.push_str(&format!(r#"<header class="bar"><div class="bar-heading"><h1>智能对话</h1><span class="bar-sub">{}</span></div>
-      <div class="bar-actions"><span class="pill pill-accent">本地运行</span></div></header>"#,escape_html(description)));
-    html
+    )
 }
 
 pub fn reader_empty(titles: &[String]) -> String {

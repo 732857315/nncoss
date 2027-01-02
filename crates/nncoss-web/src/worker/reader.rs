@@ -50,11 +50,23 @@ fn display(turn: reading::Turn) -> String {
         parts.push(reply);
     }
     if let Some(q) = turn.question {
-        if turn
-            .expression
-            .is_some_and(|e| e["comparison"] == "listening")
-        {
-            parts.push("〔联想提问 · 书中片段与日常对话〕".into());
+        if let Some(e) = turn.expression {
+            if e["comparison"] == "listening" {
+                parts.push("〔联想提问 · 书中片段与日常对话〕".into());
+            } else if e["comparison"] == "hypothesis" {
+                let h = &e["hypothesis"];
+                let cues = h["cues"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>();
+                parts.push(format!(
+                    "〔待核对的联想 · {} 组材料 · {}〕",
+                    h["sources"],
+                    cues.join("、")
+                ));
+            }
         }
         parts.push(q);
     }

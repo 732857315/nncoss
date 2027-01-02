@@ -13,8 +13,37 @@ struct Draft {
     text: String,
     row: Row,
     seen: Keys,
+    // Only for a reversible substitution. Keep its origin distinct from
+    // actual word matches, including terms elsewhere in the same scene.
+    origin: Option<Keys>,
     sources: usize,
     kind: &'static str,
+}
+
+impl Draft {
+    fn grounded(&self) -> &Keys {
+        self.origin.as_ref().unwrap_or(&self.seen)
+    }
+}
+
+// Only manipulate complete narration outside the outermost quotation marks.
+// Nothing between quotes (even across several source lines) is reinterpreted.
+fn narration(text: &str) -> [&str; 2] {
+    let quote = ['“', '”', '‘', '’', '「', '」', '『', '』', '"', '《', '》'];
+    let Some((before, _)) = text.split_once(quote) else {
+        return [text, ""];
+    };
+    let (left, after) = text.rsplit_once(quote).unwrap();
+    let end = ['。', '！', '？', '!', '?', '.'];
+    let prefix = before.trim_end_matches(|c| !end.contains(&c));
+    let suffix = if !after.ends_with(end) {
+        ""
+    } else if left.ends_with(end) {
+        after
+    } else {
+        after.split_once(end).map_or("", |(_, s)| s)
+    };
+    [prefix, suffix]
 }
 
 pub(super) fn tokens(text: &str) -> Keys {
@@ -53,9 +82,10 @@ fn draft_set(
             .collect::<String>()
     };
     let normalized_body = normalized(&body);
-    let mut candidates = story_drafts::variants(lines)
-        .into_iter()
-        .map(|t| (t, 0usize))
+    let originals = story_drafts::variants(lines);
+    let mut candidates = originals
+        .iter()
+        .map(|t| (t.clone(), 0usize, None))
         .collect::<Vec<_>>();
     let unique = input
         .iter()
@@ -73,39 +103,68 @@ fn draft_set(
         })
         .collect::<Vec<_>>();
     if let Some(lang) = language {
-        for i in 0..candidates.len() {
-            let text = &candidates[i].0;
-            if text.contains(['“', '”', '「', '」', '『', '』', '"']) {
-                continue;
-            }
-            if let Ok(s) = Line::new(text) {
-                for (proposed, support) in lang.alternatives(&s).into_iter().take(3) {
+        for text in &originals {
+            let start = candidates.len();
+            for (side, narration) in narration(text).into_iter().enumerate() {
+                if narration.is_empty() {
+                    continue;
+                }
+                let Ok(s) = Line::new(narration) else {
+                    continue;
+                };
+                for (replacement, support) in lang.alternatives(&s) {
+                    if candidates.len() == start + 3 {
+                        break;
+                    }
+                    let offset = if side == 0 {
+                        0
+                    } else {
+                        text.len() - narration.len()
+                    };
+                    let mut proposed = text.clone();
+                    proposed.replace_range(offset..offset + narration.len(), &replacement);
                     if proposed.chars().count() <= 140
-                        && !candidates.iter().any(|(t, _)| t == &proposed)
+                        && !body.contains(&proposed)
+                        && !candidates.iter().any(|(t, _, _)| t == &proposed)
                     {
-                        candidates.push((proposed, support));
+                        candidates.push((proposed, support, Some(text)));
                     }
                 }
             }
         }
     }
     let mut result = vec![];
-    for (text, support) in candidates {
+    for (text, support, original) in candidates {
         let k = tokens(&text);
         let seen = k.intersection(&all).cloned().collect::<Keys>();
         if seen.is_empty() {
             continue;
         }
+        let origin = if let Some(base) = original {
+            let original = tokens(base).intersection(&all).cloned().collect::<Keys>();
+            // A swap cannot supply an extra event or change a question cue.
+            if count(&original, &seen) * 2 < original.len()
+                || !cue.intersection(&original).eq(cue.intersection(&seen))
+            {
+                continue;
+            }
+            Some(original)
+        } else {
+            None
+        };
+        let grounded = origin.as_ref().unwrap_or(&seen);
         let len = text.chars().count();
         let sources = input
             .iter()
             .zip(&unique)
             .filter(|(set, own)| {
-                !own.is_disjoint(&seen) && ratio(count(set, &seen), set.len()) >= 16
+                !own.is_disjoint(&seen)
+                    && !own.is_disjoint(grounded)
+                    && ratio(count(set, grounded), set.len()) >= 16
             })
             .count();
         let anchors = count(&cue, &seen);
-        let retained = count(&all, &k);
+        let retained = grounded.len();
         let fresh = retained.saturating_sub(anchors);
         let verbatim = body.contains(&text);
         let kind = if verbatim {
@@ -132,6 +191,7 @@ fn draft_set(
             text,
             row,
             seen: k,
+            origin,
             sources,
             kind,
         });
@@ -153,10 +213,19 @@ struct Outcomes {
     paraphrases: u64,
     seed_quality: u64,
     quality: u64,
+    diagnosed: u64,
+    can_rephrase: u64,
+    chose_rephrase: u64,
+    extractive_only: u64,
+    literal_matched: u64,
+    literal_hits: u64,
+    recovered_hits: u64,
+    available_hits: u64,
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(in crate::reading) struct Practice {
+    rubric: u8,
     practice: Outcomes,
     audit: Outcomes,
     edits: u64,
@@ -262,6 +331,18 @@ impl Trial {
 }
 
 impl Practice {
+    // Old grades did not distinguish literal from reversible evidence.
+    // Preserve both learned networks and the frozen challenger, but restart
+    // its comparison window and retire the stale numerical cases.
+    fn refresh_rubric(&mut self) {
+        if self.rubric == 0 {
+            self.replay.clear();
+            if let Some(p) = self.preview.take() {
+                self.preview = Some(Preview::new(p.candidate, p.origin));
+            }
+            self.rubric = 1;
+        }
+    }
     // The mix of speakers can shift after a successful preview. Re-score
     // both projections on the same recent practice cases, never the audit.
     fn maintains_baseline(&self, net: &Brain, seed: &Brain) -> bool {
@@ -306,7 +387,8 @@ impl Practice {
         }
     }
     pub(super) fn valid(&self) -> bool {
-        self.replay.len() <= WINDOW
+        self.rubric <= 1
+            && self.replay.len() <= WINDOW
             && self.replay.iter().all(Trial::valid)
             && self.search.as_ref().is_none_or(|b| b.validate().is_ok())
             && self
@@ -363,6 +445,7 @@ impl Practice {
             text: anchor,
             row: [32, 32, 0, 0, 0, 0, 32, 0],
             seen: cue.clone(),
+            origin: None,
             sources: 0,
             kind: "word",
         });
@@ -382,6 +465,11 @@ impl Practice {
             &mut self.practice
         };
         stats.trials += 1;
+        stats.diagnosed += 1;
+        stats.can_rephrase += u64::from(drafts.iter().any(|d| d.kind == "reworded"));
+        stats.chose_rephrase += u64::from(drafts[pick].kind == "reworded");
+        stats.extractive_only +=
+            u64::from(drafts.iter().all(|d| matches!(d.kind, "excerpt" | "word")));
         stats.fragment += u64::from(drafts[pick].kind == "word");
         stats.linked += u64::from(drafts[pick].sources >= 2);
         stats.exact += u64::from(drafts[pick].kind == "excerpt");
@@ -402,9 +490,15 @@ impl Practice {
             return Ok(());
         }
         stats.possible += 1;
+        // Literal hits include a new phrase only if the unseen speaker used
+        // it too. The inverse mapping can recover *lost* source terms, never
+        // more than once. A spelling change itself contributes no points.
         let quality = |i: usize| {
             let d = &drafts[i];
-            let n = count(&possible, &d.seen);
+            let n = possible
+                .iter()
+                .filter(|k| d.seen.contains(*k) || d.grounded().contains(*k))
+                .count();
             let recall = ratio(n, possible.len());
             let brevity = ratio(4 * n, 8 + d.text.chars().count());
             (recall * 2 + brevity + 4 * d.sources.min(2), n)
@@ -416,11 +510,17 @@ impl Practice {
             .max_by_key(|&i| (quality(i), Reverse(drafts[i].text.len())))
             .unwrap();
         let good = |i| quality(i).1 == possible.len() && drafts[i].sources >= 2;
+        let literal = count(&possible, &drafts[pick].seen);
+        stats.literal_matched += u64::from(literal == possible.len() && drafts[pick].sources >= 2);
+        stats.literal_hits += literal as u64;
+        stats.recovered_hits += quality(pick).1 as u64;
+        stats.available_hits += possible.len() as u64;
         stats.matched += u64::from(good(pick));
         stats.initial_matched += u64::from(good(winner(&seed)));
         if audit {
             return Ok(());
         }
+        self.refresh_rubric();
         let trial = Trial {
             rows: rows.clone(),
             grades: (0..rows.len())
@@ -511,6 +611,104 @@ mod tests {
     use super::super::scene_id;
     use super::*;
     use crate::reading::Study;
+
+    fn phrases() -> super::super::phrasing::Phrasing {
+        let mut p = super::super::phrasing::Phrasing::default();
+        for pair in [
+            ["小兔准备上学。", "小兔打算上学。"],
+            ["奶奶准备出门。", "奶奶打算出门。"],
+        ] {
+            p.learn(&pair.map(|s| Line::new(s).unwrap()));
+        }
+        p
+    }
+
+    #[test]
+    fn reversible_wording_needs_both_evidence_and_a_stable_subject() {
+        let p = phrases();
+        let lines = ["清晨小船靠了岸。", "同学们准备回家看望亲人。"];
+        let variants = draft_set(&lines, &tokens("同学"), Some(&p));
+        let rows = variants.iter().map(|d| d.row).collect::<Vec<_>>();
+        let seed = Brain::storyteller();
+        let i = seed.choose(Some(&Device::Cpu), &rows).unwrap().unwrap();
+        let d = &variants[i];
+        assert_eq!(d.kind, "reworded");
+        assert_eq!(d.sources, 2);
+        assert!(d.grounded().contains("准备") && !d.seen.contains("准备"));
+        assert!(d.seen.contains("打算"));
+        let mut weak = d.row;
+        weak[7] = 0;
+        assert!(seed.score(&weak) < seed.score(&d.row));
+        weak[6] = 0;
+        let mut supported = weak;
+        supported[7] = d.row[7];
+        assert_eq!(seed.score(&weak), seed.score(&supported));
+        assert!(
+            draft_set(&lines, &tokens("准备"), Some(&p))
+                .iter()
+                .all(|d| d.kind != "reworded")
+        );
+    }
+
+    #[test]
+    fn audit_distinguishes_recovered_details_from_literal_matches() {
+        let mut reader = Reader::default();
+        std::sync::Arc::get_mut(&mut reader.library).unwrap().words = phrases();
+        let scene = [
+            "清晨小船靠了岸。",
+            "同学们准备回家看望亲人。",
+            "大家准备回家。",
+        ]
+        .map(|s| Line::new(s).unwrap());
+        let mut p = Practice::default();
+        p.explore(&mut reader, &scene, 5, 0, &Device::Cpu).unwrap();
+        assert_eq!(p.audit.can_rephrase, 1);
+        assert_eq!(p.audit.chose_rephrase, 1);
+        assert!(p.audit.literal_hits < p.audit.recovered_hits);
+        assert_eq!(p.audit.recovered_hits, p.audit.available_hits);
+        assert_eq!(p.audit.literal_matched, 0);
+        assert_eq!(p.audit.matched, 1);
+        assert!(p.replay.is_empty() && p.search.is_none());
+        assert_eq!(p.practice.diagnosed, 0);
+    }
+
+    #[test]
+    fn narration_changes_never_rewrite_even_split_dialogue() {
+        let lines = ["「同学们准备回家。", "奶奶准备出门。」", "同学们准备上课。"];
+        let drafts = draft_set(&lines, &Keys::new(), Some(&phrases()));
+        assert!(
+            drafts
+                .iter()
+                .any(|d| d.text == "「同学们准备回家。奶奶准备出门。」同学们打算上课。")
+        );
+        for d in drafts.iter().filter(|d| d.text.starts_with('「')) {
+            assert!(d.text.starts_with("「同学们准备回家。奶奶准备出门。」"));
+        }
+    }
+
+    #[test]
+    fn old_replay_grades_retire_without_losing_learned_weights() {
+        let mut p = Practice::default();
+        let trained = Brain::explorer();
+        p.search = Some(trained.clone());
+        let mut frozen = Preview::new(trained.clone(), 1);
+        frozen.cases.insert(2);
+        p.preview = Some(frozen);
+        p.replay.push_back(Trial {
+            rows: vec![[0; 8]; 2],
+            grades: vec![(1, false); 2],
+        });
+        let mut old = json!(p);
+        old.as_object_mut().unwrap().remove("rubric");
+        let mut p: Practice = serde_json::from_value(old).unwrap();
+        assert!(p.valid());
+        p.refresh_rubric();
+        assert!(p.replay.is_empty());
+        assert_eq!(p.search, Some(trained.clone()));
+        let frozen = p.preview.unwrap();
+        assert_eq!(frozen.candidate, trained);
+        assert!(frozen.cases.is_empty());
+    }
 
     #[test]
     fn a_late_regression_retires_the_speaker_but_not_the_explorer() {

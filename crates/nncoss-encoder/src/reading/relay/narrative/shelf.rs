@@ -6,6 +6,8 @@ use crate::reading::Turn;
 use serde_json::json;
 use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
 
+mod hypothesis;
+
 #[derive(Default, Clone)]
 pub(in crate::reading) struct Shelf(Vec<Volume>);
 #[derive(Default, Clone)]
@@ -503,6 +505,7 @@ impl Thread {
         let net = reader.storyteller.as_ref().unwrap_or(&seed);
         let mut choices = vec![];
         let mut coverage = None;
+        let (mut generated, mut attested) = (0usize, 0usize);
         for (_, _, _, _, i) in ranked.into_iter().take(12) {
             let group = &v.groups[i];
             let n = group.len().min(4);
@@ -510,6 +513,7 @@ impl Thread {
                 let input = span.iter().map(String::as_str).collect::<Vec<_>>();
                 let original = input.iter().flat_map(|s| tokens(&normal(s))).collect();
                 for draft in draft_set(&input, &topic, Some(&reader.library.words)) {
+                    generated += usize::from(draft.kind == "reworded");
                     let len = draft.text.chars().count();
                     if !(10..=100).contains(&len)
                         || draft.sources == 0
@@ -557,8 +561,11 @@ impl Thread {
                     {
                         continue;
                     }
-                    if draft.kind == "reworded" && !witnessed(shelf, &rendered, &original) {
-                        continue;
+                    if draft.kind == "reworded" {
+                        if !witnessed(shelf, &rendered, &original) {
+                            continue;
+                        }
+                        attested += 1;
                     }
                     let direct = focus.iter().filter(|t| rendered.contains(*t)).count();
                     let added = detail.iter().filter(|t| rendered.contains(*t)).count();
@@ -590,7 +597,15 @@ impl Thread {
             return Ok(None);
         }
         let before = choices.len();
+        let ranked = choices
+            .iter()
+            .filter(|((_, d, _), _)| d.kind == "reworded")
+            .count();
         preserve_evidence(&mut choices);
+        let retained = choices
+            .iter()
+            .filter(|((_, d, _), _)| d.kind == "reworded")
+            .count();
         let rows = choices
             .iter()
             .map(|((_, d, _), _)| d.row)
@@ -621,14 +636,26 @@ impl Thread {
             .library
             .perspectives
             .compare(reader, &sentences, &self.compared);
-        let question = comparison.map(|(term, q)| {
+        let mut question = comparison.map(|(term, q)| {
             self.compared.insert(term);
             q
         });
-        let meta = json!({"mode":"story","title":v.title,"group":v.positions[i],"kind":draft.kind,
+        let mut meta = json!({"mode":"story","title":v.title,"group":v.positions[i],"kind":draft.kind,
             "sources":draft.sources,"alternatives":rows.len(),"width":net.width(),
             "covered":evidence.len(),"subsets":before-rows.len(),"reread":reread,
+            "rewrites":{"generated":generated,"attested":attested,"ranked":ranked,"retained":retained},
             "comparison":question.as_ref().map(|_|"listening")});
+        if question.is_none()
+            && let Some((term, details)) = self.hypothesis(reader, &input, &v.groups[i], device)?
+        {
+            question = Some(format!(
+                "{term}{}",
+                if term.is_ascii() { "?" } else { "？" }
+            ));
+            self.compared.insert(term);
+            meta["comparison"] = json!("hypothesis");
+            meta["hypothesis"] = details;
+        }
         Ok(Some(Turn {
             reply: Some(draft.text),
             question,

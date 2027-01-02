@@ -244,3 +244,78 @@ fn generic_question_words_or_separated_matches_cannot_trigger_a_reread() {
     assert!(echoed_phrases("小院里", &tokens("小院里"), "小院的庭院里").is_empty());
     assert!(echoed_phrases("rain", &tokens("rain"), "train").is_empty());
 }
+
+fn marked(observation: &str, term: &str, audit: bool) -> Vec<String> {
+    (1..=256)
+        .map(|n| vec![observation.to_owned(), format!("第{n}次，他提到“{term}”。")])
+        .find(|g| scene_id(g).is_multiple_of(5) == audit)
+        .unwrap()
+}
+
+#[test]
+fn a_tentative_reading_needs_contrast_and_two_independent_contexts() {
+    let mut reader = Reader {
+        association: Some(Brain::explorer()),
+        ..Reader::default()
+    };
+    let a = marked("弟弟的指尖一直在发抖。", "惊慌", false);
+    let b = marked("老人赶紧躲进了草丛。", "惊慌", false);
+    let c = marked("夜里送来的新毯子很软。", "舒适", false);
+    let d = marked("温暖的泡澡水让人放松。", "舒适", false);
+    let hidden = marked("她躲进了墙角。", "惊慌", true);
+    let passage = "青舟的指尖发抖，转身躲进伞下。";
+    let g = scene(passage, false);
+    reader.index_novel("渡口", "", &[&g]).unwrap();
+    let mut thread = Thread {
+        excerpt: normal(passage),
+        ..Thread::default()
+    };
+    let check = |t: &Thread, r: &Reader, q: &str| t.hypothesis(r, q, &g, &Device::Cpu).unwrap();
+    reader.set_scenes(&[&a, &a, &hidden, &c, &d]).unwrap();
+    assert!(check(&thread, &reader, "青舟？").is_none());
+    reader.set_scenes(&[&a, &b]).unwrap();
+    assert!(check(&thread, &reader, "青舟？").is_none());
+    reader.set_scenes(&[&a, &b, &c, &d]).unwrap();
+    assert!(check(&thread, &reader, "惊慌？").is_none());
+    assert!(check(&thread, &reader, "躲进伞下？").is_none());
+    let speech = [
+        "客人说：“看。".to_owned(),
+        passage.to_owned(),
+        "再看。”".to_owned(),
+    ];
+    assert!(
+        thread
+            .hypothesis(&reader, "青舟？", &speech, &Device::Cpu)
+            .unwrap()
+            .is_none()
+    );
+    let (term, details) = check(&thread, &reader, "青舟？").unwrap();
+    assert_eq!(term, "惊慌");
+    assert_eq!(details["sources"], 2);
+    assert_eq!(details["contrast"], 2);
+    thread.compared.insert(term);
+    assert!(check(&thread, &reader, "青舟？").is_none());
+    let turn = Thread::default()
+        .discuss(&reader, "《渡口》青舟？", &Device::Cpu)
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.question.as_deref(), Some("惊慌？"));
+    assert!(!turn.reply.unwrap().contains("惊慌"));
+    let meta = turn.expression.unwrap();
+    assert_eq!(meta["comparison"], "hypothesis");
+    assert_eq!(meta["rewrites"]["generated"], 0);
+    assert_eq!(meta["rewrites"]["retained"], 0);
+    let shared = marked("来客们躲进客厅。", "舒适", false);
+    reader.set_scenes(&[&a, &b, &c, &d, &shared]).unwrap();
+    assert!(
+        check(
+            &Thread {
+                excerpt: normal(passage),
+                ..Thread::default()
+            },
+            &reader,
+            "青舟？"
+        )
+        .is_none()
+    );
+}

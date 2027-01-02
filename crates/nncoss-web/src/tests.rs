@@ -1165,12 +1165,14 @@ fn reader_cli_is_explicit_and_rejects_conflicting_backends() {
     assert_eq!(paths.state, Path::new("model/demo"));
     assert_eq!(paths.novels.as_deref(), Some(Path::new("books")));
     assert_eq!(paths.book.as_deref(), Some(Path::new("sample.json")));
+    let both = read(&["--reader", "demo", "--model", "model/base", "--search"])
+        .unwrap()
+        .unwrap();
+    assert!(both.reader.is_some() && both.chat.model_explicit && both.chat.search);
     for bad in [
         vec!["--novels", "books"],
         vec!["--reader", "demo", "--mock"],
-        vec!["--reader", "demo", "--model", "m"],
         vec!["--reader", "demo", "--reader", "again"],
-        vec!["--reader", "demo", "--search"],
         vec!["--reader", "--feed"],
     ] {
         assert!(read(&bad).is_err(), "{bad:?}");
@@ -1242,6 +1244,81 @@ fn reader_web_preserves_followups_retry_and_session_isolation() {
     call(&app, "POST", "/chat/new", id, "");
     let wrong = chat(&app, id, "你好");
     assert!(wrong.body.contains("reader.json"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_picker_keeps_the_reader_and_language_model_threads_separate() {
+    use nncoss_encoder::reading::{Reader, host::Sources};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tmp")
+        .join(format!("studio-picker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("reader.json"),
+        serde_json::to_vec(&Reader::default()).unwrap(),
+    )
+    .unwrap();
+    let mut app = app();
+    app.models.push(ModelChoice {
+        path: "model/test".into(),
+        name: "Test LLM".into(),
+        summary: "Test".into(),
+        gpu_supported: true,
+    });
+    app.default_model = "model/test".into();
+    app.attach_reader(
+        Sources {
+            state: dir.clone(),
+            book: None,
+            feed: None,
+            listening: None,
+            novels: None,
+        },
+        false,
+    )
+    .unwrap();
+    let home = call(&app, "GET", "/", None, "");
+    let sid = home.session().unwrap();
+    let id = Some(sid.as_str());
+    let switch = format!("model={}", encode(READER_ID));
+    assert_eq!(home.body.matches("aria-label=\"切换模型\"").count(), 1);
+    assert!(home.body.contains(READER_ID) && home.body.contains("name=\"tools\""));
+    assert!(chat(&app, id, "regular words").body.contains("MOCK_REPLY"));
+    assert_eq!(call(&app, "POST", "/model", id, &switch).status, 303);
+    let reader = call(&app, "GET", "/", id, "");
+    assert_eq!(reader.body.matches("aria-label=\"切换模型\"").count(), 1);
+    assert!(reader.body.contains("Test LLM") && !reader.body.contains("name=\"tools\""));
+    assert!(!reader.body.contains("MOCK_REPLY"));
+    assert_eq!(
+        call(&app, "POST", "/chat/settings", id, "temperature=1").status,
+        400
+    );
+    assert_eq!(
+        call(&app, "POST", "/chat", id, "prompt=x&tools=1").status,
+        400
+    );
+    chat(&app, id, "小猫睡在窗台上。小猫睡在哪里？");
+    assert_eq!(
+        call(&app, "POST", "/model", id, "model=missing").status,
+        303
+    );
+    assert!(call(&app, "GET", "/export", id, "").body.contains("窗台"));
+    call(&app, "POST", "/chat/select", id, "id=1");
+    let regular = call(&app, "GET", "/", id, "");
+    assert!(
+        regular.body.contains("MOCK_REPLY:regular words")
+            && regular.body.contains("name=\"tools\"")
+    );
+    assert!(!call(&app, "GET", "/export", id, "").body.contains("窗台"));
+    call(&app, "POST", "/chat/select", id, "id=2");
+    let again = call(&app, "POST", "/retry", id, "");
+    assert!(again.body.contains("窗台") && !again.body.contains("MOCK_REPLY"));
+    assert!(
+        call(&app, "GET", "/", None, "")
+            .body
+            .contains("name=\"tools\"")
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

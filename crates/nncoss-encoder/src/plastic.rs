@@ -83,6 +83,9 @@ impl Brain {
             cell([-1, 2, 2, 0, 1, 0, 1, 0], -16, 1),
             cell([1, 0, 1, 1, 0, 1, 0, 0], -40, 1),
             cell([0, 1, 0, 0, 0, 1, 1, 0], -48, 1),
+            // Source coverage and literal fidelity alone cannot activate
+            // this cell. A reversible expression also needs independent uses.
+            cell([0, 0, 1, 0, 0, 0, 2, 2], -96, 1),
         ];
         net
     }

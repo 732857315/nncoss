@@ -412,7 +412,9 @@ fn chat(
                     writeln!(output, "{reply}")?;
                 }
                 if let Some(question) = &turn.question {
-                    if story.is_some_and(|e| e["comparison"] == "listening") {
+                    if story.is_some_and(|e| e["comparison"] == "hypothesis") {
+                        writeln!(output, "〔联想提问 · 待核对〕")?;
+                    } else if story.is_some_and(|e| e["comparison"] == "listening") {
                         writeln!(
                             output,
                             "〔联想提问 · 左边来自刚才的片段，右边来自日常对话〕"

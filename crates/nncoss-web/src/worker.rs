@@ -21,9 +21,14 @@ use nncoss_knowledge::KnowledgeBase;
 use serde_json::json;
 mod reader;
 
+/// An opaque menu value. Never resolve it as a file or pass it to Workbench.
+pub(crate) const READER_ID: &str = ":local-reader:";
+
 pub enum Backend {
     /// Native pure encoder. Knowledge is external to the per-conversation weights.
     Reader(nncoss_encoder::reading::host::Sources),
+    /// Discover available models without loading one while the reader is active.
+    Standby(EngineOptions),
     /// 不加载模型，回复“MOCK_REPLY:”加上提问（验收与测试用）。
     Mock,
     /// 显式指定的对话模型（加载失败时直接报错）。
@@ -149,8 +154,25 @@ pub fn spawn(
                 }));
                 mock(&inbox);
             }
-            Backend::Engine(options) => serve(options, false, system, knowledge, &inbox, &ready),
-            Backend::Auto(options) => serve(options, true, system, knowledge, &inbox, &ready),
+            Backend::Engine(options) => serve(
+                options,
+                Startup::Explicit,
+                system,
+                knowledge,
+                &inbox,
+                &ready,
+            ),
+            Backend::Auto(options) => {
+                serve(options, Startup::Auto, system, knowledge, &inbox, &ready)
+            }
+            Backend::Standby(options) => serve(
+                options,
+                Startup::Deferred,
+                system,
+                knowledge,
+                &inbox,
+                &ready,
+            ),
         })
         .map_err(|error| format!("无法创建推理线程：{error}"))?;
     let info = loaded
@@ -271,9 +293,15 @@ fn mock(inbox: &Receiver<Job>) {
     }
 }
 
+enum Startup {
+    Explicit,
+    Auto,
+    Deferred,
+}
+
 fn serve(
     options: EngineOptions,
-    allow_empty: bool,
+    startup: Startup,
     system: Option<String>,
     knowledge_path: Option<PathBuf>,
     inbox: &Receiver<Job>,
@@ -284,15 +312,17 @@ fn serve(
         Device::Gpu | Device::Hybrid => 3,
     };
     let mut workbench = Workbench::new(MODEL_ROOT, options.clone());
-    let resolved = workbench.resolve(&options.model);
-    let (mut default, default_device, description) =
+    let (mut default, default_device, description) = if matches!(startup, Startup::Deferred) {
+        (None, options.device, String::new())
+    } else {
+        let resolved = workbench.resolve(&options.model);
         match resolved.and_then(|path| workbench.load(&path).map(|e| (path, e))) {
             Ok((path, engine)) => {
                 let eff = workbench.effective_device(&path, workbench.device());
                 let desc = engine.description();
                 (Some(path), eff, desc)
             }
-            Err(_) if allow_empty && workbench.models().is_empty() => (
+            Err(_) if matches!(startup, Startup::Auto) && workbench.models().is_empty() => (
                 None,
                 options.device,
                 "待机模式（未检测到本地对话模型，请先下载到 model/）".to_string(),
@@ -301,7 +331,8 @@ fn serve(
                 let _ = ready.send(Err(error));
                 return;
             }
-        };
+        }
+    };
     let knowledge = match knowledge_path {
         Some(dir) => match KnowledgeBase::open(&dir) {
             Ok(base) => Some(Arc::new(base)),

@@ -1,0 +1,157 @@
+//! The encoder owns the evidence and allowed wordings. The causal decoder
+//! receives a short semantic prefix and emits characters along those paths.
+mod decode;
+
+use super::relay;
+use nncoss_llm::{Decoder, Model};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::Arc};
+
+pub const CONTEXT: usize = 128;
+const BOS: u32 = 0;
+pub const EOS: u32 = 1;
+pub const UNK: u32 = 2;
+const SEP: u32 = 3;
+const RESERVED: usize = 4;
+const MAX_VOCAB: usize = 4096;
+
+pub fn is_audit(lines: &[String]) -> bool {
+    relay::scene_id(lines).is_multiple_of(5)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Alphabet {
+    version: u8,
+    ids: BTreeMap<char, u32>,
+}
+
+impl Alphabet {
+    pub fn learn<'a>(sentences: impl Iterator<Item = &'a str>, limit: usize) -> Self {
+        let mut counts = BTreeMap::new();
+        for c in sentences.flat_map(str::chars) {
+            *counts.entry(c).or_insert(0usize) += 1;
+        }
+        let mut ranked = counts.into_iter().collect::<Vec<_>>();
+        ranked.sort_unstable_by_key(|&(c, n)| (std::cmp::Reverse(n), c));
+        let ids = ranked
+            .into_iter()
+            .take(limit.min(MAX_VOCAB).saturating_sub(RESERVED))
+            .enumerate()
+            .map(|(i, (c, _))| (c, (i + RESERVED) as u32))
+            .collect();
+        Self { version: 1, ids }
+    }
+
+    pub fn size(&self) -> usize {
+        self.ids.len() + RESERVED
+    }
+    pub fn encode(&self, s: &str) -> Vec<u32> {
+        s.chars()
+            .map(|c| self.ids.get(&c).copied().unwrap_or(UNK))
+            .collect()
+    }
+
+    // Preserve the order and endpoints of up to sixteen known symbols from
+    // the encoder's selected evidence. Never feed a reference answer here.
+    pub fn prefix(&self, source: &str) -> Vec<u32> {
+        let content = source
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .filter_map(|c| self.ids.get(&c).copied())
+            .collect::<Vec<_>>();
+        let mut prefix = vec![BOS];
+        if content.len() <= 16 {
+            prefix.extend(content);
+        } else {
+            prefix.extend((0..16).map(|i| content[i * (content.len() - 1) / 15]));
+        }
+        prefix.push(SEP);
+        prefix
+    }
+
+    fn valid(&self) -> bool {
+        let mut ids = self.ids.values().copied().collect::<Vec<_>>();
+        ids.sort_unstable();
+        self.version == 1
+            && self.size() <= MAX_VOCAB
+            && !ids.is_empty()
+            && ids.into_iter().eq(RESERVED as u32..self.size() as u32)
+    }
+}
+
+pub(super) struct Surface {
+    alphabet: Alphabet,
+    decoder: Decoder,
+}
+
+impl Surface {
+    pub(super) fn from_bytes(alphabet: &[u8], weights: &[u8]) -> Result<Self, String> {
+        if alphabet.len() > 131072 || weights.len() > 1048576 {
+            return Err("表达模型超过容量限制".into());
+        }
+        let alphabet: Alphabet = serde_json::from_slice(alphabet).map_err(|e| e.to_string())?;
+        let config = nncoss_llm::read_header(weights).map_err(|e| e.to_string())?;
+        if !alphabet.valid()
+            || config.vocab_size != alphabet.size()
+            || config.max_context != CONTEXT
+            || config.layer_count != 1
+            || config.hidden_size != 32
+            || config.intermediate_size != 64
+            || config.head_count != 2
+            || config.kv_head_count != 2
+            || config.head_dim != 16
+            || !config.tied_embeddings
+            || !config.qk_norm
+            || config.quantized
+            || config.int8
+        {
+            return Err("表达模型与字符表或网络结构不匹配".into());
+        }
+        let model = Model::from_bytes(weights).map_err(|e| e.to_string())?;
+        Ok(Self {
+            alphabet,
+            decoder: Decoder::new(Arc::new(model)),
+        })
+    }
+
+    pub(super) fn realize(
+        &self,
+        device: &nncoss_nn::Device,
+        source: &str,
+        choices: &[&str],
+    ) -> Result<(usize, serde_json::Value), String> {
+        let d = decode::realize(&self.decoder, &self.alphabet, device, source, choices)?;
+        Ok((
+            d.index,
+            serde_json::json!({"steps":d.steps,"forks":d.forks,"decisions":d.decisions,
+            "choices":choices.len(),"selected":d.index}),
+        ))
+    }
+}
+
+impl super::Reader {
+    /// Attach external expression weights. No material or decoder weights
+    /// are included in the numerical reading checkpoint.
+    pub fn attach_surface(&mut self, alphabet: &[u8], weights: &[u8]) -> Result<(), String> {
+        self.surface = Some(Arc::new(Surface::from_bytes(alphabet, weights)?));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prefix_is_bounded_and_vocab_is_repeatable() {
+        let a = Alphabet::learn(["甲乙丙", "乙女"].into_iter(), 7);
+        let b = Alphabet::learn(["乙女", "甲乙丙"].into_iter(), 7);
+        assert!(a.valid());
+        assert_eq!(a.encode("甲乙丙女"), b.encode("甲乙丙女"));
+        assert_eq!(a.encode("🦊"), [UNK]);
+        let p = a.prefix(&"乙".repeat(240));
+        assert_eq!((p.len(), p[0], p[17]), (18, BOS, SEP));
+        assert_eq!(a.prefix("🦊"), [BOS, SEP]);
+        assert!(Surface::from_bytes(b"{}", b"").is_err());
+    }
+}

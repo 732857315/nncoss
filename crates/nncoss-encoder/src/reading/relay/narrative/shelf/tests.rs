@@ -1,5 +1,37 @@
 use super::*;
 
+#[test]
+fn surface_cannot_choose_another_scene_or_drop_evidence() {
+    let passage = |i, text: &str, base: Option<&str>, key: &str| {
+        (
+            (
+                i,
+                Draft {
+                    text: text.to_owned(),
+                    before: base.map(str::to_owned),
+                    row: [0; 8],
+                    seen: Keys::new(),
+                    origin: None,
+                    sources: 1,
+                    kind: "excerpt",
+                },
+                false,
+            ),
+            Keys::from([key.to_owned()]),
+        )
+    };
+    let choices = [
+        passage(0, "原句", None, "甲"),
+        passage(0, "改述", Some("原句"), "甲"),
+        passage(1, "异组", Some("原句"), "甲"),
+        passage(0, "缺失", Some("原句"), "乙"),
+        passage(0, "另一句", None, "甲"),
+        passage(0, "改述", Some("原句"), "甲"),
+    ];
+    assert_eq!(same_passage(&choices, 1), [1, 0]);
+    assert_eq!(same_passage(&choices, 4), [4]);
+}
+
 // Select the split by the production scene ID, without assuming a particular
 // hash for any of the examples or bypassing the public indexing path.
 fn scene(first: &str, audit: bool) -> Vec<String> {

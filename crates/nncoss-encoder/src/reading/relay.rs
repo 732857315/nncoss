@@ -320,7 +320,7 @@ fn winner(brain: &Brain, drafts: &[Draft]) -> usize {
         .unwrap_or(0)
 }
 
-fn scene_id(lines: &[String]) -> u64 {
+pub(super) fn scene_id(lines: &[String]) -> u64 {
     let mut parts = lines
         .iter()
         .map(|s| {
@@ -531,6 +531,41 @@ pub(super) struct Delivery {
     pub text: String,
     pub details: Value,
     pub evidence: Vec<String>,
+}
+
+// The surface model may only arbitrate among reversible wordings that
+// independently beat the original in the reader's revision network.
+fn rephrase_pool(
+    brain: &Brain,
+    source: &Line,
+    seed: Option<&str>,
+    options: &[(String, usize)],
+    first: usize,
+    device: &Device,
+) -> Result<Vec<(usize, i32)>, String> {
+    let mut pool = Vec::new();
+    if options.len() < 2
+        || source
+            .raw
+            .contains(['“', '”', '‘', '’', '「', '」', '『', '』', '"', '：', ':'])
+    {
+        return Ok(pool);
+    }
+    let mut seen = BTreeSet::new();
+    for i in std::iter::once(first).chain((0..options.len()).filter(|&i| i != first)) {
+        let item = &options[i];
+        if seed.is_none_or(|s| item.0.contains(s))
+            && seen.insert(&item.0)
+            && let Some((_, margin)) =
+                revision::select(brain, &[source], std::slice::from_ref(item), device)?
+        {
+            pool.push((i, margin));
+        } else if i == first {
+            // Never discard the encoder's preferred reading to create a fork.
+            break;
+        }
+    }
+    Ok(pool)
 }
 
 // A short insertion between stable anchors can change the truth of an edge.
@@ -753,11 +788,30 @@ impl Reader {
                 })
             });
             if let Some((i, gap)) = revision::select(brain, &message.sources, &choices, device)? {
-                let (text, support) = choices.swap_remove(i);
+                let mut chosen = i;
+                let mut details =
+                    json!({"mode":"rephrase","sources":ids,"margin":gap,"fragment":seed});
+                if let Some(surface) = &self.surface {
+                    let pool = rephrase_pool(brain, single, seed, &choices, i, device)?;
+                    if pool.len() >= 2 {
+                        let refs = pool
+                            .iter()
+                            .map(|&(k, _)| choices[k].0.as_str())
+                            .collect::<Vec<_>>();
+                        let (selected, trace) = surface.realize(device, &single.raw, &refs)?;
+                        let (k, margin) = pool[selected];
+                        chosen = k;
+                        details["decoder"] = trace;
+                        details["encoder_margin"] = json!(gap);
+                        details["margin"] = json!(margin);
+                    }
+                }
+                let (text, support) = choices.swap_remove(chosen);
+                details["witnesses"] = json!(support);
                 return Ok(Some(Delivery {
                     text,
                     evidence: vec![single.raw.clone()],
-                    details: json!({"mode":"rephrase","sources":ids,"witnesses":support,"margin":gap,"fragment":seed}),
+                    details,
                 }));
             }
         }
@@ -795,6 +849,34 @@ impl Reader {
 mod tests {
     use super::super::{Exchange, Study};
     use super::*;
+
+    #[test]
+    fn surface_keeps_the_winning_form_first_and_preserves_the_answer() {
+        let brain = Brain::explorer()
+            .variants()
+            .unwrap()
+            .into_iter()
+            .find_map(|(edit, b)| matches!(edit, crate::plastic::Edit::Grow(2, _)).then_some(b))
+            .unwrap();
+        let options = vec![
+            ("青禾立即放下蓝伞。".into(), 6),
+            ("青禾马上放下蓝伞。".into(), 8),
+            ("青禾立刻放下红伞。".into(), 8),
+            ("青禾赶紧放下蓝伞。".into(), 0),
+        ];
+        let check = |s: &str, first| {
+            let line = Line::new(s).unwrap();
+            rephrase_pool(&brain, &line, Some("蓝伞"), &options, first, &Device::Cpu)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(check("青禾立刻放下蓝伞。", 1), [1, 0]);
+        assert!(check("青禾立刻放下蓝伞。", 2).is_empty());
+        assert!(check("“青禾立刻放下蓝伞。”", 1).is_empty());
+    }
+
     fn scenes() -> Vec<Vec<String>> {
         serde_json::from_str(include_str!(
             "../../../../modelbook/knowledge/listening/scenes.json"

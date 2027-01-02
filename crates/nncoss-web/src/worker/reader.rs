@@ -41,8 +41,13 @@ fn display(turn: reading::Turn) -> String {
                 Some("reworded") => "局部改述",
                 _ => "整理",
             };
+            let decoder = if e["decoder"]["decisions"].as_u64().is_some_and(|n| n > 0) {
+                " · 微型 Transformer"
+            } else {
+                ""
+            };
             parts.push(format!(
-                "〔《{}》第 {} 组 · {kind}〕",
+                "〔《{}》第 {} 组 · {kind}{decoder}〕",
                 e["title"].as_str().unwrap_or_default(),
                 e["group"]
             ));
@@ -136,7 +141,11 @@ pub(super) fn serve(sources: Sources, inbox: Receiver<Job>, ready: Sender<Result
         .and_then(|s| s.to_str())
         .unwrap_or("reader.json");
     let _ = ready.send(Ok(Info {
-        description: format!("纯编码器 · {name}"),
+        description: if library.has_surface() {
+            format!("阅读编码器 + 微型 Transformer · {name}")
+        } else {
+            format!("纯编码器 · {name}")
+        },
         reader_titles: Some(library.titles()),
         path: String::new(),
         device: Device::Cpu,
@@ -151,7 +160,7 @@ pub(super) fn serve(sources: Sources, inbox: Receiver<Job>, ready: Sender<Result
                 continue;
             }
             Job::Switch { replies, .. } => {
-                let _ = replies.send(Err("当前对话已绑定纯编码器存档".into()));
+                let _ = replies.send(Err("当前对话已绑定阅读编码器存档".into()));
                 continue;
             }
             Job::Send {

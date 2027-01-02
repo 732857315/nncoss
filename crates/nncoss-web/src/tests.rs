@@ -1198,8 +1198,8 @@ fn reader_web_preserves_followups_retry_and_session_isolation() {
     let mut app = App::new(backend, None, GenerationOptions::default()).unwrap();
     app.gpu_name = Some("Test GPU".into());
     let page = call(&app, "GET", "/", None, "");
-    assert!(page.body.contains("纯编码器 · 本地阅读"));
-    assert!(page.body.contains("纯编码器对话 · CPU"));
+    assert!(page.body.contains("阅读编码器 · 本地阅读"));
+    assert!(page.body.contains("阅读编码器对话 · CPU"));
     for wrong in [
         "LLM · 工具 · 联网 · 知识库",
         "可切 GPU",

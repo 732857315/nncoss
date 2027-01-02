@@ -972,7 +972,9 @@ name = "nncoss-encoder"
 version = "0.1.0"
 dependencies = [
  "nncoss-chat",
+ "nncoss-llm",
  "nncoss-nn",
+ "nncoss-train",
  "pinyin",
  "serde",
  "serde_json",

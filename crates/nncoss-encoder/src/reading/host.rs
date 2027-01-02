@@ -21,19 +21,21 @@ pub struct Sources {
     pub novels: Option<PathBuf>,
 }
 
-/// Indexed at startup. Only the read-only knowledge, never the weights or
-/// the exchange of another conversation, is shared between readers.
+/// The external index and optional frozen expression model are shared.
+/// Every conversation gets its own encoder snapshot and decoder KV state.
 pub struct Library {
     state: PathBuf,
     base: Vec<Vec<String>>,
     feed: Option<PathBuf>,
     scenes: Arc<relay::Library>,
     novels: Arc<relay::narrative::Shelf>,
+    surface: Option<Arc<super::surface::Surface>>,
 }
 
 impl Sources {
     pub fn load(&self) -> Result<Library, String> {
         let mut reader = load_reader(&self.state)?;
+        load_surface(&mut reader, &self.state)?;
         let base = load_materials(
             &mut reader,
             self.book.as_deref(),
@@ -47,11 +49,16 @@ impl Sources {
             feed: self.feed.clone(),
             scenes: reader.library,
             novels: reader.novels,
+            surface: reader.surface,
         })
     }
 }
 
 impl Library {
+    pub fn has_surface(&self) -> bool {
+        self.surface.is_some()
+    }
+
     /// Normalized titles with at least one available passage, in shelf order.
     pub fn titles(&self) -> Vec<String> {
         self.novels.titles()
@@ -63,6 +70,7 @@ impl Library {
         let mut reader = load_reader(&self.state)?;
         reader.library = self.scenes.clone();
         reader.novels = self.novels.clone();
+        reader.surface = self.surface.clone();
         Ok(reader)
     }
 
@@ -74,7 +82,7 @@ impl Library {
     }
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<T, String> {
+fn read_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     materials::regular_file(path)
         .and_then(|f| f.take(limit + 1).read_to_end(&mut bytes))
@@ -82,7 +90,27 @@ fn read_json<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<T, String> 
     if bytes.len() as u64 > limit {
         return Err(format!("{} 超过 {limit} 字节", path.display()));
     }
-    serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    Ok(bytes)
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<T, String> {
+    serde_json::from_slice(&read_bytes(path, limit)?)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// An absent directory keeps legacy readers working. An incomplete install
+/// is an error, never an implicit switch to unconditioned decoding.
+pub fn load_surface(reader: &mut Reader, dir: &Path) -> Result<(), String> {
+    let path = dir.join("surface");
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(info) if info.is_dir() => (),
+        _ => return Err(format!("无法读取表达模型目录 {}", path.display())),
+    }
+    reader.attach_surface(
+        &read_bytes(&path.join("alphabet.json"), 131072)?,
+        &read_bytes(&path.join("weights.nncossllm"), 1048576)?,
+    )
 }
 
 pub fn load_reader(dir: &Path) -> Result<Reader, String> {

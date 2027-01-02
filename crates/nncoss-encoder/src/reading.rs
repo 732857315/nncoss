@@ -9,6 +9,7 @@ mod exchange;
 pub mod host;
 mod relay;
 mod study;
+pub mod surface;
 pub use exchange::{Exchange, Turn};
 pub use study::Study;
 
@@ -37,6 +38,8 @@ pub struct Reader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     storyteller: Option<Brain>,
     #[serde(skip)]
+    surface: Option<std::sync::Arc<surface::Surface>>,
+    #[serde(skip)]
     novels: std::sync::Arc<relay::narrative::Shelf>,
     #[serde(skip)]
     library: std::sync::Arc<relay::Library>,
@@ -53,6 +56,7 @@ impl Default for Reader {
             revision: None,
             association: None,
             storyteller: None,
+            surface: None,
             novels: Default::default(),
             library: Default::default(),
         }

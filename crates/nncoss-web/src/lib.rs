@@ -538,7 +538,7 @@ impl App {
         };
         let device_label = match (active_device, self.gpu_name.as_deref()) {
             // 阅读对话只走 CPU。视觉等其他工作台仍可使用探测到的 GPU。
-            _ if reader_chat => "纯编码器对话 · CPU".into(),
+            _ if reader_chat => "阅读编码器对话 · CPU".into(),
             (Device::Gpu, Some(name)) => format!("GPU：{name}"),
             (Device::Gpu, None) => "Vulkan GPU · WASM 同构".into(),
             (Device::Hybrid, Some(name)) => format!("协同：{name} + CPU"),
@@ -1219,7 +1219,7 @@ impl App {
         let next = safe_next_path(form.text("next").ok().flatten().as_deref());
         if model == READER_ID {
             let Some(reader) = &self.reader else {
-                return Response::text(400, "未挂接纯编码器存档").write(out);
+                return Response::text(400, "未挂接阅读编码器存档").write(out);
             };
             match client.stop_and_wait() {
                 Ok(mut state) if !self.reading(&state) => {
@@ -1360,7 +1360,7 @@ impl App {
         // 模拟模式或待机无模型时直接更新会话偏好设备，待加载模型时自动生效。
         let (model_path, system, history) = match client.stop_and_wait() {
             Ok(state) if self.reading(&state) => {
-                return Response::text(400, "纯编码器对话使用本地 CPU。").write(out);
+                return Response::text(400, "阅读编码器对话使用本地 CPU。").write(out);
             }
             Ok(mut state) => {
                 let path = state
@@ -1465,7 +1465,7 @@ impl App {
         });
         match client.stop_and_wait() {
             Ok(state) if self.reading(&state) => {
-                return Response::text(400, "纯编码器对话使用存档参数。").write(out);
+                return Response::text(400, "阅读编码器对话使用存档参数。").write(out);
             }
             Ok(mut state) => {
                 if let Some(t) = temp {
@@ -2468,7 +2468,7 @@ impl App {
         }
         let reading = self.reading(&state);
         if reading && (think.is_some() || search.is_some() || tools.is_some()) {
-            return Response::text(400, "纯编码器对话不使用生成开关或外部工具。").write(out);
+            return Response::text(400, "阅读编码器对话不使用生成开关或外部工具。").write(out);
         }
         // 带序号的表单按勾选读取；无序号表单（如语音工作台转发或脚本调用）保留当前会话开关。
         let thinking = if serial.is_some() {
@@ -2664,9 +2664,9 @@ pub fn usage() -> String {
          选项:\n\
          \x20 --host <地址>          监听地址，默认 127.0.0.1\n\
          \x20 --port <端口>          监听端口，默认 8765\n\
-         \x20 --reader <存档目录>    纯编码器对话，新会话读取最新 reader.json\n\
-         \x20 --book <文件>          纯编码器对话示范，可配合 --feed <目录>\n\
-         \x20 --listening <目录>     纯编码器倾听材料，可配合 --novels <目录> 建立本地小说索引\n\
+         \x20 --reader <存档目录>    阅读编码器对话，新会话读取最新 reader.json\n\
+         \x20 --book <文件>          阅读编码器对话示范，可配合 --feed <目录>\n\
+         \x20 --listening <目录>     阅读编码器倾听材料，可配合 --novels <目录> 建立本地小说索引\n\
          \x20 --vision-model <路径>  指定视觉质检 `.nncoss` 模型（默认自动发现 model/ 下视觉包）\n\
          \x20 --vision-self-train    启动时自动开启产线实时视觉自训练（亦可随时在 /vision 网页一键开关）\n\
          \x20 --mock                 不加载模型，回复“MOCK_REPLY:”加上提问（验收用）\n\
@@ -2780,7 +2780,7 @@ pub fn serve(options: Options) -> Result<(), String> {
     )?;
     if let Some(sources) = options.reader {
         eprintln!(
-            "nncoss-web 正在挂接纯编码器存档 {}",
+            "nncoss-web 正在挂接阅读编码器存档 {}",
             sources.state.display()
         );
         app.attach_reader(sources, !options.chat.model_explicit)?;

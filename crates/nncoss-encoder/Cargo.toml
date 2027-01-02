@@ -7,11 +7,22 @@ publish = false
 description = "纯编码器实验：用共享的双向关系层归纳规则和约束传播，知识独立存放"
 
 [dependencies]
+nncoss-llm = { path = "../nncoss-llm" }
 nncoss-nn = { path = "../nncoss-nn" }
 pinyin = { version = "0.11", default-features = false, features = ["with_tone_num_end"] }
 text-to-phonemes = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[features]
+surface-training = ["dep:nncoss-train"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+nncoss-train = { path = "../nncoss-train", optional = true }
+
+[[example]]
+name = "train_surface"
+required-features = ["surface-training"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 nncoss-chat = { path = "../nncoss-chat", default-features = false }

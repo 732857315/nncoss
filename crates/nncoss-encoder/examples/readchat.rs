@@ -483,8 +483,8 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String>
         *slot = Some(PathBuf::from(path));
     }
 
-    let mut reader: Reader = match state {
-        Some(dir) => host::load_reader(&dir)?,
+    let mut reader: Reader = match state.as_deref() {
+        Some(dir) => host::load_reader(dir)?,
         None => Reader::default(),
     };
     reader.validate()?;
@@ -502,6 +502,9 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String>
         );
         Ok(())
     } else {
+        if let Some(dir) = state.as_deref() {
+            host::load_surface(&mut reader, dir)?;
+        }
         let examples = host::load_materials(
             &mut reader,
             book.as_deref(),

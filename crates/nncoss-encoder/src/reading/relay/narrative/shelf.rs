@@ -1,7 +1,7 @@
 //! A conversation-local cursor over externally held reading. Neither the
 //! cursor nor the index nor any text is part of a saved numerical network.
 use super::super::scene_id;
-use super::{Brain, Device, Keys, Reader, draft_set, tokens};
+use super::{Brain, Device, Draft, Keys, Reader, draft_set, tokens};
 use crate::reading::Turn;
 use serde_json::json;
 use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
@@ -362,6 +362,28 @@ fn preserve_evidence<T>(choices: &mut Vec<(T, Keys)>) {
     choices.retain(|_| mask.next().unwrap());
 }
 
+type Passage = ((usize, Draft, bool), Keys);
+
+// Different scenes, facts and levels of specificity are never competing
+// continuations. The first path is also the fallback for unseen symbols.
+fn same_passage(choices: &[Passage], selected: usize) -> Vec<usize> {
+    let ((group, draft, reread), evidence) = &choices[selected];
+    let source = draft.before.as_ref().unwrap_or(&draft.text);
+    let mut indices = vec![selected];
+    for (i, ((g, other, r), e)) in choices.iter().enumerate() {
+        if g == group
+            && r == reread
+            && e == evidence
+            && other.sources == draft.sources
+            && other.before.as_ref().unwrap_or(&other.text) == source
+            && indices.iter().all(|&j| choices[j].0.1.text != other.text)
+        {
+            indices.push(i);
+        }
+    }
+    indices
+}
+
 // A character shared with the end of a name is not independent evidence.
 // Mask all mentions together so overlapping bigrams in a name do not leave
 // an accidental match at either edge.
@@ -667,6 +689,25 @@ impl Thread {
             .map(|((_, d, _), _)| d.row)
             .collect::<Vec<_>>();
         let selected = net.choose(Some(device), &rows)?.unwrap();
+        let mut decoder = None;
+        let mut output = selected;
+        if let Some(surface) = &reader.surface {
+            let paths = same_passage(&choices, selected);
+            if paths.len() > 1 {
+                let base = &choices[selected].0.1;
+                let source = base.before.as_deref().unwrap_or(&base.text);
+                let texts = paths
+                    .iter()
+                    .map(|&k| choices[k].0.1.text.as_str())
+                    .collect::<Vec<_>>();
+                let (k, stats) = surface.realize(device, source, &texts)?;
+                output = paths[k];
+                decoder = Some(stats);
+            }
+        }
+        // Cursor, follow-up questions and recall depend on the encoder.
+        let reply = choices[output].0.1.text.clone();
+        let kind = choices[output].0.1.kind;
         let ((i, draft, reread), evidence) = choices.swap_remove(selected);
         self.book = Some(b);
         if !resume || i != self.scene {
@@ -696,11 +737,14 @@ impl Thread {
             self.compared.insert(term);
             q
         });
-        let mut meta = json!({"mode":"story","title":v.title,"group":v.positions[i],"kind":draft.kind,
+        let mut meta = json!({"mode":"story","title":v.title,"group":v.positions[i],"kind":kind,
             "sources":draft.sources,"alternatives":rows.len(),"width":net.width(),
             "covered":evidence.len(),"subsets":before-rows.len(),"reread":reread,
             "rewrites":{"generated":generated,"attested":attested,"ranked":ranked,"retained":retained},
             "comparison":question.as_ref().map(|_|"listening")});
+        if let Some(stats) = decoder {
+            meta["decoder"] = stats;
+        }
         if question.is_none()
             && let Some((term, details)) = self.hypothesis(reader, &input, &v.groups[i], device)?
         {
@@ -713,7 +757,7 @@ impl Thread {
             meta["hypothesis"] = details;
         }
         Ok(Some(Turn {
-            reply: Some(draft.text),
+            reply: Some(reply),
             question,
             expression: Some(meta),
             ..Default::default()

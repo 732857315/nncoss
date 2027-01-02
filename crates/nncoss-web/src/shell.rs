@@ -276,7 +276,7 @@ pub fn start(
             ICON_CHAT,
             "智能对话",
             if status.reader_chat {
-                "纯编码器 · 本地阅读"
+                "阅读编码器 · 本地阅读"
             } else {
                 "LLM · 工具 · 联网 · 知识库"
             },

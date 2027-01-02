@@ -176,7 +176,7 @@ pub fn head_with_status(
             device_short_label(settings.device)
         };
         let note = if models.iter().any(|m| m.path == READER_ID) {
-            "<p class=\"menu-item-sub\">在纯编码器与其他模型之间切换会新建对话，原对话保留在侧栏。</p>"
+            "<p class=\"menu-item-sub\">在阅读编码器与其他模型之间切换会新建对话，原对话保留在侧栏。</p>"
         } else {
             ""
         };
@@ -215,7 +215,7 @@ pub fn head_with_status(
         generation_settings(settings)
     };
     let title = if status.reader_chat {
-        "纯编码器对话 · nncoss Studio"
+        "阅读编码器对话 · nncoss Studio"
     } else {
         "智能对话 · nncoss Studio"
     };
@@ -735,7 +735,8 @@ impl Streaming {
     }
 }
 
-const READER_START: &str = r#"<section class="message assistant"><div class="who">纯编码器</div>"#;
+const READER_START: &str =
+    r#"<section class="message assistant"><div class="who">阅读编码器</div>"#;
 fn reader_answer(turn: &Turn, audio: &str) -> String {
     if turn.reply.is_empty() {
         return "<p class=\"meta\">本轮没有生成回答或追问。可以补充上下文，再用问号提问。</p></section>\n".into();

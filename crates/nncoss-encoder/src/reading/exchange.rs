@@ -70,7 +70,11 @@ fn utterances(mut text: &str) -> Vec<(&str, bool)> {
     const END: [char; 6] = ['。', '！', '!', '.', '?', '？'];
     let mut parts = Vec::new();
     while let Some(start) = text.find(END) {
-        let rest = text[start..].trim_start_matches(END);
+        // A closing quotation mark belongs to the preceding utterance.
+        // Otherwise the final quote is parsed as an empty new statement.
+        let rest = text[start..].trim_start_matches(|c| {
+            END.contains(&c) || matches!(c, '”' | '’' | '」' | '』' | '"' | '）' | ')')
+        });
         let end = text.len() - rest.len();
         parts.push((text[..end].trim(), text[start..end].contains(['?', '？'])));
         text = rest;
@@ -1286,6 +1290,21 @@ mod tests {
         assert_eq!(
             utterances("Hello... Really?!"),
             [("Hello...", false), ("Really?!", true)]
+        );
+    }
+
+    #[test]
+    fn closing_quotes_do_not_create_empty_statements() {
+        let mut e = Exchange::new(Reader::default());
+        hear(&mut e, "原话是“天黑了。她还在等车。”");
+        assert_eq!(e.context, ["原话是“天黑了。", "她还在等车。”"]);
+        assert_eq!(
+            utterances("“天黑了吗？”『刚过六点。』"),
+            [("“天黑了吗？”", true), ("『刚过六点。』", false)]
+        );
+        assert_eq!(
+            utterances(r#"He said "Hi." Really?"#),
+            [(r#"He said "Hi.""#, false), ("Really?", true)]
         );
     }
 

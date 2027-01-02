@@ -524,4 +524,33 @@ New-Item -ItemType HardLink -Path 'model/habitat-01/encoder.base' -Target $base
 
 `encoder.base` 和 `surface/` 独立可选。Studio 和交互式 `readchat` 在启动时加载。没有前者时仍可使用字形、读音和小型投影，指定文件损坏时会报告错误。学习存档只保存自己的数值投影，外部模型权重不进入存档和 Git。
 
-本次 Windows CPU 验证使用上述 Q4 包的分词器、按需读取的词嵌入、首层的输入归一化、Q/K 归一化和 Q/K/V/O 权重。将因果遮罩改成全双向注意力，使用 RoPE，将原始嵌入与加上注意力残差后的表示分别池化和归一化。每段超过 24 个词元时保留首尾并在中间均匀采样。注意力子层含 6,292,736 个参数，另有 155,582,464 个可寻址的嵌入参数。这里只采用首层注意力，不运行完整 0.6B 网络或其语言输出头。小型表达模型仍用独立的 48,064 个参数。语义权重文件的读取仅支持原生宿主，本次没有验证 GPU 推理。WASM 编译使用无此文件的路径。
+单独挂接语义权重时，Windows CPU 验证使用上述 Q4 包的分词器、按需读取的词嵌入、首层的输入归一化、Q/K 归一化和 Q/K/V/O 权重。将因果遮罩改成全双向注意力，使用 RoPE，将原始嵌入与加上注意力残差后的表示分别池化和归一化。每段超过 24 个词元时保留首尾并在中间均匀采样。注意力子层含 6,292,736 个参数，另有 155,582,464 个可寻址的嵌入参数。这里只采用首层注意力，不运行完整 0.6B 网络或其语言输出头。小型表达模型仍用独立的 48,064 个参数。语义权重文件的读取仅支持原生宿主，首层双向注意力仍在 CPU 上计算。WASM 编译使用无此文件的路径。
+
+## 阅读编码器的联合表达权重
+
+在上节的存档上可选增加两路原生因果网络。Windows 实验使用本页列出的 Qwen3-1.7B Q4-LS 和 Qwen3-0.6B Q4。前者作为较大的评分分支，后者作为较小的表达分支。两者都运行完整的 28 层，使用各自的 KV 缓存。双向阅读仍只用 `encoder.base` 中的首层注意力。小模型同时担任两个用途时，无须额外复制模型包。
+
+下面的 PowerShell 片段用于尚未启用联合表达的本地存档。先准备两个模型包并停止读取该目录的服务。路径不存在时创建硬链接，不要改写链接内的权重。配置使用无 BOM 的 UTF-8。
+
+```powershell
+$dir = (Resolve-Path 'model/habitat-01').Path
+$judge = (Resolve-Path 'model/Qwen3-1.7B/qwen3-1.7b-q4-ls.nncoss').Path
+$voice = (Resolve-Path 'model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss').Path
+foreach ($f in 'judge.base','voice.base','joint.json','joint.weights') {
+    if (Test-Path "$dir/$f") { throw "已有文件 $f" }
+}
+New-Item -ItemType HardLink -Path "$dir/judge.base" -Target $judge
+New-Item -ItemType HardLink -Path "$dir/voice.base" -Target $voice
+$config = '{"gpu":true,"limit":88,"guide":"认真听对方说话。弄清谁对谁做了什么，注意时间、否定和后来补充的事实。先用一两句自己的话回答最后的问题，再简短说明依据。分清原话和推测，信息不足时说清缺少什么。发现错了就改，不编造动机。直接说重点，省去客套。Respond in the language of the user's last message."}'
+[IO.File]::WriteAllText("$dir/joint.json", $config, [Text.UTF8Encoding]::new($false))
+```
+
+`gpu` 设为 `false` 可用 CPU。输出上限 `limit` 取 8 到 160，`guide` 最多 1024 字节。两路要求词表映射相同、上下文至少 1024 个词元。只在重新启动原生阅读器时读取配置。要停用联合表达，移走 `joint.json` 后重启即可。使用方式见[联合表达实验](encoder.md#联合表达实验)。
+
+可选的 `joint.weights` 是独立的 JSON 数值投影。没有文件时从内置的两个隐元开始。下面的原生 Rust 命令在尚不存在的目录里输出一份投影和终端报告，不修改运行中的存档。它只读取参数指定的两份学习材料。不要把测试题、测试输出或验证答案当作练习材料。
+
+```sh
+cargo run --release --locked -p nncoss-encoder --features surface-training --example reflect_joint -- model/habitat-01 modelbook/knowledge/conversations.json modelbook/knowledge/reading-practice.json model/joint-trial
+```
+
+按输入文本稳定分组，实际提示词元完全相同的样本只用一次。每步先生成候选，统计目标词元是否在其中，再把真实词元作为下一步的前缀。`missing` 是两路都没有提出的目标数，`total` 是其余位置数。计算所有位置的命中比例用 `after / positions`。仅在练习组上尝试最多八次权重或结构修改，按命中数、较小宽度和分数间距依次比较。验证组总命中下降就保存原投影。分组比较只度量给定正确前缀时的预测能力。确认新对话效果后再将输出的 `joint.weights` 复制到相应存档。此过程不更新两个 Q4 文件。

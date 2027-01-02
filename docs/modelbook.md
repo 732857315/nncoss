@@ -136,7 +136,9 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w7
 - 中文小说来自 [qhchina 固定快照](https://huggingface.co/datasets/qhchina/100_top_chinese_novels/tree/f5b27715a970cef23f8974dd939d2d8b139a3b4a/data) 的《活着》《白鹿原》《长恨歌》《马桥词典》和 [NovelStory 固定快照](https://huggingface.co/datasets/NovelStory/NovelStory/tree/1159658565a5d70fef36e160e2d8e65e96a47a58) 的《九州缥缈录》《哑舍》。年代按作品发表或系列早期出版年份核对。源站文件完整性由 SHA-256 核对，不保证与纸书逐字等同。按[本地整理脚本](../tools/prepare_novel_txt.py)的文件名将有权使用的 TXT 放到 `fiction-cn/`，保留源编码，运行 `python3 tools/prepare_novel_txt.py`。单卷《哑舍 2》与合集重复，不重复收录。
 - 整理脚本只做文本预处理。它将正文按句子和长度切成小组，去除目录、链接、题卷标识和部分噪声，按整组内容去重。输出清单 `fiction-cn/inventory.json`、20 个独立轮读目录 `fiction-cn/batches/book*-*` 和常驻用的 194 组跨章节抽样 `fiction-cn/mixed/`。抽样包含《哑舍》里提到高考的两个片段。抽样源自同一套正文，不能拿来做独立测评。
 
-手工将 `knowledge/listening/*.json`（含上述四份）、`sources/fiction-cn/mixed/*.json`、`sources/fiction/fiction-en.json` 和 `sources/fiction-zh/fiction-zh.json` 复制到 `modelbook/local/relay/`，共 16 个文件、742 组。本机另有 `spoken01.json` 至 `spoken03.json` 共 16 组，合计 19 个文件、758 组。将 `knowledge/ambient/everyday.json`、`sources/chatterbot/everyday-web.json` 和 `sources/hf-chat/ambient-hf.json` 复制到 `modelbook/local/ambient/`。以上源路径相对于 `modelbook/`。元数据、授权文件和 TXT 留在原目录。运行方式见[环境声与联想](encoder.md#环境声与联想)。
+[日常感受](../modelbook/knowledge/listening/inner_life.json)增加了 48 个原创生活场景，覆盖八种情感。末句标示的感受只代表该情境中的一种解读。按整组划分后有 41 组练习和 7 组观察。
+
+手工将 `knowledge/listening/*.json`、`sources/fiction-cn/mixed/*.json`、`sources/fiction/fiction-en.json` 和 `sources/fiction-zh/fiction-zh.json` 复制到 `modelbook/local/relay/`，共 17 个文件、790 组。本机另有 `spoken01.json` 至 `spoken03.json` 共 16 组，合计 20 个文件、806 组。将 `knowledge/ambient/everyday.json`、`sources/chatterbot/everyday-web.json` 和 `sources/hf-chat/ambient-hf.json` 复制到 `modelbook/local/ambient/`。以上源路径相对于 `modelbook/`。元数据、授权文件和 TXT 留在原目录。运行方式见[环境声与联想](encoder.md#环境声与联想)。
 
 ### 本地小说索引
 

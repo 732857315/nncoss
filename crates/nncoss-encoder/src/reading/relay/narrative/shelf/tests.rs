@@ -50,7 +50,7 @@ fn withheld_groups_supply_neither_search_terms_nor_replies() {
     let mut thread = Thread::default();
     assert!(
         thread
-            .discuss(&reader, "《云间书》里的雪鹭呢？", &Device::Cpu)
+            .discuss(&reader, "《云间书》里的雪鹭呢？", &Device::Cpu, false)
             .unwrap()
             .is_none()
     );
@@ -60,7 +60,7 @@ fn withheld_groups_supply_neither_search_terms_nor_replies() {
     assert_eq!(v.frequency("青舟"), 1);
     assert_eq!(v.groups, [kept]);
     let t = thread
-        .discuss(&reader, "《云间书》讲了什么？", &Device::Cpu)
+        .discuss(&reader, "《云间书》讲了什么？", &Device::Cpu, false)
         .unwrap()
         .unwrap();
     assert_eq!(t.expression.unwrap()["group"], 2);
@@ -77,7 +77,12 @@ fn switching_books_resets_positions_and_unknown_citation_clears_the_thread() {
     let mut thread = Thread::default();
     for title in ["松林记", "纸鸢集", "松林记"] {
         let t = thread
-            .discuss(&reader, &format!("再讲讲《{title}》。"), &Device::Cpu)
+            .discuss(
+                &reader,
+                &format!("再讲讲《{title}》。"),
+                &Device::Cpu,
+                false,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(t.expression.unwrap()["title"], title);
@@ -86,7 +91,7 @@ fn switching_books_resets_positions_and_unknown_citation_clears_the_thread() {
     }
     assert!(
         thread
-            .discuss(&reader, "《从未上架》的故事呢？", &Device::Cpu)
+            .discuss(&reader, "《从未上架》的故事呢？", &Device::Cpu, false)
             .unwrap()
             .is_none()
     );
@@ -106,7 +111,7 @@ fn restoring_reader_requires_explicitly_reindexing_external_books() {
     assert!(restored.novels.0.is_empty());
     assert!(
         Thread::default()
-            .discuss(&restored, "《溪桥录》", &Device::Cpu)
+            .discuss(&restored, "《溪桥录》", &Device::Cpu, false)
             .unwrap()
             .is_none()
     );
@@ -166,14 +171,14 @@ fn a_follow_up_can_use_unseen_evidence_from_the_same_group() {
         ..Default::default()
     };
     let t = thread
-        .discuss(&reader, "两人出门修补围墙？", &Device::Cpu)
+        .discuss(&reader, "两人出门修补围墙？", &Device::Cpu, false)
         .unwrap()
         .unwrap();
     assert_eq!(t.reply.as_deref(), Some(g[1].as_str()));
     assert_eq!(thread.visited, [0]);
     assert!(
         thread
-            .discuss(&reader, "明天的天气好吗？", &Device::Cpu)
+            .discuss(&reader, "明天的天气好吗？", &Device::Cpu, false)
             .unwrap()
             .is_none()
     );
@@ -233,7 +238,7 @@ fn one_incidental_match_across_books_does_not_force_a_quote() {
     assert!(reader.novels.widespread("你看"));
     assert!(!reader.novels.widespread("小岚"));
     let turn = Thread::default()
-        .discuss(&reader, "《雨记》你看，小岚？", &Device::Cpu)
+        .discuss(&reader, "《雨记》你看，小岚？", &Device::Cpu, false)
         .unwrap()
         .unwrap();
     let meta = turn.expression.unwrap();
@@ -256,14 +261,14 @@ fn a_specific_followup_can_zoom_in_on_a_previously_quoted_detail() {
         ..Default::default()
     };
     let turn = thread
-        .discuss(&reader, "在小院等了多久？", &Device::Cpu)
+        .discuss(&reader, "在小院等了多久？", &Device::Cpu, false)
         .unwrap()
         .unwrap();
     assert_eq!(turn.reply.as_ref(), Some(&g[0]));
     assert_eq!(turn.expression.unwrap()["reread"], true);
     assert!(
         thread
-            .discuss(&reader, "在小院等了多久？", &Device::Cpu)
+            .discuss(&reader, "在小院等了多久？", &Device::Cpu, false)
             .unwrap()
             .is_none()
     );
@@ -366,7 +371,7 @@ fn a_tentative_reading_needs_contrast_and_two_independent_contexts() {
     thread.compared.insert(term);
     assert!(check(&thread, &reader, "青舟？").is_none());
     let turn = Thread::default()
-        .discuss(&reader, "《渡口》青舟？", &Device::Cpu)
+        .discuss(&reader, "《渡口》青舟？", &Device::Cpu, false)
         .unwrap()
         .unwrap();
     assert_eq!(turn.question.as_deref(), Some("惊慌？"));
@@ -388,4 +393,43 @@ fn a_tentative_reading_needs_contrast_and_two_independent_contexts() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn supplied_facts_take_precedence_over_incidental_book_matches() {
+    let mut reader = Reader::default();
+    let groups = (1..9)
+        .map(|i| scene(&format!("远处的青舟到达了第{i}座码头。"), false))
+        .collect::<Vec<_>>();
+    let refs = groups.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    reader.index_novel("河岸记", "", &refs).unwrap();
+    let mut thread = Thread::default();
+    let text = "青舟到达了北岸。青舟到达了哪里？";
+    assert!(
+        thread
+            .discuss(&reader, text, &Device::Cpu, false)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        thread
+            .discuss(&reader, text, &Device::Cpu, true)
+            .unwrap()
+            .is_none()
+    );
+    assert!(thread.book.is_none());
+    assert!(
+        thread
+            .discuss(
+                &reader,
+                "《河岸记》里的青舟到达了哪里？",
+                &Device::Cpu,
+                true
+            )
+            .unwrap()
+            .is_some()
+    );
+    let mut chat = crate::reading::exchange::Exchange::new(reader);
+    let result = chat.hear(text, &[], &Device::Cpu).unwrap();
+    assert!(result.expression.is_none_or(|e| e["mode"] != "story"));
 }

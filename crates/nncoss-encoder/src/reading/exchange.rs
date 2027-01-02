@@ -796,11 +796,14 @@ impl Exchange {
         let query = last.starts_with("/ask ") || question;
         let last = last.strip_prefix("/ask ").unwrap_or(last).trim();
         let line = Line::new(last)?;
-        for (s, _) in &parts {
-            Line::new(s)?;
+        let mut grounded = false;
+        for (s, is_question) in &parts {
+            let statement = Line::new(s)?;
+            grounded |= query && !is_question && supported(&statement, &line);
         }
+        grounded |= query && parts.is_empty() && !self.evidence.is_empty();
         // Validation failures must not consume a pending follow-up.
-        let story = self.story.discuss(&self.reader, text, device)?;
+        let story = self.story.discuss(&self.reader, text, device, grounded)?;
         let just_asked = std::mem::take(&mut self.just_asked);
         let seeking_link = std::mem::take(&mut self.seeking_link);
         if let Some(story) = story {

@@ -433,6 +433,7 @@ impl Thread {
         reader: &Reader,
         text: &str,
         device: &Device,
+        grounded: bool,
     ) -> Result<Option<Turn>, String> {
         if reader.novels.0.is_empty() || text.len() > 2048 {
             return Ok(None);
@@ -443,6 +444,12 @@ impl Thread {
             *self = Self::default();
             return Ok(None);
         };
+        // A distinctive word can occur in an unrelated statement. Never
+        // discard a supplied premise or an active explanation on its own.
+        if grounded && !explicit {
+            *self = Self::default();
+            return Ok(None);
+        }
         let same = self.book == Some(b);
         let v = &shelf.0[b];
         if !same {

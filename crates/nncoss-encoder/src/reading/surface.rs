@@ -173,44 +173,63 @@ impl Surface {
         };
         let first = row(&d.text);
         let preferred = row(choices[0]);
-        let values = encoder.dialogue.run(device, &[first, preferred])?;
+        let focus = encoder.attend(source, &[&d.text, choices[0]], device)?;
+        let values = &focus.scores;
         let repeated = encoder.spoken.repeated(&d.text);
         let dropped = first[2] < preferred[2] && values[0] < values[1];
         let mut selected = d.index;
-        let mut revised = false;
-        let mut second = None;
+        let mut emitted = d.text.clone();
+        let mut retry_steps = 0;
+        let mut passes = 1;
+        let mut lookahead = d.lookahead;
+        let mut stop = "stable";
+        let mut reviews = vec![focus.trace];
+        // A rejected path is consumed, so the two networks can never ping
+        // pong between wordings. Cap extra work even on very large pools.
         if d.decisions > 0 && (repeated || dropped) {
-            let eligible = choices
+            let mut pool = choices
                 .iter()
                 .enumerate()
                 .filter(|(i, s)| *i != d.index && !encoder.spoken.repeated(s))
                 .collect::<Vec<_>>();
-            if !eligible.is_empty() {
-                let alternatives = eligible.iter().map(|(_, s)| **s).collect::<Vec<_>>();
-                let retry = decode(&alternatives, Some(&d.text))?;
-                let (index, path) = eligible[retry.index];
+            stop = "exhausted";
+            while !pool.is_empty() {
+                if passes >= 4 {
+                    stop = "budget";
+                    break;
+                }
+                let alternatives = pool.iter().map(|(_, s)| **s).collect::<Vec<_>>();
+                let retry = decode(&alternatives, Some(&emitted))?;
+                let (index, path) = pool.remove(retry.index);
                 if *path != retry.text {
                     return Err("复核输出偏离证据路径".into());
                 }
-                let check = row(&retry.text);
-                let score = encoder.dialogue.run(device, &[check])?[0];
-                // Revision can only retain or improve the encoder's own
-                // evidence coverage. No further iteration on a tie.
-                if check[2] >= first[2] && score >= values[0] && (repeated || score > values[0]) {
+                passes += 1;
+                retry_steps += retry.steps;
+                lookahead += retry.lookahead;
+                emitted = retry.text;
+                let check = row(&emitted);
+                let review = encoder.attend(source, &[&d.text, &emitted], device)?;
+                let scores = review.scores;
+                reviews.push(review.trace);
+                if check[2] >= first[2]
+                    && scores[1] >= scores[0]
+                    && (repeated || scores[1] > scores[0])
+                {
                     selected = index;
-                    revised = true;
+                    stop = "accepted";
+                    break;
                 }
-                second = Some(retry);
             }
         }
         Ok((
             selected,
             serde_json::json!({"steps":d.steps,"forks":d.forks,"decisions":d.decisions,
-            "choices":choices.len(),"selected":selected,"rollovers":d.rollovers,
+            "lookahead":lookahead,"stop":"end_of_path","choices":choices.len(),"selected":selected,"rollovers":d.rollovers,
             "review":{"initial":d.index,"width":encoder.dialogue.width(),
                 "alignment":values,"repeated":repeated,"dropped":dropped,
-                "passes":1+usize::from(second.is_some()),"revised":revised,
-                "retry_steps":second.map_or(0,|s|s.steps)}}),
+                "encoder":reviews,"passes":passes,"stop":stop,"revised":selected!=d.index,
+                "retry_steps":retry_steps}}),
         ))
     }
 }

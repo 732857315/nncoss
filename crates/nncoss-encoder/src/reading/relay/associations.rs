@@ -252,6 +252,7 @@ impl Reader {
             }
             let mut hits = Keys::new();
             let mut support = 0;
+            let mut coherent = false;
             let mut best = None;
             for sample in sources.values() {
                 let distinctive = cue
@@ -262,6 +263,7 @@ impl Reader {
                 if distinctive.is_empty() {
                     continue;
                 }
+                coherent |= distinctive.len() >= 2;
                 hits.extend(distinctive);
                 support += 1;
                 let row = idx.row(&cue, sample);
@@ -271,6 +273,7 @@ impl Reader {
             }
             if let Some(row) = best
                 && hits.len() >= 2
+                && (coherent || support >= 3)
             {
                 candidates.push((term.clone(), row, support, hits.len()));
             }

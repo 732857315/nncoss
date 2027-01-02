@@ -11,6 +11,8 @@ pub struct Turn {
     pub edited: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expression: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycles: Option<serde_json::Value>,
 }
 
 struct Alternative {
@@ -36,6 +38,7 @@ enum Pending {
 
 pub struct Exchange {
     reader: Reader,
+    cycle: Option<serde_json::Value>,
     memory: memory::Memory,
     context: Vec<String>,
     previous: Option<String>,
@@ -508,6 +511,7 @@ impl Exchange {
         reader.spoken = Default::default();
         Self {
             reader,
+            cycle: None,
             memory: memory::Memory::default(),
             context: vec![],
             previous: None,
@@ -731,7 +735,9 @@ impl Exchange {
         book: &[Vec<String>],
         device: &Device,
     ) -> Result<Turn, String> {
-        let turn = self.process(text, book, device)?;
+        self.cycle = None;
+        let mut turn = self.process(text, book, device)?;
+        turn.cycles = self.cycle.take();
         self.reader.spoken.record(&turn);
         Ok(turn)
     }
@@ -821,8 +827,45 @@ impl Exchange {
                 self.memory.retain(&mut self.context, s);
             }
         }
+        let mut focus = self.context.last().cloned();
         let window = if query {
-            self.memory.select(&self.context, last)
+            let brain = self
+                .reader
+                .association
+                .as_ref()
+                .unwrap_or(&self.reader.dialogue);
+            let (window, rounds, stop) = self.memory.recall(
+                &self.context,
+                last,
+                if standalone { &last_evidence } else { &[] },
+                brain,
+                device,
+            )?;
+            let mut cycle = serde_json::json!({"retrieval":{"rounds":rounds,"stop":stop}});
+            if self.reader.has_semantic() && !window.is_empty() {
+                // Query relevance may choose which observation to examine
+                // further, never veto a contradiction or replace a premise.
+                let mut shortlist = window.iter().rev().collect::<Vec<_>>();
+                shortlist.sort_by_key(|s| {
+                    std::cmp::Reverse(words(s).iter().filter(|w| line.words.contains(w)).count())
+                });
+                shortlist.truncate(4);
+                let refs = shortlist.iter().map(|s| s.as_str()).collect::<Vec<_>>();
+                let rank = self.reader.attend(last, &refs, device)?;
+                let preferred = rank
+                    .scores
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|&(i, &score)| (score, std::cmp::Reverse(i)))
+                    .unwrap()
+                    .0;
+                focus = Some(shortlist[preferred].clone());
+                cycle["encoder"] = rank.trace;
+                cycle["focus"] =
+                    serde_json::json!(window.iter().rposition(|s| s == shortlist[preferred]));
+            }
+            self.cycle = Some(cycle);
+            window
         } else {
             self.context.clone()
         };
@@ -845,11 +888,7 @@ impl Exchange {
                 turn.reply = Some(meaning.clone());
                 return Ok(turn);
             }
-            if let Some(f) = fork(&doc, Some(&line), false) {
-                self.ask(&mut turn, f.prompt(), Some(Pending::Choose(f)));
-                return Ok(turn);
-            }
-            if let Some(delivery) = self.reader.infer_path(
+            let path = self.reader.infer_path(
                 &doc,
                 &line,
                 if standalone { &last_evidence } else { &[] },
@@ -858,7 +897,14 @@ impl Exchange {
                     .filter(|(f, _)| f.revisiting)
                     .map(|(f, k)| f.choices[1 - *k].evidence.as_str()),
                 device,
-            )? {
+            )?;
+            if !path.as_ref().is_some_and(|d| d.details["hops"] == 3)
+                && let Some(f) = fork(&doc, Some(&line), false)
+            {
+                self.ask(&mut turn, f.prompt(), Some(Pending::Choose(f)));
+                return Ok(turn);
+            }
+            if let Some(delivery) = path {
                 if delivery.details["mode"] == "inference" {
                     self.evidence = delivery.evidence;
                 }
@@ -869,6 +915,9 @@ impl Exchange {
                 }
                 turn.expression = Some(delivery.details);
                 return Ok(turn);
+            }
+            if let Some(answer) = self.reader.refocus(&doc, &line, device)? {
+                return Ok(answer);
             }
             if doc.lines.iter().any(|s| supported(s, &line)) {
                 turn.reply = self.reader.answer(&window, last, device)?;
@@ -973,7 +1022,7 @@ impl Exchange {
             && !seeking_link
             && let Some((choices, details)) =
                 self.reader
-                    .guess(&line, query.then(|| self.context.last()).flatten(), device)?
+                    .guess(&line, query.then_some(focus.as_ref()).flatten(), device)?
         {
             let options = choices
                 .iter()

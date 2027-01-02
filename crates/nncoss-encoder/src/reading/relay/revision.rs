@@ -126,6 +126,72 @@ pub(super) fn select(
         .map(|i| (i, gap)))
 }
 
+pub(super) enum Reasoning {
+    NoChain,
+    Stop,
+    Answer(super::Delivery),
+}
+
+pub(super) fn three(
+    reader: &Reader,
+    doc: &super::Passage,
+    q: &Line,
+    previous: &[String],
+    superseded: Option<&str>,
+    device: &Device,
+) -> Result<Reasoning, String> {
+    let Some(brain) = &reader.revision else {
+        return Ok(Reasoning::NoChain);
+    };
+    let chain = match reader
+        .library
+        .paths
+        .triple(&doc.lines, q, previous, superseded)
+    {
+        Ok(None) => return Ok(Reasoning::NoChain),
+        Err(()) => return Ok(Reasoning::Stop),
+        Ok(Some(c)) => c,
+    };
+    let sources = chain.ids.map(|i| &doc.lines[i]);
+    let mut gaps = Vec::new();
+    let mut support = chain.folds.iter().map(|p| p.support).min().unwrap();
+    for (pair, idea) in sources.windows(2).zip(&chain.joints) {
+        let option = (idea.short.clone(), idea.support);
+        let Some((_, gap)) = select(brain, pair, &[option], device)? else {
+            return Ok(Reasoning::Stop);
+        };
+        support = support.min(idea.support);
+        gaps.push(gap);
+    }
+    // Keep the two intermediate events in the explanation. Its wording
+    // comes from a witnessed expansion and the remaining original edge.
+    let (mode, text) = if chain.follow {
+        let Some(detail) = &chain.joints[0].detail else {
+            return Ok(Reasoning::Stop);
+        };
+        support = support.min(chain.joints[0].detailed);
+        ("explanation", join(detail, &sources[2].raw))
+    } else {
+        ("inference", chain.folds[0].short.clone())
+    };
+    let Ok(claim) = Line::new(&text) else {
+        return Ok(Reasoning::Stop);
+    };
+    if claim.words == q.words || doc.lines.iter().any(|s| s.words == claim.words) {
+        return Ok(Reasoning::Stop);
+    }
+    // No synthesized statement enters the listener's observation set.
+    let Some((_, margin)) = select(brain, &sources, &[(text.clone(), support)], device)? else {
+        return Ok(Reasoning::Stop);
+    };
+    Ok(Reasoning::Answer(super::Delivery {
+        text,
+        evidence: sources.map(|s| s.raw.clone()).to_vec(),
+        details: json!({"mode":mode,"sources":chain.ids,"witnesses":support,
+            "margin":margin,"joint_margins":gaps,"hops":3}),
+    }))
+}
+
 impl Experiments {
     fn trial(
         &mut self,
@@ -295,6 +361,80 @@ mod tests {
         assert!(status["practice"]["predicted"].as_u64().unwrap() > 0);
         assert!(status["tried_structure"].as_u64().unwrap() > 0);
         study.reader().clone()
+    }
+
+    #[test]
+    fn three_hops_keep_both_intermediate_events_for_a_single_followup() {
+        let reader = learner();
+        let mut chat = Exchange::new(reader.clone());
+        let mut say = |s| chat.hear(s, &[], &Device::Cpu).unwrap();
+        let first = say(
+            "河道断流导致船运暂停。小鱼藏到了石缝里。水闸故障导致河道断流。船运暂停导致新茶积压。为什么新茶积压？",
+        );
+        assert_eq!(
+            first.reply.as_deref(),
+            Some("水闸故障导致新茶积压。"),
+            "{first:?}"
+        );
+        assert_eq!(first.expression.unwrap()["sources"], json!([2, 0, 3]));
+        let detail = say("为什么？");
+        assert_eq!(detail.expression.as_ref().unwrap()["mode"], "explanation");
+        for term in ["水闸故障", "河道断流", "船运暂停", "新茶积压"] {
+            assert!(detail.reply.as_ref().unwrap().contains(term));
+        }
+        assert!(say("为什么？").expression.is_none());
+        let t = say("车票在蓝包里。蓝包在铁盒里。铁盒在书柜里。车票在哪儿？");
+        assert_eq!(t.reply.as_deref(), Some("车票在书柜里。"), "{t:?}");
+        let doc = super::super::Passage::new(
+            &[
+                "The badge is in the purse.",
+                "The purse is in the satchel.",
+                "The satchel is in the car.",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let query = |s, previous: &[String]| {
+            reader
+                .infer_path(&doc, &Line::new(s).unwrap(), previous, None, &Device::Cpu)
+                .unwrap()
+                .unwrap()
+        };
+        let t = query("Where is the badge?", &[]);
+        assert_eq!(t.text, "The badge is in the car.");
+        let detail = query("How do you know?", &t.evidence);
+        assert_eq!(detail.details["hops"], 3);
+        let mut isolated = Exchange::new(reader.clone());
+        let english=isolated.hear("The badge is in the purse. The purse is in the satchel. The satchel is in the car. Where is the badge?", &[],&Device::Cpu).unwrap();
+        assert_eq!(
+            english.reply.as_deref(),
+            Some("The badge is in the car."),
+            "{english:?}"
+        );
+    }
+
+    #[test]
+    fn a_conflict_or_question_never_supplies_a_third_premise() {
+        let reader = learner();
+        for extra in [
+            "铁盒在书柜里？",
+            "书柜在铁盒里。",
+            "铁盒不在书柜里。",
+            "铁盒在书柜里。蓝包不在铁盒里。",
+            "铁盒在书柜里。铁盒在壁橱里。",
+            "铁盒在车票里。",
+            "铁盒在书柜里。书柜在车票里。",
+        ] {
+            let s = format!("车票在蓝包里。蓝包在铁盒里。{extra}车票在哪儿？");
+            let t = Exchange::new(reader.clone())
+                .hear(&s, &[], &Device::Cpu)
+                .unwrap();
+            assert_ne!(t.reply.as_deref(), Some("车票在书柜里。"), "{s}: {t:?}");
+            assert!(
+                t.expression.as_ref().is_none_or(|m| m["hops"] != 3),
+                "{s}: {t:?}"
+            );
+        }
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! Advance only the active prefix of the encoder's alternatives. Branches
 //! are characters, not token IDs: two unknown glyphs cannot share a suffix.
 use super::{Alphabet, CONTEXT, EOS, SEP, UNK};
-use nncoss_llm::Decoder;
+use nncoss_llm::{Decoder, DecoderSession};
 use nncoss_nn::Device;
+use nncoss_nn::math::{exp64, ln64};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Decision {
@@ -13,10 +14,14 @@ pub(super) struct Decision {
     pub steps: usize,
     pub forks: usize,
     pub decisions: usize,
+    /// Forks compared at phrase level, including ties.
+    pub lookahead: usize,
     pub rollovers: usize,
 }
 
 const TAIL: usize = 48;
+const MAX_BRANCHES: usize = 4;
+const EXTRA: usize = 4;
 
 // Keep the entire evidence prefix adjacent to the generation boundary.
 // An outer-loop correction is a separate, optional field after BOS.
@@ -86,29 +91,94 @@ struct Edge {
     symbol: Option<char>,
     token: u32,
     first: usize,
+    after: [u32; EXTRA],
 }
 
 #[derive(Default)]
-struct Branches(Vec<Edge>);
+struct Branches {
+    edges: Vec<Edge>,
+    depth: usize,
+}
+
+// Logits from different histories have different normalizers. Use the same
+// stable, deterministic arithmetic on all devices, even for a very weak token.
+fn log_probability(logits: &[f32], token: u32) -> Result<f64, String> {
+    let target = *logits
+        .get(token as usize)
+        .ok_or("表达词表超出模型输出范围")?;
+    let mut high = f32::NEG_INFINITY;
+    for &x in logits {
+        if !x.is_finite() {
+            return Err("表达网络分数非有限".into());
+        }
+        high = high.max(x);
+    }
+    let high = f64::from(high);
+    let mass = logits
+        .iter()
+        .map(|&x| exp64(f64::from(x) - high))
+        .sum::<f64>();
+    Ok((f64::from(target) - high) - ln64(mass))
+}
 
 impl Branches {
     fn can_score(&self) -> bool {
-        self.0.len() > 1 && self.0.iter().all(|e| e.token != UNK)
+        self.edges.len() > 1 && self.edges.iter().all(|e| e.token != UNK)
     }
 
     fn select(&self, logits: &[f32]) -> Result<Option<usize>, String> {
+        self.compare(logits, |_| Ok(0.0))
+    }
+
+    // Extend each edge only while every path through that edge agrees. Stop
+    // all probes at the shortest known suffix so length cannot bias the vote.
+    fn prepare(&mut self, active: &[(usize, &str)], encode: impl Fn(char) -> u32) {
+        self.depth = 0;
+        if self.edges.len() > MAX_BRANCHES
+            || !self.can_score()
+            || self.edges.iter().any(|e| e.token == EOS)
+        {
+            return;
+        }
+        let mut depth = EXTRA;
+        for &(index, text) in active {
+            let mut chars = text.chars();
+            let symbol = chars.next();
+            let edge = self.edges.iter_mut().find(|e| e.symbol == symbol).unwrap();
+            for (i, slot) in edge.after.iter_mut().take(depth).enumerate() {
+                let token = chars.next().map_or(UNK, &encode);
+                if token == UNK || (index != edge.first && token != *slot) {
+                    depth = i;
+                    break;
+                }
+                *slot = token;
+            }
+            if depth == 0 {
+                return;
+            }
+        }
+        self.depth = depth;
+    }
+
+    fn compare(
+        &self,
+        logits: &[f32],
+        mut continuation: impl FnMut(&Edge) -> Result<f64, String>,
+    ) -> Result<Option<usize>, String> {
         if !self.can_score() {
             return Ok(None);
         }
-        let mut high = f32::NEG_INFINITY;
+        let mut high = f64::NEG_INFINITY;
         let mut best = None;
-        for (i, edge) in self.0.iter().enumerate() {
+        for (i, edge) in self.edges.iter().enumerate() {
             let score = *logits
                 .get(edge.token as usize)
                 .ok_or("表达词表超出模型输出范围")?;
             if !score.is_finite() {
                 return Err("表达网络分数非有限".into());
             }
+            // The first-step log normalizer is identical on every edge.
+            let score = f64::from(score) + continuation(edge)?;
             if score > high {
                 high = score;
                 best = Some(i);
@@ -132,21 +202,23 @@ fn walk(
     let mut previous = None;
     let mut result = Decision::default();
     loop {
-        node.0.clear();
+        node.edges.clear();
         for &(first, text) in &active {
             let symbol = text.chars().next();
-            if !node.0.iter().any(|e| e.symbol == symbol) {
-                node.0.push(Edge {
+            if !node.edges.iter().any(|e| e.symbol == symbol) {
+                node.edges.push(Edge {
                     symbol,
                     token: symbol.map_or(EOS, &encode),
                     first,
+                    after: [UNK; EXTRA],
                 });
             }
         }
+        node.prepare(&active, &encode);
         // Advance even at forced edges, including the transition to EOS.
         let choice = advance(previous, &node)?;
-        let edge = node.0.get(choice.unwrap_or(0)).ok_or("没有可用表达")?;
-        result.forks += usize::from(node.0.len() > 1);
+        let edge = node.edges.get(choice.unwrap_or(0)).ok_or("没有可用表达")?;
+        result.forks += usize::from(node.edges.len() > 1);
         result.decisions += usize::from(choice.is_some());
         let Some(c) = edge.symbol else {
             result.index = edge.first;
@@ -183,6 +255,8 @@ pub(super) fn realize(
     let capacity = session.capacity().min(capacity);
     let prefix = conditioned_prefix(alphabet, source, feedback, capacity);
     let mut window = Window::new(prefix, capacity)?;
+    let mut probe: Option<DecoderSession> = None;
+    let mut lookahead = 0;
     let encode = |c| alphabet.ids.get(&c).copied().unwrap_or(UNK);
     let mut result = walk(choices, encode, |previous, node| {
         // Skip the vocabulary projection at forced steps, never the KV update.
@@ -199,13 +273,39 @@ pub(super) fn realize(
             session.set_compute_logits(score);
             session.prefill(&window.tokens)?;
         }
-        if score {
-            node.select(session.last_logits()?)
-        } else {
-            Ok(None)
+        if !score {
+            return Ok(None);
         }
+        let logits = session.last_logits()?;
+        let depth = node.depth.min(capacity - window.tokens.len());
+        if depth == 0 {
+            return node.select(logits);
+        }
+        // DecoderSession has no portable rewind. Reuse a single scratch KV
+        // window, replay only the live prefix once per branch, and never let
+        // tentative characters alter feedback, history or rollover counters.
+        let scratch = match &mut probe {
+            Some(s) => s,
+            None => probe.insert(decoder.session(device, capacity)?),
+        };
+        lookahead += 1;
+        node.compare(logits, |edge| {
+            scratch.reset();
+            scratch.set_compute_logits(false);
+            scratch.prefill(&window.tokens)?;
+            scratch.set_compute_logits(true);
+            let mut prior = edge.token;
+            let mut sum = 0.0;
+            for &target in &edge.after[..depth] {
+                scratch.decode(prior)?;
+                sum += log_probability(scratch.last_logits()?, target)?;
+                prior = target;
+            }
+            Ok(sum)
+        })
     })?;
     result.rollovers = window.rollovers;
+    result.lookahead = lookahead;
     Ok(result)
 }
 
@@ -225,6 +325,74 @@ mod tests {
             '丙' => C,
             _ => UNK,
         }
+    }
+
+    #[test]
+    fn a_later_word_can_outweigh_the_first_logit() {
+        let mut first = [0.; VOCAB];
+        first[A as usize] = 0.5;
+        let d = walk(&["甲丙乙", "乙丙甲"], encode, |_, node| {
+            if !node.can_score() {
+                return Ok(None);
+            }
+            assert_eq!(node.depth, 2);
+            assert_eq!(node.select(&first)?, Some(0));
+            node.compare(&first, |edge| {
+                let [middle, final_id, ..] = edge.after;
+                assert_eq!(middle, C);
+                let mut last = [0.; VOCAB];
+                last[A as usize] = 5.;
+                Ok(log_probability(&[0.; VOCAB], middle)? + log_probability(&last, final_id)?)
+            })
+        })
+        .unwrap();
+        assert_eq!(d.text, "乙丙甲");
+        assert_eq!((d.index, d.steps, d.decisions), (1, 3, 1));
+    }
+
+    #[test]
+    fn normalization_removes_logit_offsets_and_ties_keep_encoder_order() {
+        let d = walk(&["乙丙甲", "甲丙乙"], encode, |_, node| {
+            node.compare(&[0.; VOCAB], |edge| {
+                let bias = if edge.token == A { 500. } else { -500. };
+                log_probability(&[bias; VOCAB], edge.after[0])
+            })
+        })
+        .unwrap();
+        assert_eq!((d.index, d.decisions), (0, 0));
+        assert!(log_probability(&[f32::NAN, 0.], 1).is_err());
+        assert!(log_probability(&[0.], 1).is_err());
+    }
+
+    #[test]
+    fn sparse_and_nested_paths_only_compare_shared_known_depth() {
+        let check = |paths: &[&str], expected: usize| {
+            let mut first = true;
+            walk(paths, encode, |_, node| {
+                if first {
+                    assert_eq!(node.depth, expected);
+                    first = false;
+                }
+                node.select(&[0.; VOCAB])
+            })
+            .unwrap();
+        };
+        check(&["甲乙丙甲乙丙", "乙甲丙甲乙丙"], EXTRA);
+        check(&["甲乙", "乙丙甲乙丙"], 1);
+        check(&["甲乙𠮷", "乙甲丙"], 1);
+        check(&["甲𠮷乙", "乙甲丙"], 0);
+        check(&["甲乙丙", "乙甲乙", "甲乙甲"], 1);
+        check(&["甲乙", "甲乙", "乙甲"], 1);
+        check(&["", "乙甲"], 0);
+        let _ = walk(
+            &["1甲", "2甲", "3甲", "4甲", "5甲"],
+            u32::from,
+            |_, node| {
+                assert_eq!(node.depth, 0);
+                Ok(None)
+            },
+        )
+        .unwrap();
     }
 
     #[test]
@@ -254,6 +422,7 @@ mod tests {
                 steps: 4,
                 forks: 2,
                 decisions: 2,
+                lookahead: 0,
                 rollovers: 0
             }
         );
@@ -302,6 +471,7 @@ mod tests {
                 steps: 1,
                 forks: 1,
                 decisions: 1,
+                lookahead: 0,
                 rollovers: 0
             }
         );

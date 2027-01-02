@@ -7,7 +7,10 @@ use std::{collections::BTreeMap, ops::Range};
 mod exchange;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host;
+mod reasoning;
 mod relay;
+#[cfg(not(target_arch = "wasm32"))]
+mod semantic;
 mod study;
 pub mod surface;
 pub use exchange::{Exchange, Turn};
@@ -41,6 +44,9 @@ pub struct Reader {
     surface: Option<std::sync::Arc<surface::Surface>>,
     #[serde(skip)]
     spoken: surface::Spoken,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    semantic: Option<std::sync::Arc<semantic::Semantic>>,
     #[serde(skip)]
     novels: std::sync::Arc<relay::narrative::Shelf>,
     #[serde(skip)]
@@ -60,6 +66,8 @@ impl Default for Reader {
             storyteller: None,
             surface: None,
             spoken: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            semantic: None,
             novels: Default::default(),
             library: Default::default(),
         }

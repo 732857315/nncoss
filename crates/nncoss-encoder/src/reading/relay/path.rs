@@ -233,7 +233,111 @@ pub(super) struct Idea {
     pub follows: bool,
 }
 
+pub(super) struct Triple {
+    pub ids: [usize; 3],
+    pub joints: [Idea; 2],
+    pub folds: [Idea; 2],
+    pub follow: bool,
+}
+
 impl Paths {
+    // Ok(None) leaves the two-edge reader in charge. A conflict in a
+    // relevant longer path must not silently yield a shorter answer.
+    pub(super) fn triple(
+        &self,
+        lines: &[Line],
+        q: &Line,
+        previous: &[String],
+        superseded: Option<&str>,
+    ) -> Result<Option<Triple>, ()> {
+        if self.0.is_empty() || lines.len() < 3 {
+            return Ok(None);
+        }
+        let mut seen = BTreeSet::new();
+        let active = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                statement(s)
+                    && Some(s.fragment(&(0..s.words.len()))) != superseded
+                    && seen.insert(&s.words)
+            })
+            .collect::<Vec<_>>();
+        let mut result = None;
+        for &(i, a) in &active {
+            for &(j, b) in &active {
+                if i == j {
+                    continue;
+                }
+                let Some(left) = connect(a, b) else { continue };
+                if !self.0.contains_key(&left.relation) {
+                    continue;
+                }
+                for &(k, c) in &active {
+                    if k == i || k == j {
+                        continue;
+                    }
+                    let Some(right) = connect(b, c) else { continue };
+                    if left.relation != right.relation || left.roles[1..] != right.roles[..2] {
+                        continue;
+                    }
+                    let Some(ab) = self.infer(a, b, None, Some(q)) else {
+                        continue;
+                    };
+                    let Some(bc) = self.infer(b, c, None, Some(q)) else {
+                        continue;
+                    };
+                    let follow = ab.follows
+                        && bc.follows
+                        && matches!(previous, [x,y,z] if x==&a.raw && y==&b.raw && z==&c.raw);
+                    if !follow && !ab.asks && !bc.asks {
+                        continue;
+                    }
+                    // Both parenthesizations must independently bind the
+                    // same endpoints. Hypothetical edges stay in this scope.
+                    let ac = Line::new(&ab.short).map_err(|_| ())?;
+                    let bd = Line::new(&bc.short).map_err(|_| ())?;
+                    if connect(&ac, c).is_none_or(|f| f.relation != left.relation)
+                        || connect(a, &bd).is_none_or(|f| f.relation != left.relation)
+                    {
+                        return Err(());
+                    }
+                    let end_left = self.infer(&ac, c, None, Some(q)).ok_or(())?;
+                    let end_right = self.infer(a, &bd, None, Some(q)).ok_or(())?;
+                    if !(follow || end_left.asks && end_right.asks) {
+                        continue;
+                    }
+                    let roles = [left.roles[0], left.roles[1], left.roles[2], right.roles[2]];
+                    let ids = [i, j, k];
+                    if result.is_some()
+                        || end_left.short != end_right.short
+                        || self
+                            .0
+                            .values()
+                            .flatten()
+                            .flat_map(|w| &w.insertions)
+                            .any(|p| roles[..3].iter().any(|r| r.ends_with(p)))
+                        || active.iter().any(|&(n, line)| {
+                            !ids.contains(&n)
+                                && ([a, b, c].iter().any(|s| super::qualification(s, line))
+                                    || (contains(&line.words, &left.relation.0)
+                                        && roles.iter().any(|r| contains(&line.words, r))))
+                        })
+                    {
+                        return Err(());
+                    }
+                    result = Some(Triple {
+                        ids,
+                        joints: [ab, bc],
+                        folds: [end_left, end_right],
+                        follow,
+                    });
+                }
+            }
+        }
+        Ok(result)
+    }
+
     // Rebind only the final endpoint. A second, independent statement in
     // each learning scene must mention the proposed value. During dialogue
     // the value may be new, but both the link and its boundaries must recur.

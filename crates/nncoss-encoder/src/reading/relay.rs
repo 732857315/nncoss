@@ -5,6 +5,7 @@ mod focus;
 pub(super) mod narrative;
 mod path;
 mod phrasing;
+mod reflection;
 mod revision;
 mod story_drafts;
 use super::{Brain, Device, Line, Passage, Reader, Row, contains, strength};
@@ -298,6 +299,7 @@ struct Observations {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Lab {
+    reflection: reflection::Reflection,
     association: associations::Practice,
     stories: narrative::Practice,
     focus: focus::Search,
@@ -338,10 +340,11 @@ pub(super) fn scene_id(lines: &[String]) -> u64 {
 
 impl Lab {
     pub(super) fn valid(&self) -> bool {
-        self.stories.valid()
+        self.stories.valid() && self.reflection.valid()
     }
     pub(super) fn summary(&self, reader: &Reader) -> Value {
         let mut r = json!(self);
+        self.reflection.summarize(&mut r["reflection"]);
         self.stories.summarize(&mut r["stories"]);
         r["stories"]["width"] = json!(
             reader
@@ -486,6 +489,13 @@ impl Lab {
                 }
             }
         }
+        if !holdout {
+            self.reflection
+                .consider(voice, id, &drafts, &heard, ids.len())?;
+            if let Some(updated) = voice.as_ref() {
+                after = winner(updated, &drafts);
+            }
+        }
         self.last = Some(
             json!({"turn":self.turns,"audit":holdout,"reachable":reachable,"events":ids.len(),"alternatives":rows.len(),
             "recovered":[heard[index].recovered,heard[after].recovered],"missing_start":heard[index].missing_head,"missing_end":heard[index].missing_tail}),
@@ -618,6 +628,11 @@ impl Reader {
                 evidence: vec![],
                 details: json!({"mode":"supposition","sources":[i,j],"witnesses":support,"margin":gap}),
             }));
+        }
+        match revision::three(self, doc, q, previous, superseded, device)? {
+            revision::Reasoning::NoChain => (),
+            revision::Reasoning::Stop => return Ok(None),
+            revision::Reasoning::Answer(answer) => return Ok(Some(answer)),
         }
         for (i, a) in doc.lines.iter().enumerate() {
             for (j, b) in doc.lines.iter().enumerate() {

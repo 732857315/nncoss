@@ -689,6 +689,45 @@ impl Thread {
             .map(|((_, d, _), _)| d.row)
             .collect::<Vec<_>>();
         let selected = net.choose(Some(device), &rows)?.unwrap();
+        // The semantic pass may break close ties only between readings
+        // that retain all the same query evidence. Wording comes later.
+        let mut review = None;
+        let mut finalists = vec![selected];
+        let top = net.score(&rows[selected]);
+        let mut order = (0..rows.len())
+            .filter(|&k| {
+                k != selected
+                    && choices[k].1 == choices[selected].1
+                    && net.score(&rows[k]) >= top - 8
+            })
+            .collect::<Vec<_>>();
+        order.sort_by_key(|&i| Reverse(net.score(&rows[i])));
+        let base = |i: usize| {
+            let d = &choices[i].0.1;
+            d.before.as_deref().unwrap_or(&d.text)
+        };
+        for i in order {
+            if finalists.iter().all(|&k| base(k) != base(i)) {
+                finalists.push(i);
+            }
+            if finalists.len() >= 3 {
+                break;
+            }
+        }
+        let selected = if finalists.len() > 1 && reader.has_semantic() {
+            let passages = finalists.iter().map(|&k| base(k)).collect::<Vec<_>>();
+            let focus = reader.attend(text, &passages, device)?;
+            let best = finalists
+                .iter()
+                .enumerate()
+                .max_by_key(|&(j, &i)| (8 * net.score(&rows[i]) + focus.scores[j], Reverse(j)))
+                .unwrap()
+                .0;
+            review = Some(focus.trace);
+            finalists[best]
+        } else {
+            selected
+        };
         let mut decoder = None;
         let mut output = selected;
         if let Some(surface) = &reader.surface {
@@ -747,6 +786,9 @@ impl Thread {
             "comparison":question.as_ref().map(|_|"listening")});
         if let Some(stats) = decoder {
             meta["decoder"] = stats;
+        }
+        if let Some(stats) = review {
+            meta["encoder"] = stats;
         }
         if question.is_none()
             && let Some((term, details)) = self.hypothesis(reader, &input, &v.groups[i], device)?

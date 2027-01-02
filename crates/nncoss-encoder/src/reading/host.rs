@@ -30,6 +30,7 @@ pub struct Library {
     scenes: Arc<relay::Library>,
     novels: Arc<relay::narrative::Shelf>,
     surface: Option<Arc<super::surface::Surface>>,
+    semantic: Option<Arc<super::semantic::Semantic>>,
 }
 
 impl Sources {
@@ -50,6 +51,7 @@ impl Sources {
             scenes: reader.library,
             novels: reader.novels,
             surface: reader.surface,
+            semantic: reader.semantic,
         })
     }
 }
@@ -71,6 +73,7 @@ impl Library {
         reader.library = self.scenes.clone();
         reader.novels = self.novels.clone();
         reader.surface = self.surface.clone();
+        reader.semantic = self.semantic.clone();
         Ok(reader)
     }
 
@@ -101,6 +104,14 @@ fn read_json<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<T, String> 
 /// An absent directory keeps legacy readers working. An incomplete install
 /// is an error, never an implicit switch to unconditioned decoding.
 pub fn load_surface(reader: &mut Reader, dir: &Path) -> Result<(), String> {
+    let base = dir.join("encoder.base");
+    match base.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Ok(meta) if meta.is_file() => {
+            reader.semantic = Some(Arc::new(super::semantic::Semantic::open(&base)?));
+        }
+        _ => return Err(format!("无法读取编码器底座 {}", base.display())),
+    }
     let path = dir.join("surface");
     match path.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),

@@ -121,6 +121,8 @@ python3 -c "from huggingface_hub import snapshot_download; snapshot_download('w7
 
 每个 JSON 文件为多个场景的数组，每个场景包含 2 至 8 个单行字符串。使用事先检查过的生活对话、观察与改口经历，保留来源和原话的不确定性。不要放入考试材料、个人对话日志或模型自己的猜测。热加载读取目录第一层，最多 64 个文件，每个文件最多 64 KiB，合计 512 KiB。状态会显示材料文件名。已有的字词过滤不能代替对内容来源的核对。
 
+[换个角度看](../modelbook/knowledge/listening/viewpoints.json)有 18 组中文和 6 组英文原创短场景，涉及说话者视角、听错后的更正、角色互换和寻找反例。这里保留连贯的经历，供倾听过程自行抽取线索。将该文件复制到本地倾听目录即可在线加入，已有的阅读会话在下次启动宿主时才更新倾听索引。
+
 ### 日常对话和小说
 
 倾听、背景交谈、试卷各用独立目录。倾听里增加了[看法和感受](../modelbook/knowledge/listening/perspectives.json)、[观察与想象](../modelbook/knowledge/listening/possibilities.json)、[临时假设](../modelbook/knowledge/listening/alternatives.json)和[有引号的表达](../modelbook/knowledge/listening/noticing.json)。[原创闲聊](../modelbook/knowledge/ambient/everyday.json)另放在背景里。生活叙事可以提及高考。不要引入试题、答案、解析、考卷或题库。宿主会拦截一部分明确标识，仍需检查来源和实际内容。

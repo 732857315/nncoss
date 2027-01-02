@@ -43,6 +43,10 @@ nncoss run --model model/chestnut-vision/chestnut-vision-v1.nncoss --input 板�
 
 | 种类 | 请求的字段 | 输入字节 | 结果 |
 |------|------------|----------|------|
+| [encoder](encoder.md) | `gates`、`sets`，可选 `study`、`probe`、`verify` 或结构状态 `evolve`，空闲时可用 `reflect` | 独立知识 JSON v1，可省略，整理时须为空 | 规则候选、未知量、集合和状态，学习时另输出知识文件，结构通过 JSON 返回 |
+| [encoder 主动实验](encoder.md) | `think` 含状态和动作位数、起点、目标，可追加 `observe` | 可选转移观察 JSON 数组 | 接线候选、下一次实验、转移预测与计划 |
+| [encoder 文字对话](encoder.md) | `chat` 中英文文本，可选 `context`、`brain`、`adapt` | 外部经历 JSON 数组 | `reply`、`pronunciation`、`context`、`brain`、`choices` 及编辑记录 `change` |
+| [encoder 规则问答](encoder.md) | `chat`、`structured=true`，可选 `context` 和 `evolve` | 空 | `reply`、`pronunciation`、下一轮用的 `context` 及可选的结构状态 |
 | llm | `prompt`（文本）、`tokens`（整数数组）或 `messages`（`[{"role","content"}]`，自动套用聊天模板，可配 `thinking` 开关），`max_tokens`（默认 64）、`max_image_tokens`（多模态视觉上限）、`temperature`（默认 0，贪心）、`top_k`、`top_p`、`seed`、`stop`（遇到结束符停止，默认 true） | 可选：多模态模型（含 `mmproj`）可传 PNG／JPEG 图像字节 | `text`、`tokens`、`prompt_tokens`、`finish`（eos、length 或 stopped）；流式回调逐 token 输出增量 `delta` 与 `token` |
 | asr | `language`（默认由模型判断）、`context`、`max_new_tokens`、`chunk_seconds` | WAV（任意采样率与声道） | `language`、`text`、`raw`、`tokens`、`audio_seconds`、`truncated` |
 | tts | `text`（必填）、`speaker`（默认 vivian）、`language`（默认 auto）、`seed`、`temperature`、`top_k`、`top_p`、`greedy`、`max_frames`、`format`（wav 或 f32）、`codes` | 不用 | 字节为 WAV（16 位 PCM）或小端 f32 采样；JSON 有 `sample_rate`、`frames`、`seconds`、`truncated`，`codes` 为 true 时附上每句的码 |

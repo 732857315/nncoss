@@ -51,7 +51,7 @@ pub use speech::Speech;
 use train_hub::TrainStudio;
 pub use vision_hub::{StreamSource, VisionStudio, VisionTab};
 pub use worker::{Backend, ModelChoice};
-use worker::{Job, Piece};
+use worker::{Job, Piece, READER_ID};
 
 const COOKIE_NAME: &str = "nncoss_sid";
 const THEME_COOKIE: &str = "nncoss_theme";
@@ -65,6 +65,19 @@ const MAX_HEADER_LINE: usize = 8 * 1024;
 /// 最多同时处理的 HTTP 连接数（含 SSE/MJPEG 流），防无上限创建 OS 线程。
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 const MAX_PROMPT_BYTES: usize = 4096;
+const MAX_READER_CHARS: usize = 1_000_000;
+const MAX_READER_BYTES: usize = MAX_READER_CHARS * 4;
+// URL form encoding can expand every UTF-8 byte to three bytes.
+const MAX_READER_BODY: usize = MAX_READER_BYTES * 3 + MAX_BODY;
+
+fn prompt_error(text: &str, reading: bool) -> Option<&'static str> {
+    if reading {
+        (text.len() > MAX_READER_BYTES || text.chars().count() > MAX_READER_CHARS)
+            .then_some("阅读编码器每条消息最多 100 万个字符")
+    } else {
+        (text.len() > MAX_PROMPT_BYTES).then_some("提示词超过 4096 字节")
+    }
+}
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const VISION_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const VISION_PANEL_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'self'";
@@ -79,6 +92,8 @@ struct SavedThread {
     title: String,
     turns: Vec<Turn>,
     context: Option<(usize, usize)>,
+    model: Option<(String, String)>,
+    effective_device: Option<Device>,
 }
 
 struct ClientState {
@@ -141,6 +156,19 @@ impl Default for ClientState {
 }
 
 impl ClientState {
+    // Do not replay an LLM answer as evidence for the reader, or send a
+    // private reading exchange to an LLM with optional tools enabled.
+    fn start_separate_thread(&mut self) {
+        if !self.turns.is_empty() {
+            self.archive_active_if_nonempty();
+            self.active_thread_id = self.next_thread_id;
+            self.next_thread_id += 1;
+        }
+        self.serial += 1;
+        self.context = None;
+        self.notice = None;
+    }
+
     fn thread_summaries(&self) -> Vec<ThreadSummary> {
         if self.turns.is_empty() && self.saved_threads.is_empty() {
             return Vec::new();
@@ -172,6 +200,8 @@ impl ClientState {
             title: thread_title(&self.turns),
             turns: std::mem::take(&mut self.turns),
             context: self.context.take(),
+            model: self.model.clone(),
+            effective_device: self.effective_device,
         };
         self.saved_threads.retain(|t| t.id != saved.id);
         self.saved_threads.insert(0, saved);
@@ -183,7 +213,13 @@ fn thread_title(turns: &[Turn]) -> String {
     let Some(first) = turns.first() else {
         return "新对话".into();
     };
-    let compact: String = first.user.split_whitespace().collect::<Vec<_>>().join(" ");
+    let compact: String = first
+        .user
+        .split_whitespace()
+        .flat_map(|word| word.chars().chain(std::iter::once(' ')))
+        .take(24)
+        .collect();
+    let compact = compact.trim_end();
     if compact.is_empty() {
         return "新对话".into();
     }
@@ -243,8 +279,16 @@ struct ScanCache {
     registered: Arc<Vec<models_view::RegisteredModel>>,
 }
 
+struct ReaderChannel {
+    device: Device,
+    jobs: Sender<Job>,
+    titles: Vec<String>,
+    description: String,
+}
+
 pub struct App {
     jobs: Mutex<Sender<Job>>,
+    reader: Option<ReaderChannel>,
     description: String,
     /// 启动参数 --search：没有序号的表单（脚本）是否联网。
     search: bool,
@@ -299,10 +343,21 @@ impl App {
         knowledge: Option<PathBuf>,
         options: GenerationOptions,
     ) -> Result<Self, String> {
+        if let Backend::Reader(sources) = backend {
+            let mut app = Self::new_with_knowledge(
+                Backend::Standby(Default::default()),
+                system,
+                knowledge,
+                options,
+            )?;
+            app.attach_reader(sources, true)?;
+            return Ok(app);
+        }
         let default_system = system.clone();
         let (jobs, info) = worker::spawn(backend, system, knowledge)?;
         Ok(Self {
             jobs: Mutex::new(jobs),
+            reader: None,
             description: info.description,
             search: false,
             tools: false,
@@ -326,6 +381,30 @@ impl App {
             default_device: info.device,
             gpu_name: None,
         })
+    }
+
+    fn attach_reader(
+        &mut self,
+        sources: nncoss_encoder::reading::host::Sources,
+        default: bool,
+    ) -> Result<(), String> {
+        let (jobs, info) = worker::spawn(Backend::Reader(sources), None, None)?;
+        if default {
+            self.default_model = READER_ID.into();
+            self.description = info.description.clone();
+        }
+        self.reader = Some(ReaderChannel {
+            device: info.device,
+            jobs,
+            description: info.description,
+            titles: info.reader_titles.unwrap_or_default(),
+        });
+        Ok(())
+    }
+
+    fn reading(&self, state: &ClientState) -> bool {
+        self.reader.is_some()
+            && state.model.as_ref().map_or(&self.default_model, |(p, _)| p) == READER_ID
     }
 
     fn speech_arc(&self) -> Option<Arc<Speech>> {
@@ -409,8 +488,35 @@ impl App {
         self.cached_scan().0
     }
 
+    fn chat_choices(&self) -> Vec<ModelChoice> {
+        let Some(reader) = &self.reader else {
+            return self.current_models();
+        };
+        // Use the startup inventory or the last explicit Model Center refresh.
+        // Do not scan GGUF packages while sending a message.
+        let mut list = self
+            .scan_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or_else(|| self.models.clone(), |cache| cache.choices.clone());
+        list.insert(
+            0,
+            ModelChoice {
+                name: reader.description.clone(),
+                path: READER_ID.into(),
+                summary: "本地阅读与自主探索 · 独立存档".into(),
+                gpu_supported: false,
+            },
+        );
+        list
+    }
+
     fn has_chat_model(&self, state: &ClientState) -> bool {
-        self.is_mock || state.model.is_some() || !self.default_model.is_empty()
+        self.reading(state)
+            || self.is_mock
+            || state.model.is_some()
+            || !self.default_model.is_empty()
     }
 
     fn lookup_client(&self, cookie: Option<&str>) -> Option<Arc<Client>> {
@@ -422,13 +528,27 @@ impl App {
             .cloned()
     }
 
+    fn reader_session(&self, cookie: Option<&str>) -> bool {
+        self.reader.is_some()
+            && self
+                .lookup_client(cookie)
+                .map_or(self.default_model == READER_ID, |c| self.reading(&c.lock()))
+    }
+
     fn shell_status_for(
         &self,
         theme: Theme,
         current_path: &str,
         state: Option<&ClientState>,
     ) -> ShellStatus {
-        let scanned_total = (!self.is_mock).then(|| self.cached_scan().1.len());
+        // A reader is bound to a snapshot. Listing unrelated model packages
+        // solely to paint a badge can stall the first turn after every pause.
+        let reader_chat = state.map_or(self.default_model == READER_ID, |st| self.reading(st));
+        let scanned_total = if self.reader.is_some() && current_path == "/" {
+            Some(0)
+        } else {
+            (!self.is_mock).then(|| self.cached_scan().1.len())
+        };
         let vision_ready = self.vision.is_ready();
         let tts_ready = self.speech_arc().is_some();
         let asr_ready = self.hearing_arc().is_some();
@@ -445,6 +565,15 @@ impl App {
                 + usize::from(asr_ready)
         };
         let device_label = match (active_device, self.gpu_name.as_deref()) {
+            _ if reader_chat
+                && self
+                    .reader
+                    .as_ref()
+                    .is_some_and(|r| r.device == Device::Gpu) =>
+            {
+                "阅读编码器对话 · CPU + GPU".into()
+            }
+            _ if reader_chat => "阅读编码器对话 · CPU".into(),
             (Device::Gpu, Some(name)) => format!("GPU：{name}"),
             (Device::Gpu, None) => "Vulkan GPU · WASM 同构".into(),
             (Device::Hybrid, Some(name)) => format!("协同：{name} + CPU"),
@@ -454,6 +583,7 @@ impl App {
         };
         let threads = state.map(ClientState::thread_summaries).unwrap_or_default();
         ShellStatus {
+            reader_chat,
             vision_ready,
             vision_streaming: self.vision.is_streaming(),
             tts_ready,
@@ -515,6 +645,21 @@ impl App {
     }
 
     fn send_job(&self, job: Job) -> bool {
+        if let Some(reader) = &self.reader {
+            match &job {
+                Job::Send { model, .. } | Job::Retry { model, .. }
+                    if model.as_deref().unwrap_or(&self.default_model) == READER_ID =>
+                {
+                    return reader.jobs.send(job).is_ok();
+                }
+                Job::Reset { client } => {
+                    let _ = reader.jobs.send(Job::Reset {
+                        client: client.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
         self.jobs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -545,6 +690,9 @@ impl App {
                 break;
             };
             clients.remove(&key);
+            if self.reader.is_some() {
+                self.send_job(Job::Reset { client: key });
+            }
         }
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -571,7 +719,7 @@ impl App {
             .unwrap_or((self.default_model.as_str(), self.description.as_str()));
         let settings = self.settings_view(state);
         let status = self.shell_status_for(theme, "/", Some(state));
-        let models = self.current_models();
+        let models = self.chat_choices();
         page::head_with_status(
             description,
             state.context,
@@ -594,15 +742,19 @@ impl App {
 
     /// 完整的页面（不在生成）。显示一次换模型／换设备／参数保存提示。
     fn page(&self, state: &mut ClientState, theme: Theme) -> String {
+        self.page_with_book(state, theme, None)
+    }
+
+    fn page_with_book(&self, state: &mut ClientState, theme: Theme, book: Option<&str>) -> String {
         let thinking = state.thinking.unwrap_or(self.options.thinking);
         let search = state.search.unwrap_or(self.search);
         let tools = state.tools.unwrap_or(self.tools);
+        let reading = self.reading(state);
         let mut html = self.head(state, theme, false);
         html.push_str(&page::composer(
             state.serial,
-            thinking,
-            search,
-            tools,
+            (!reading).then_some([thinking, search, tools]),
+            book,
             false,
             self.hearing_arc().is_some(),
             !state.turns.is_empty(),
@@ -615,7 +767,11 @@ impl App {
         if let Some(notice) = state.notice.take() {
             html.push_str(&page::notice(&notice));
         }
-        if state.turns.is_empty() {
+        if state.turns.is_empty()
+            && let Some(reader) = self.reader.as_ref().filter(|_| reading)
+        {
+            html.push_str(&page::reader_empty(&reader.titles));
+        } else if state.turns.is_empty() {
             html.push_str(&page::empty(
                 state.serial,
                 thinking,
@@ -625,10 +781,19 @@ impl App {
             ));
         }
         for (index, turn) in state.turns.iter().enumerate() {
-            html.push_str(&page::turn(turn, &self.audio(index, turn, false)));
+            html.push_str(&self.history_turn(turn, index, reading));
         }
         html.push_str(page::PAGE_END);
         html
+    }
+
+    fn history_turn(&self, turn: &Turn, index: usize, reading: bool) -> String {
+        let audio = self.audio(index, turn, false);
+        if reading {
+            page::reader_turn(turn, &audio)
+        } else {
+            page::turn(turn, &audio)
+        }
     }
 
     fn is_allowed_host(&self, host_only: &str) -> bool {
@@ -706,7 +871,15 @@ impl App {
             ("GET", "/favicon.ico") => Response::text(204, "").write(out),
             ("GET", "/") => {
                 let (id, set_cookie, client) = self.client(cookie.as_deref());
-                let html = self.page(&mut client.lock(), theme);
+                let mut state = client.lock();
+                let book = request
+                    .target
+                    .strip_prefix("/?book=")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|_| self.reading(&state))
+                    .and_then(|i| self.reader.as_ref()?.titles.get(i))
+                    .map(String::as_str);
+                let html = self.page_with_book(&mut state, theme, book);
                 Response::html(200, html, set_cookie.then(|| set_cookie_header(&id))).write(out)
             }
             ("POST", "/theme") => {
@@ -769,9 +942,11 @@ impl App {
                             state.active_thread_id = selected.id;
                             state.turns = selected.turns;
                             state.context = selected.context;
+                            state.model = selected.model;
+                            state.effective_device = selected.effective_device;
                             state.serial += 1;
-                            drop(state);
                             self.send_job(Job::Reset { client: id });
+                            drop(state);
                         }
                     }
                     Err(mut state) => {
@@ -1076,19 +1251,39 @@ impl App {
         let Ok(Some(model)) = form.text("model") else {
             return Response::text(400, "invalid form").write(out);
         };
-        self.invalidate_scan_cache();
         let next = safe_next_path(form.text("next").ok().flatten().as_deref());
+        if model == READER_ID {
+            let Some(reader) = &self.reader else {
+                return Response::text(400, "未挂接阅读编码器存档").write(out);
+            };
+            match client.stop_and_wait() {
+                Ok(mut state) if !self.reading(&state) => {
+                    state.start_separate_thread();
+                    state.model = Some((READER_ID.into(), reader.description.clone()));
+                    state.effective_device = Some(Device::Cpu);
+                    self.send_job(Job::Reset { client: id });
+                }
+                Err(mut state) => state.notice = Some("上一轮尚未停止，请稍后重试。".into()),
+                _ => {}
+            }
+            return Response::redirect(next, cookie_header).write(out);
+        }
+        if self.reader.is_none() {
+            self.invalidate_scan_cache();
+        }
         // 仅允许切换到已发现的模型、启动时显式指定的默认模型，或 model/ 目录内合法路径（防任意路径探测）。
         let model = if self.is_mock {
             model
         } else {
             let trimmed = model.trim();
             let discovered = self
-                .current_models()
+                .chat_choices()
                 .into_iter()
-                .find(|m| m.path == trimmed || m.name == trimmed)
+                .find(|m| m.path != READER_ID && (m.path == trimmed || m.name == trimmed))
                 .map(|m| m.path);
-            let is_default = !self.default_model.is_empty() && trimmed == self.default_model;
+            let is_default = !self.default_model.is_empty()
+                && trimmed == self.default_model
+                && trimmed != READER_ID;
             let in_model_root = if let Ok(root) = std::fs::canonicalize(nncoss_nn::MODEL_ROOT)
                 && let Ok(cand) = std::fs::canonicalize(trimmed)
                 && cand.starts_with(&root)
@@ -1116,7 +1311,11 @@ impl App {
                 (
                     state.requested_device.unwrap_or(self.default_device),
                     state.system_prompt.clone(),
-                    state.turns.clone(),
+                    if self.reading(&state) {
+                        Vec::new()
+                    } else {
+                        state.turns.clone()
+                    },
                 )
             }
             Err(mut state) => {
@@ -1126,7 +1325,7 @@ impl App {
         };
         let (replies, reply) = channel();
         let sent = self.send_job(Job::Switch {
-            client: id,
+            client: id.clone(),
             model,
             device: Some(wanted_dev),
             system,
@@ -1141,7 +1340,13 @@ impl App {
         let mut state = client.lock();
         state.notice = Some(match result {
             Some(Ok(switched)) => {
-                let notice = if switched.device != wanted_dev {
+                let notice = if self.reading(&state) {
+                    state.start_separate_thread();
+                    if let Some(reader) = &self.reader {
+                        let _ = reader.jobs.send(Job::Reset { client: id });
+                    }
+                    format!("已切换到 {}。", switched.description)
+                } else if switched.device != wanted_dev {
                     format!(
                         "已换成 {}（该模型自动使用 {} 模式），对话接着用。",
                         switched.description,
@@ -1189,6 +1394,9 @@ impl App {
         let next = safe_next_path(form.text("next").ok().flatten().as_deref());
         // 模拟模式或待机无模型时直接更新会话偏好设备，待加载模型时自动生效。
         let (model_path, system, history) = match client.stop_and_wait() {
+            Ok(state) if self.reading(&state) => {
+                return Response::text(400, "阅读编码器对话使用存档指定的设备。").write(out);
+            }
             Ok(mut state) => {
                 let path = state
                     .model
@@ -1291,6 +1499,9 @@ impl App {
             }
         });
         match client.stop_and_wait() {
+            Ok(state) if self.reading(&state) => {
+                return Response::text(400, "阅读编码器对话使用存档参数。").write(out);
+            }
             Ok(mut state) => {
                 if let Some(t) = temp {
                     state.temperature = Some(t);
@@ -1954,24 +2165,24 @@ impl App {
         let device = state.requested_device;
         let system = state.system_prompt.clone();
         let options = self.effective_options(&state, thinking);
+        let reading = self.reading(&state);
         let mut html = self.head(&state, theme, true);
         html.push_str(&page::composer(
             state.serial,
-            thinking,
-            search,
-            tools,
+            (!reading).then_some([thinking, search, tools]),
+            None,
             true,
             self.hearing_arc().is_some(),
             !state.turns.is_empty(),
         ));
         html.push_str(page::CONVERSATION_START);
         for (index, turn) in state.turns.iter().enumerate() {
-            html.push_str(&page::turn(turn, &self.audio(index, turn, false)));
+            html.push_str(&self.history_turn(turn, index, reading));
         }
         let index = state.turns.len();
         drop(state);
         html.push_str(&page::user(&last.user));
-        let (streaming, start) = Streaming::start();
+        let (streaming, start) = Streaming::for_mode(reading);
         html.push_str(&start);
 
         let (replies, pieces) = channel();
@@ -2134,16 +2345,21 @@ impl App {
         ) else {
             return Response::text(400, "invalid form").write(out);
         };
-        if prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.len() > MAX_PROMPT_BYTES)
-        {
-            return Response::text(413, "提示词超过 4096 字节").write(out);
+        let reading_at_start = self.reader_session(cookie);
+        let mut prompt = prompt.unwrap_or_default();
+        if reading_at_start && prompt.contains("\r\n") {
+            // HTML forms serialize textarea line breaks as CRLF.
+            prompt = prompt.replace("\r\n", "\n");
+        }
+        if let Some(message) = prompt_error(&prompt, reading_at_start) {
+            return Response::text(413, message).write(out);
         }
         let (id, set_cookie, client) = self.client(cookie);
         let mut cookie_header = set_cookie.then(|| set_cookie_header(&id));
         let serial = serial.and_then(|serial| serial.parse::<u64>().ok());
-        let mut prompt = prompt.unwrap_or_default().trim().to_string();
+        if prompt.trim().len() != prompt.len() {
+            prompt = prompt.trim().to_string();
+        }
         // 语音：若已加载 ASR，立即先发出流式响应头与“正在识别语音…”提示，避免浏览器在长音频转写期间白屏等待。
         let mut heard_notice = None;
         let mut stream_started = false;
@@ -2174,16 +2390,15 @@ impl App {
                         let mut h = self.head(&st, theme, true);
                         h.push_str(&page::composer(
                             st.serial + 1,
-                            thinking,
-                            search_on,
-                            tools_on,
+                            (!self.reading(&st)).then_some([thinking, search_on, tools_on]),
+                            None,
                             true,
                             true,
                             !st.turns.is_empty(),
                         ));
                         h.push_str(page::CONVERSATION_START);
                         for (index, turn) in st.turns.iter().enumerate() {
-                            h.push_str(&page::turn(turn, &self.audio(index, turn, false)));
+                            h.push_str(&self.history_turn(turn, index, self.reading(&st)));
                         }
                         h
                     };
@@ -2216,20 +2431,15 @@ impl App {
                         prompt.push('\n');
                     }
                     prompt.push_str(&heard.text);
-                    if prompt.len() > MAX_PROMPT_BYTES {
+                    if let Some(message) = prompt_error(&prompt, reading_at_start) {
+                        let message = format!("合并语音转写后，{message}");
                         if stream_started {
-                            let _ = out.write_all(
-                                page::notice(
-                                    "合并语音转写后的提示词超过 4096 字节，请缩短后重试。",
-                                )
-                                .as_bytes(),
-                            );
+                            let _ = out.write_all(page::notice(&message).as_bytes());
                             let _ = out.write_all(page::PAGE_END.as_bytes());
                             let _ = out.flush();
                             return Ok(());
                         }
-                        return Response::text(413, "合并语音转写后的提示词超过 4096 字节")
-                            .write(out);
+                        return Response::text(413, &message).write(out);
                     }
                     heard_notice = Some(heard.notice);
                 }
@@ -2291,6 +2501,16 @@ impl App {
                 return Response::html(200, html, cookie_header).write(out);
             }
         }
+        let reading = self.reading(&state);
+        // A parallel tab may have switched models during upload, ASR or stop.
+        if reading != reading_at_start
+            && let Some(message) = prompt_error(prompt, reading)
+        {
+            return Response::text(413, message).write(out);
+        }
+        if reading && (think.is_some() || search.is_some() || tools.is_some()) {
+            return Response::text(400, "阅读编码器对话不使用生成开关或外部工具。").write(out);
+        }
         // 带序号的表单按勾选读取；无序号表单（如语音工作台转发或脚本调用）保留当前会话开关。
         let thinking = if serial.is_some() {
             think.is_some()
@@ -2307,9 +2527,11 @@ impl App {
         } else {
             state.tools.unwrap_or(self.tools)
         };
-        state.thinking = Some(thinking);
-        state.search = Some(search);
-        state.tools = Some(tools);
+        if !reading {
+            state.thinking = Some(thinking);
+            state.search = Some(search);
+            state.tools = Some(tools);
+        }
         state.busy = true;
         state.serial += 1;
         state.stop = Arc::new(AtomicBool::new(false));
@@ -2325,16 +2547,15 @@ impl App {
             let mut h = self.head(&state, theme, true);
             h.push_str(&page::composer(
                 state.serial,
-                thinking,
-                search,
-                tools,
+                (!reading).then_some([thinking, search, tools]),
+                None,
                 true,
                 self.hearing_arc().is_some(),
                 !state.turns.is_empty(),
             ));
             h.push_str(page::CONVERSATION_START);
             for (index, turn) in state.turns.iter().enumerate() {
-                h.push_str(&page::turn(turn, &self.audio(index, turn, false)));
+                h.push_str(&self.history_turn(turn, index, reading));
             }
             h
         };
@@ -2344,7 +2565,7 @@ impl App {
             html.push_str(&page::notice(notice));
         }
         html.push_str(&page::user(prompt));
-        let (streaming, start) = Streaming::start();
+        let (streaming, start) = Streaming::for_mode(reading);
         html.push_str(&start);
 
         let (replies, pieces) = channel();
@@ -2443,7 +2664,7 @@ fn handle_connection(mut stream: TcpStream, app: &App) {
         stream: &mut stream,
         deadline: Instant::now() + Duration::from_secs(60),
     };
-    let parsed = read_request(&mut reader);
+    let parsed = read_request_for(&mut reader, Some(app));
     match parsed {
         Ok(request) => {
             let _ = app.respond(&request, &mut stream);
@@ -2459,6 +2680,7 @@ pub struct Options {
     pub host: String,
     pub port: u16,
     pub mock: bool,
+    pub reader: Option<nncoss_encoder::reading::host::Sources>,
     pub vision_model: Option<PathBuf>,
     pub vision_self_train: bool,
     pub chat: Args,
@@ -2479,10 +2701,13 @@ pub fn usage() -> String {
          \x20 /audio    语音工作台（Qwen3-TTS 语音合成试听下载 · Qwen3-ASR 语音转写，按会话隔离）\n\
          \x20 /train    训练与自治进化（LLM SFT/LoRA · DPO 偏好对齐 · 无反向传播猜测式自我进化）\n\
          \x20 /models   模型中心（自动扫描全部模态模型、后台 SHA-256 校验与一键切换）\n\n\
-         未传 --model 且 model/ 暂无对话模型时，将以待机模式正常启动（视觉/语音/模型中心立即可用）。\n\n\
+         未传 --model 或 --reader 且 model/ 暂无对话模型时，将以待机模式正常启动（视觉/语音/模型中心立即可用）。\n\n\
          选项:\n\
          \x20 --host <地址>          监听地址，默认 127.0.0.1\n\
          \x20 --port <端口>          监听端口，默认 8765\n\
+         \x20 --reader <存档目录>    阅读编码器对话，新会话读取最新 reader.json\n\
+         \x20 --book <文件>          阅读编码器对话示范，可配合 --feed <目录>\n\
+         \x20 --listening <目录>     阅读编码器倾听材料，可配合 --novels <目录> 建立本地小说索引\n\
          \x20 --vision-model <路径>  指定视觉质检 `.nncoss` 模型（默认自动发现 model/ 下视觉包）\n\
          \x20 --vision-self-train    启动时自动开启产线实时视觉自训练（亦可随时在 /vision 网页一键开关）\n\
          \x20 --mock                 不加载模型，回复“MOCK_REPLY:”加上提问（验收用）\n\
@@ -2497,11 +2722,28 @@ where
 {
     let (mut host, mut port, mut mock) = ("127.0.0.1".to_string(), 8765u16, false);
     let (mut vision_model, mut vision_self_train) = (None, false);
+    let (mut state, mut book, mut feed, mut listening, mut novels) = (None, None, None, None, None);
     let mut rest = Vec::new();
     let mut args = args.into_iter();
     while let Some(argument) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{argument} 缺少参数值"));
         match argument.as_str() {
+            "--reader" | "--book" | "--feed" | "--listening" | "--novels" => {
+                let target = match argument.as_str() {
+                    "--reader" => &mut state,
+                    "--book" => &mut book,
+                    "--feed" => &mut feed,
+                    "--listening" => &mut listening,
+                    _ => &mut novels,
+                };
+                let path = value()?;
+                if path.is_empty()
+                    || path.starts_with("--")
+                    || target.replace(PathBuf::from(path)).is_some()
+                {
+                    return Err(format!("{argument} 需要一个路径且不能重复"));
+                }
+            }
             "--host" => host = value()?,
             "--port" => {
                 port = value()?
@@ -2517,10 +2759,26 @@ where
     let Some(chat) = nncoss_chat::options::parse(rest, false)? else {
         return Ok(None);
     };
+    if state.is_none()
+        && (book.is_some() || feed.is_some() || listening.is_some() || novels.is_some())
+    {
+        return Err("对话示范、倾听和小说目录需要 --reader <存档目录>".into());
+    }
+    if state.is_some() && mock {
+        return Err("--reader 不能与 --mock 同时启用".into());
+    }
+    let reader = state.map(|state| nncoss_encoder::reading::host::Sources {
+        state,
+        book,
+        feed,
+        listening,
+        novels,
+    });
     Ok(Some(Options {
         host,
         port,
         mock,
+        reader,
         vision_model,
         vision_self_train,
         chat,
@@ -2540,6 +2798,8 @@ pub fn serve(options: Options) -> Result<(), String> {
             options.chat.engine.model.display()
         );
         Backend::Engine(options.chat.engine.clone())
+    } else if options.reader.is_some() {
+        Backend::Standby(options.chat.engine.clone())
     } else {
         if options.chat.engine.model.exists() {
             eprintln!(
@@ -2559,6 +2819,13 @@ pub fn serve(options: Options) -> Result<(), String> {
         options.chat.knowledge.clone(),
         options.chat.generation,
     )?;
+    if let Some(sources) = options.reader {
+        eprintln!(
+            "nncoss-web 正在挂接阅读编码器存档 {}",
+            sources.state.display()
+        );
+        app.attach_reader(sources, !options.chat.model_explicit)?;
+    }
     app.search = options.chat.search;
     app.tools = options.chat.tools || has_knowledge;
     app.allowed_host = Some(options.host.clone());

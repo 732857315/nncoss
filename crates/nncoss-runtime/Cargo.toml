@@ -11,17 +11,19 @@ name = "nncoss_runtime"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
-default = ["llm", "asr", "tts", "vision", "diffusion", "plugins"]
+default = ["llm", "asr", "tts", "vision", "diffusion", "encoder", "plugins"]
 llm = ["dep:nncoss-llm"]
 asr = ["dep:nncoss-asr"]
 tts = ["dep:nncoss-tts"]
 vision = ["dep:nncoss-vision"]
 diffusion = ["dep:nncoss-diffusion"]
+encoder = ["dep:nncoss-encoder"]
 plugins = ["dep:nncoss-plugin"]
 
 [dependencies]
 nncoss-asr = { path = "../nncoss-asr", optional = true }
 nncoss-diffusion = { path = "../nncoss-diffusion", optional = true }
+nncoss-encoder = { path = "../nncoss-encoder", optional = true }
 nncoss-llm = { path = "../nncoss-llm", optional = true }
 nncoss-nn = { path = "../nncoss-nn" }
 nncoss-plugin = { path = "../nncoss-plugin", optional = true }

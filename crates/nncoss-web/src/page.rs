@@ -10,6 +10,7 @@ use nncoss_chat::{Device, ToolUse, Turn};
 use crate::ModelChoice;
 use crate::markdown::{escape_html, render};
 use crate::shell::{self, Section, ShellStatus};
+use crate::worker::READER_ID;
 
 /// 对话生成参数（展示于顶栏「参数」浮层，网页内实时可调）。
 #[derive(Clone, Debug)]
@@ -110,7 +111,7 @@ pub fn head_with_status(
     status: &ShellStatus,
 ) -> String {
     let context_badge = match context {
-        Some((used, capacity)) if capacity > 0 => {
+        Some((used, capacity)) if !status.reader_chat && capacity > 0 => {
             let low = capacity * 60 / 100;
             let high = capacity * 85 / 100;
             format!(
@@ -121,12 +122,16 @@ pub fn head_with_status(
         _ => String::new(),
     };
 
-    let current_path = std::path::Path::new(current);
+    // The reader ID is a virtual choice, not a file to canonicalize.
+    let is_current = |path: &str| {
+        if status.reader_chat || path == READER_ID {
+            return status.reader_chat && path == READER_ID;
+        }
+        nncoss_chat::workbench::same_model_path(path.as_ref(), current.as_ref())
+    };
     let current_name = models
         .iter()
-        .find(|m| {
-            nncoss_chat::workbench::same_model_path(std::path::Path::new(&m.path), current_path)
-        })
+        .find(|m| is_current(&m.path))
         .map(|m| m.name.as_str())
         .unwrap_or(description);
 
@@ -135,10 +140,7 @@ pub fn head_with_status(
         let items: String = models
             .iter()
             .map(|model| {
-                let is_cur = nncoss_chat::workbench::same_model_path(
-                    std::path::Path::new(&model.path),
-                    current_path,
-                );
+                let is_cur = is_current(&model.path);
                 let cls = if is_cur {
                     "menu-item is-active"
                 } else {
@@ -146,6 +148,8 @@ pub fn head_with_status(
                 };
                 let mark = if is_cur {
                     "<span class=\"pill pill-good\">✓ 当前</span>"
+                } else if model.path == READER_ID {
+                    "<span class=\"pill\">本地阅读 · CPU</span>"
                 } else if !model.gpu_supported {
                     "<span class=\"pill pill-warn\">自动协同/CPU</span>"
                 } else {
@@ -166,7 +170,16 @@ pub fn head_with_status(
                 )
             })
             .collect();
-        let dev_tag = device_short_label(settings.device);
+        let dev_tag = if status.reader_chat {
+            "CPU"
+        } else {
+            device_short_label(settings.device)
+        };
+        let note = if models.iter().any(|m| m.path == READER_ID) {
+            "<p class=\"menu-item-sub\">在阅读编码器与其他模型之间切换会新建对话，原对话保留在侧栏。</p>"
+        } else {
+            ""
+        };
         format!(
             "<details class=\"popover\">\
                <summary aria-label=\"切换模型\">\
@@ -176,7 +189,7 @@ pub fn head_with_status(
                </summary>\
                <div class=\"popover-menu\">\
                  <div class=\"popover-head\"><span>选择对话模型（点击即切换）</span><a href=\"/models\">管理全部</a></div>\
-                 <div class=\"menu-list\">{items}</div>\
+                 {note}<div class=\"menu-list\">{items}</div>\
                </div>\
              </details>",
             escape_html(current_name),
@@ -188,13 +201,43 @@ pub fn head_with_status(
         )
     };
 
-    let dev_bar = if settings.gpu_available {
+    let dev_bar = if status.reader_chat {
+        "<span class=\"pill pill-accent\">本地运行</span>".into()
+    } else if settings.gpu_available {
         device_switcher(settings.device, true, "/")
     } else {
         String::new()
     };
 
-    let settings_popover = format!(
+    let settings_popover = if status.reader_chat {
+        String::new()
+    } else {
+        generation_settings(settings)
+    };
+    let title = if status.reader_chat {
+        "阅读编码器对话 · nncoss Studio"
+    } else {
+        "智能对话 · nncoss Studio"
+    };
+    let mut html = shell::start(title, streaming, Section::Chat, "stage-chat", status);
+    html.push_str(&format!(
+        "<header class=\"bar\">\
+           <div class=\"bar-heading\">\
+             <h1>智能对话</h1>\
+             {model_popover}\
+             {context_badge}\
+           </div>\
+           <div class=\"bar-actions\">\
+             {dev_bar}\
+             {settings_popover}\
+           </div>\
+         </header>\n"
+    ));
+    html
+}
+
+fn generation_settings(settings: &ChatSettingsView) -> String {
+    format!(
         "<details class=\"popover popover-right\">\
            <summary aria-label=\"对话参数\">参数 <span class=\"popover-caret\">▾</span></summary>\
            <div class=\"popover-menu\">\
@@ -218,41 +261,40 @@ pub fn head_with_status(
         settings.temperature,
         settings.max_new_tokens,
         escape_html(&settings.system_prompt),
-    );
+    )
+}
 
-    let mut html = shell::start(
-        "智能对话 · nncoss Studio",
-        streaming,
-        Section::Chat,
-        "stage-chat",
-        status,
+pub fn reader_empty(titles: &[String]) -> String {
+    let mut html = String::from(
+        r#"<section class="empty-hero">
+      <div class="empty-emblem" aria-hidden="true"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 6Q8 3 2 5V19Q8 17 12 20Q16 17 22 19V5Q16 3 12 6V20"/></svg></div>
+      <h2>想聊点什么？</h2>
+      <p class="empty">可以直接输入中文或英文。先讲一件事，再问一个问题。</p>"#,
     );
-    html.push_str(&format!(
-        "<header class=\"bar\">\
-           <div class=\"bar-heading\">\
-             <h1>智能对话</h1>\
-             {model_popover}\
-             {context_badge}\
-           </div>\
-           <div class=\"bar-actions\">\
-             {dev_bar}\
-             {settings_popover}\
-           </div>\
-         </header>\n"
-    ));
+    if !titles.is_empty() {
+        html.push_str(r#"<div class="reader-shelf"><p>读过的书 · 点击填入书名</p><div>"#);
+        for (i, title) in titles.iter().enumerate() {
+            html.push_str(&format!(
+                r#"<a href="/?book={i}">《{}》</a>"#,
+                escape_html(title)
+            ));
+        }
+        html.push_str("</div></div>");
+    }
+    html.push_str(r#"<p class="empty">新对话会加载最新存档。聊天内容只保留在当前浏览器会话里。</p></section>"#);
     html
 }
 
 /// 悬浮输入坞：输入框、能力开关（思考／联网／工具）、可选语音输入，以及流式停止与完成后操作。
 pub fn composer(
     serial: u64,
-    thinking: bool,
-    search: bool,
-    tools: bool,
+    switches: Option<[bool; 3]>,
+    book: Option<&str>,
     streaming: bool,
     voice: bool,
     has_turns: bool,
 ) -> String {
+    let [thinking, search, tools] = switches.unwrap_or_default();
     let checked = if thinking { " checked" } else { "" };
     let searching = if search { " checked" } else { "" };
     let tooling = if tools { " checked" } else { "" };
@@ -299,22 +341,42 @@ pub fn composer(
     } else {
         ("", " required", "输入消息，按 Enter 发送…", "")
     };
+    let input = if switches.is_none() {
+        // HTML maxlength counts UTF-16 code units. A supplementary character
+        // occupies two, while the server counts Unicode scalar values.
+        let initial = book
+            .map(|t| format!("《{}》", escape_html(t)))
+            .unwrap_or_default();
+        format!(
+            r#"<textarea id="prompt" name="prompt"{required} autofocus autocomplete="off" rows="2" maxlength="{}" spellcheck="false" placeholder="输入消息或粘贴长文，最多 100 万字。回车换行，点击发送。" aria-label="输入消息">{initial}</textarea>"#,
+            crate::MAX_READER_CHARS * 2
+        )
+    } else {
+        format!(
+            r#"<input type="text" id="prompt" name="prompt"{required} autofocus autocomplete="off" maxlength="4096" placeholder="{placeholder}" aria-label="输入消息">"#
+        )
+    };
+    let controls = if switches.is_some() {
+        format!(
+            r#"<label class="think"><input type="checkbox" name="think"{checked}>思考</label>
+             <label class="think"><input type="checkbox" name="search"{searching}>联网</label>
+             <label class="think" title="模型可以调用其他模型、联网搜索、打开网页、计算与查询时间">
+             <input type="checkbox" name="tools"{tooling}>工具</label>"#
+        )
+    } else {
+        r#"<span class="bar-sub">用 ？ 或 ? 结尾提问</span>"#.into()
+    };
     format!(
         "<footer class=\"composer\"><div class=\"composer-dock\">{aux_forms}\
          <form class=\"send\" method=\"post\" action=\"/chat\"{enctype}>\
          <input type=\"hidden\" name=\"serial\" value=\"{serial}\">\
          <div class=\"send-row\">\
-           <input type=\"text\" id=\"prompt\" name=\"prompt\"{required} autofocus autocomplete=\"off\" \
-           maxlength=\"4096\" placeholder=\"{placeholder}\" aria-label=\"输入消息\">\
+           {input}\
            <button type=\"submit\">发送</button>\
          </div>\
          <div class=\"send-toggles\">\
            <div class=\"toggle-group\">\
-             {upload}\
-             <label class=\"think\"><input type=\"checkbox\" name=\"think\"{checked}>思考</label>\
-             <label class=\"think\"><input type=\"checkbox\" name=\"search\"{searching}>联网</label>\
-             <label class=\"think\" title=\"模型可以调用其他模型、联网搜索、打开网页、计算与查询时间\">\
-             <input type=\"checkbox\" name=\"tools\"{tooling}>工具</label>\
+             {upload}{controls}\
            </div>\
            {actions}\
          </div>\
@@ -406,6 +468,20 @@ pub fn notice(text: &str) -> String {
 }
 
 pub fn user(text: &str) -> String {
+    if text.len() > crate::MAX_PROMPT_BYTES {
+        // Send only a bounded preview. The complete turn remains available
+        // to the reader, Markdown export and replay.
+        let first = text.chars().take(240).collect::<String>();
+        let end = text.char_indices().rev().nth(119).map_or(0, |(i, _)| i);
+        return format!(
+            "<section class=\"message user\"><div class=\"who\">你</div>\
+             <details class=\"body\"><summary>长文 · {} 字符 · 查看首尾预览</summary>\
+             {}\n…\n{}\n（导出 MD 可查看全文）</details></section>\n",
+            text.chars().count(),
+            escape_html(&first),
+            escape_html(&text[end..])
+        );
+    }
     format!(
         "<section class=\"message user\"><div class=\"who\">你</div><div class=\"body\">{}</div></section>\n",
         escape_html(text)
@@ -513,6 +589,7 @@ pub fn searched(result: &Result<usize, String>) -> String {
 
 /// 生成中的一轮按片段输出：开头、思考与回答的原文、工具调用、结尾。
 pub struct Streaming {
+    reader: bool,
     in_thinking: bool,
     in_answer: bool,
     /// 这一段回答的原文（调用工具前结束这一段时排版）。
@@ -523,16 +600,25 @@ pub struct Streaming {
 }
 
 impl Streaming {
+    #[cfg(test)]
     pub fn start() -> (Self, String) {
+        Self::for_mode(false)
+    }
+    pub fn for_mode(reader: bool) -> (Self, String) {
         (
             Self {
+                reader,
                 in_thinking: false,
                 in_answer: false,
                 answer: String::new(),
                 in_tool: false,
                 tool_output: false,
             },
-            "<section class=\"message assistant\"><div class=\"who\">助手</div>".to_string(),
+            if reader {
+                READER_START.to_string()
+            } else {
+                "<section class=\"message assistant\"><div class=\"who\">助手</div>".to_string()
+            },
         )
     }
 
@@ -624,6 +710,9 @@ impl Streaming {
 
     /// 结束：排好版的回答、语音播放器（`audio`，没有时为空）、统计与 `#done`。
     pub fn finish(mut self, turn: &Turn, audio: &str, context: Option<(usize, usize)>) -> String {
+        if self.reader {
+            return format!("{}<div id=\"done\"></div>\n", reader_answer(turn, audio));
+        }
         let mut html = String::new();
         if self.in_tool {
             html.push_str("</div></details>");
@@ -669,4 +758,24 @@ impl Streaming {
         ));
         html
     }
+}
+
+const READER_START: &str =
+    r#"<section class="message assistant"><div class="who">阅读编码器</div>"#;
+fn reader_answer(turn: &Turn, audio: &str) -> String {
+    if turn.reply.is_empty() {
+        return "<p class=\"meta\">本轮没有生成回答或追问。可以补充上下文，再用问号提问。</p></section>\n".into();
+    }
+    format!(
+        "<div class=\"body reader-answer\">{}</div>{audio}<p class=\"meta\">本地响应 · {} ms</p></section>\n",
+        escape_html(&turn.reply),
+        turn.stats.total.as_millis()
+    )
+}
+pub fn reader_turn(turn: &Turn, audio: &str) -> String {
+    format!(
+        "{}{READER_START}{}",
+        user(&turn.user),
+        reader_answer(turn, audio)
+    )
 }

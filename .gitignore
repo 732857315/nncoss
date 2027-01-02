@@ -9,8 +9,13 @@ __pycache__/
 # 外部资料的本地部分：课本 PDF 与全文受版权保护，其余可按 docs/modelbook.md 重新获取或生成
 /modelbook/textbooks/
 /modelbook/sources/
+/modelbook/local/open-reading/
+/modelbook/local/relay/
+/modelbook/local/ambient/
 /modelbook/eval/code_contests/
 /modelbook/knowledge/textbooks.jsonl
+/modelbook/knowledge/chinese-reading.jsonl
+/modelbook/knowledge/school-reading.jsonl
 /modelbook/knowledge/store-*/
 # 临时数据：实验输出、日志与中间文件
 /tmp/

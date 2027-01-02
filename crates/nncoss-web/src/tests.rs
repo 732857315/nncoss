@@ -638,7 +638,7 @@ fn voice_input_uploads_with_the_form_and_reports_failures() {
 }
 
 #[test]
-fn only_multipart_chat_forms_may_exceed_the_body_limit() {
+fn only_multipart_chat_forms_may_exceed_the_standard_body_limit() {
     let request = |target: &str, content_type: &str, length: usize| {
         format!(
             "POST {target} HTTP/1.1\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\n\r\n"
@@ -1142,4 +1142,238 @@ fn security_hardening_blocks_csrf_rebinding_smuggling_and_session_flood() {
     assert_eq!(bad_fb.status, 400);
     let train_page = call(&app, "GET", "/train", None, "");
     assert!(train_page.body.contains("vision-jepa"));
+}
+
+#[test]
+fn reader_cli_is_explicit_and_rejects_conflicting_backends() {
+    let read = |args: &[&str]| parse_args(args.iter().map(|s| s.to_string()));
+    let opts = read(&[
+        "--reader",
+        "model/demo",
+        "--feed",
+        "feed",
+        "--listening",
+        "heard",
+        "--novels",
+        "books",
+        "--book",
+        "sample.json",
+    ])
+    .unwrap()
+    .unwrap();
+    let paths = opts.reader.unwrap();
+    assert_eq!(paths.state, Path::new("model/demo"));
+    assert_eq!(paths.novels.as_deref(), Some(Path::new("books")));
+    assert_eq!(paths.book.as_deref(), Some(Path::new("sample.json")));
+    let both = read(&["--reader", "demo", "--model", "model/base", "--search"])
+        .unwrap()
+        .unwrap();
+    assert!(both.reader.is_some() && both.chat.model_explicit && both.chat.search);
+    for bad in [
+        vec!["--novels", "books"],
+        vec!["--reader", "demo", "--mock"],
+        vec!["--reader", "demo", "--reader", "again"],
+        vec!["--reader", "--feed"],
+    ] {
+        assert!(read(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn reader_web_preserves_followups_retry_and_session_isolation() {
+    use nncoss_encoder::reading::{Reader, host::Sources};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tmp")
+        .join(format!("studio-reader-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let snapshot = dir.join("reader.json");
+    std::fs::write(&snapshot, serde_json::to_vec(&Reader::default()).unwrap()).unwrap();
+    let backend = Backend::Reader(Sources {
+        state: dir.clone(),
+        book: None,
+        feed: None,
+        listening: None,
+        novels: None,
+    });
+    let mut app = App::new(backend, None, GenerationOptions::default()).unwrap();
+    app.gpu_name = Some("Test GPU".into());
+    let page = call(&app, "GET", "/", None, "");
+    assert!(page.body.contains("阅读编码器 · 本地阅读"));
+    assert!(page.body.contains("阅读编码器对话 · CPU"));
+    for wrong in [
+        "LLM · 工具 · 联网 · 知识库",
+        "可切 GPU",
+        "待机模式",
+        "MOCK_REPLY",
+        "name=\"tools\"",
+        "name=\"search\"",
+        "name=\"think\"",
+        "action=\"/chat/settings\"",
+    ] {
+        assert!(!page.body.contains(wrong), "{wrong}");
+    }
+    let sid = page.session().unwrap();
+    let id = Some(sid.as_str());
+    let first = chat(
+        &app,
+        id,
+        "蓝信封是给舒言的。红信封是给小芮的。那封信给谁？！",
+    );
+    assert!(first.body.contains("蓝信封 / 红信封？"));
+    assert!(first.body.contains("id=\"done\""));
+    assert!(!first.body.contains("个 token"));
+    let failed = chat(&app, id, "/open https://example.org/");
+    assert!(failed.body.contains("网页对话支持"));
+    let answer = chat(&app, id, "红信封");
+    assert!(answer.body.contains("红信封是给小芮的？"));
+    let retried = call(&app, "POST", "/retry", id, "");
+    assert_eq!(retried.body.matches("红信封是给小芮的？").count(), 1);
+    assert!(app.scan_cache.lock().unwrap().is_none());
+    assert!(!chat(&app, None, "那封信给谁？").body.contains("小芮"));
+    call(&app, "POST", "/chat/new", id, "");
+    assert!(!call(&app, "GET", "/export", id, "").body.contains("小芮"));
+    call(&app, "POST", "/chat/select", id, "id=1");
+    assert!(
+        call(&app, "GET", "/export", id, "")
+            .body
+            .contains("红信封是给小芮的？")
+    );
+    call(&app, "POST", "/reset", id, "");
+    assert!(!chat(&app, id, "那封信给谁？").body.contains("小芮"));
+    std::fs::write(snapshot, b"{}").unwrap();
+    call(&app, "POST", "/chat/new", id, "");
+    let wrong = chat(&app, id, "你好");
+    assert!(wrong.body.contains("reader.json"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_picker_keeps_the_reader_and_language_model_threads_separate() {
+    use nncoss_encoder::reading::{Reader, host::Sources};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tmp")
+        .join(format!("studio-picker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("reader.json"),
+        serde_json::to_vec(&Reader::default()).unwrap(),
+    )
+    .unwrap();
+    let mut app = app();
+    app.models.push(ModelChoice {
+        path: "model/test".into(),
+        name: "Test LLM".into(),
+        summary: "Test".into(),
+        gpu_supported: true,
+    });
+    app.default_model = "model/test".into();
+    app.attach_reader(
+        Sources {
+            state: dir.clone(),
+            book: None,
+            feed: None,
+            listening: None,
+            novels: None,
+        },
+        false,
+    )
+    .unwrap();
+    let home = call(&app, "GET", "/", None, "");
+    let sid = home.session().unwrap();
+    let id = Some(sid.as_str());
+    let switch = format!("model={}", encode(READER_ID));
+    assert_eq!(home.body.matches("aria-label=\"切换模型\"").count(), 1);
+    assert!(home.body.contains(READER_ID) && home.body.contains("name=\"tools\""));
+    assert!(chat(&app, id, "regular words").body.contains("MOCK_REPLY"));
+    assert_eq!(call(&app, "POST", "/model", id, &switch).status, 303);
+    let reader = call(&app, "GET", "/", id, "");
+    assert_eq!(reader.body.matches("aria-label=\"切换模型\"").count(), 1);
+    assert!(reader.body.contains("Test LLM") && !reader.body.contains("name=\"tools\""));
+    assert!(reader.body.contains("<textarea id=\"prompt\""));
+    assert!(reader.body.contains("maxlength=\"2000000\""));
+    let body = format!("prompt={}", "x".repeat(MAX_BODY));
+    let post = |target: &str, cookie: &str, length: usize, extra: &str| {
+        format!(
+            "POST {target} HTTP/1.1\r\nCookie: {COOKIE_NAME}={cookie}\r\nContent-Type: application/x-www-form-urlencoded; charset=utf-8\r\nContent-Length: {length}\r\n{extra}\r\n{body}"
+        )
+    };
+    let parse = |text: &str| read_request_for(text.as_bytes(), Some(&app));
+    let raw = post("/chat", &sid, body.len(), "");
+    assert_eq!(parse(&raw).unwrap().body, body.as_bytes());
+    for request in [
+        post("/chat", "unissued", body.len(), ""),
+        post("/model", &sid, body.len(), ""),
+        post("/chat", &sid, MAX_READER_BODY + 1, ""),
+    ] {
+        assert_eq!(parse(&request).err().unwrap().0, 413);
+    }
+    let cross = post("/chat", &sid, body.len(), "Sec-Fetch-Site: cross-site\r\n");
+    assert_eq!(parse(&cross).err().unwrap().0, 403);
+    assert!(!reader.body.contains("MOCK_REPLY"));
+    assert_eq!(
+        call(&app, "POST", "/chat/settings", id, "temperature=1").status,
+        400
+    );
+    assert_eq!(
+        call(&app, "POST", "/chat", id, "prompt=x&tools=1").status,
+        400
+    );
+    chat(&app, id, "小猫睡在窗台上。小猫睡在哪里？");
+    assert_eq!(
+        call(&app, "POST", "/model", id, "model=missing").status,
+        303
+    );
+    assert!(call(&app, "GET", "/export", id, "").body.contains("窗台"));
+    call(&app, "POST", "/chat/select", id, "id=1");
+    let regular = call(&app, "GET", "/", id, "");
+    assert_eq!(parse(&raw).err().unwrap().0, 413);
+    assert_eq!(call(&app, "POST", "/chat", id, &body).status, 413);
+    assert!(
+        regular.body.contains("MOCK_REPLY:regular words")
+            && regular.body.contains("name=\"tools\"")
+    );
+    assert!(!call(&app, "GET", "/export", id, "").body.contains("窗台"));
+    call(&app, "POST", "/chat/select", id, "id=2");
+    let again = call(&app, "POST", "/retry", id, "");
+    assert!(again.body.contains("窗台") && !again.body.contains("MOCK_REPLY"));
+    assert!(
+        call(&app, "GET", "/", None, "")
+            .body
+            .contains("name=\"tools\"")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn standard_chat_still_advertises_tools_and_available_gpu() {
+    let mut app = app();
+    app.gpu_name = Some("Test GPU".into());
+    let page = call(&app, "GET", "/", None, "");
+    assert!(page.body.contains("LLM · 工具 · 联网 · 知识库"));
+    assert!(page.body.contains("可切 GPU：Test GPU"));
+}
+
+#[test]
+fn shelf_and_prompt_escape_external_titles() {
+    let title = r#"A"<tag>"#;
+    let shelf = page::reader_empty(&[title.into()]);
+    assert!(shelf.contains("/?book=0"));
+    assert!(!shelf.contains("<tag>"));
+    let input = page::composer(2, None, Some(title), false, false, false);
+    assert!(!input.contains("<tag>"));
+    assert!(input.contains("《A&quot;&lt;tag&gt;》"));
+}
+
+#[test]
+fn reader_counts_unicode_scalars_and_keeps_the_rendered_history_small() {
+    let text = "𠀀".repeat(MAX_READER_CHARS);
+    assert_eq!(text.len(), MAX_READER_BYTES);
+    assert_eq!(prompt_error(&text, true), None);
+    assert!(prompt_error(&text, false).is_some());
+    assert!(prompt_error(&"a".repeat(MAX_READER_CHARS + 1), true).is_some());
+    let rendered = page::user(&format!("<head>{text}<end>"));
+    assert!(rendered.len() < MAX_PROMPT_BYTES);
+    assert!(rendered.contains("首尾预览"));
+    assert!(rendered.contains("&lt;head&gt;") && rendered.contains("&lt;end&gt;"));
+    assert!(Form::parse(None, &b"a=&".repeat(MAX_BODY / 3 + 1)).is_err());
 }

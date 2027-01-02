@@ -674,6 +674,16 @@ select:focus, input:focus, textarea:focus {
 }
 .empty-hero h2 { margin: 0; font-size: 1.3rem; font-weight: 700; letter-spacing: -0.02em; }
 .empty { margin: 0; color: var(--text-subtle); font-size: 0.88rem; }
+.reader-answer { white-space: pre-wrap; }
+.reader-shelf { margin: 0.65rem 0; max-width: 34rem; }
+.reader-shelf p { color: var(--text-muted); font-size: 0.8rem; margin: 0 0 0.65rem; }
+.reader-shelf > div { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.6rem; }
+.reader-shelf a {
+  color: var(--text); font-size: 0.88rem; text-decoration: none; overflow-wrap: anywhere;
+  border: 1px solid var(--border); background: var(--bg-surface); border-radius: var(--radius-pill);
+  padding: 0.48rem 0.85rem;
+}
+.reader-shelf a:hover, .reader-shelf a:focus-visible { border-color: var(--accent); background: var(--accent-soft); }
 .starter-grid {
   width: 100%;
   margin-top: 0.65rem;
@@ -886,7 +896,7 @@ blockquote {
   gap: 0.5rem;
   align-items: center;
 }
-.send input[type=text] {
+.send input[type=text], .send textarea {
   width: auto;
   flex: 1;
   min-width: 0;
@@ -896,7 +906,8 @@ blockquote {
   font-size: 0.95rem;
   box-shadow: none;
 }
-.send input[type=text]:focus { box-shadow: none; }
+.send textarea { resize: vertical; max-height: 32vh; }
+.send input[type=text]:focus, .send textarea:focus { box-shadow: none; }
 .send-toggles {
   display: flex;
   align-items: center;

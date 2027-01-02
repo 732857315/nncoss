@@ -1,0 +1,202 @@
+[
+  {
+    "context": ["阿宁点了桂花糕。", "小陶点了红豆汤。", "我们又要了一壶茶。"],
+    "question": "小陶点的是什么？",
+    "answer": "红豆汤"
+  },
+  {
+    "context": ["小满借走了相机。", "周岩借走了三脚架。"],
+    "question": "三脚架是谁借走的？",
+    "answer": "周岩"
+  },
+  {
+    "context": ["外婆把老照片收在樟木箱里。", "外婆把旧信收在铁盒里。", "妈妈把新照片夹进了相册。"],
+    "question": "外婆把老照片收在哪儿了？",
+    "answer": "樟木箱"
+  },
+  {
+    "context": ["我给姐姐挑了银耳环。", "我给妹妹挑了蓝围巾。", "姐姐给我买了双手套。"],
+    "question": "我给姐姐挑的是什么？",
+    "answer": "银耳环"
+  },
+  {
+    "context": ["林叔原本订了周六的票。", "何姨订了周日的票。", "后来林叔改签到了周一。"],
+    "question": "林叔最后定在哪天走？",
+    "answer": "周一"
+  },
+  {
+    "context": ["合唱课在音乐厅上。", "舞蹈课在礼堂上。", "哎，我说错了，舞蹈课在排练厅上。"],
+    "question": "那舞蹈课到底在哪儿上？",
+    "answer": "排练厅"
+  },
+  {
+    "context": ["小乔养的狗叫豆包。", "孟叔养的狗叫栗子。", "栗子最爱啃胡萝卜。", "豆包最爱啃苹果。"],
+    "question": "小乔家的狗最爱啃什么？",
+    "answer": "苹果"
+  },
+  {
+    "context": ["陈珂负责摄影。", "余乐负责录音。", "负责录音的人周五到。", "负责摄影的人周四到。"],
+    "question": "周四到的是谁？",
+    "answer": "陈珂"
+  },
+  {
+    "context": ["东边的花坛种了薄荷。", "西边的花坛种了茉莉。", "小贺每天给东边的花坛浇水。"],
+    "question": "小贺每天浇的是什么植物？",
+    "answer": "薄荷"
+  },
+  {
+    "context": ["姐姐在湖心亭等我。", "哥哥在老茶馆等我。", "我先去湖心亭找姐姐。"],
+    "question": "那哥哥在哪儿等你呢？",
+    "answer": "老茶馆"
+  },
+  {
+    "context": ["杨帆把雨伞借给了方晴。", "方晴把雨衣借给了杜川。", "杜川把雨靴借给了小贺。"],
+    "question": "方晴是跟谁借的雨伞？",
+    "answer": "杨帆"
+  },
+  {
+    "context": ["周三上午我在画室。", "周三下午我在图书馆。", "周四下午我在琴房。"],
+    "question": "周三下午去哪儿能找到你？",
+    "answer": "图书馆"
+  },
+  {
+    "context": ["来春游的孩子都分好了车。", "小羽坐二号车。", "阿哲坐一号车。", "二号车的带队老师是顾老师。"],
+    "question": "谁是小羽那辆车的带队老师？",
+    "answer": "顾老师"
+  },
+  {
+    "context": ["咱们说好了，天晴就去野餐。", "下雨就去看展。", "今早雨一直没停。"],
+    "question": "按咱们的约定，今天下雨就去干什么？",
+    "answer": "看展"
+  },
+  {
+    "context": ["蓝碗里是芝麻馅。", "白碗里是花生馅。", "包汤圆时，舅舅拿走了白碗。"],
+    "question": "舅舅拿走的是哪种馅？",
+    "answer": "花生馅"
+  },
+  {
+    "context": ["昨天小芹值早班。", "今天小芹值晚班。", "今天值早班的是小邵。"],
+    "question": "今天早班轮到谁了？",
+    "answer": "小邵"
+  },
+  {
+    "context": ["头一场是木偶戏。", "第二场是皮影戏。", "刚收到通知，头一场换成了相声。", "第二场照旧。"],
+    "question": "那第二场还能看到什么？",
+    "answer": "皮影戏"
+  },
+  {
+    "context": ["马师傅修好了收音机。", "谭师傅修好了电风扇。", "我刚给马师傅结了账。"],
+    "question": "还有那台电风扇，找谁结账？",
+    "answer": "谭师傅"
+  },
+  {
+    "context": ["我爸的老家在泉州。", "我妈的老家在绍兴。", "今年过年我们回我妈的老家。"],
+    "question": "今年你们去哪个城市过年？",
+    "answer": "绍兴"
+  },
+  {
+    "context": ["小路报名参加了跳远。", "舒宁报名参加了接力。", "后来小路把报名项目改成了铅球。"],
+    "question": "小路改报了什么项目？",
+    "answer": "铅球"
+  },
+  {
+    "context": ["Nina ordered tomato soup.", "Leo ordered mushroom pie.", "They split a salad."],
+    "question": "What did Leo order for himself?",
+    "answer": "mushroom pie"
+  },
+  {
+    "context": ["Sam picked up the towels.", "Priya picked up the blankets."],
+    "question": "Who picked up the blankets?",
+    "answer": "Priya"
+  },
+  {
+    "context": ["The spare keys are in the blue jar.", "The loose change is in the green jar.", "The old keys are in a desk drawer."],
+    "question": "Which jar holds the spare keys?",
+    "answer": "blue jar"
+  },
+  {
+    "context": ["Maya sent Theo a postcard.", "Theo sent Maya a scarf.", "Maya sent Jo a cookbook."],
+    "question": "What did Maya get from Theo?",
+    "answer": "scarf"
+  },
+  {
+    "context": ["Ben was going to fly on Friday.", "Alice was going to fly on Saturday.", "Ben moved his flight to Tuesday."],
+    "question": "When is Ben flying now?",
+    "answer": "Tuesday"
+  },
+  {
+    "context": ["The picnic is at Oak Hill.", "The concert is at Pine Lake.", "Sorry, the picnic is actually at Mill Pond."],
+    "question": "So where are we having the picnic?",
+    "answer": "Mill Pond"
+  },
+  {
+    "context": ["Ada's cat is called Pepper.", "Luis's cat is called Olive.", "Pepper sleeps on the windowsill.", "Olive sleeps on the rocking chair."],
+    "question": "Where does Luis's cat sleep?",
+    "answer": "rocking chair"
+  },
+  {
+    "context": ["Owen plays the cello.", "Ruby plays the flute.", "The flute player rehearses on Mondays.", "The cello player rehearses on Thursdays."],
+    "question": "Who rehearses on Thursdays?",
+    "answer": "Owen"
+  },
+  {
+    "context": ["The bakery opens at seven.", "The cafe opens at eight.", "The bakery closes at four."],
+    "question": "What time does the bakery close?",
+    "answer": "four"
+  },
+  {
+    "context": ["I left my coat at the office.", "I left my boots at the gym.", "I'll swing by the office for my coat first."],
+    "question": "And where did you leave your boots?",
+    "answer": "gym"
+  },
+  {
+    "context": ["Grace lent Matt a tent.", "Matt lent Holly a lantern.", "Grace lent Kelly a stove."],
+    "question": "Who borrowed the lantern from Matt?",
+    "answer": "Holly"
+  },
+  {
+    "context": ["On Monday morning the twins have swimming lessons.", "On Monday afternoon they have piano lessons.", "On Tuesday morning they have art class."],
+    "question": "What do the twins have on Monday afternoon?",
+    "answer": "piano lessons"
+  },
+  {
+    "context": ["The red team meets in the library.", "The gold team meets in the courtyard.", "Tess joined the gold team yesterday."],
+    "question": "Where does Tess's team meet?",
+    "answer": "courtyard"
+  },
+  {
+    "context": ["If it's hot, we'll make iced tea.", "If it's chilly, we'll make cocoa.", "The forecast says it'll be chilly tonight."],
+    "question": "What are we making if it's chilly tonight?",
+    "answer": "cocoa"
+  },
+  {
+    "context": ["The striped bag holds the paintbrushes.", "The canvas bag holds the pencils.", "Zoe packed the striped bag for class."],
+    "question": "What was in the bag Zoe packed?",
+    "answer": "paintbrushes"
+  },
+  {
+    "context": ["Eli fed the rabbits yesterday.", "Nora fed the rabbits today.", "Eli fed the chickens today."],
+    "question": "Who fed the rabbits today?",
+    "answer": "Nora"
+  },
+  {
+    "context": ["Our first stop was going to be the aquarium.", "Our second stop was going to be the market.", "We replaced the aquarium with the museum.", "The second stop stayed the same."],
+    "question": "Where are we going after the museum?",
+    "answer": "market"
+  },
+  {
+    "context": ["Jules wrote the lyrics.", "Sasha wrote the music.", "I already thanked Jules for the words."],
+    "question": "And who wrote the music?",
+    "answer": "Sasha"
+  },
+  {
+    "context": ["My aunt lives in New Orleans.", "My uncle lives in Salt Lake City.", "We're spending the holidays at my uncle's place."],
+    "question": "Which city are you visiting for the holidays?",
+    "answer": "Salt Lake City"
+  },
+  {
+    "context": ["I signed up for pottery.", "My brother signed up for photography.", "I switched to printmaking when a spot opened up."],
+    "question": "Which class did you switch to?",
+    "answer": "printmaking"
+  }
+]

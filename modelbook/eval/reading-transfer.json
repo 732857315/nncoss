@@ -1,0 +1,222 @@
+[
+  {
+    "context": [
+      "修漆器那天，梁芷给妆盒补了金粉。",
+      "简禾给笔筒补了金粉。",
+      "两件器物最后都交给了吴师傅抛光。"
+    ],
+    "question": "笔筒上的金粉是谁补的来着？",
+    "answer": "简禾"
+  },
+  {
+    "context": [
+      "修漆器那天，简禾给妆盒补了金粉。",
+      "梁芷给笔筒补了金粉。",
+      "两件器物最后都交给了吴师傅抛光。"
+    ],
+    "question": "笔筒上的金粉是谁补的来着？",
+    "answer": "梁芷"
+  },
+  {
+    "context": [
+      "白鲸号从雾海带回了冰芯。",
+      "银鲛号从石湾带回了冰芯。",
+      "白鲸号的冰芯送去了松塔站。",
+      "银鲛号的冰芯送去了北辰站。"
+    ],
+    "question": "我想看石湾采的那批冰芯，得去哪一站？",
+    "answer": "北辰站"
+  },
+  {
+    "context": [
+      "白鲸号从石湾带回了冰芯。",
+      "银鲛号从雾海带回了冰芯。",
+      "白鲸号的冰芯送去了松塔站。",
+      "银鲛号的冰芯送去了北辰站。"
+    ],
+    "question": "我想看石湾采的那批冰芯，得去哪一站？",
+    "answer": "松塔站"
+  },
+  {
+    "context": [
+      "导演说今晚的皮影戏由石荃操偶。",
+      "过了一会儿他又说，刚才把名字念反了，操偶的是谷雨，石荃负责唱腔。"
+    ],
+    "question": "所以今晚到底谁操偶啊？",
+    "answer": "谷雨"
+  },
+  {
+    "context": [
+      "导演说今晚的皮影戏由谷雨操偶。",
+      "过了一会儿他又说，刚才把名字念反了，操偶的是石荃，谷雨负责唱腔。"
+    ],
+    "question": "所以今晚到底谁操偶啊？",
+    "answer": "石荃"
+  },
+  {
+    "context": [
+      "窑工给莲瓣碗施了梅子青。",
+      "给鱼篓瓶用的则是月白。",
+      "另有一对小酒杯还没上釉。"
+    ],
+    "question": "哪件瓷器用的是月白呀？",
+    "answer": "鱼篓瓶"
+  },
+  {
+    "context": [
+      "星环剧团的服装都出自苔原工坊。",
+      "苔原工坊把刺绣交给了沙岚。",
+      "海市剧团请沙岚做的是头饰。"
+    ],
+    "question": "星环剧团那批衣服上的花是谁绣的？",
+    "answer": "沙岚"
+  },
+  {
+    "context": [
+      "初版图录把那枚琥珀里的虫子认作了叶蝉。",
+      "显微照片出来后，编者把虫名改成了石蛾。",
+      "同页那枚树脂里的蚂蚁倒是没认错。"
+    ],
+    "question": "那枚琥珀里最后认出来的是什么虫？",
+    "answer": "石蛾"
+  },
+  {
+    "context": [
+      "这次录了两段海兽的叫声。",
+      "林照录到的是海象，段遥录到的是斑海豹。",
+      "段遥的录音里还能听见碎冰声。"
+    ],
+    "question": "有碎冰声的那段录到了哪种海兽？",
+    "answer": "斑海豹"
+  },
+  {
+    "context": [
+      "展厅里的铜版画借自鹤川美术馆。",
+      "那组木刻是青屿画社借给我们的。",
+      "鹤川美术馆还捐了两本画册。"
+    ],
+    "question": "青屿画社借给咱们的是什么呀？",
+    "answer": "木刻"
+  },
+  {
+    "context": [
+      "飞船上的菌种库由乔弦照管。",
+      "育苗舱归贺澄管。",
+      "乔弦休假这几天，菌种库暂时托付给了叶沅。",
+      "贺澄明天也要休假。"
+    ],
+    "question": "这几天要借菌种，找谁合适？",
+    "answer": "叶沅"
+  },
+  {
+    "context": [
+      "Mira cleaned the wax cylinders for the sound archive.",
+      "Jonas cleaned the lacquer discs.",
+      "Elio digitized both collections."
+    ],
+    "question": "Who did the cleaning on those lacquer discs again?",
+    "answer": "Jonas"
+  },
+  {
+    "context": [
+      "Jonas cleaned the wax cylinders for the sound archive.",
+      "Mira cleaned the lacquer discs.",
+      "Elio digitized both collections."
+    ],
+    "question": "Who did the cleaning on those lacquer discs again?",
+    "answer": "Mira"
+  },
+  {
+    "context": [
+      "The comet dust came aboard on the Petrel.",
+      "The lunar glass arrived on the Kestrel.",
+      "The Petrel unloaded at Lark Pier.",
+      "The Kestrel unloaded at Moss Quay."
+    ],
+    "question": "Where did they unload the comet dust?",
+    "answer": "Lark Pier"
+  },
+  {
+    "context": [
+      "The comet dust came aboard on the Kestrel.",
+      "The lunar glass arrived on the Petrel.",
+      "The Petrel unloaded at Lark Pier.",
+      "The Kestrel unloaded at Moss Quay."
+    ],
+    "question": "Where did they unload the comet dust?",
+    "answer": "Moss Quay"
+  },
+  {
+    "context": [
+      "I told you Nessa was playing the glass harmonica tonight.",
+      "Sorry, I got the twins mixed up.",
+      "Oren is on glass harmonica and Nessa is on viola."
+    ],
+    "question": "Hang on, who's actually playing the glass harmonica?",
+    "answer": "Oren"
+  },
+  {
+    "context": [
+      "I told you Oren was playing the glass harmonica tonight.",
+      "Sorry, I got the twins mixed up.",
+      "Nessa is on glass harmonica and Oren is on viola."
+    ],
+    "question": "Hang on, who's actually playing the glass harmonica?",
+    "answer": "Nessa"
+  },
+  {
+    "context": [
+      "The bookbinder used calfskin for the atlas.",
+      "She covered the herbarium in goatskin.",
+      "Both books have linen hinges."
+    ],
+    "question": "Which book got the calfskin cover?",
+    "answer": "atlas"
+  },
+  {
+    "context": [
+      "The bathyscaphe filmed a coral garden and a whale fall.",
+      "Inez cut the coral footage, and Dario cut the whale footage.",
+      "The festival picked the piece edited by Dario."
+    ],
+    "question": "What did the bathyscaphe film in the piece that got picked?",
+    "answer": "whale fall"
+  },
+  {
+    "context": [
+      "At first the conservator thought the blue in the halo was azurite.",
+      "The lab found indigo there instead.",
+      "The blue in the robe really was azurite."
+    ],
+    "question": "What turned out to be the blue pigment in the halo?",
+    "answer": "indigo"
+  },
+  {
+    "context": [
+      "Vera lent the puppet studio a roll of copper mesh.",
+      "Soren lent them a box of mica flakes.",
+      "The crew used the mesh for wings and the flakes for scales."
+    ],
+    "question": "Who lent them the stuff they used for the scales?",
+    "answer": "Soren"
+  },
+  {
+    "context": [
+      "The first orbital greenhouse grew saffron.",
+      "The second grew cardamom.",
+      "A mite outbreak wiped out the crop in the second greenhouse.",
+      "The first greenhouse escaped the outbreak."
+    ],
+    "question": "Which crop did the mites wipe out?",
+    "answer": "cardamom"
+  },
+  {
+    "context": [
+      "The foundry cast the heron in bronze and the fox in pewter.",
+      "Only the fox went to the winter fair.",
+      "The bronze heron stayed in the courtyard."
+    ],
+    "question": "What metal was the sculpture at the fair made of?",
+    "answer": "pewter"
+  }
+]

@@ -10,3 +10,5 @@ crates/nncoss-gpu/kernels/wgsl/*.spv binary
 crates/nncoss-gpu-kernels/wgsl/*.wgsl text eol=lf
 # Keep archived measurements byte-for-byte across Windows and Unix checkouts.
 bench/results/** -text
+# The encoder packer preserves config.json verbatim.
+crates/nncoss-encoder/preset/config.json text eol=lf

@@ -19,6 +19,7 @@ nncoss：基于 WASM 与 LLVM 的跨平台神经网络框架（早期原型）
 
 命令:
   chat      命令行对话：交互，或用 --prompt／管道回答一次
+  chat --encoder  用纯编码器进行中英文多轮文字对话，--phones 显示读音
   tui       全屏的终端对话界面
   web       统一多模态浏览器工作台（对话 / 视觉质检 / 语音 / 训练与进化 / 模型中心，默认 http://127.0.0.1:8765/）
   train     训练模型：从头训练、全参数微调、LoRA、DPO 偏好对齐（train dpo）或 Q4 KL 蒸馏（train distill），支持 CPU/GPU
@@ -124,6 +125,7 @@ fn main() -> ExitCode {
     };
     let rest: Vec<String> = arguments.collect();
     match command.as_str() {
+        "chat" if rest.first().is_some_and(|s| s == "--encoder") => run::chat(rest),
         "chat" => nncoss_chat::cli::main(rest),
         "tui" => nncoss_chat::tui::main(rest),
         "web" => match nncoss_web::run_from_args(rest) {

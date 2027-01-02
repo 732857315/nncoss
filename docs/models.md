@@ -4,6 +4,26 @@
 
 测试机为 Intel Core i7-9750H（6 核 12 线程、16 GiB 内存、macOS），Python 3.11。模型打包、GPTQ 校准量化、Q4 蒸馏与视觉训练均已由纯 Rust `nncoss` 直接承担；仅在使用 `tools/` 中外部参考对拍或教材整理辅助脚本时，才需要按 [tools/knowledge_requirements.txt](../tools/knowledge_requirements.txt) 安装 Python 依赖。所有命令都从仓库根目录执行。
 
+## 双向关系编码器 v1
+
+从仓库根目录运行 `target/release/nncoss pack crates/nncoss-encoder/preset --out model/encoder-v1.nncoss`。包中仅含构造固定网络的配置。例题和归纳结果都保存在模型外，详见[实验步骤与能力边界](encoder.md)。
+
+## 阅读编码器的微型表达模型
+
+这是可选的实验权重。训练和导出都由 Rust 的 `nncoss-train` 完成，推理复用 `nncoss-llm::Decoder`。请从仓库根目录执行，先准备 `model/`，为每次实验指定尚不存在的直属子目录。
+
+```sh
+cargo run --release -p nncoss-encoder --features surface-training --example train_surface -- --out model/surface-trial-a --steps 500 --batch 4
+```
+
+只读取 `modelbook/knowledge/listening/` 中的 `wording`、`voices`、`retellings`、`inner_life`、`noticing`、`perspective_pairs` 和 `perspectives` 七份 JSON。整组按场景编号模 5 留出，剔除与留出句子重复的学习组。词表只由学习组建立，前缀不计入监督损失。不读取试题、小说正文、网页聊天或实时抓取材料。
+
+输出包含字符表 `alphabet.json`、f32 权重 `weights.nncossllm` 和对照结果 `metrics.json`。将前两个文件一起放入阅读存档旁的子目录，例如 `model/habitat-01/surface/`，与 `model/habitat-01/reader.json` 配套。重启原 Studio 即可使用。没有该子目录时沿用纯编码器，有目录而缺文件时报告错误。更换或移开该目录需要重启。表达权重、字符表和聊天记忆都不写入编码器存档。
+
+网络使用 1 层、32 维隐状态、2 个注意力头和 64 维前馈层，输入输出共享嵌入。当前 1178 个词表项对应 48064 个参数。留出评估将同类任务的前缀交换，固定目标字符，报告交叉熵、下一字符准确率和前缀错配带来的损失差。详细边界见[循环阅读与表达](encoder.md#循环阅读与表达)。
+
+`mentor` 可另存数值探索策略，`habitat` 可用其初始化，并将探索策略、冻结副本和有限经历保存在 `model/<实验名>/checkpoint-*.json`。续跑时检查点优先。它们都属于本机实验状态，不修改编码器模型包。生成和恢复方法见[持续运行的探索环境](encoder.md)。
+
 ## 已发布模型与数据集
 
 | 仓库 | 内容 |
@@ -480,3 +500,57 @@ target/release/nncoss vision --model model/chestnut-vision/chestnut-vision-v10-d
   --camera 0 --gpu --approximate --self-train --self-train-dir tmp/vision-selftrain --self-train-every 24
 target/release/nncoss web --gpu --approximate --vision-model model/chestnut-vision/chestnut-vision-v10-dinocrop-jepa.nncoss --vision-self-train
 ```
+
+## 直接编辑表达投影
+
+可用同种子、同架构和相同字表顺序的两个原生 f32 存档做对照。先按上面的训练命令以新目录 `model/surface-trial-b` 和 `--steps 1100` 生成第二份存档。然后执行下面的命令。
+
+```sh
+cargo run --release -p nncoss-encoder --features surface-training --example train_surface -- --edit model/surface-trial-a --donor model/surface-trial-b --out model/surface-edit-c
+```
+
+编辑模式不做梯度更新。只将第一层注意力的 Q、K、V、O 四个矩阵按 75% 基线和 25% 第二份融合，词嵌入、归一化和前馈权重保持基线值。它会检查结构与词表，重新读取导出文件并报告实际变化数。输出目录与两个来源独立。只在验证后单独选择要挂接的版本。
+
+阅读对话可用 `Exchange::last_output()` 取回上次实际显示的回答和问题，清空或新建会话后重新开始。诊断输出中的 `expression.decoder.review` 包含读回对齐分、初次路径、重复信号、复核轮数和是否采用修订。模型自己说过的话不写入 `reader.json`。
+
+## 阅读编码器的可选语义权重
+
+先按本文的下载步骤准备 `model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss`，另由常驻阅读学习导出 `model/habitat-01/reader.json`。关闭需要更新的读取进程后，可以在同一 NTFS 卷上用 PowerShell 建立只供读取的文件硬链接。文件已存在时先核实其来源。不同卷可复制同一模型包到相同目标路径。不要通过硬链接编辑模型包。
+
+```powershell
+$base = (Resolve-Path -LiteralPath 'model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss').Path
+New-Item -ItemType HardLink -Path 'model/habitat-01/encoder.base' -Target $base
+```
+
+`encoder.base` 和 `surface/` 独立可选。Studio 和交互式 `readchat` 在启动时加载。没有前者时仍可使用字形、读音和小型投影，指定文件损坏时会报告错误。学习存档只保存自己的数值投影，外部模型权重不进入存档和 Git。
+
+单独挂接语义权重时，Windows CPU 验证使用上述 Q4 包的分词器、按需读取的词嵌入、首层的输入归一化、Q/K 归一化和 Q/K/V/O 权重。将因果遮罩改成全双向注意力，使用 RoPE，将原始嵌入与加上注意力残差后的表示分别池化和归一化。每段超过 24 个词元时保留首尾并在中间均匀采样。注意力子层含 6,292,736 个参数，另有 155,582,464 个可寻址的嵌入参数。这里只采用首层注意力，不运行完整 0.6B 网络或其语言输出头。小型表达模型仍用独立的 48,064 个参数。语义权重文件的读取仅支持原生宿主，首层双向注意力仍在 CPU 上计算。WASM 编译使用无此文件的路径。
+
+## 阅读编码器的联合表达权重
+
+在上节的存档上可选增加两路原生因果网络。Windows 实验使用本页列出的 Qwen3-1.7B Q4-LS 和 Qwen3-0.6B Q4。前者作为较大的评分分支，后者作为较小的表达分支。两者都运行完整的 28 层，使用各自的 KV 缓存。双向阅读仍只用 `encoder.base` 中的首层注意力。小模型同时担任两个用途时，无须额外复制模型包。
+
+下面的 PowerShell 片段用于尚未启用联合表达的本地存档。先准备两个模型包并停止读取该目录的服务。路径不存在时创建硬链接，不要改写链接内的权重。配置使用无 BOM 的 UTF-8。
+
+```powershell
+$dir = (Resolve-Path 'model/habitat-01').Path
+$judge = (Resolve-Path 'model/Qwen3-1.7B/qwen3-1.7b-q4-ls.nncoss').Path
+$voice = (Resolve-Path 'model/Qwen3-0.6B/qwen3-0.6b-q4.nncoss').Path
+foreach ($f in 'judge.base','voice.base','joint.json','joint.weights') {
+    if (Test-Path "$dir/$f") { throw "已有文件 $f" }
+}
+New-Item -ItemType HardLink -Path "$dir/judge.base" -Target $judge
+New-Item -ItemType HardLink -Path "$dir/voice.base" -Target $voice
+$config = '{"gpu":true,"limit":88,"guide":"认真听对方说话。弄清谁对谁做了什么，注意时间、否定和后来补充的事实。先用一两句自己的话回答最后的问题，再简短说明依据。分清原话和推测，信息不足时说清缺少什么。发现错了就改，不编造动机。直接说重点，省去客套。Respond in the language of the user's last message."}'
+[IO.File]::WriteAllText("$dir/joint.json", $config, [Text.UTF8Encoding]::new($false))
+```
+
+`gpu` 设为 `false` 可用 CPU。输出上限 `limit` 取 8 到 160，`guide` 最多 1024 字节。两路要求词表映射相同、上下文至少 1024 个词元。只在重新启动原生阅读器时读取配置。要停用联合表达，移走 `joint.json` 后重启即可。使用方式见[联合表达实验](encoder.md#联合表达实验)。
+
+可选的 `joint.weights` 是独立的 JSON 数值投影。没有文件时从内置的两个隐元开始。下面的原生 Rust 命令在尚不存在的目录里输出一份投影和终端报告，不修改运行中的存档。它只读取参数指定的两份学习材料。不要把测试题、测试输出或验证答案当作练习材料。
+
+```sh
+cargo run --release --locked -p nncoss-encoder --features surface-training --example reflect_joint -- model/habitat-01 modelbook/knowledge/conversations.json modelbook/knowledge/reading-practice.json model/joint-trial
+```
+
+按输入文本稳定分组，实际提示词元完全相同的样本只用一次。每步先生成候选，统计目标词元是否在其中，再把真实词元作为下一步的前缀。`missing` 是两路都没有提出的目标数，`total` 是其余位置数。计算所有位置的命中比例用 `after / positions`。仅在练习组上尝试最多八次权重或结构修改，按命中数、较小宽度和分数间距依次比较。验证组总命中下降就保存原投影。分组比较只度量给定正确前缀时的预测能力。确认新对话效果后再将输出的 `joint.weights` 复制到相应存档。此过程不更新两个 Q4 文件。

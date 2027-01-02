@@ -31,6 +31,7 @@ const USAGE: &str = "\
   mistral     Mistral 对话模型
   qwen3_asr     Qwen3-ASR（nncoss asr、对话与网页的语音输入）
   qwen3_tts     Qwen3-TTS-12Hz CustomVoice（nncoss tts、对话与网页的朗读）
+  nncoss_relation_encoder 双向关系编码器（f32，知识单独加载）
   nncoss_vision 统一视觉质检模型（nncoss vision、nncoss run、C ABI 与 WASM）
 
 由 ncnn_llm INT8 目录（含 model.json 与 *.ncnn.param/.bin）生成：
@@ -63,6 +64,11 @@ const PACKERS: &[(&str, &str, Packer)] = &[
     ("mistral", "Mistral", llm::pack),
     ("qwen3_asr", "Qwen3-ASR", nncoss_asr::pack),
     ("qwen3_tts", "Qwen3-TTS", nncoss_tts::pack),
+    (
+        nncoss_encoder::MODEL_TYPE,
+        "Relation Encoder",
+        nncoss_encoder::pack,
+    ),
     ("nncoss_vision", "Vision", nncoss_vision::pack),
 ];
 
@@ -312,7 +318,22 @@ fn run(args: Args) -> Result<(), String> {
     }
     let is_gguf = is_gguf_input(input);
     let is_directory = input.is_dir();
-    let effective_precision = args.precision.unwrap_or(if is_gguf {
+    let is_ncnn = llm::ncnn::is_ncnn_dir(input);
+    let model_type = if is_directory && !is_gguf && !is_ncnn {
+        Source::open(input)?.json("config.json")?["model_type"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    } else {
+        String::new()
+    };
+    let is_encoder = model_type == nncoss_encoder::MODEL_TYPE;
+    if is_encoder && !args.calibration.is_empty() {
+        return Err("关系编码器不支持量化校准".into());
+    }
+    let effective_precision = args.precision.unwrap_or(if is_encoder {
+        PackPrecision::F32
+    } else if is_gguf {
         PackPrecision::Native
     } else {
         PackPrecision::Int8
@@ -328,7 +349,6 @@ fn run(args: Args) -> Result<(), String> {
         ));
     }
     let started = Instant::now();
-    let is_ncnn = llm::ncnn::is_ncnn_dir(input);
     let packed = if is_ncnn {
         let tokenizer = args
             .tokenizer
@@ -393,10 +413,6 @@ fn run(args: Args) -> Result<(), String> {
                 ));
             }
         };
-        let model_type = Source::open(input)?.json("config.json")?["model_type"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
         let (_, name, pack) = PACKERS
             .iter()
             .find(|(kind, _, _)| *kind == model_type)

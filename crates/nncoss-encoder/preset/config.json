@@ -1,0 +1,5 @@
+{
+  "model_type": "nncoss_relation_encoder",
+  "version": 1,
+  "max_rounds": 64
+}

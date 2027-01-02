@@ -15,6 +15,7 @@ nncoss-asr = { path = "../nncoss-asr" }
 nncoss-chat = { path = "../nncoss-chat" }
 nncoss-core = { path = "../nncoss-core" }
 nncoss-edit = { path = "../nncoss-edit" }
+nncoss-encoder = { path = "../nncoss-encoder" }
 nncoss-llm = { path = "../nncoss-llm" }
 nncoss-nn = { path = "../nncoss-nn" }
 nncoss-plugin = { path = "../nncoss-plugin" }

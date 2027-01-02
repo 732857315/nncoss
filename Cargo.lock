@@ -928,6 +928,7 @@ dependencies = [
  "nncoss-chat",
  "nncoss-core",
  "nncoss-edit",
+ "nncoss-encoder",
  "nncoss-llm",
  "nncoss-nn",
  "nncoss-plugin",
@@ -964,6 +965,20 @@ dependencies = [
  "nncoss-nn",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "nncoss-encoder"
+version = "0.1.0"
+dependencies = [
+ "nncoss-chat",
+ "nncoss-llm",
+ "nncoss-nn",
+ "nncoss-train",
+ "pinyin",
+ "serde",
+ "serde_json",
+ "text-to-phonemes",
 ]
 
 [[package]]
@@ -1041,6 +1056,7 @@ version = "0.1.0"
 dependencies = [
  "nncoss-asr",
  "nncoss-diffusion",
+ "nncoss-encoder",
  "nncoss-llm",
  "nncoss-nn",
  "nncoss-plugin",
@@ -1090,6 +1106,7 @@ dependencies = [
  "nncoss-audio",
  "nncoss-chat",
  "nncoss-core",
+ "nncoss-encoder",
  "nncoss-knowledge",
  "nncoss-nn",
  "nncoss-plugin",
@@ -1179,6 +1196,12 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "pinyin"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e225f595052d9c46045755be4b8d7950b6d9f3c33e0c0b74ba58f11bbfa8c64b"
 
 [[package]]
 name = "png"
@@ -1695,6 +1718,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "text-to-phonemes"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4bb111f9121b255b5b74edfa2aff81d020bf99d2d253b1680595112f09225ea"
+dependencies = [
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1713,6 +1746,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokenizers"
@@ -1774,6 +1813,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-normalization-alignments"

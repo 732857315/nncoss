@@ -1,5 +1,7 @@
 //! `nncoss run`：用统一的接口（nncoss-runtime）运行任意模型。
 
+mod encoder;
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,13 +19,15 @@ const USAGE: &str = "\
 选项:
   --model <路径>          nncoss 模型包（.nncoss）、GGUF 文件或 Hugging Face 目录（目录需给 --kind）
   --mmproj <路径>         可选多模态视觉投影器（mmproj*.gguf）；配合 --input 图片使用（同目录唯一时自动发现）
-  --kind <种类>           模型的种类：llm、asr、tts、vision
+  --kind <种类>           模型的种类：llm、asr、tts、vision、diffusion、encoder
   --precision <int8|f32>  由 Hugging Face 目录加载时解码器的精度
   --device <cpu|gpu|hybrid> 在哪里计算，默认 cpu；--gpu / --hybrid 为快捷方式
   --approximate           GPU 允许近似浮点舍入（硬件不支持逐位精确时使用）
   --gpu-preference <d|i>  GPU 偏好：discrete（独立显卡，默认）或 integrated（集成显卡）
   --info                  显示模型的说明（请求的字段、输入与输出）后退出
   --request <JSON>        请求（也可以作为最后一个参数），默认 {}
+  --evolve <目录>         编码器自动累积已验证的连接。省略请求时从标准输入逐行读取 JSON，空闲时整理
+  --timeout-ms <毫秒>     --evolve 的单次工作进程超时，默认 30000。超时或崩溃后用 CPU 重试一次
   --input <路径>          输入的字节，例如语音识别的 WAV
   --out <路径>            把结果的字节写进文件，例如语音合成的 WAV
   --stream                流式输出：每段增量以一行 JSON 写到标准输出，最后输出汇总 JSON
@@ -49,6 +53,8 @@ struct Args {
     stream: bool,
     timing: bool,
     repeat: Option<usize>,
+    evolve: Option<PathBuf>,
+    timeout_ms: Option<u64>,
 }
 
 fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
@@ -94,6 +100,16 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
             }
             "--info" => args.info = true,
             "--request" => args.request = Some(value("--request")?),
+            "--evolve" => args.evolve = Some(PathBuf::from(value("--evolve")?)),
+            "--timeout-ms" => {
+                args.timeout_ms = Some(
+                    value("--timeout-ms")?
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--timeout-ms 需要正整数")?,
+                );
+            }
             "--input" => args.input = Some(PathBuf::from(value("--input")?)),
             "--out" => args.out = Some(PathBuf::from(value("--out")?)),
             "--stream" => args.stream = true,
@@ -121,6 +137,12 @@ fn parse(arguments: Vec<String>) -> Result<Option<Args>, String> {
 }
 
 fn run(args: Args) -> Result<(), String> {
+    if let Some(dir) = &args.evolve {
+        return encoder::run(&args, dir);
+    }
+    if args.timeout_ms.is_some() {
+        return Err("--timeout-ms 需要 --evolve".into());
+    }
     let model = args.model.ok_or("需要 --model <路径>")?;
     let (kind, options) = nncoss_runtime::parse_options(&Value::Object(args.options))?;
     let started = Instant::now();
@@ -144,6 +166,8 @@ fn run(args: Args) -> Result<(), String> {
         return Ok(());
     }
     let request: Value = match args.request.as_deref() {
+        Some("-") => serde_json::from_reader(std::io::stdin().lock())
+            .map_err(|error| format!("标准输入不是 JSON：{error}"))?,
         Some(text) => {
             serde_json::from_str(text).map_err(|error| format!("请求不是 JSON：{error}"))?
         }
@@ -220,6 +244,84 @@ pub fn main(arguments: Vec<String>) -> ExitCode {
         Err(error) => {
             eprintln!("nncoss run：{error}\n\n{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+pub(super) fn chat(arguments: Vec<String>) -> ExitCode {
+    const HELP: &str =
+        "nncoss chat --encoder [--model 路径] [--gpu] [--phones] [--evolve 目录] [--prompt 消息]
+    [--book 对话材料] [--idle-ms 空闲毫秒] [--structured]
+直接输入中文或英文，每行一轮。/reset 清空会话，/quit 退出。
+默认使用外部对话经历，--structured 切换到旧版规则问答，--phones 显示读音。
+/teach 示范、/choices 查看候选、/prefer 序号、/brain、/edit JSON、/reflect、/undo、/self。
+--evolve 只持久化数字状态，--idle-ms 0 暂停主动探索。";
+    let mut args = Args::default();
+    let mut phones = false;
+    let mut structured = false;
+    let mut idle_ms = 2000u64;
+    let mut it = arguments.into_iter().skip(1);
+    while let Some(k) = it.next() {
+        match k.as_str() {
+            "--help" | "-h" => {
+                println!("{HELP}");
+                return ExitCode::SUCCESS;
+            }
+            "--notices" => {
+                println!("{}", nncoss_encoder::PRONUNCIATION_NOTICES);
+                return ExitCode::SUCCESS;
+            }
+            "--phones" => phones = true,
+            "--structured" => structured = true,
+            "--gpu" => {
+                args.options
+                    .insert("device".into(), Value::String("gpu".into()));
+            }
+            "--model" | "--evolve" | "--prompt" | "--book" | "--idle-ms" => {
+                let Some(v) = it.next() else {
+                    eprintln!("{k} 需要参数");
+                    return ExitCode::from(2);
+                };
+                match k.as_str() {
+                    "--book" => args.input = Some(PathBuf::from(v)),
+                    "--idle-ms" => match v.parse() {
+                        Ok(ms) => idle_ms = ms,
+                        Err(_) => {
+                            eprintln!("--idle-ms 需要非负整数");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    "--model" => args.model = Some(PathBuf::from(v)),
+                    "--evolve" => args.evolve = Some(PathBuf::from(v)),
+                    _ => args.request = Some(v),
+                }
+            }
+            _ => {
+                eprintln!("未知选项 {k}\n{HELP}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    args.model.get_or_insert_with(|| {
+        let package = PathBuf::from("model/encoder-v1.nncoss");
+        if package.exists() {
+            package
+        } else {
+            PathBuf::from("crates/nncoss-encoder/preset")
+        }
+    });
+    if !structured {
+        args.input
+            .get_or_insert_with(|| PathBuf::from("modelbook/knowledge/conversations.json"));
+    } else if args.input.is_some() {
+        eprintln!("--structured 不接收 --book");
+        return ExitCode::from(2);
+    }
+    match encoder::chat(&args, phones, structured, idle_ms) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("nncoss chat --encoder：{e}");
+            ExitCode::FAILURE
         }
     }
 }

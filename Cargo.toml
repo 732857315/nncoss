@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/nncoss-core",
+    "crates/nncoss-encoder",
     "crates/nncoss-llm",
     "crates/nncoss-web",
     "crates/nncoss-knowledge",

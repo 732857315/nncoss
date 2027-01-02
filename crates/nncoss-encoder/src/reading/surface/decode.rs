@@ -182,7 +182,9 @@ impl Branches {
             if score > high {
                 high = score;
                 best = Some(i);
-            } else if score == high {
+            } else if score == high && best == Some(0) {
+                // None keeps the encoder's first path without counting a
+                // decision. Otherwise keep the earliest winning edge.
                 best = None;
             }
         }
@@ -362,6 +364,22 @@ mod tests {
         assert_eq!((d.index, d.decisions), (0, 0));
         assert!(log_probability(&[f32::NAN, 0.], 1).is_err());
         assert!(log_probability(&[0.], 1).is_err());
+    }
+
+    #[test]
+    fn ties_keep_the_earliest_winner_even_when_the_first_path_loses() {
+        let mut scores = [0.; VOCAB];
+        scores[B as usize] = 5.;
+        scores[C as usize] = 5.;
+        for (paths, expected, decisions) in [
+            (["甲", "乙", "丙"], 1, 1),
+            (["甲", "丙", "乙"], 1, 1),
+            (["乙", "甲", "丙"], 0, 0),
+        ] {
+            let d = walk(&paths, encode, |_, node| node.select(&scores)).unwrap();
+            assert_eq!((d.index, d.decisions), (expected, decisions));
+            assert_eq!(d.text, paths[expected]);
+        }
     }
 
     #[test]

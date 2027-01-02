@@ -296,6 +296,14 @@ impl Passage {
     }
 
     fn options(&self, question: &str) -> Result<Options, String> {
+        self.options_with_sources(question, |_| {})
+    }
+
+    fn options_with_sources(
+        &self,
+        question: &str,
+        mut record: impl FnMut(usize),
+    ) -> Result<Options, String> {
         let q = Line::new(question)?;
         let lines = &self.lines;
         let link: Vec<_> = lines.iter().map(|s| relevance(s, &q, lines)).collect();
@@ -402,6 +410,7 @@ impl Passage {
                 .map(|x| x as i16);
                 opts.rows.push(row);
                 opts.spans.push(text.to_string());
+                record(i);
             }
         }
         Ok(opts)

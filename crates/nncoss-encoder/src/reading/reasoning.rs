@@ -14,6 +14,39 @@ fn cosine(a: &[f32], b: &[f32]) -> i16 {
     (32.0 * product.clamp(0., 1.)).round() as i16
 }
 
+// Parallel clauses often share part of a name. A character that distinguishes
+// two answers need not be the whole answer. Look for the nearest question
+// boundary in the source, keeping the complete clause if it is ambiguous.
+fn complete_span(source: &Line, query: &Line, span: &str) -> String {
+    if span.is_ascii() || span.chars().count() != 1 {
+        return span.to_owned();
+    }
+    let Some(at) = source.words.iter().position(|w| w == span) else {
+        return span.to_owned();
+    };
+    let mut start = at;
+    let mut end = at + 1;
+    while start > 0 && !query.words.contains(&source.words[start - 1]) {
+        start -= 1;
+    }
+    while end < source.words.len() && !query.words.contains(&source.words[end]) {
+        end += 1;
+    }
+    let left = start == 0
+        || (start >= 2 && super::contains(&query.words, &source.words[start - 2..start]));
+    let right = end == source.words.len()
+        || (end + 2 <= source.words.len()
+            && super::contains(&query.words, &source.words[end..end + 2]));
+    // Only repair an immediate neighbour. With a larger gap the boundary
+    // may cross a relation in the source, so retain its complete wording.
+    if left && right && end - start <= 2 && source.words.iter().filter(|w| *w == span).count() == 1
+    {
+        source.fragment(&(start..end)).to_owned()
+    } else {
+        source.raw.clone()
+    }
+}
+
 impl Reader {
     pub(super) fn has_semantic(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -119,6 +152,39 @@ impl Reader {
         Ok(Focus { scores, trace })
     }
 
+    // Score in the original passage so contrasts and bridge features are
+    // preserved. Do not disturb answers that depend on a second source.
+    pub(super) fn focused_span(
+        &self,
+        doc: &Passage,
+        q: &Line,
+        index: usize,
+        device: &Device,
+    ) -> Result<Option<String>, String> {
+        let mut origins = vec![];
+        let choices = doc.options_with_sources(&q.raw, |i| origins.push(i))?;
+        let Some(top) = self.policy.choose(Some(device), &choices.rows)? else {
+            return Ok(None);
+        };
+        if choices.rows[top][3] > 0 {
+            return Ok(None);
+        }
+        let source = &doc.lines[index];
+        let min_link = choices.rows[top][1];
+        let mut rows = vec![];
+        let mut spans = vec![];
+        for ((row, span), origin) in choices.rows.into_iter().zip(choices.spans).zip(origins) {
+            if origin == index && row[1] >= min_link {
+                rows.push(row);
+                spans.push(span);
+            }
+        }
+        Ok(self
+            .policy
+            .choose(Some(device), &rows)?
+            .map(|i| complete_span(source, q, &spans[i])))
+    }
+
     // A contrast within one sentence is invisible to a sentence-level
     // reader. Use parallel parts as a temporary passage. Selection still
     // needs an unambiguous textual anchor and a listener-verified span.
@@ -172,7 +238,7 @@ impl Reader {
                     .iter()
                     .any(|s| super::contains(&q.words, &line.words[(*s).clone()]));
                 let new = changed.iter().any(|s| line.fragment(s) == span);
-                (anchor && new && !q.raw.contains(&span)).then_some(span.clone())
+                (anchor && new && !q.raw.contains(&span)).then(|| complete_span(line, q, &span))
             }) else {
                 continue;
             };
@@ -198,5 +264,42 @@ impl Reader {
             });
         }
         Ok(resolved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn focused_selection_only_uses_the_winning_source() {
+        let passage =
+            Passage::new(&["东边树下有蓝伞".to_string(), "西边树下有红伞".to_string()]).unwrap();
+        let q = Line::new("树下有什么？").unwrap();
+        let reader = Reader::default();
+        for i in 0..2 {
+            let answer = reader
+                .focused_span(&passage, &q, i, &Device::Cpu)
+                .unwrap()
+                .unwrap();
+            assert!(passage.lines[i].raw.contains(&answer));
+            assert!(!passage.lines[1 - i].raw.contains(&answer));
+        }
+    }
+    #[test]
+    fn partial_contrasts_recover_shared_name_boundaries() {
+        let s = Line::new("红帽子给了小雅").unwrap();
+        assert_eq!(
+            complete_span(&s, &Line::new("红帽子给了谁？").unwrap(), "雅"),
+            "小雅"
+        );
+        assert_eq!(
+            complete_span(&s, &Line::new("红帽子呢？").unwrap(), "雅"),
+            s.raw
+        );
+        let s = Line::new("青岩路通向东港").unwrap();
+        assert_eq!(
+            complete_span(&s, &Line::new("哪条路通向东港？").unwrap(), "青"),
+            "青岩"
+        );
     }
 }

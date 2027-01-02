@@ -172,11 +172,16 @@ impl Surface {
             r
         };
         let first = row(&d.text);
-        let preferred = row(choices[0]);
-        let focus = encoder.attend(source, &[&d.text, choices[0]], device)?;
+        // Even when both networks start with the same choice, compare it
+        // against the best *other* attested wording, never against itself.
+        let reference = choices.iter().position(|&s| s != d.text);
+        let comparison =
+            reference.map_or_else(|| vec![d.text.as_str()], |i| vec![&d.text, choices[i]]);
+        let focus = encoder.attend(source, &comparison, device)?;
         let values = &focus.scores;
         let repeated = encoder.spoken.repeated(&d.text);
-        let dropped = first[2] < preferred[2] && values[0] < values[1];
+        let dropped =
+            reference.is_some_and(|i| first[2] < row(choices[i])[2] && values[0] < values[1]);
         let mut selected = d.index;
         let mut emitted = d.text.clone();
         let mut retry_steps = 0;
@@ -227,7 +232,7 @@ impl Surface {
             serde_json::json!({"steps":d.steps,"forks":d.forks,"decisions":d.decisions,
             "lookahead":lookahead,"stop":"end_of_path","choices":choices.len(),"selected":selected,"rollovers":d.rollovers,
             "review":{"initial":d.index,"width":encoder.dialogue.width(),
-                "alignment":values,"repeated":repeated,"dropped":dropped,
+                "reference":reference,"alignment":values,"repeated":repeated,"dropped":dropped,
                 "encoder":reviews,"passes":passes,"stop":stop,"revised":selected!=d.index,
                 "retry_steps":retry_steps}}),
         ))
@@ -283,6 +288,10 @@ mod tests {
         assert_eq!(result.1["decisions"], 1);
         assert!(result.1["rollovers"].as_u64().unwrap() > 1);
         assert_eq!(result.1["review"]["passes"], 1);
+        assert_ne!(
+            result.1["review"]["initial"],
+            result.1["review"]["reference"]
+        );
         let paths = ["青石小", "青石路"];
         let initial = model
             .realize(&reader, &nncoss_nn::Device::Cpu, "青石", &paths)

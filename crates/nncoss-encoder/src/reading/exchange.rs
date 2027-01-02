@@ -828,6 +828,7 @@ impl Exchange {
             }
         }
         let mut focus = self.context.last().cloned();
+        let mut ranked_source = None;
         let window = if query {
             let brain = self
                 .reader
@@ -843,8 +844,8 @@ impl Exchange {
             )?;
             let mut cycle = serde_json::json!({"retrieval":{"rounds":rounds,"stop":stop}});
             if self.reader.has_semantic() && !window.is_empty() {
-                // Query relevance may choose which observation to examine
-                // further, never veto a contradiction or replace a premise.
+                // Keep chronology for conflicts and chains. Only a unique
+                // winner may narrow the later extractive answer search.
                 let mut shortlist = window.iter().rev().collect::<Vec<_>>();
                 shortlist.sort_by_key(|s| {
                     std::cmp::Reverse(words(s).iter().filter(|w| line.words.contains(w)).count())
@@ -860,6 +861,16 @@ impl Exchange {
                     .unwrap()
                     .0;
                 focus = Some(shortlist[preferred].clone());
+                if shortlist.len() > 1
+                    && rank
+                        .scores
+                        .iter()
+                        .filter(|&&s| s == rank.scores[preferred])
+                        .count()
+                        == 1
+                {
+                    ranked_source = window.iter().rposition(|s| s == shortlist[preferred]);
+                }
                 cycle["encoder"] = rank.trace;
                 cycle["focus"] =
                     serde_json::json!(window.iter().rposition(|s| s == shortlist[preferred]));
@@ -920,7 +931,17 @@ impl Exchange {
                 return Ok(answer);
             }
             if doc.lines.iter().any(|s| supported(s, &line)) {
-                turn.reply = self.reader.answer(&window, last, device)?;
+                if let Some(i) = ranked_source
+                    && supported(&doc.lines[i], &line)
+                    && let Some(span) = self.reader.focused_span(&doc, &line, i, device)?
+                {
+                    turn.reply = Some(span);
+                    if let Some(cycle) = &mut self.cycle {
+                        cycle["span_source"] = i.into();
+                    }
+                } else {
+                    turn.reply = self.reader.answer(&window, last, device)?;
+                }
                 if let Some(answer) = &turn.reply
                     && !doc
                         .lines

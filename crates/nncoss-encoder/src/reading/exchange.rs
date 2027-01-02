@@ -785,7 +785,7 @@ impl Exchange {
                 && text.chars().count() <= 160
                 && !matches!(
                     mode,
-                    Some("reading" | "inference" | "explanation" | "supposition")
+                    Some("reading" | "inference" | "explanation" | "supposition" | "confirmed")
                 )
                 && !turn.edited
                 && !clarification
@@ -822,44 +822,46 @@ impl Exchange {
                     turn = answer;
                 }
             }
-            self.dialogue.remember(
-                text,
-                [turn.reply.as_deref(), turn.question.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            );
+            self.remember_delivered(text, &turn);
         }
         turn.cycles = self.cycle.take();
         self.reader.spoken.record(&turn);
         Ok(turn)
     }
 
-    /// Rebuild without running the two large networks again. Only user
-    /// messages enter factual memory, prior replies retain the assistant role.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn replay(&mut self, user: &str, reply: &str, book: &[Vec<String>]) -> Result<(), String> {
+    fn remember_delivered(&mut self, user: &str, turn: &Turn) {
+        self.dialogue.remember(
+            user,
+            [turn.reply.as_deref(), turn.question.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+
+    /// Rebuild without running the two large networks again. The host
+    /// supplies the unformatted replacement if the draft was not delivered.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn replay(
+        &mut self,
+        user: &str,
+        book: &[Vec<String>],
+        replacement: impl FnOnce(&Turn) -> Option<String>,
+    ) -> Result<(), String> {
         self.cycle = None;
-        #[cfg(not(target_arch = "wasm32"))]
         self.selected.clear();
         let mut turn = self.process(user, book, &Device::Cpu)?;
+        if let Some(reply) = replacement(&turn) {
+            self.pending = None;
+            self.just_asked = false;
+            self.seeking_link = false;
+            turn.reply = (!reply.is_empty()).then_some(reply);
+            turn.question = None;
+        }
         if self.reader.joint.is_some() {
-            self.dialogue.remember(user, reply.to_owned());
-            if turn.question.as_ref().is_some_and(|q| !reply.contains(q)) {
-                self.pending = None;
-                self.just_asked = false;
-                self.seeking_link = false;
-            }
-            if !reply.is_empty()
-                && turn
-                    .expression
-                    .as_ref()
-                    .is_none_or(|e| e["mode"] != "story")
-            {
-                turn.reply = Some(reply.to_owned());
-                turn.question = None;
-            }
+            self.remember_delivered(user, &turn);
         }
         self.reader.spoken.record(&turn);
         Ok(())
@@ -1035,6 +1037,7 @@ impl Exchange {
                 && f.relevant(&line)
             {
                 turn.reply = Some(f.choices[*i].answer.clone());
+                turn.expression = Some(serde_json::json!({"mode":"confirmed"}));
                 return Ok(turn);
             }
             let doc = Passage::new(&window)?;
@@ -1046,6 +1049,7 @@ impl Exchange {
                 && known.next().is_none()
             {
                 turn.reply = Some(meaning.clone());
+                turn.expression = Some(serde_json::json!({"mode":"confirmed"}));
                 return Ok(turn);
             }
             let path = self.reader.infer_path(
@@ -1361,8 +1365,27 @@ mod tests {
         let t = hear(&mut e, "红信封是给小芮的。");
         assert_eq!(t.feedback, Some("corroborated"));
         assert_eq!(t.reply.as_deref(), Some("小芮"));
-        assert_eq!(hear(&mut e, "那封信给谁？").reply.as_deref(), Some("小芮"));
+        let confirmed = hear(&mut e, "那封信给谁？");
+        assert_eq!(confirmed.reply.as_deref(), Some("小芮"));
+        assert_eq!(confirmed.expression.unwrap()["mode"], "confirmed");
         assert!(hear(&mut e, "小芮收到信了吗？").reply.is_none());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn replay_keeps_the_delivered_answer_and_clears_a_discarded_question() {
+        let mut e = Exchange::new(Reader::default());
+        e.replay(
+            "蓝信封是给舒言的。红信封是给小芮的。那封信给谁？",
+            &[],
+            |draft| {
+                assert!(draft.question.is_some());
+                Some("需要先确定颜色。".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(e.last_output(), (Some("需要先确定颜色。"), None));
+        assert!(e.pending.is_none());
     }
 
     #[test]

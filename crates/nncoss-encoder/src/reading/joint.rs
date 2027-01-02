@@ -210,7 +210,11 @@ impl Joint {
             let (net, mut tok, stop) = nncoss_llm::load_any(&src, None)?;
             tok.with_padding(None);
             tok.with_truncation(None).map_err(|e| e.to_string())?;
-            let net = net.into_gpu_preferred(&device)?;
+            let net = if settings.gpu {
+                net.into_gpu_preferred(&device)?
+            } else {
+                net
+            };
             Ok((net, tok, stop))
         };
         let (judge, tokenizer, mut eos) = load("judge.base")?;
@@ -300,12 +304,15 @@ impl Joint {
         // in chronological order. Only the speaking branch sees its own
         // previous guesses when an independent factual view is available.
         let speech = self.prompt(history, user)?;
-        let input = evidence_view(sources, user);
-        let prompt = if input == user {
-            speech.clone()
+        let (input, prompt) = if sources.is_empty() {
+            (user.to_owned(), speech.clone())
         } else {
-            self.prompt(&Dialogue::default(), &input)
-                .unwrap_or_else(|_| speech.clone())
+            let Some(view) =
+                fit_evidence(sources, user, |s| self.prompt(&Dialogue::default(), s).ok())
+            else {
+                return Ok(None);
+            };
+            view
         };
         let independent = prompt != speech;
         let mut pair = self.start(&prompt, &speech, stop)?;
@@ -369,6 +376,19 @@ impl Joint {
             ..Turn::default()
         }))
     }
+}
+
+// Drop whole old observations first. Even when all evidence is already
+// inside the question, do not reintroduce the model's guesses.
+fn fit_evidence<T>(
+    sources: &[String],
+    user: &str,
+    encode: impl Fn(&str) -> Option<T>,
+) -> Option<(String, T)> {
+    (0..=sources.len()).find_map(|omit| {
+        let input = evidence_view(&sources[omit..], user);
+        encode(&input).map(|value| (input, value))
+    })
 }
 
 fn evidence_view(sources: &[String], user: &str) -> String {
@@ -452,16 +472,17 @@ impl Joint {
             {
                 return Err("对话练习行无效".into());
             }
-            // Repeated prompts must not place alternative answers into the other pool.
-            if !seen.insert(input) {
-                continue;
-            }
-            let split = usize::from(super::surface::is_audit(dialog));
             let mut history = Dialogue::default();
             for s in past {
                 history.remember(s, String::new())
             }
             let prompt = self.prompt(&history, user)?;
+            // Truncation and delimiter escaping may map different texts
+            // to the same prompt. Labels never participate in the split.
+            if !seen.insert(prompt.clone()) {
+                continue;
+            }
+            let split = usize::from(super::surface::is_audit(input));
             let mut pair = self.start(&prompt, &prompt, &AtomicBool::new(false))?;
             let ids = self.encode(target)?;
             let evidence = self.encode(user)?;
@@ -511,6 +532,17 @@ impl Joint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn evidence_budget_never_reintroduces_assistant_history() {
+        let sources = ["old".into(), "new".into()];
+        let fit = |s: &str| (s.len() <= 6).then_some(s.len());
+        assert_eq!(fit_evidence(&sources, "Q", fit), Some(("new\nQ".into(), 5)));
+        assert_eq!(
+            fit_evidence(&sources, "new?", fit),
+            Some(("new?".into(), 4))
+        );
+        assert_eq!(fit_evidence(&sources, "too long", fit), None);
+    }
     #[test]
     fn previous_answer_can_change_a_close_continuation_but_not_supply_tokens() {
         let a = [8., 7.5, 1.];

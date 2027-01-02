@@ -32,12 +32,12 @@ fn hear(
     exchange.hear_interruptible(input, examples, &nncoss_nn::Device::Cpu, stop)
 }
 
-fn display(turn: reading::Turn) -> String {
+fn display(turn: &reading::Turn) -> String {
     let mut parts = vec![];
     if let Some(e) = turn.expression.as_ref().filter(|e| e["mode"] == "reading") {
         parts.push(format!("〔长文已读入本次对话 · {} 段〕", e["segments"]));
     }
-    if let Some(reply) = turn.reply {
+    if let Some(reply) = &turn.reply {
         if let Some(e) = turn.expression.as_ref().filter(|e| e["mode"] == "story") {
             let kind = match e["kind"].as_str() {
                 Some("excerpt") if e["reread"] == true => "回看原文",
@@ -67,10 +67,10 @@ fn display(turn: reading::Turn) -> String {
                 info["passage"]
             ));
         }
-        parts.push(reply);
+        parts.push(reply.clone());
     }
-    if let Some(q) = turn.question {
-        if let Some(e) = turn.expression {
+    if let Some(q) = &turn.question {
+        if let Some(e) = &turn.expression {
             if e["comparison"] == "listening" {
                 parts.push("〔联想提问 · 书中片段与日常对话〕".into());
             } else if e["comparison"] == "hypothesis" {
@@ -88,9 +88,35 @@ fn display(turn: reading::Turn) -> String {
                 ));
             }
         }
-        parts.push(q);
+        parts.push(q.clone());
     }
     parts.join("\n")
+}
+
+fn replacement(draft: &reading::Turn, delivered: &str) -> Option<String> {
+    if display(draft) == delivered {
+        return None;
+    }
+    // The only annotation added to generated text is the book citation.
+    let body = delivered
+        .split_once('\n')
+        .filter(|(h, _)| h.starts_with("〔《") && h.ends_with(" · 模型解读〕"))
+        .map_or(delivered, |(_, body)| body);
+    Some(body.to_owned())
+}
+
+#[test]
+fn annotations_are_not_part_of_dialogue() {
+    let turn = reading::Turn {
+        reply: Some("原段".into()),
+        question: Some("继续吗？".into()),
+        ..Default::default()
+    };
+    assert_eq!(replacement(&turn, "原段\n继续吗？"), None);
+    assert_eq!(
+        replacement(&turn, "〔《书》第 2 组 · 模型解读〕\n甲\n乙").as_deref(),
+        Some("甲\n乙")
+    );
 }
 
 fn respond(
@@ -117,13 +143,13 @@ fn respond(
             for t in history {
                 check()?;
                 if t.user != "/question" {
-                    e.replay(&t.user, &t.reply, &examples)?;
+                    e.replay(&t.user, &examples, |draft| replacement(draft, &t.reply))?;
                 }
             }
             e
         }
     };
-    let reply = display(hear(&mut exchange, &prompt, &examples, stop)?);
+    let reply = display(&hear(&mut exchange, &prompt, &examples, stop)?);
     check()?;
     let elapsed = start.elapsed();
     Ok((

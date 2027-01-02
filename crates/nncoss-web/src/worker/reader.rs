@@ -56,6 +56,17 @@ fn display(turn: reading::Turn) -> String {
                 e["group"]
             ));
         }
+        if let Some(info) = turn
+            .expression
+            .as_ref()
+            .filter(|e| e["mode"] == "joint" && e["work"].is_string())
+        {
+            parts.push(format!(
+                "〔《{}》第 {} 组 · 模型解读〕",
+                info["work"].as_str().unwrap_or_default(),
+                info["passage"]
+            ));
+        }
         parts.push(reply);
     }
     if let Some(q) = turn.question {

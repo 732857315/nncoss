@@ -275,12 +275,14 @@ impl Joint {
         }
         Err("单次提问超出联合表达预算".into())
     }
-    fn start(&self, prompt: &[u32], stop: &AtomicBool) -> Result<Pair, String> {
+    fn start(&self, prompt: &[u32], speech: &[u32], stop: &AtomicBool) -> Result<Pair, String> {
         let mut judge = self.judge.session_strict(&self.device, CONTEXT)?;
         let mut voice = self.voice.session_strict(&self.device, CONTEXT)?;
         for chunk in prompt.chunks(128) {
             check_stop(stop)?;
             judge.prefill(chunk)?;
+        }
+        for chunk in speech.chunks(128) {
             check_stop(stop)?;
             voice.prefill(chunk)?;
         }
@@ -291,22 +293,39 @@ impl Joint {
         history: &Dialogue,
         user: &str,
         hint: &str,
+        sources: &[String],
         stop: &AtomicBool,
     ) -> Result<Option<Turn>, String> {
-        let prompt = self.prompt(history, user)?;
-        let mut pair = self.start(&prompt, stop)?;
+        // The scoring branch gets the reader's selected original evidence
+        // in chronological order. Only the speaking branch sees its own
+        // previous guesses when an independent factual view is available.
+        let speech = self.prompt(history, user)?;
+        let input = evidence_view(sources, user);
+        let prompt = if input == user {
+            speech.clone()
+        } else {
+            self.prompt(&Dialogue::default(), &input)
+                .unwrap_or_else(|_| speech.clone())
+        };
+        let independent = prompt != speech;
+        let mut pair = self.start(&prompt, &speech, stop)?;
         let focus = self.encode(hint)?;
-        let evidence = self.encode(user)?;
+        let evidence = self.encode(&input)?;
+        let prior = history
+            .pairs
+            .back()
+            .map(|(_, a)| self.encode(a))
+            .transpose()?
+            .unwrap_or_default();
+        let mut avoided = 0;
         let mut ids = Vec::new();
         let (mut different, mut chosen_by_judge, mut revised) = (0, 0, 0);
         let mut finish = "budget";
         for _ in 0..self.settings.limit {
             check_stop(stop)?;
             let opts = pair.candidates(&ids, &focus, &evidence)?;
-            let i = self
-                .gate
-                .choose(None, &opts.rows)?
-                .ok_or("没有可用的下一词")?;
+            let (i, penalized) = select(&self.gate, &opts, &ids, &prior);
+            avoided += usize::from(penalized);
             let id = opts.ids[i];
             if opts.rows[0][3] == 0 {
                 different += 1;
@@ -333,12 +352,14 @@ impl Joint {
             .map_err(|e| e.to_string())?;
         let text = completed(&raw, finish == "eos");
         if text.is_empty()
+            || (!hint.is_empty() && !text.contains(hint))
             || text.contains(char::REPLACEMENT_CHARACTER)
             || text.trim() == user.trim()
         {
             return Ok(None);
         }
         let trace = json!({"mode":"joint","prompt":prompt.len(),"tokens":ids.len(),"stop":finish,
+            "speech_prompt":speech.len(),"evidence_items":sources.len(),"independent":independent,"avoided":avoided,
             "gpu":pair.judge.is_gpu() && pair.voice.is_gpu(),"judge_layers":self.judge.config().layer_count,
             "voice_layers":self.voice.config().layer_count,"gate_width":self.gate.width(),"disagreements":different,
             "judge_top":chosen_by_judge,"changed_proposal":revised,"hint_tokens":focus.len()});
@@ -348,6 +369,40 @@ impl Joint {
             ..Turn::default()
         }))
     }
+}
+
+fn evidence_view(sources: &[String], user: &str) -> String {
+    let mut input = String::new();
+    for source in sources {
+        if !user.contains(source.as_str()) {
+            input.push_str(source);
+            input.push('\n');
+        }
+    }
+    input.push_str(user);
+    input
+}
+
+// Distinguish current-turn loops from reusing a long sequence in the
+// previous answer. Penalize only the continuation, never ban its words.
+fn select(net: &Brain, options: &Options, ids: &[u32], prior: &[u32]) -> (usize, bool) {
+    let mut first = (i32::MIN, 0);
+    let mut best = (i32::MIN, 0);
+    for (i, (&id, r)) in options.ids.iter().zip(&options.rows).enumerate() {
+        let score = net.score(r);
+        if score > first.0 {
+            first = (score, i);
+        }
+        let echo = ids.len() >= 5
+            && prior
+                .windows(6)
+                .any(|s| s[..5] == ids[ids.len() - 5..] && s[5] == id);
+        let adjusted = score - 96 * i32::from(echo) - 160 * i32::from(repeating(ids, id));
+        if adjusted > best.0 {
+            best = (adjusted, i);
+        }
+    }
+    (best.1, first.1 != best.1)
 }
 
 fn check_stop(stop: &AtomicBool) -> Result<(), String> {
@@ -407,7 +462,7 @@ impl Joint {
                 history.remember(s, String::new())
             }
             let prompt = self.prompt(&history, user)?;
-            let mut pair = self.start(&prompt, &AtomicBool::new(false))?;
+            let mut pair = self.start(&prompt, &prompt, &AtomicBool::new(false))?;
             let ids = self.encode(target)?;
             let evidence = self.encode(user)?;
             let mut facts = past.to_vec();
@@ -456,6 +511,19 @@ impl Joint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn previous_answer_can_change_a_close_continuation_but_not_supply_tokens() {
+        let a = [8., 7.5, 1.];
+        let ids = [1, 2, 3, 4, 5];
+        let options = options(&a, &a, &ids, &[], &[]).unwrap();
+        let net = gate::initial();
+        assert_eq!(select(&net, &options, &ids, &[]), (0, false));
+        assert_eq!(select(&net, &options, &ids, &[1, 2, 3, 4, 5, 0]), (1, true));
+        assert_eq!(
+            evidence_view(&["下雨了。".into(), "今天。".into()], "今天。几点？"),
+            "下雨了。\n今天。几点？"
+        );
+    }
     #[test]
     fn votes_come_only_from_the_networks_and_do_not_see_the_label() {
         let a = [6., 7., 5., 4., 3., 2., 1., 0., -1., -2.];

@@ -52,6 +52,8 @@ pub struct Exchange {
     story: super::relay::narrative::Thread,
     #[cfg(not(target_arch = "wasm32"))]
     dialogue: super::joint::Dialogue,
+    #[cfg(not(target_arch = "wasm32"))]
+    selected: Vec<String>,
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -527,6 +529,8 @@ impl Exchange {
             story: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             dialogue: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            selected: Vec::new(),
         }
     }
 
@@ -755,6 +759,8 @@ impl Exchange {
         _stop: &std::sync::atomic::AtomicBool,
     ) -> Result<Turn, String> {
         self.cycle = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.selected.clear();
         let mut turn = self.process(text, book, device)?;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(model) = &self.reader.joint {
@@ -763,7 +769,12 @@ impl Exchange {
                 self.pending,
                 Some(Pending::Choose(_) | Pending::Check(..) | Pending::Associate(..))
             );
-            let weak = turn.reply.is_none()
+            let story = mode == Some("story") && text.ends_with(['？', '?']);
+            if story && let Some(source) = &turn.reply {
+                self.selected = vec![source.clone()];
+            }
+            let weak = story
+                || turn.reply.is_none()
                 || matches!(
                     mode,
                     Some("association" | "quote" | "linked" | "contrast" | "slot")
@@ -774,7 +785,7 @@ impl Exchange {
                 && text.chars().count() <= 160
                 && !matches!(
                     mode,
-                    Some("reading" | "story" | "inference" | "explanation" | "supposition")
+                    Some("reading" | "inference" | "explanation" | "supposition")
                 )
                 && !turn.edited
                 && !clarification
@@ -789,9 +800,14 @@ impl Exchange {
                     &self.dialogue,
                     text.strip_prefix("/ask ").unwrap_or(text),
                     hint,
+                    &self.selected,
                     _stop,
                 )? {
                     if let Some(meta) = &mut answer.expression {
+                        if story && let Some(info) = &turn.expression {
+                            meta["work"] = info["title"].clone();
+                            meta["passage"] = info["group"].clone();
+                        }
                         meta["prior"] =
                             serde_json::json!(mode.unwrap_or(if turn.question.is_some() {
                                 "question"
@@ -825,6 +841,8 @@ impl Exchange {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn replay(&mut self, user: &str, reply: &str, book: &[Vec<String>]) -> Result<(), String> {
         self.cycle = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.selected.clear();
         let mut turn = self.process(user, book, &Device::Cpu)?;
         if self.reader.joint.is_some() {
             self.dialogue.remember(user, reply.to_owned());
@@ -974,6 +992,24 @@ impl Exchange {
                     .unwrap()
                     .0;
                 focus = Some(shortlist[preferred].clone());
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.reader.joint.is_some() {
+                    // Keep the most relevant source, its closest competitor
+                    // and the newest observation. Never reorder a correction.
+                    let mut order = (0..shortlist.len()).collect::<Vec<_>>();
+                    order.sort_by_key(|&i| std::cmp::Reverse(rank.scores[i]));
+                    let mut picked = order
+                        .iter()
+                        .take(2)
+                        .map(|&i| shortlist[i])
+                        .collect::<Vec<_>>();
+                    picked.push(window.last().unwrap());
+                    self.selected = window
+                        .iter()
+                        .filter(|s| picked.contains(s))
+                        .cloned()
+                        .collect();
+                }
                 if shortlist.len() > 1
                     && rank
                         .scores

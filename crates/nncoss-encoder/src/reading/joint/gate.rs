@@ -151,10 +151,10 @@ pub(super) fn revise(
         train = next;
         edits.push(edit);
     }
-    // 练习结束后只检验一次。验证命中率下降超过一个百分点则整轮回滚。
+    // 练习结束后只检验一次。小样本中即使只损失一次命中也保留旧网络。
     let baseline = replay(start, validation).hits;
     let checked = replay(&net, validation).hits;
-    let accepted = !edits.is_empty() && baseline.saturating_sub(checked) <= validation.len() / 100;
+    let accepted = !edits.is_empty() && checked >= baseline;
     let result = if accepted { net } else { start.clone() };
     let counts = |total: usize, before: usize, candidate: usize| {
         json!({
@@ -223,6 +223,11 @@ mod tests {
         assert_eq!(fail["edits"], pass["edits"]);
         assert_eq!(fail["accepted"], false);
         assert_eq!(kept, start);
+        let mut many = vec![pair(2, 0)];
+        many.extend(vec![(vec![[32; 8]], 0); 100]);
+        let (kept, report) = revise(&start, &practice, &many).unwrap();
+        assert_eq!(kept, start);
+        assert_eq!(report["accepted"], false);
         assert!(revise(&start, &practice, &[pair(2, 2)]).is_err());
         assert!(revise(&start, &practice, &[]).is_err());
     }
